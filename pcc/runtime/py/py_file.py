@@ -970,6 +970,21 @@ def _file_read_body(file, limit: int, line: int):
                 return null()
             result = grown
             capacity = next_capacity
+        # Unbounded, non-line reads don't observe the character count.
+        # Consume maximal complete UTF-8 prefixes within the *existing*
+        # result capacity, preserving the old realloc and failure cursor.
+        if limit < 0 and line == 0:
+            length: int = load_i64(state, _FILE_LENGTH)
+            take: int = capacity - used
+            if take >= length - position:
+                width = length - position
+            else:
+                end: int = position + take
+                # Decoded data is valid UTF-8; a continuation at the
+                # excluded endpoint means this code point does not fit.
+                while (load_i8(data, end) & 192) == 128:
+                    end = end - 1
+                width = end - position
         memcpy(ptr_add(result, used), ptr_add(data, position), width)
         used = used + width
         characters = characters + 1
