@@ -1315,7 +1315,9 @@ def test_bootstrap_stage1_traceback_survives_chain_setup_without_leaking(
 ):
     module = load_file("prior_portable_bootstrap", ROOT / "scripts/bootstrap.py", monkeypatch)
     control, generic = "PCC_BOOTSTRAP_STAGE1_WORKER_TRACEBACK", "PCC_DEBUG_WORKER_RERAISE"
-    original = {"KEEP": "unchanged", "PCC_BOOTSTRAP_STAGE_TIMEOUT": "7200"}
+    original = {"KEEP": "unchanged", "PCC_BOOTSTRAP_STAGE_TIMEOUT": "7200",
+                "PCC_WORKER_ADMISSION_LOG": "ambient-stale",
+                "PCC_BOOTSTRAP_STAGE1_ADMISSION_LOG": str(tmp_path / "own-admission.log")}
     if requested is not None:
         original[control] = requested
     if inherited is not None:
@@ -1333,6 +1335,8 @@ def test_bootstrap_stage1_traceback_survives_chain_setup_without_leaking(
         assert selected.get(generic) == expected
         assert (generic in selected) == (expected is not None)
         assert control not in selected and selected["KEEP"] == "unchanged"
+        assert "PCC_BOOTSTRAP_STAGE1_ADMISSION_LOG" not in selected
+        assert selected.get("PCC_WORKER_ADMISSION_LOG") == (str(tmp_path / "own-admission.log") if number == 1 else None)
         assert current.stage_timeout == 7200
         assert current.max_tree_rss_bytes == 17179869184
         stages.append(number)
@@ -1344,6 +1348,8 @@ def test_bootstrap_stage1_traceback_survives_chain_setup_without_leaking(
     # The independent option must survive that, but never reach barrier/link children.
     assert control not in options.child_env() and control not in options.env
     assert options.child_env().get(generic) == inherited
+    assert "PCC_WORKER_ADMISSION_LOG" not in options.child_env()
+    assert "PCC_BOOTSTRAP_STAGE1_ADMISSION_LOG" not in options.child_env()
     assert original == before
 
 
@@ -1363,6 +1369,9 @@ def test_platform_traceback_is_stage1_only_through_full_chain(
             monkeypatch.delenv(name, raising=False)
         else:
             monkeypatch.setenv(name, value)
+    admission = str(tmp_path / "own-admission.log")
+    monkeypatch.setenv("PCC_BOOTSTRAP_STAGE1_ADMISSION_LOG", admission)
+    monkeypatch.setenv("PCC_WORKER_ADMISSION_LOG", "ambient-stale")
     for name in ("PCC_HOST_ASSEMBLY_PROFILE", "PCC_HOST_ELF_STAGE_PROFILE", "PCC_HOST_ARM_BACKEND_PROFILE"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(module, "ROOT", tmp_path)
@@ -1384,10 +1393,12 @@ def test_platform_traceback_is_stage1_only_through_full_chain(
 
     def run(command, *, log_path, env, timeout, rss_limit, **_kwargs):
         assert control not in env
+        assert "PCC_BOOTSTRAP_STAGE1_ADMISSION_LOG" not in env
         assert rss_limit == 17179869184
         log_path.parent.mkdir(parents=True, exist_ok=True)
         if "pcc.frontends.python.owned_runtime_build" in command:
             assert not provided_runtime and env.get(generic) == inherited and timeout == 6000
+            assert "PCC_WORKER_ADMISSION_LOG" not in env
             write_runtime(Path(command[command.index("--output") + 1]))
             events.append("runtime")
         elif "-o" in command:
@@ -1399,13 +1410,16 @@ def test_platform_traceback_is_stage1_only_through_full_chain(
                 assert env.get(generic) == expected
                 assert (generic in env) == (expected is not None)
                 assert timeout == (7200 if number == 1 else 6000)
+                assert env.get("PCC_WORKER_ADMISSION_LOG") == (admission if number == 1 else None)
                 events.append("stage" + str(number))
             else:
                 # This independent native-canary opt-in predates Stage1 tracing.
                 assert env[generic] == "1" and timeout == 6000
+                assert "PCC_WORKER_ADMISSION_LOG" not in env
                 events.append("canary-compile")
         else:
             assert env[generic] == "1" and timeout == 60
+            assert "PCC_WORKER_ADMISSION_LOG" not in env
             log_path.write_text("0\n" + str(2 ** 80 + 42) + "\n")
             events.append("canary-run")
         return {"seconds": 1, "peak_tree_rss": 1, "command": command, "log": str(log_path)}
@@ -1596,7 +1610,7 @@ def event(event, phase, task, pid, stamp, indices, size=10):
             + " monotonic_s=" + str(stamp) + " mapping_offset=0\n")
 
 
-def test_metrics_keep_wall_worker_time_retry_and_bytes_separate():
+def test_metrics_keep_wall_worker_time_retry_and_bytes_separate(tmp_path):
     text = (event("start", "export", 0, 1, 0, [0, 1], 30)
             + event("retire", "export", 0, 1, 1, [0, 1], 30)
             + event("start", "codegen", 0, 2, 1, [0], 10)
@@ -1612,6 +1626,31 @@ def test_metrics_keep_wall_worker_time_retry_and_bytes_separate():
     assert result["source_bytes_total"] == result["source_bytes_complete"] == 30
     assert result["completed_modules"] == result["planned_modules"] == 2
     assert result["events"]["cancel"] == 1 and result["open_attempts"] == 0
+    # Dedicated controller records are not merged/reconstructed from stderr.
+    path = tmp_path / "admission.log"
+    lines = [line + " modules=" + repr(["m" + str(i) for i in
+             ast.literal_eval(line.split(" indices=", 1)[1].split(" inputs=", 1)[0])])
+             + " module_count=" + str(len(ast.literal_eval(line.split(" indices=", 1)[1].split(" inputs=", 1)[0])))
+             + " input_count=6 reservation_bytes=500 available_bytes=1000 peak_bytes=0"
+             + " class_sha256=" + "a" * 64 + " cohort=-1 owner_pid=44 record_seq=" + str(seq) + "\n"
+             for seq, line in enumerate(text.splitlines())]
+    raw = "".join(lines)
+    path.write_text(raw, encoding="utf-8")
+    receipt = gate.read_stage1_admission(path, 6)
+    assert receipt["metrics"] == result
+    assert receipt["evidence"]["sha256"] == gate.sha(path)
+    assert receipt["evidence"]["owner_pid"] == 44
+    for bad in (raw[len(lines[0]):], "".join(lines[:2] + lines[3:6] + lines[7:]),
+                "".join(lines[:2] + [lines[3], lines[2]] + lines[4:]),
+                raw + lines[0], raw[:-1], "foreign\n" + raw,
+                raw.replace("owner_pid=44", "owner_pid=45", 1),
+                raw.replace("modules=['m0', 'm1']", "modules=['m1', 'm0']", 1)):
+        path.write_text(bad, encoding="utf-8")
+        with pytest.raises((AssertionError, ValueError, KeyError)):
+            gate.read_stage1_admission(path, 6)
+    path.unlink()
+    with pytest.raises((AssertionError, OSError)):
+        gate.read_stage1_admission(path, 6)
 
 
 def test_partial_metrics_never_count_unfinished_worker_or_source_as_complete():
@@ -1710,6 +1749,13 @@ def test_mapping_pages_preserve_all_modules_and_count_scalars_once():
     assert result["worker_seconds"] == 3
     with pytest.raises(AssertionError):
         gate.admission_metrics(text.replace("mapping_offset=16", "mapping_offset=17", 1), 3)
+    dedicated = "".join(line + " input_count=6 reservation_bytes=500 available_bytes=1000 peak_bytes=0"
+                        + " class_sha256=" + "a" * 64 + " cohort=-1 owner_pid=44 record_seq=" + str(seq) + "\n"
+                        for seq, line in enumerate(text.splitlines()))
+    assert gate.admission_metrics(dedicated, 3, dedicated=True) == result
+    with pytest.raises(AssertionError):
+        gate.admission_metrics(dedicated.replace("mapping_offset=16", "mapping_offset=17", 1), 3, dedicated=True)
+
 
 
 
@@ -3885,6 +3931,8 @@ def test_stage1_builds_once_without_preflight_success(tmp_path, monkeypatch, tar
         assert env["PCC_TEST_NO_NATIVE_PROVISIONING"] == "1"
         assert env["PCC_PY_FRONTEND_WORKER_TIMING"] == "1"
         assert env["PCC_BOOTSTRAP_STAGE1_WORKER_TRACEBACK"] == "1"
+        assert env["PCC_BOOTSTRAP_STAGE1_ADMISSION_LOG"] == str(out / "stage1.admission.log")
+        assert "PCC_WORKER_ADMISSION_LOG" not in env
         assert "PCC_DEBUG_WORKER_RERAISE" not in env
         assert not (out / "preflight.json").exists()
         destination = root / "build" / ("bootstrap" if target == "darwin" else "platform-qualification")
@@ -3915,18 +3963,20 @@ def test_stage1_builds_once_without_preflight_success(tmp_path, monkeypatch, tar
             (destination / "shared/stage1.log").write_text("original diagnostics")
             binary = destination / "shared" / ("pcc1.exe" if target == "win32" else "pcc1")
         binary.write_bytes(b"new compiler")
+        (out / "stage1.admission.log").write_text("controller diagnostics")
         calls.append("bootstrap")
         return SimpleNamespace(returncode=0)
 
-    def metrics(text, wall):
-        assert text == "original diagnostics" and wall == 1
-        return {"open_attempts": 0, "source_bytes_complete": 10, "source_bytes_total": 10,
-                "completed_modules": 1, "planned_modules": 1, "average_workers": darwin_workers}
+    def metrics(path, wall):
+        assert path == out / "stage1.admission.log" and path.read_text() == "controller diagnostics" and wall == 1
+        return {"metrics": {"open_attempts": 0, "source_bytes_complete": 10, "source_bytes_total": 10,
+                "completed_modules": 1, "planned_modules": 1, "average_workers": darwin_workers},
+                "evidence": {"sha256": gate.sha(path), "owner_pid": 44}}
 
     monkeypatch.setattr(gate, "guarded", guarded)
     monkeypatch.setattr(gate, "runtime_identity", identity)
     monkeypatch.setattr(gate.subprocess, "run", bootstrap)
-    monkeypatch.setattr(gate, "admission_metrics", metrics)
+    monkeypatch.setattr(gate, "read_stage1_admission", metrics)
     gate.run(out, "stage1", full_chain=full_chain)
     assert calls == ["runtime-build", "runtime-identity", "bootstrap", "runtime-identity"]
     receipt = json.loads((out / "stage1.json").read_text())

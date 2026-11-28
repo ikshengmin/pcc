@@ -294,12 +294,16 @@ def _runtime_identity_matches(runtime, identity):
 
 
 def _stage_compiler_environment(environment, out_dir, stage, gc_backend, *, stage1_worker_traceback=False,
-                                stage1_function_map_output=None):
+                                stage1_function_map_output=None, stage1_admission_log=""):
     stage_env = environment.copy()
     # The low-level request names one actual final output. Never inherit a
     # previous diagnostic's path into a different stage or its canary.
     stage_env.pop("PCC_OWNED_ELF_FUNCTION_MAP_FOR", None)
     stage_env.pop("PCC_BOOTSTRAP_STAGE1_FUNCTION_MAP", None)
+    stage_env.pop("PCC_BOOTSTRAP_STAGE1_ADMISSION_LOG", None)
+    stage_env.pop("PCC_WORKER_ADMISSION_LOG", None)
+    if stage == 1 and stage1_admission_log:
+        stage_env["PCC_WORKER_ADMISSION_LOG"] = stage1_admission_log
     if stage == 1 and stage1_function_map_output is not None:
         stage_env["PCC_OWNED_ELF_FUNCTION_MAP_FOR"] = str(stage1_function_map_output)
     if stage == 1 and stage1_worker_traceback:
@@ -360,6 +364,8 @@ def run_chain(gc_backend, out_dir, *, stage_limit=3, timeout=2400, stage1_timeou
     configuration = build_configuration(target)
     environment = _stage_environment(gc_backend, jobs, rss_limit)
     stage1_worker_traceback = environment.pop("PCC_BOOTSTRAP_STAGE1_WORKER_TRACEBACK", "") == "1"
+    stage1_admission_log = environment.pop("PCC_BOOTSTRAP_STAGE1_ADMISSION_LOG", "")
+    environment.pop("PCC_WORKER_ADMISSION_LOG", None)
     stage1_function_map = (environment.pop("PCC_BOOTSTRAP_STAGE1_FUNCTION_MAP", "") == "1"
                            and target == "x86_64-unknown-linux-gnu" and shared is None)
     environment.pop("PCC_OWNED_ELF_FUNCTION_MAP_FOR", None)
@@ -427,6 +433,7 @@ def run_chain(gc_backend, out_dir, *, stage_limit=3, timeout=2400, stage1_timeou
                     environment, out_dir, stage, gc_backend,
                     stage1_worker_traceback=stage1_worker_traceback,
                     stage1_function_map_output=output if stage == 1 and stage1_function_map else None,
+                    stage1_admission_log=stage1_admission_log,
                 )
                 command = compiler + ["--backend", "self",
                                       "--ir-scaffold=on", str(ROOT / "pcc" / "__main__.py"), "-o", str(output)]

@@ -85,6 +85,11 @@ def _command_spec(command):
         argv.pop(0)
     if not argv:
         raise ValueError("worker command has no executable")
+    # The low-level Stage1 evidence path belongs to the CPython controller,
+    # never its workers (including explicit command-prefix overrides).
+    if sys.implementation.name == "cpython":
+        env = {key: value for key, value in env.items()
+               if key.upper() != "PCC_WORKER_ADMISSION_LOG"}
     return argv, [key + "=" + value for key, value in env.items()]
 
 
@@ -211,7 +216,7 @@ def _resource_diagnostic(task, event, index, pid, reservation, available, peak, 
     count = max(1, len(modules), len(indices))
     offset = 0
     while offset < count:
-        sys.stderr.write(
+        line = (
             "pcc frontend admission event=" + event
             + " task=" + str(index) + " pid=" + str(pid)
             + " phase=" + repr(task.get("diagnostic_phase", "unknown"))
@@ -228,6 +233,14 @@ def _resource_diagnostic(task, event, index, pid, reservation, available, peak, 
             + " class_sha256=" + class_digest
             + " cohort=" + str(cohort) + "\n"
         )
+        import sys as execution_runtime
+        if execution_runtime.implementation.name == "cpython":
+            path = os.environ.get("PCC_WORKER_ADMISSION_LOG", "")
+            if path:
+                from pcc.frontends.python.worker_process_host_pool import append_stage1_admission
+
+                append_stage1_admission(path, line, os=os)
+        sys.stderr.write(line)
         offset += 16
     sys.stderr.flush()
 

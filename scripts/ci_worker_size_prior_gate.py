@@ -645,27 +645,56 @@ def verify_native_prior_executions(executions, binary):
         )
 
 
-def admission_metrics(text, compile_wall):
+def admission_metrics(text, compile_wall, *, dedicated=False):
     """Reduce original coordinator events; worker time is never added to wall."""
     assert compile_wall > 0
     active, cancelled, exports, units, completed = {}, set(), {}, {}, set()
     area, exclusive_intervals, seen, events = 0.0, [], set(), []
     counts = {"start": 0, "calibrate": 0, "cancel": 0, "retire": 0, "exclusive": 0}
+    owner = None
+    mappings = {}
+    record_count = 0
     for line in text.splitlines():
+        if dedicated:
+            assert line.startswith("pcc frontend admission ") and line not in seen, "foreign or duplicate dedicated admission row"
         if not line.startswith("pcc frontend admission ") or line in seen:
             continue
         seen.add(line)
         row = {}
         for key, value in re.findall(r'(\w+)=(.*?)(?= \w+=|$)', line):
+            if dedicated:
+                assert key not in row, "duplicate dedicated admission field"
             try:
-                row[key] = ast.literal_eval(value)
+                row[key] = value if dedicated and key == "class_sha256" else ast.literal_eval(value)
             except (ValueError, SyntaxError):
                 row[key] = value
+        if dedicated:
+            assert set(row) == {"event", "task", "pid", "phase", "indices", "modules",
+                                "module_count", "mapping_offset", "reservation_bytes",
+                                "available_bytes", "peak_bytes", "monotonic_s",
+                                "input_count", "inputs", "class_sha256", "cohort", "owner_pid", "record_seq"}
+            assert type(row["record_seq"]) is int and row["record_seq"] == record_count, "missing or reordered dedicated admission record"
+            record_count += 1
+            assert type(row["owner_pid"]) is int and row["owner_pid"] > 0
+            if owner is None:
+                owner = row["owner_pid"]
+            assert row["owner_pid"] == owner, "mixed dedicated admission owners"
+            assert type(row["task"]) is int and row["task"] >= 0
+            assert type(row["pid"]) is int and row["pid"] > 0
+            assert type(row["phase"]) is str and row["phase"]
+            assert type(row["indices"]) is list and all(type(i) is int and i >= 0 for i in row["indices"])
+            assert type(row["modules"]) is list and all(type(m) is str for m in row["modules"])
+            assert type(row["inputs"]) is list
+            assert type(row["input_count"]) is int and row["input_count"] >= len(row["inputs"])
+            assert type(row["module_count"]) is int and row["module_count"] >= 0
+            assert type(row["mapping_offset"]) is int and row["mapping_offset"] >= 0
+            assert re.fullmatch(r"[0-9a-f]{64}", row["class_sha256"])
+            assert type(row["monotonic_s"]) in (int, float) and 0 <= row["monotonic_s"] < float("inf")
         offset = row.get("mapping_offset", 0)
         if offset:
             assert events, "orphan mapping continuation"
             first = events[-1]
-            repeated = set(row) - {"indices", "modules", "mapping_offset", "monotonic_s"}
+            repeated = set(row) - {"indices", "modules", "mapping_offset", "monotonic_s", "record_seq"}
             assert all(row[key] == first[key] for key in repeated), "mismatched mapping continuation"
             assert offset == max(len(first["indices"]), len(first.get("modules", []))), "missing or duplicated mapping page"
             first["indices"].extend(row["indices"])
@@ -683,6 +712,16 @@ def admission_metrics(text, compile_wall):
         event, stamp = row["event"], row["monotonic_s"]
         key, task = (row["phase"], row["task"], row["pid"]), (row["phase"], row["task"])
         indices = tuple(row["indices"])
+        if dedicated:
+            mapping = (indices, tuple(row["modules"]), row["input_count"], tuple(row["inputs"]),
+                       row["class_sha256"], row["cohort"])
+            if event in ("start", "calibrate"):
+                assert key not in mappings
+                mappings[key] = mapping
+            else:
+                assert key in mappings and mappings[key] == mapping, "missing or mismatched dedicated admission start"
+                if event in ("retire", "cancel", "failed", "unverified-retire"):
+                    del mappings[key]
         if event in counts:
             counts[event] += 1
         if event in ("start", "calibrate"):
@@ -728,6 +767,20 @@ def admission_metrics(text, compile_wall):
             "scope": "original event durations; incomplete attempts excluded from area until terminal; no CPU inference"}
 
 
+def read_stage1_admission(path, compile_wall):
+    """Read the fresh Stage1 controller's own complete lines, never stderr."""
+    assert path.is_file() and not path.is_symlink(), "missing dedicated Stage1 admission log"
+    raw = path.read_bytes()
+    assert raw and raw.endswith(b"\n") and b"\r" not in raw, "truncated dedicated Stage1 admission log"
+    text = raw.decode("utf-8")
+    metrics = admission_metrics(text, compile_wall, dedicated=True)
+    first = text.splitlines()[0]
+    owner_pid = int(first.rsplit(" owner_pid=", 1)[1].split(" record_seq=", 1)[0])
+    return {"metrics": metrics,
+            "evidence": {"path": str(path), "size_bytes": len(raw),
+                         "sha256": hashlib.sha256(raw).hexdigest(), "owner_pid": owner_pid}}
+
+
 def prepare_runtime(out, archive, env):
     """Build once per independent job, then verify the complete provenance."""
     build_env = dict(env)
@@ -751,6 +804,8 @@ def run(out, phase, *, strict_closure_timeout=300, full_chain=False):
     assert not receipt_path.exists(), "refuse stale phase receipt"
     source = source_identity()
     env = environment()
+    env.pop("PCC_BOOTSTRAP_STAGE1_ADMISSION_LOG", None)
+    env.pop("PCC_WORKER_ADMISSION_LOG", None)
     archive = out / "runtime/libpy_runtime_pcc_py.a"
     receipt = {"status": "RUNNING", "phase": phase, "source": source}
     save(receipt_path, receipt)
@@ -816,6 +871,9 @@ def run(out, phase, *, strict_closure_timeout=300, full_chain=False):
                 # Bootstrap consumes this opt-in only for host Stage1 workers;
                 # do not force the generic switch on later full-chain stages.
                 env["PCC_BOOTSTRAP_STAGE1_WORKER_TRACEBACK"] = "1"
+                admission_log = out / "stage1.admission.log"
+                assert not admission_log.exists() and not admission_log.is_symlink()
+                env["PCC_BOOTSTRAP_STAGE1_ADMISSION_LOG"] = str(admission_log)
                 destination = ROOT / "build" / ("bootstrap" if sys.platform == "darwin" else "platform-qualification")
                 assert not destination.exists()
                 if sys.platform == "darwin":
@@ -845,11 +903,11 @@ def run(out, phase, *, strict_closure_timeout=300, full_chain=False):
                 entry_wall = time.monotonic() - started
                 receipt.update(command=command, returncode=result.returncode, entry_wall_s=entry_wall)
                 if result.returncode:
-                    originals = (list(destination.glob("stage1.process.*/target.stderr"))
-                                 if sys.platform == "darwin" else [destination / "shared/stage1.log"])
                     try:
-                        if len(originals) == 1 and originals[0].is_file():
-                            receipt["partial_metrics"] = admission_metrics(originals[0].read_text(), entry_wall)
+                        if admission_log.is_file():
+                            evidence = read_stage1_admission(admission_log, entry_wall)
+                            receipt["admission_evidence"] = evidence["evidence"]
+                            receipt["partial_metrics"] = evidence["metrics"]
                             receipt["partial_metrics"]["scope"] = "closed-attempt lower bounds divided by bootstrap entry wall; includes validation overhead"
                     except (AssertionError, KeyError, ValueError, OSError) as error:
                         receipt["metrics_error"] = str(error)
@@ -860,15 +918,15 @@ def run(out, phase, *, strict_closure_timeout=300, full_chain=False):
                     wall = result["compile_wall_ms"] / 1000
                     originals = list(destination.glob("stage1.process.*/target.stderr"))
                     assert len(originals) == 1, "use one original stderr, not replayed console tails"
-                    text = originals[0].read_text()
                     guard = json.loads((originals[0].parent / "result.json").read_text())
                     receipt["stage_guard"] = verify_posix_guard(guard, STAGE1_TIMEOUT_S)
                     assert result["returncode"] == result["publish_barrier_returncode"] == 0
                 else:
                     result = json.loads((destination / "shared/receipt.json").read_text())
                     wall = result["stages"][0]["seconds"]
-                    text = (destination / "shared/stage1.log").read_text()
-                receipt["metrics"] = admission_metrics(text, wall)
+                evidence = read_stage1_admission(admission_log, wall)
+                receipt["admission_evidence"] = evidence["evidence"]
+                receipt["metrics"] = evidence["metrics"]
                 save(receipt_path, receipt)
                 assert receipt["metrics"]["open_attempts"] == 0
                 assert receipt["metrics"]["source_bytes_complete"] == receipt["metrics"]["source_bytes_total"]
