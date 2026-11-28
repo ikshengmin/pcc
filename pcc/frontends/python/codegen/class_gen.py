@@ -177,6 +177,48 @@ def _classgen_dataclass_factory_default(parent, default):
     return export_dataclass_factory_default(default, dataclasses_field_binding_names(parent.ast_module))
 
 
+def _classgen_bind_method_arg(
+    parent,
+    boxed_param_names: set[str],
+    auto_root_borrowed_params: bool,
+    ir_arg: ir.Value,
+    ast_arg: Arg,
+    ir_ty: ir.Type,
+    bind_ty: Type,
+) -> bool:
+    # This nonescaping helper receives the method's unchanged local owners.
+    # Do not capture the enclosing parent in a lexical cell: the actual
+    # compiler-owned receiver and all its other accesses remain direct.
+    if ast_arg.name not in boxed_param_names:
+        return False
+    cell = parent.builder.call(
+        parent.runtime["py_list_new"],
+        [ir.Constant(_I64, 0)],
+        name=parent._fresh(f"{ast_arg.name}.cell"),
+    )
+    initial = marshal.marshal_to_object(
+        parent.builder,
+        parent.module,
+        parent.runtime,
+        ir_arg,
+        bind_ty or DynType(name="dyn"),
+    )
+    parent.builder.call(
+        parent.runtime["py_list_append"],
+        [cell, initial],
+    )
+    slot = parent.builder.alloca(_CSTR, name=f"{ast_arg.name}.addr")
+    parent.builder.store(cell, slot)
+    parent.env[ast_arg.name] = (
+        slot,
+        _CSTR,
+        ListType(name="list", elem=DynType(name="dyn")),
+    )
+    if auto_root_borrowed_params:
+        parent._ensure_borrowed_local_gc_root(ast_arg.name, slot, _CSTR)
+    return True
+
+
 def _classgen_factory_capture_statement(statement):
     if not _is_ast_node(statement, ExprStmt) or not _is_ast_node(statement.expr, Call):
         return None
@@ -4487,41 +4529,6 @@ class ClassLowering:
                 False,
             )
 
-            def bind_method_arg(
-                ir_arg: ir.Value,
-                ast_arg: Arg,
-                ir_ty: ir.Type,
-                bind_ty: Type,
-            ) -> bool:
-                if ast_arg.name not in boxed_param_names:
-                    return False
-                cell = parent.builder.call(
-                    parent.runtime["py_list_new"],
-                    [ir.Constant(_I64, 0)],
-                    name=parent._fresh(f"{ast_arg.name}.cell"),
-                )
-                initial = marshal.marshal_to_object(
-                    parent.builder,
-                    parent.module,
-                    parent.runtime,
-                    ir_arg,
-                    bind_ty or DynType(name="dyn"),
-                )
-                parent.builder.call(
-                    parent.runtime["py_list_append"],
-                    [cell, initial],
-                )
-                slot = parent.builder.alloca(_CSTR, name=f"{ast_arg.name}.addr")
-                parent.builder.store(cell, slot)
-                parent.env[ast_arg.name] = (
-                    slot,
-                    _CSTR,
-                    ListType(name="list", elem=DynType(name="dyn")),
-                )
-                if auto_root_borrowed_params:
-                    parent._ensure_borrowed_local_gc_root(ast_arg.name, slot, _CSTR)
-                return True
-
             if kind == "static":
                 # No implicit receiver. Walk declared args directly.
                 parent._current_param_names = {a.name for a in runtime_args}
@@ -4538,7 +4545,10 @@ class ClassLowering:
                         owner_name=f"{cd.name}.{fd.name}",
                         box_int_params=box_int_abi,
                     )
-                    if bind_method_arg(ir_arg, ast_arg, ir_ty, bind_ty):
+                    if _classgen_bind_method_arg(
+                        parent, boxed_param_names, auto_root_borrowed_params,
+                        ir_arg, ast_arg, ir_ty, bind_ty,
+                    ):
                         continue
                     if bind_forced_exact_int_parameter(
                         parent,
@@ -4598,7 +4608,8 @@ class ClassLowering:
                 recv_bind_ty: Type = DynType(name="dyn")
                 if runtime_args and _is_ast_node(runtime_args[0].annotation, ClassType):
                     recv_bind_ty = runtime_args[0].annotation
-                if runtime_args and bind_method_arg(
+                if runtime_args and _classgen_bind_method_arg(
+                    parent, boxed_param_names, auto_root_borrowed_params,
                     recv_arg,
                     runtime_args[0],
                     recv_ir_ty,
@@ -4645,7 +4656,10 @@ class ClassLowering:
                         owner_name=f"{cd.name}.{fd.name}",
                         box_int_params=box_int_abi,
                     )
-                    if bind_method_arg(ir_arg, ast_arg, ir_ty, bind_ty):
+                    if _classgen_bind_method_arg(
+                        parent, boxed_param_names, auto_root_borrowed_params,
+                        ir_arg, ast_arg, ir_ty, bind_ty,
+                    ):
                         continue
                     if bind_forced_exact_int_parameter(
                         parent,

@@ -371,14 +371,39 @@ def test_classgen_nested_builder_and_method_function_provenance():
     ]
     assert len(parent_writes) == 1 and ast.unparse(parent_writes[0]) == "self.parent"
     nested = [node for node in ast.walk(body) if isinstance(node, ast.FunctionDef) and node.name == "bind_method_arg"]
-    assert len(nested) == 1
+    assert not nested
+    helper = next(
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_classgen_bind_method_arg"
+    )
+    assert tuple(arg.arg for arg in helper.args.args) == (
+        "parent", "boxed_param_names", "auto_root_borrowed_params",
+        "ir_arg", "ast_arg", "ir_ty", "bind_ty",
+    )
+    captured = {"parent", "boxed_param_names", "auto_root_borrowed_params"}
     assert not any(
-        isinstance(node, (ast.Assign, ast.AnnAssign, ast.Delete))
-        and any(
-            isinstance(target, ast.Name) and target.id == "parent"
-            for target in (node.targets if isinstance(node, (ast.Assign, ast.Delete)) else (node.target,))
-        )
-        for node in ast.walk(nested[0])
+        isinstance(node, ast.Name) and node.id in captured
+        and isinstance(node.ctx, (ast.Store, ast.Del))
+        for node in ast.walk(helper)
+    )
+    for name in captured:
+        writes = [
+            node for node in ast.walk(body)
+            if isinstance(node, ast.Name) and node.id == name
+            and isinstance(node.ctx, (ast.Store, ast.Del))
+        ]
+        assert len(writes) == 1 and isinstance(writes[0].ctx, ast.Store)
+    helper_calls = [
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        and node.func.id == helper.name
+    ]
+    assert len(helper_calls) == 3 and all(node in ast.walk(body) for node in helper_calls)
+    assert all(
+        len(node.args) == 7 and not node.keywords
+        and tuple(ast.unparse(arg) for arg in node.args[:3])
+        == ("parent", "boxed_param_names", "auto_root_borrowed_params")
+        for node in helper_calls
     )
     assert not any(
         isinstance(node, (ast.Assign, ast.AnnAssign))
@@ -408,6 +433,80 @@ def test_classgen_nested_builder_and_method_function_provenance():
     assert all(declared[name] == "dict[str, ir.Function]" for name in ("methods", "property_setters", "property_deleters"))
 
 
+
+def test_classgen_explicit_binder_keeps_custom_host_order_and_errors(monkeypatch):
+    from pcc.frontends.python.codegen import class_gen
+
+    events = []
+    cell = object()
+    initial = object()
+    slot = object()
+    ir_arg = object()
+    bind_ty = object()
+    ast_arg = SimpleNamespace(name="arg")
+
+    class Builder:
+        def call(self, fn, args, **kwargs):
+            events.append(("call", fn, list(args), kwargs))
+            return cell if fn == "new" else None
+
+        def alloca(self, ty, *, name):
+            events.append(("alloca", ty, name))
+            return slot
+
+        def store(self, value, destination):
+            events.append(("store", value, destination))
+
+    def marshal(builder, module, runtime, value, ty):
+        events.append(("marshal", builder, module, runtime, value, ty))
+        return initial
+
+    def fresh(name):
+        events.append(("fresh", name))
+        return "fresh"
+
+    def root(name, destination, ty):
+        events.append(("root", name, destination, ty))
+
+    class RecordingEnv(dict):
+        def __setitem__(self, key, value):
+            events.append(("env", key, value))
+            return super().__setitem__(key, value)
+
+    parent = SimpleNamespace(
+        builder=Builder(), module=object(),
+        runtime={"py_list_new": "new", "py_list_append": "append"},
+        env=RecordingEnv(), _fresh=fresh, _ensure_borrowed_local_gc_root=root,
+    )
+    monkeypatch.setattr(class_gen.marshal, "marshal_to_object", marshal)
+    helper = class_gen._classgen_bind_method_arg
+    assert helper(parent, set(), True, ir_arg, ast_arg, None, bind_ty) is False
+    assert events == [] and parent.env == {}
+    for rooted in (False, True):
+        events.clear()
+        assert helper(parent, {"arg"}, rooted, ir_arg, ast_arg, None, bind_ty) is True
+        assert [item[0] for item in events] == [
+            "fresh", "call", "marshal", "call", "alloca", "store", "env",
+        ] + (["root"] if rooted else [])
+        assert events[1][1] == "new" and events[1][3] == {"name": "fresh"}
+        assert events[2][1:] == (parent.builder, parent.module, parent.runtime, ir_arg, bind_ty)
+        assert events[3][1:] == ("append", [cell, initial], {})
+        assert events[5][1:] == (cell, slot)
+        assert parent.env["arg"][0] is slot
+        if rooted:
+            assert events[-1][1:] == ("arg", slot, class_gen._CSTR)
+
+    def failing(*args):
+        events.append(("marshal",))
+        raise RuntimeError("custom host failure")
+
+    monkeypatch.setattr(class_gen.marshal, "marshal_to_object", failing)
+    events.clear()
+    import pytest
+    with pytest.raises(RuntimeError, match="custom host failure"):
+        helper(parent, {"arg"}, True, ir_arg, ast_arg, None, bind_ty)
+    assert [item[0] for item in events] == ["fresh", "call", "marshal"]
+
 def test_classgen_proven_ir_receivers_keep_direct_calls():
     from pcc.frontends.python.py_lift import parse_and_lift
     from pcc.frontends.python.type_infer import infer_module
@@ -423,7 +522,12 @@ def test_classgen_proven_ir_receivers_keep_direct_calls():
         return match.group(1)
 
     method = body("user_pcc_frontends_python_codegen_class_gen_ClassLowering__emit_method_body")
-    nested = body("user_pcc_frontends_python_codegen_class_gen___nested_bind_method_arg")
+    helper = body("user_pcc_frontends_python_codegen_class_gen__classgen_bind_method_arg")
+    assert "__nested_bind_method_arg" not in method
+    assert not re.search(
+        r"@pcc_gc_root_copy_local\(ptr %cell\.source\.operand\.[^,]+, ptr %(?:parent|boxed_param_names|auto_root_borrowed_params)\.addr\.",
+        method,
+    )
     if "@user_pcc_ir_ir_scaffold_Function_append_basic_block" not in method:
         raise AssertionError("proven ir.Function receiver lost direct append_basic_block")
     if "%cpy.fn.append_basic_block" in method:
@@ -433,7 +537,7 @@ def test_classgen_proven_ir_receivers_keep_direct_calls():
         "@user_pcc_ir_ir_IRBuilder_alloca",
         "@user_pcc_ir_ir_IRBuilder_store",
     ):
-        if symbol not in nested:
-            raise AssertionError("proven nested IRBuilder receiver lost " + symbol)
-    if "@py_cpy_" in nested:
-        raise AssertionError("proven nested IRBuilder receiver entered CPython dispatch")
+        if symbol not in helper:
+            raise AssertionError("proven explicit IRBuilder receiver lost " + symbol)
+    if "@py_cpy_" in helper:
+        raise AssertionError("proven explicit IRBuilder receiver entered CPython dispatch")
