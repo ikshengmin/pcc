@@ -702,12 +702,67 @@ def _file_text_fill(file, state) -> int:
     return _file_decode_chunk(file, state, raw, total, origin, final)
 
 
+def _file_raw_text_kind(raw, total: int) -> int:
+    """0: contains CR, 1: ASCII without CR, 2: non-ASCII without CR.
+
+    The malloc buffer is aligned. Each word read is wholly inside the
+    received bytes. Repeated byte masks are independent of byte order;
+    the unsigned 32-bit word, subtraction and complements fit in i64.
+    """
+    index: int = 0
+    ascii_only: int = 1
+    while index <= total - 4:
+        word: int = load_i32(raw, index) & 4294967295
+        if (word & 2155905152) != 0:
+            ascii_only = 0
+        cr: int = word ^ 218959117
+        if ((cr - 16843009) & ~cr & 2155905152) != 0:
+            return 0
+        index = index + 4
+    while index < total:
+        byte: int = load_i8(raw, index) & 255
+        if byte == 13:
+            return 0
+        if byte >= 128:
+            ascii_only = 0
+        index = index + 1
+    return 1 if ascii_only != 0 else 2
+
+
+def _file_adopt_affine_chunk(state, raw, length: int, tail: int, final: int) -> int:
+    # A nonempty decoded buffer with a NULL map now denotes a byte-for-byte
+    # decoded prefix. At every complete codepoint boundary its raw offset is
+    # RAW_OFFSET - TAIL_LENGTH - LENGTH + POSITION. The tail has already
+    # been copied into state (or is empty); keep the raw allocation under
+    # the existing decoded-buffer owner, never both owners at once.
+    if length == 0:
+        free(raw)
+        raw = null()
+    store_ptr(state, _FILE_DECODED, raw)
+    store_ptr(state, _FILE_MAP, null())
+    store_i64(state, _FILE_LENGTH, length)
+    store_i64(state, _FILE_POSITION, 0)
+    store_i64(state, _FILE_TAIL_LENGTH, tail)
+    store_i64(state, _FILE_EOF, final)
+    return length
+
+
 def _file_decode_chunk(file, state, raw, total: int, origin: int, final: int) -> int:
+    codec: int = _file_encoding(file)
+    raw_kind: int = 0
+    # UTF-8, ASCII and Latin-1 have the same ASCII prefix. No CR may be
+    # waiting from a previous chunk; otherwise universal-newline folding
+    # must run even if today's bytes contain only LF.
+    if (codec <= 2 and total <= 1152921504606846973
+            and load_i64(state, _FILE_PENDING_CR) == 0):
+        raw_kind = _file_raw_text_kind(raw, total)
+        if raw_kind == 1:
+            return _file_adopt_affine_chunk(state, raw, total, 0, final)
     decoded = stack_alloc(24)
     spans = stack_alloc(24)
     memset(spans, 0, 24)
     status: int = py_text_decode_buffer_spans(
-        raw, total, _file_encoding(file), _file_errors(file), final, decoded, spans)
+        raw, total, codec, _file_errors(file), final, decoded, spans)
     records = load_ptr(spans, _TEXT_SPANS_RECORDS)
     if status != 0:
         free(records)
@@ -729,6 +784,15 @@ def _file_decode_chunk(file, state, raw, total: int, origin: int, final: int) ->
         free(text)
         free(raw)
         return _file_error(15, cstr("text file buffer is too large"))
+    # Under UTF-8 the decoder copies each accepted codepoint verbatim.
+    # No span means no ignored/replaced/expanded input; no raw CR and no
+    # pending CR mean the universal-newline stage is also an identity.
+    # An incomplete final prefix is still retained in the state's tail.
+    if (raw_kind == 2 and codec == 0 and count == consumed
+            and load_i64(spans, _TEXT_SPANS_COUNT) == 0):
+        free(records)
+        free(text)
+        return _file_adopt_affine_chunk(state, raw, consumed, remaining, final)
     output = malloc(count + 2)
     offsets = malloc((count + 2) * 8)
     if ptr_is_null(output) or ptr_is_null(offsets):
@@ -913,7 +977,17 @@ def _file_read_body(file, limit: int, line: int):
             stop = 1
         position = position + width
         store_i64(state, _FILE_POSITION, position)
-        store_i64(state, _FILE_LOGICAL_OFFSET, load_i64(load_ptr(state, _FILE_MAP), (position - 1) * 8))
+        offsets = load_ptr(state, _FILE_MAP)
+        if ptr_is_null(offsets):
+            logical: int = (
+                load_i64(state, _FILE_RAW_OFFSET)
+                - load_i64(state, _FILE_TAIL_LENGTH)
+                - load_i64(state, _FILE_LENGTH)
+                + position
+            )
+            store_i64(state, _FILE_LOGICAL_OFFSET, logical)
+        else:
+            store_i64(state, _FILE_LOGICAL_OFFSET, load_i64(offsets, (position - 1) * 8))
     output = py_str_new(result, used)
     free(result)
     return output
