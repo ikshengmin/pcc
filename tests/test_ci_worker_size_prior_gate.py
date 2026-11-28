@@ -1610,7 +1610,15 @@ def event(event, phase, task, pid, stamp, indices, size=10):
             + " monotonic_s=" + str(stamp) + " mapping_offset=0\n")
 
 
-def test_metrics_keep_wall_worker_time_retry_and_bytes_separate(tmp_path):
+def test_metrics_keep_wall_worker_time_retry_and_bytes_separate(tmp_path, monkeypatch):
+    # Model the platform text-mode default deterministically on any host.
+    # Keep this coverage in the existing canonical inventory node.
+    write_text = Path.write_text
+    def windows_write_text(path, data, encoding=None, errors=None, newline=None):
+        if newline is None:
+            newline = "\r\n"
+        return write_text(path, data, encoding=encoding, errors=errors, newline=newline)
+    monkeypatch.setattr(Path, "write_text", windows_write_text)
     text = (event("start", "export", 0, 1, 0, [0, 1], 30)
             + event("retire", "export", 0, 1, 1, [0, 1], 30)
             + event("start", "codegen", 0, 2, 1, [0], 10)
@@ -1635,17 +1643,21 @@ def test_metrics_keep_wall_worker_time_retry_and_bytes_separate(tmp_path):
              + " class_sha256=" + "a" * 64 + " cohort=-1 owner_pid=44 record_seq=" + str(seq) + "\n"
              for seq, line in enumerate(text.splitlines())]
     raw = "".join(lines)
-    path.write_text(raw, encoding="utf-8")
+    path.write_bytes(raw.encode("utf-8"))
     receipt = gate.read_stage1_admission(path, 6)
     assert receipt["metrics"] == result
     assert receipt["evidence"]["sha256"] == gate.sha(path)
     assert receipt["evidence"]["owner_pid"] == 44
+    # Controller evidence is deliberately LF-only, not universal-newline text.
+    path.write_bytes(raw.replace("\n", "\r\n").encode("utf-8"))
+    with pytest.raises(AssertionError, match="truncated dedicated Stage1 admission log"):
+        gate.read_stage1_admission(path, 6)
     for bad in (raw[len(lines[0]):], "".join(lines[:2] + lines[3:6] + lines[7:]),
                 "".join(lines[:2] + [lines[3], lines[2]] + lines[4:]),
                 raw + lines[0], raw[:-1], "foreign\n" + raw,
                 raw.replace("owner_pid=44", "owner_pid=45", 1),
                 raw.replace("modules=['m0', 'm1']", "modules=['m1', 'm0']", 1)):
-        path.write_text(bad, encoding="utf-8")
+        path.write_bytes(bad.encode("utf-8"))
         with pytest.raises((AssertionError, ValueError, KeyError)):
             gate.read_stage1_admission(path, 6)
     path.unlink()
