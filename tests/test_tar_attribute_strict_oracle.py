@@ -257,6 +257,8 @@ def test_six_strict_compiler_modules_require_real_tables_and_consumers(name, rec
             with pytest.raises(AssertionError, match="no bound table operation"):
                 oracle.require_tar_attribute_module(name, _source(), fused.replace(old, damaged, 1),
                                                     remaining, require_definition)
+    if name == oracle._WINDOWS:
+        record_property("windows_owned_signature_subscript_controls", _check_windows_owned_signature_subscript())
     if name == oracle._UNSAFE:
         assert oracle.MUTATION_METHOD in required and oracle.DISPATCH_METHOD in required
         assert len(required) == 6
@@ -604,6 +606,133 @@ def test_production_unsafe_registry_union_has_owned_strict_ir(tmp_path, monkeypa
         ))
     assert [route["static"] for route in routes] == [True, False]
     record_property("real_method_signature_ir", json.dumps(routes, sort_keys=True))
+
+
+def _check_windows_owned_signature_subscript():
+    source = (Path(__file__).resolve().parents[1]
+              / "pcc/frontends/python/codegen/windows_platform.py").read_text()
+    signature = '@.modvar.' + oracle._WINDOWS.replace('.', '_') + '._SIGNATURES'
+    section = f'{signature} = global ptr null\n'
+    body = f"""entry:
+  %receiver = alloca ptr
+  store ptr null, ptr %receiver
+  %key = alloca ptr
+  store ptr null, ptr %key
+  %source = alloca ptr
+  store ptr null, ptr %source
+  %item0 = alloca ptr
+  %item1 = alloca ptr
+  %result = alloca ptr
+  %arguments = alloca ptr
+  %intrinsic_root = alloca ptr
+  store ptr %intrinsic, ptr %intrinsic_root
+  call void @pcc_gc_frame_enter_lifo_local(ptr %map, ptr %source)
+  call void @pcc_gc_frame_enter_lifo_local(ptr %map, ptr %receiver)
+  %copy = call i64 @pcc_gc_root_copy(ptr %receiver, ptr {signature})
+  %copy_failed = icmp slt i64 %copy, 0
+  br i1 %copy_failed, label %copy_error, label %copied
+copy_error:
+  br label %copy_cleanup
+copy_cleanup:
+  call void @py_cleanup_one_root_preserving_exception(ptr %receiver)
+  call void @pcc_gc_frame_leave_lifo_local(ptr %receiver)
+  ret ptr null
+copied:
+  call void @pcc_gc_frame_enter_lifo_local(ptr %map, ptr %key)
+  %key_copy = call i64 @pcc_gc_root_copy_local(ptr %key, ptr %intrinsic_root, i64 0)
+  %key_failed = icmp slt i64 %key_copy, 0
+  br i1 %key_failed, label %key_error, label %lookup
+key_error:
+  br label %key_cleanup
+key_cleanup:
+  call void @py_cleanup_one_root_preserving_exception(ptr %key)
+  call void @pcc_gc_frame_leave_lifo_local(ptr %key)
+  ret ptr null
+lookup:
+  %table = load ptr, ptr %receiver
+  %index = load ptr, ptr %key
+  %selected = call ptr @py_obj_subscript(ptr %table, ptr %index)
+  store ptr %selected, ptr %source
+  %error = call i64 @py_err_occurred()
+  %failed = icmp ne i64 %error, 0
+  br i1 %failed, label %lookup_error, label %lookup_ok
+lookup_error:
+  br label %lookup_cleanup
+lookup_cleanup:
+  call void @py_cleanup_three_roots_preserving_exception(ptr %source, ptr %receiver, ptr %key)
+  call void @pcc_gc_frame_leave_lifo_local(ptr %receiver)
+  call void @pcc_gc_frame_leave_lifo_local(ptr %key)
+  ret ptr null
+lookup_ok:
+  call void @pcc_gc_store_root(ptr %key, ptr null)
+  call void @pcc_gc_frame_leave_lifo_local(ptr %key)
+  call void @pcc_gc_store_root(ptr %receiver, ptr null)
+  call void @pcc_gc_frame_leave_lifo_local(ptr %receiver)
+  %tuple = load ptr, ptr %source
+  %length = call i64 @py_tuple_len(ptr %tuple)
+  %length_ok = icmp eq i64 %length, 2
+  br i1 %length_ok, label %tuple_items, label %generic
+tuple_items:
+  %first = call ptr @py_obj_getitem_i64(ptr %tuple, i64 0)
+  store ptr %first, ptr %item0
+  %second = call ptr @py_obj_getitem_i64(ptr %tuple, i64 1)
+  store ptr %second, ptr %item1
+  br label %move_items
+generic:
+  %generic_length = call i64 @py_obj_len(ptr %tuple)
+  %generic_ok = icmp eq i64 %generic_length, 2
+  br i1 %generic_ok, label %generic_items, label %lookup_cleanup
+generic_items:
+  %generic_first = call ptr @py_obj_getitem_i64(ptr %tuple, i64 0)
+  store ptr %generic_first, ptr %item0
+  %generic_second = call ptr @py_obj_getitem_i64(ptr %tuple, i64 1)
+  store ptr %generic_second, ptr %item1
+  br label %move_items
+move_items:
+  %move0 = call i64 @pcc_gc_root_move(ptr %result, ptr %item0)
+  %move0_failed = icmp slt i64 %move0, 0
+  br i1 %move0_failed, label %lookup_cleanup, label %move1_block
+move1_block:
+  %move1 = call i64 @pcc_gc_root_move(ptr %arguments, ptr %item1)
+  %move1_failed = icmp slt i64 %move1, 0
+  br i1 %move1_failed, label %lookup_cleanup, label %done
+done:
+  %code = call ptr @pcc_gc_load_ptr(ptr null, ptr %result)
+  %kind = call ptr @py_dict_getitem(ptr %types, ptr %code)
+  %args = call ptr @pcc_gc_load_ptr(ptr null, ptr %arguments)
+  %arity = call i64 @py_str_len(ptr %args)
+  ret ptr %kind
+"""
+    oracle._require_windows_signature_subscript(source, section, body)
+    damages = (
+        (f'ptr %receiver, ptr {signature}', 'ptr %receiver, ptr %foreign'),
+        (f'ptr %receiver, ptr {signature}', f'ptr %key, ptr {signature}'),
+        ('ptr %key, ptr %intrinsic_root, i64 0', 'ptr %key, ptr %foreign, i64 0'),
+        ('store ptr %intrinsic, ptr %intrinsic_root', 'store ptr %owner, ptr %intrinsic_root'),
+        ('icmp slt i64 %copy, 0', 'icmp sgt i64 %copy, 0'),
+        ('label %copy_error, label %copied', 'label %copied, label %copy_error'),
+        ('icmp slt i64 %key_copy, 0', 'icmp sgt i64 %key_copy, 0'),
+        ('label %key_error, label %lookup', 'label %lookup, label %key_error'),
+        ('@py_obj_subscript(ptr %table, ptr %index)', '@py_obj_subscript(ptr %index, ptr %table)'),
+        ('store ptr %selected, ptr %source', 'store ptr %owner, ptr %source'),
+        ('icmp eq i64 %length, 2', 'icmp eq i64 %length, 3'),
+        ('label %tuple_items, label %generic', 'label %generic, label %tuple_items'),
+        ('%first = call ptr @py_obj_getitem_i64(ptr %tuple, i64 0)', '%first = call ptr @py_obj_getitem_i64(ptr %tuple, i64 1)'),
+        ('store ptr %generic_first, ptr %item0', 'store ptr %generic_first, ptr %item1'),
+        ('ptr %result, ptr %item0', 'ptr %arguments, ptr %item0'),
+        ('%code = call ptr @pcc_gc_load_ptr(ptr null, ptr %result)', '%code = call ptr @pcc_gc_load_ptr(ptr null, ptr %arguments)'),
+        ('call void @py_cleanup_one_root_preserving_exception(ptr %receiver)', ''),
+        ('call void @pcc_gc_store_root(ptr %key, ptr null)', ''),
+        ('call void @pcc_gc_store_root(ptr %receiver, ptr null)', ''),
+    )
+    for old, new in damages:
+        assert old in body
+        with pytest.raises(AssertionError):
+            oracle._require_windows_signature_subscript(source, section, body.replace(old, new, 1))
+    with pytest.raises(AssertionError):
+        oracle._require_windows_signature_subscript(
+            source.replace('_SIGNATURES[intrinsic]', '_SIGNATURES[owner]', 1), section, body)
+    return 2 + len(damages)
 
 
 def _check_owned_pointer_argument_calls():

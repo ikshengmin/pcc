@@ -1244,6 +1244,179 @@ def _require_owned_registry_copy(section, body):
     assert clear < leave
 
 
+def _require_windows_signature_subscript(source, section, body):
+    """Exact owned-global copy and tuple-unpack seam in windows_platform.emit."""
+    tree = ast.parse(source)
+    emit = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'emit']
+    assert len(emit) == 1 and [a.arg for a in emit[0].args.args] == ['owner', 'intrinsic', 'expr']
+    expected = ast.parse('result, arguments = _SIGNATURES[intrinsic]').body[0]
+    assert ast.dump(emit[0].body[0], include_attributes=False) == ast.dump(expected, include_attributes=False)
+    lines, assignments, blocks = body.splitlines(), {}, {}
+    block = None
+    for line in lines:
+        if re.fullmatch(r'[\w.$]+:', line):
+            block = '%' + line[:-1]
+            blocks[block] = []
+        elif block is not None:
+            blocks[block].append(line.strip())
+        if match := re.fullmatch(r'\s*(%[^=]+?)\s*=\s*(.*)', line):
+            token = next(iter(_tokens(match[1])))
+            assert token not in assignments
+            assignments[token] = match[2]
+    flow = _Flow(body, exact_addresses=True)
+
+    def unique(rows):
+        assert len(rows) == 1, 'missing or ambiguous Windows signature lookup operation'
+        return rows[0]
+
+    def slot(argument):
+        assert re.fullmatch(r'ptr %[\w.$]+', argument)
+        s = argument[4:]
+        assert assignments.get(s) == 'alloca ptr'
+        return s
+
+    def block_for(instruction):
+        return unique([label for label, rows in blocks.items() if instruction in rows])
+
+    def status_edges(value, where):
+        test = unique([t for t, rhs in assignments.items() if rhs == f'icmp slt i64 {value}, 0'])
+        failure, success = unique([m.groups() for row in blocks[where]
+            if (m := re.fullmatch(r'br i1 ' + re.escape(test) + r', label (%[\w.$]+), label (%[\w.$]+)', row))])
+        assert failure != success and failure in blocks and success in blocks
+        return failure, success
+
+    def check_copy(value, arguments, instruction, where):
+        destination = slot(arguments[0])
+        assert lines.count('  store ptr null, ptr ' + destination) == 1
+        registration = unique([row for row in blocks[where]
+            if 'pcc_gc_frame_enter_lifo_local(' in row and row.endswith('ptr ' + destination + ')')])
+        assert blocks[where].index(registration) < blocks[where].index(value + ' = ' + instruction)
+        for result, rhs in assignments.items():
+            if destination in _tokens(rhs) and not rhs.startswith('call '):
+                assert rhs == 'load ptr, ptr ' + destination
+        for _r, callee, a, _line in flow.calls:
+            if not any(destination in _tokens(x) for x in a):
+                continue
+            if callee in ('pcc_gc_root_copy', 'pcc_gc_root_copy_local'):
+                assert _r == value and a == arguments
+            else:
+                assert callee in ('pcc_gc_frame_enter_lifo_local', 'pcc_gc_frame_leave_lifo_local',
+                    'py_cleanup_one_root_preserving_exception', 'py_cleanup_two_roots_preserving_exception',
+                    'py_cleanup_three_roots_preserving_exception', 'pcc_gc_store_root')
+                if callee == 'pcc_gc_store_root':
+                    assert a == ['ptr ' + destination, 'ptr null']
+        assert not any(re.match(r'\s*store ptr (?!null\b).*, ptr ' + re.escape(destination) + '$', line)
+                       for line in lines)
+        failure, success = status_edges(value, where)
+        cleanup = unique([m[1] for row in blocks[failure]
+                          if (m := re.fullmatch(r'br label (%[\w.$]+)', row))])
+        assert cleanup in blocks
+        assert any('py_cleanup_one_root_preserving_exception(ptr ' + destination + ')' in row
+                   for row in blocks[cleanup])
+        assert any('pcc_gc_frame_leave_lifo_local(ptr ' + destination + ')' in row
+                   for row in blocks[cleanup])
+        return destination, success
+
+    global_name = '.modvar.' + _WINDOWS.replace('.', '_') + '._SIGNATURES'
+    definitions = [m['value'] for m in _GLOBAL.finditer(section) if m['symbol'].strip('"') == global_name]
+    assert len(definitions) == 1 and re.fullmatch(r'(?:internal\s+)?global\s+ptr\s+null', definitions[0])
+    value, arguments, instruction = unique([(r, a, line) for r,c,a,line in flow.calls
+        if r and c == 'pcc_gc_root_copy' and len(a) == 2
+        and a[1] == 'ptr @' + global_name and line.startswith('call i64 ')])
+    copy_block = block_for(value + ' = ' + instruction)
+    receiver, key_block = check_copy(value, arguments, instruction, copy_block)
+    key_status, key_args, key_instruction = unique([(r,a,line) for r,c,a,line in flow.calls
+        if r and c == 'pcc_gc_root_copy_local' and len(a) == 3 and a[2] == 'i64 0'
+        and r + ' = ' + line in blocks[key_block] and line.startswith('call i64 ')])
+    key, lookup_block = check_copy(key_status, key_args, key_instruction, key_block)
+    assert receiver != key
+    # Later source statements can rebind intrinsic. Only its original entry
+    # ownership before this exact key copy may supply the first lookup.
+    key_line = unique([i for i,line in enumerate(lines)
+                       if line.strip() == key_status + ' = ' + key_instruction])
+    entry = _Flow('\n'.join(lines[:key_line]), exact_addresses=True)
+    assert _binding_origin(entry, key_args[1], {'%intrinsic'}, rooted=True) == '%intrinsic'
+    lookup, operands, lookup_instruction = unique([(r,a,line) for r,c,a,line in flow.calls
+        if r and c == 'py_obj_subscript' and len(a) == 2 and r + ' = ' + line in blocks[lookup_block]])
+    for operand, copied in zip(operands, (receiver, key)):
+        loaded = unique(list(_tokens(operand)))
+        assert assignments.get(loaded) == 'load ptr, ptr ' + copied
+        assert loaded + ' = ' + assignments[loaded] in blocks[lookup_block]
+    unpack_slot = unique([m[1] for row in blocks[lookup_block]
+        if (m := re.fullmatch(r'store ptr ' + re.escape(lookup) + r', ptr (%[\w.$]+)', row))])
+    assert slot('ptr ' + unpack_slot) not in (receiver, key)
+    assert lines.count('  store ptr null, ptr ' + unpack_slot) == 1
+    assert any('pcc_gc_frame_enter_lifo_local(' in row and row.endswith('ptr ' + unpack_slot + ')')
+               for row in blocks[copy_block])
+    assert _binding_origin(flow, unpack_slot, {lookup}, rooted=True) == lookup
+    err = unique([r for r,c,a,line in flow.calls if r and c == 'py_err_occurred'
+                  and not a and r + ' = ' + line in blocks[lookup_block]])
+    test = unique([t for t,rhs in assignments.items() if rhs == f'icmp ne i64 {err}, 0'])
+    failure, success = unique([m.groups() for row in blocks[lookup_block]
+        if (m := re.fullmatch(r'br i1 ' + re.escape(test) + r', label (%[\w.$]+), label (%[\w.$]+)', row))])
+    assert failure in blocks and success in blocks and failure != success
+    cleanup = unique([m[1] for row in blocks[failure] if (m := re.fullmatch(r'br label (%[\w.$]+)', row))])
+    assert cleanup in blocks
+    assert any('py_cleanup_three_roots_preserving_exception(ptr ' + unpack_slot + ', ptr ' + receiver
+               + ', ptr ' + key + ')' in row for row in blocks[cleanup])
+    for copied in (receiver, key):
+        assert any('pcc_gc_frame_leave_lifo_local(ptr ' + copied + ')' in row for row in blocks[cleanup])
+        clear = unique([i for i,row in enumerate(blocks[success])
+                        if 'pcc_gc_store_root(ptr ' + copied + ', ptr null)' in row])
+        leave = unique([i for i,row in enumerate(blocks[success])
+                        if 'pcc_gc_frame_leave_lifo_local(ptr ' + copied + ')' in row])
+        assert clear < leave
+
+    def lookup_value(operand):
+        return _binding_origin(flow, operand, {lookup}) == lookup
+
+    # The owned table supplies a real two-item tuple, not an unrelated read.
+    length = unique([r for r,c,a,_ in flow.calls
+                     if r and c == 'py_tuple_len' and len(a) == 1 and lookup_value(a[0])])
+    destinations = []
+    index_zero_blocks = []
+    for index in (0, 1):
+        items = [r for r,c,a,_ in flow.calls if r and c == 'py_obj_getitem_i64'
+                 and len(a) == 2 and a[1] == f'i64 {index}' and lookup_value(a[0])]
+        # Exact tuple and generic indexed alternatives both publish to the
+        # same owned item cell. Neither may change the index or destination.
+        assert len(items) == 2
+        if index == 0:
+            index_zero_blocks = [unique([label for label, rows in blocks.items()
+                if any(row.startswith(item + ' = ') for row in rows)]) for item in items]
+        item_slots = [unique([m[1] for line in lines
+            if (m := re.fullmatch(r'\s*store ptr ' + re.escape(item) + r', ptr (%[\w.$]+)', line))])
+            for item in items]
+        assert len(set(item_slots)) == 1
+        item_slot = item_slots[0]
+        slot('ptr ' + item_slot)
+        move, move_args, move_line = unique([(r,a,line) for r,c,a,line in flow.calls
+            if r and c == 'pcc_gc_root_move' and len(a) == 2 and a[1] == 'ptr ' + item_slot])
+        destination = slot(move_args[0])
+        status_edges(move, block_for(move + ' = ' + move_line))
+        destinations.append(destination)
+    assert len(set(destinations)) == 2
+    generic_length = unique([r for r,c,a,_ in flow.calls
+                     if r and c == 'py_obj_len' and len(a) == 1 and lookup_value(a[0])])
+    # Both actual branches check two items before their respective index-zero read.
+    checked_blocks = []
+    for count in (length, generic_length):
+        condition = unique([t for t,rhs in assignments.items() if rhs == f'icmp eq i64 {count}, 2'])
+        target = unique([m[1] for line in lines
+            if (m := re.fullmatch(r'\s*br i1 ' + re.escape(condition) + r', label (%[\w.$]+), label (%[\w.$]+)', line))])
+        checked_blocks.append(target)
+    assert set(checked_blocks) == set(index_zero_blocks)
+    # The first unpacked code selects a type; the second supplies arity.
+    result, arguments = destinations
+    def loaded_from(operand, destination):
+        return any(r and operand == 'ptr ' + r and c == 'pcc_gc_load_ptr'
+                   and a == ['ptr null', 'ptr ' + destination] for r,c,a,_ in flow.calls)
+    assert any(c == 'py_dict_getitem' and len(a) == 2 and loaded_from(a[1], result)
+               for _r,c,a,_ in flow.calls)
+    assert any(c == 'py_str_len' and len(a) == 1 and loaded_from(a[0], arguments)
+               for _r,c,a,_ in flow.calls)
+
+
 def require_tar_attribute_module(name, source, section, remaining_sections, require_definition, *, bodies=None):
     """Return extra real code symbols for the unchanged PIDX/object checks."""
     if name not in TAR_COMPILER_MODULES:
@@ -1274,7 +1447,13 @@ def require_tar_attribute_module(name, source, section, remaining_sections, requ
         symbol = "user_" + name.replace(".", "_") + "_" + function
         require_definition(section, symbol, bodies=bodies)
         body = _definition(section, symbol).group("body")
-        _table_use(body, _global_root(body, name, table))
+        if name == _WINDOWS and function == 'emit':
+            try:
+                _table_use(body, _global_root(body, name, table))
+            except AssertionError:
+                _require_windows_signature_subscript(source, section, body)
+        else:
+            _table_use(body, _global_root(body, name, table))
     if name == CONSTANT_ONLY_MODULE:
         # This module is deliberately before its real consumer in MODULES.
         consumer_section = remaining_sections[_FREESTANDING]
