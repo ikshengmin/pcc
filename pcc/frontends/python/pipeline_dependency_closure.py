@@ -44,6 +44,12 @@ _without_attribute_error_handler_imports = _pipeline_import_scan._without_attrib
 _source_import_discovery_text = _pipeline_import_scan._source_import_discovery_text
 _without_type_checking_imports = _pipeline_import_scan._without_type_checking_imports
 _without_inactive_runtime_imports = _pipeline_import_scan._without_inactive_runtime_imports
+_OWNED_IMPORT_SCAN_MODULE = _pipeline_import_scan
+_OWNED_ATTRIBUTE_MASK_READER = _without_attribute_error_handler_imports
+_OWNED_RUNTIME_MASK_READER = _without_inactive_runtime_imports
+_OWNED_DISCOVERY_MASK_READER = _source_import_discovery_text
+_OWNED_LITERAL_IMPORT_READER = _iter_source_importlib_literal_specs
+_OWNED_LITERAL_RESOURCE_READER = _iter_source_importlib_resource_literal_specs
 
 _COMPILE_TIME_ONLY_IMPORT_FROMS = _pipeline_import_policy.COMPILE_TIME_ONLY_IMPORT_FROMS
 _COMPILE_TIME_ONLY_IMPORT_MODULES = _pipeline_import_policy.COMPILE_TIME_ONLY_IMPORT_MODULES
@@ -189,6 +195,30 @@ def _prepare_multi_source_compile_closure(
     return src_paths, module_names
 
 
+def _without_attribute_and_inactive_runtime_imports(source):
+    # The private composition consumes content, not the intermediate public
+    # attribute filter's string identity. Keep the original call sequence for
+    # every custom reader or cache (and for a real AttributeError handler).
+    use_noop = False
+    try:
+        use_noop = (
+            _pipeline_import_scan is _OWNED_IMPORT_SCAN_MODULE
+            and _without_attribute_error_handler_imports is _OWNED_ATTRIBUTE_MASK_READER
+            and _without_inactive_runtime_imports is _OWNED_RUNTIME_MASK_READER
+            and _source_import_discovery_text is _OWNED_DISCOVERY_MASK_READER
+            and _iter_source_import_specs is _INIT_IMPORT_SPECS
+            and _iter_source_import_from_specs is _INIT_IMPORT_FROM_SPECS
+            and _iter_source_importlib_literal_specs is _OWNED_LITERAL_IMPORT_READER
+            and _iter_source_importlib_resource_literal_specs is _OWNED_LITERAL_RESOURCE_READER
+            and _pipeline_import_scan._owned_attribute_mask_noop_available(source)
+        )
+    except NameError:
+        pass
+    if use_noop:
+        return _without_inactive_runtime_imports(source)
+    return _without_inactive_runtime_imports(_without_attribute_error_handler_imports(source))
+
+
 def _top_level_import_targets(
     root_dir: str,
     source: str,
@@ -196,9 +226,7 @@ def _top_level_import_targets(
     top_level_only: bool,
     consumed_unsafe_imports: bool = False,
 ) -> list[tuple[str, str]]:
-    source = _without_inactive_runtime_imports(
-        _without_attribute_error_handler_imports(source)
-    )
+    source = _without_attribute_and_inactive_runtime_imports(source)
     masked_source = _source_import_discovery_text(source)
     targets: list[tuple[str, str]] = []
     seen: set[str] = set()
@@ -311,8 +339,7 @@ def _package_import_targets(
 
     with open(src_path, "r", encoding="utf-8") as f:
         source = f.read()
-    source = _without_attribute_error_handler_imports(source)
-    source = _without_inactive_runtime_imports(source)
+    source = _without_attribute_and_inactive_runtime_imports(source)
 
     current_pkg = _package_parts_for_module(src_path, mod_name)
     package_root = mod_name.split(".")[0]

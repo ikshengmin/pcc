@@ -753,3 +753,41 @@ def _without_type_checking_imports_uncached(source: str) -> str:
 
         out.append(raw_line)
     return "".join(out)
+
+
+
+# The private closure composition may omit the marker-absent attribute
+# filter's value-identical split/join only when no replacement reader or cache
+# can observe the input object. The public filter itself retains its exact
+# identity and custom-string behavior.
+_OWNED_ATTRIBUTE_MASK_FILTER = _without_attribute_error_handler_imports
+_OWNED_RUNTIME_MASK_FILTER = _without_inactive_runtime_imports
+_OWNED_TYPE_MASK_FILTER = _without_type_checking_imports
+_OWNED_TYPE_MASK_UNCACHED = _without_type_checking_imports_uncached
+_OWNED_IMPLEMENTATION_MASK_FILTER = _without_inactive_implementation_imports
+_OWNED_IMPLEMENTATION_GUARD = _false_implementation_guard
+_OWNED_DISCOVERY_MASK_FILTER = _source_import_discovery_text
+_OWNED_DISCOVERY_MASK_LINE = _source_import_discovery_line
+_OWNED_DISCOVERY_DELIMITER = _source_after_unescaped_delimiter
+
+
+def _owned_attribute_mask_noop_available(source) -> bool:
+    if type(source) is not str or "except AttributeError" in source:
+        return False
+    try:
+        return (
+            _without_attribute_error_handler_imports is _OWNED_ATTRIBUTE_MASK_FILTER
+            and _without_inactive_runtime_imports is _OWNED_RUNTIME_MASK_FILTER
+            and _without_type_checking_imports is _OWNED_TYPE_MASK_FILTER
+            and _without_type_checking_imports_uncached is _OWNED_TYPE_MASK_UNCACHED
+            and _without_inactive_implementation_imports is _OWNED_IMPLEMENTATION_MASK_FILTER
+            and _false_implementation_guard is _OWNED_IMPLEMENTATION_GUARD
+            and _source_import_discovery_text is _OWNED_DISCOVERY_MASK_FILTER
+            and _source_import_discovery_line is _OWNED_DISCOVERY_MASK_LINE
+            and _source_after_unescaped_delimiter is _OWNED_DISCOVERY_DELIMITER
+            and _DISCOVERY_TEXT_CACHE is _OWNED_DISCOVERY_TEXT_CACHE
+            and _WITHOUT_TYPE_CHECKING_CACHE is _OWNED_WITHOUT_TYPE_CHECKING_CACHE
+            and _WITHOUT_IMPLEMENTATION_CACHE is _OWNED_WITHOUT_IMPLEMENTATION_CACHE
+        )
+    except NameError:
+        return False
