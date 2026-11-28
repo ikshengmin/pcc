@@ -25,6 +25,8 @@ _FREESTANDING = TAR_COMPILER_MODULES[4]
 _METHOD_PREFIX = "user_" + _UNSAFE.replace(".", "_") + "_UnsafeIntrinsicMixin_"
 MUTATION_METHOD = _METHOD_PREFIX + "_emit_unsafe_file_mutation"
 DISPATCH_METHOD = _METHOD_PREFIX + "_emit_unsafe_intrinsic_call"
+_POINTER_ARGUMENT_METHOD = _METHOD_PREFIX + "_unsafe_ptr_arg"
+_PLATFORM_TEXT_METHOD = _METHOD_PREFIX + "_target_sys_platform_text"
 
 # The approved source branch is deliberately frozen rather than reconstructed
 # from the candidate. This check alone is not emitted-code evidence.
@@ -519,21 +521,24 @@ def _binding_cstrings(section, value):
             if len(values) == 1 and re.fullmatch(pattern, values[0])}
 
 
-def _static_method_signature_descriptors(section):
-    """The exact no-default three-argument signature of these two methods."""
+def _static_method_signature_descriptors(section, argument_names=('self', 'intrinsic', 'expr')):
+    """Exact no-default signatures of the admitted unsafe methods."""
     globals_by_name = {}
     for match in _GLOBAL.finditer(section):
         name = '@' + match['symbol'].strip('"')
         globals_by_name.setdefault(name, []).append(match['value'])
-    words = (4, 11, '__pcc_func_signature_v1__', 4, 7, 'self', 'intrinsic', 'expr',
-             4, 7, 1, 1, 1, 4, 7, 12, 12, 12, 4, 7, 10, 10, 10)
+    assert argument_names in (('self', 'intrinsic', 'expr'), ('self', 'expr'), ('self',))
+    count = len(argument_names)
+    tag = count * 2 + 1
+    words = (4, 11, '__pcc_func_signature_v1__', 4, tag, *argument_names,
+             4, tag, *((1,) * count), 4, tag, *((12,) * count), 4, tag, *((10,) * count))
     literals = {value: _signature_string_objects(globals_by_name, value)
                 for value in words if isinstance(value, str)}
     descriptors = set()
     for name, definitions in globals_by_name.items():
         if len(definitions) != 1:
             continue
-        match = re.fullmatch(r'internal\s+constant\s+\[23 x ptr\]\s+\[(.*)\]', definitions[0])
+        match = re.fullmatch(r'internal\s+constant\s+\[' + str(len(words)) + r' x ptr\]\s+\[(.*)\]', definitions[0])
         if match is None:
             continue
         cells = _arguments(match[1])
@@ -565,7 +570,10 @@ def _static_method_signatures(section, flow, assignments):
 
 def _require_method_class_binding(section, initializer_body, symbol):
     """Prove this real unsafe method's callable, signature and class owner."""
-    assert symbol in (MUTATION_METHOD, DISPATCH_METHOD)
+    assert symbol in (MUTATION_METHOD, DISPATCH_METHOD, _POINTER_ARGUMENT_METHOD, _PLATFORM_TEXT_METHOD)
+    short_signature = symbol in (_POINTER_ARGUMENT_METHOD, _PLATFORM_TEXT_METHOD)
+    descriptor_type = ('[19 x ptr]' if symbol == _POINTER_ARGUMENT_METHOD else
+                       '[15 x ptr]' if symbol == _PLATFORM_TEXT_METHOD else '[23 x ptr]')
     flow = _Flow(initializer_body, exact_addresses=True)
     assignments = {}
     for line in initializer_body.splitlines():
@@ -597,7 +605,9 @@ def _require_method_class_binding(section, initializer_body, symbol):
                          and operands[1] == 'i64 0' and flow.reaches(operands[2], magic)
                          for _value, setter, operands, _ in flow.calls)}
     signatures |= _static_method_signatures(section, flow, assignments)
-    descriptors = _static_method_signature_descriptors(section)
+    descriptors = _static_method_signature_descriptors(
+        section, ('self', 'expr') if symbol == _POINTER_ARGUMENT_METHOD else
+        ('self',) if symbol == _PLATFORM_TEXT_METHOD else ('self', 'intrinsic', 'expr'))
     modules = {value: _binding_cstrings(section, value) for value in (_UNSAFE, '__main__')}
     qualname = 'UnsafeIntrinsicMixin.' + method_name
     qualnames = _binding_cstrings(section, qualname)
@@ -605,7 +615,7 @@ def _require_method_class_binding(section, initializer_body, symbol):
         if not line.startswith('call i64 '):
             continue
         if callee == 'py_func_new_signature_slots':
-            if (len(args) != 5 or not all(arg.startswith('ptr ') for arg in args)
+            if (short_signature or len(args) != 5 or not all(arg.startswith('ptr ') for arg in args)
                     or not _binding_origin(flow, args[0], captures, rooted=True)
                     or not _binding_origin(flow, args[1], signatures, rooted=True)):
                 continue
@@ -619,7 +629,7 @@ def _require_method_class_binding(section, initializer_body, symbol):
                     or args[5] != 'ptr null' or args[7] != 'ptr null'
                     or args[6] != 'i64 0'
                     or not re.fullmatch(r'ptr\s+[@%](?:"[^"]+"|[\w.$]+)', args[8])
-                    or _exact_address(args[2], assignments, descriptors, '[23 x ptr]') is None
+                    or _exact_address(args[2], assignments, descriptors, descriptor_type) is None
                     or not any(_exact_address(args[3], assignments, literals,
                                               '[' + str(len(value) + 1) + ' x i8]') is not None
                                for value, literals in modules.items())
@@ -646,6 +656,404 @@ def _require_method_class_binding(section, initializer_body, symbol):
     raise AssertionError((symbol, 'not bound to real class'))
 
 
+def _require_bound_unsafe_ptr_arguments(source, section, body):
+    """Prove the observed owned bound-call ABI of the file-mutation helper.
+
+    This is deliberately not a general dynamic-call exemption. The source
+    has eight exact self._unsafe_ptr_arg(expr.args[index]) calls, two in
+    utime_file. Each emitted call must consume its own rooted argument tuple
+    and produce a distinct owned result; the last two feed the same call2.
+    """
+    mutation, _dispatch = _method_source(source)
+    source_calls = [node for node in ast.walk(mutation) if isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == '_unsafe_ptr_arg']
+    source_calls.sort(key=lambda node: (node.lineno, node.col_offset))
+    indices = (0, 0, 0, 0, 1, 0, 0, 1)
+    assert len(source_calls) == len(indices)
+    for node, index in zip(source_calls, indices):
+        expected = ast.parse(f'self._unsafe_ptr_arg(expr.args[{index}])', mode='eval').body
+        assert ast.dump(node, include_attributes=False) == ast.dump(expected, include_attributes=False)
+    assignments = {}
+    lines = body.splitlines()
+    for line in lines:
+        match = re.fullmatch(r'\s*(%[^=]+?)\s*=\s*(.*)', line)
+        if match:
+            token = next(iter(_tokens(match[1])))
+            assert token not in assignments, (token, 'duplicate SSA definition')
+            assignments[token] = match[2]
+    names = _binding_cstrings(section, '_unsafe_ptr_arg')
+    arg_names = _binding_cstrings(section, 'args')
+    assert names and arg_names
+    whole = _Flow(body, exact_addresses=True)
+
+    def unique(rows):
+        assert len(rows) == 1, 'missing or ambiguous bound pointer argument operation'
+        return rows[0]
+
+    def local_slot(argument, allocated='alloca ptr'):
+        assert re.fullmatch(r'ptr %[\w.$]+', argument), argument
+        slot = argument[4:]
+        assert assignments.get(slot) == allocated, (slot, 'not an exact local root')
+        return slot
+
+    def has_address(argument, symbols, size):
+        return _exact_address(argument, assignments, symbols, f'[{size} x i8]') is not None
+
+    getters = [(result, args, instruction) for result, callee, args, instruction in whole.calls
+               if callee == 'py_obj_getattr' and result and len(args) == 2
+               and has_address(args[1], names, 16)]
+    assert len(getters) == len(indices), 'missing or duplicate bound pointer argument lookup'
+    starts = [unique([i for i, line in enumerate(lines) if line.strip().endswith(instruction)
+                      and line.strip().startswith(result + ' = ')])
+              for result, _args, instruction in getters]
+    assert starts == sorted(set(starts))
+    result_roots = []
+    result_values = []
+    for pos, ((getter, arguments, _instruction), index) in enumerate(zip(getters, indices)):
+        assert _binding_origin(whole, arguments[0], {'%self'}) == '%self'
+        start = starts[pos]
+        end = starts[pos + 1] if pos + 1 < len(starts) else len(lines)
+        part = '\n'.join(lines[start:end])
+        flow = _Flow(part, exact_addresses=True)
+        _invoke, operands = unique([(result, args) for result, callee, args, line in flow.calls
+            if result and callee == 'py_obj_call_slots' and line.startswith('call i64 ')
+            and len(args) == 4 and _binding_origin(flow, args[0], {getter}, rooted=True) == getter])
+        invoke_position = unique([i for i, row in enumerate(flow.calls) if row[0] == _invoke])
+        earlier = flow.calls[:invoke_position]
+        argv_get, argv_operands, _ = unique([(result, args, line) for result, callee, args, line in earlier
+            if result and callee == 'py_obj_getattr' and len(args) == 2
+            and has_address(args[1], arg_names, 5)])
+        assert _binding_origin(whole, argv_operands[0], {'%expr'}) == '%expr'
+        item, item_operands = unique([(result, args) for result, callee, args, _ in earlier
+            if result and callee == 'py_obj_subscript' and len(args) == 2
+            and _binding_origin(flow, args[0], {argv_get}) == argv_get])
+        index_token = unique(list(_tokens(item_operands[1])))
+        assert assignments.get(index_token) == f'inttoptr i64 {index * 2 + 1} to ptr'
+        callable_slot, argument_slot, kwargs_slot, result_slot = map(local_slot, operands)
+        assert len({callable_slot, argument_slot, kwargs_slot, result_slot}) == 4
+        # These outputs belong exclusively to their explicit owned ABI calls;
+        # a separate non-null store would make their provenance ambiguous.
+        assert not flow.edges.get('*' + argument_slot)
+        assert not flow.edges.get('*' + result_slot)
+        assert _binding_origin(flow, operands[2], {'*@py_None'}, rooted=True) == '*@py_None'
+        transfer, transfer_args = unique([(result, args) for result, callee, args, line in earlier
+            if result and callee == 'py_tuple_from_owned_roots' and line.startswith('call i64 ')
+            and len(args) == 3 and args[1:] == ['i64 1', operands[1]]])
+        array = local_slot(transfer_args[0], 'alloca [1 x ptr]')
+        source_address = unique([token for token, rhs in assignments.items()
+            if rhs == f'getelementptr [1 x ptr], ptr {array}, i32 0, i32 0'])
+        item_slot = unique([match[1] for line in part.splitlines()
+            if (match := re.fullmatch(r'\s*store ptr (%[\w.$]+), ptr ' + re.escape(source_address), line))])
+        local_slot('ptr ' + item_slot)
+        assert _binding_origin(flow, item_slot, {item}, rooted=True) == item
+        take = unique([result for result, callee, args, _ in flow.calls
+            if result and callee == 'pcc_gc_take_slot' and args == [operands[3]]])
+        resolve = unique([result for result, callee, args, _ in flow.calls
+            if result and callee == 'pcc_gc_resolve_owned_ptr' and args == ['ptr ' + take]])
+        ordered = [unique([i for i, row in enumerate(flow.calls) if row[0] == value])
+                   for value in (getter, argv_get, item, transfer, _invoke, take, resolve)]
+        assert ordered == sorted(set(ordered)), 'reordered bound pointer argument operations'
+        destination = unique([match[1] for line in part.splitlines()
+            if (match := re.fullmatch(r'\s*store ptr ' + re.escape(resolve) + r', ptr (%[\w.$]+)', line))])
+        assert local_slot('ptr ' + destination) not in {callable_slot, argument_slot, kwargs_slot, result_slot}
+        assert result_slot not in result_roots
+        result_roots.append(result_slot)
+        result_values.append(resolve)
+    # Restrict the result lineage to the last two source calls. Earlier
+    # branches reuse path's local; they may not supply either utime operand.
+    pair = _Flow('\n'.join(lines[starts[-2]:]), exact_addresses=True)
+    consumes = [args for _result, callee, args, _ in pair.calls
+                if callee == 'user_pcc_ir_ir_IRBuilder_call2' and len(args) == 5]
+    args = unique(consumes)
+    for result in result_values[-2:]:
+        # These resolved outputs are already proved origins, not arbitrary
+        # input aliases; stop the identity traversal at their boundaries.
+        pair.edges.pop(result, None)
+    assert _binding_origin(pair, args[2], set(result_values[-2:])) == result_values[-2]
+    assert _binding_origin(pair, args[3], set(result_values[-2:])) == result_values[-1]
+
+
+def _exact_bound_method_sites(section, body, method, count):
+    """Only the two additional observed unsafe-owner bound-call ABIs."""
+    assert (method, count) in (('_target_sys_platform_text', 7), ('_emit_unsafe_file_mutation', 1))
+    lines = body.splitlines()
+    assignments = {}
+    for line in lines:
+        match = re.fullmatch(r'\s*(%[^=]+?)\s*=\s*(.*)', line)
+        if match:
+            token = next(iter(_tokens(match[1])))
+            assert token not in assignments
+            assignments[token] = match[2]
+    whole = _Flow(body, exact_addresses=True)
+    names = _binding_cstrings(section, method)
+
+    def unique(rows):
+        assert len(rows) == 1, 'missing or ambiguous exact bound method operation'
+        return rows[0]
+
+    def slot(argument, shape='alloca ptr'):
+        assert re.fullmatch(r'ptr %[\w.$]+', argument)
+        result = argument[4:]
+        assert assignments.get(result) == shape
+        return result
+
+    getters = [(result, args, line) for result, callee, args, line in whole.calls
+               if result and callee == 'py_obj_getattr' and len(args) == 2
+               and _exact_address(args[1], assignments, names, '[' + str(len(method) + 1) + ' x i8]')]
+    assert len(getters) == count
+    starts = [unique([i for i, line in enumerate(lines)
+                      if line.strip().startswith(result + ' = ') and line.strip().endswith(instruction)])
+              for result, _args, instruction in getters]
+    assert starts == sorted(set(starts))
+    seen = set()
+    for pos, (getter, args, _line) in enumerate(getters):
+        assert _binding_origin(whole, args[0], {'%self'}) == '%self'
+        part = '\n'.join(lines[starts[pos]:starts[pos + 1] if pos + 1 < count else len(lines)])
+        flow = _Flow(part, exact_addresses=True)
+        invoke, operands = unique([(r, a) for r, c, a, line in flow.calls
+            if r and c == 'py_obj_call_slots' and len(a) == 4 and line.startswith('call i64 ')
+            and _binding_origin(flow, a[0], {getter}, rooted=True) == getter])
+        callable_slot, arg_slot, kwargs_slot, out_slot = map(slot, operands)
+        assert len({callable_slot, arg_slot, kwargs_slot, out_slot}) == 4
+        assert not seen.intersection((callable_slot, arg_slot, kwargs_slot, out_slot))
+        seen.update((callable_slot, arg_slot, kwargs_slot, out_slot))
+        assert not flow.edges.get('*' + out_slot)
+        assert _binding_origin(flow, operands[2], {'*@py_None'}, rooted=True) == '*@py_None'
+        invocation = unique([i for i, row in enumerate(flow.calls) if row[0] == invoke])
+        earlier = flow.calls[:invocation]
+        if method == '_target_sys_platform_text':
+            empty = unique([r for r, c, a, line in earlier
+                if r and c == 'py_tuple_new' and a == ['i64 0'] and line.startswith('call ptr ')
+                and _binding_origin(flow, operands[1], {r}, rooted=True) == r])
+            assert empty
+        else:
+            assert not flow.edges.get('*' + arg_slot)
+            transfer, transfer_args = unique([(r, a) for r, c, a, line in earlier
+                if r and c == 'py_tuple_from_owned_roots' and len(a) == 3
+                and a[1:] == ['i64 2', operands[1]] and line.startswith('call i64 ')])
+            array = slot(transfer_args[0], 'alloca [2 x ptr]')
+            item_slots = []
+            for index, origin in enumerate(('%intrinsic', '%expr')):
+                address = unique([token for token, rhs in assignments.items()
+                    if rhs == f'getelementptr [2 x ptr], ptr {array}, i32 0, i32 {index}'])
+                item = unique([m[1] for line in part.splitlines()
+                    if (m := re.fullmatch(r'\s*store ptr (%[\w.$]+), ptr ' + re.escape(address), line))])
+                item_slots.append(slot('ptr ' + item))
+                assert _binding_origin(whole, item, {origin}, rooted=True) == origin
+            assert len(set(item_slots)) == 2
+        take = unique([r for r, c, a, _ in flow.calls[invocation + 1:]
+            if r and c == 'pcc_gc_take_slot' and a == [operands[3]]])
+        yield whole, part, flow, take, assignments
+
+
+def _require_bound_platform_text(source, section, body):
+    mutation, _dispatch = _method_source(source)
+    calls = [n for n in ast.walk(mutation) if isinstance(n, ast.Call)
+             and isinstance(n.func, ast.Attribute) and n.func.attr == '_target_sys_platform_text']
+    calls.sort(key=lambda n: (n.lineno, n.col_offset))
+    expected = ast.dump(ast.parse('self._target_sys_platform_text()', mode='eval').body, include_attributes=False)
+    assert len(calls) == 7 and all(ast.dump(n, include_attributes=False) == expected for n in calls)
+    globals_by_name = {}
+    for match in _GLOBAL.finditer(section):
+        globals_by_name.setdefault('@' + match['symbol'].strip('"'), []).append(match['value'])
+    darwin = _signature_string_objects(globals_by_name, 'darwin')
+    linux = _signature_string_objects(globals_by_name, 'linux')
+    assert darwin and linux
+
+    def unique(rows):
+        assert len(rows) == 1, 'missing or ambiguous platform result consumer'
+        return rows[0]
+
+    for number, (_whole, part, flow, take, assignments) in enumerate(
+            _exact_bound_method_sites(section, body, '_target_sys_platform_text', 7)):
+        # The utime membership expression consumes the exact result directly,
+        # whereas the other six branches store it to platform_name.
+        if number == 5:
+            comparisons = []
+            for literal in (darwin, linux):
+                compared = unique([r for r, c, a, _ in flow.calls if r and c == 'py_obj_eq'
+                                   and len(a) == 2 and a[0] == 'ptr ' + take
+                                   and len(_tokens(a[1])) == 1 and _tokens(a[1]) <= literal])
+                condition = unique([t for t, rhs in assignments.items() if rhs == f'icmp ne i64 {compared}, 0'])
+                branch = unique([m.groups() for line in part.splitlines()
+                    if (m := re.fullmatch(r'\s*br i1 ' + re.escape(condition) + r', label (%[\w.$]+), label (%[\w.$]+)', line))])
+                comparisons.append((condition, *branch))
+            assert comparisons[0][1] == comparisons[1][1] and comparisons[0][2] != comparisons[1][2]
+            found, miss = comparisons[1][1:]
+            membership = unique([token for token, rhs in assignments.items()
+                if rhs == f'phi i1 [1, {found}], [0, {miss}]'])
+            negated = unique([token for token, rhs in assignments.items() if rhs == f'xor i1 {membership}, 1'])
+            assert re.search(r'^\s*br i1 ' + re.escape(negated) + r', label %[^,]+, label %[^\n]+$', part, re.M)
+        else:
+            resolve = unique([r for r, c, a, _ in flow.calls
+                if r and c == 'pcc_gc_resolve_owned_ptr' and a == ['ptr ' + take]])
+            slot = unique([m[1] for line in part.splitlines()
+                if (m := re.fullmatch(r'\s*store ptr ' + re.escape(resolve) + r', ptr (%[\w.$]+)', line))])
+            assert assignments.get(slot) == 'alloca ptr'
+            # Only this site's resolved owner may feed its Darwin comparison.
+            flow.edges.pop(resolve, None)
+            exact = [r for r, c, a, _ in flow.calls if r and c == 'py_str_eq'
+                     and len(a) == 2 and len(_tokens(a[1])) == 1 and _tokens(a[1]) <= darwin
+                     and _binding_origin(flow, a[0], {resolve}) == resolve]
+            generic = [r for r, c, a, _ in flow.calls if r and c == 'py_obj_eq_value'
+                       and len(a) == 2 and len(_tokens(a[1])) == 1 and _tokens(a[1]) <= darwin
+                       and _binding_origin(flow, a[0], {resolve}) == resolve]
+            exact, generic = unique(exact), unique(generic)
+            def boolean_dependencies(token, pending=()):
+                if token in pending:
+                    return set()
+                rhs = assignments.get(token, '')
+                compare = re.fullmatch(r'icmp ne i64 (%[\w.$]+), 0', rhs)
+                if compare:
+                    return {compare[1]}
+                if rhs.startswith('phi i1 '):
+                    values = re.findall(r'\[(%[\w.$]+), %[^\]]+\]', rhs)
+                    return set().union(*(boolean_dependencies(v, (*pending, token)) for v in values))
+                return set()
+            condition = [m[1] for line in part.splitlines()
+                if (m := re.fullmatch(r'\s*br i1 (%[\w.$]+), label %[^,]+, label %[^\n]+', line))
+                and {exact, generic} <= boolean_dependencies(m[1])]
+            unique(condition)
+
+
+def _require_bound_file_mutation_dispatch(source, section, body):
+    _mutation, dispatch = _method_source(source)
+    expected = ast.dump(ast.parse('if family == 4:\n    return self._emit_unsafe_file_mutation(intrinsic, expr)').body[0],
+                        include_attributes=False)
+    assert sum(ast.dump(node, include_attributes=False) == expected for node in dispatch.body) == 1
+    assert sum(isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+               and node.func.attr == '_emit_unsafe_file_mutation' for node in ast.walk(dispatch)) == 1
+    sites = list(_exact_bound_method_sites(section, body, '_emit_unsafe_file_mutation', 1))
+    assert len(sites) == 1
+    whole, part, flow, take, assignments = sites[0]
+    stores = [a for _r, c, a, _ in flow.calls if c == 'pcc_gc_store_return_root'
+              and len(a) == 2 and a[1] == 'ptr ' + take]
+    assert len(stores) == 1
+    root = stores[0][0]
+    assert root.startswith('ptr %') and assignments.get(root[4:]) == 'alloca ptr'
+    returns = [r for r, c, a, _ in whole.calls if r and c == 'pcc_gc_load_ptr'
+               and a == ['ptr null', root]
+               and re.search(r'^\s*ret ptr ' + re.escape(r) + '$', body, re.M)]
+    assert len(returns) == 1
+    # The selected result must travel through the actual normal shared-return
+    # branch, not merely inhabit a storage address also used somewhere else.
+    store_line = next(line for line in part.splitlines() if 'pcc_gc_store_return_root(' in line
+                      and line.strip().endswith('ptr ' + take + ')'))
+    blocks = {}
+    label = None
+    for line in body.splitlines():
+        if re.fullmatch(r'[\w.$]+:', line):
+            label = '%' + line[:-1]
+            blocks[label] = []
+        elif label is not None:
+            blocks[label].append(line)
+    start = [label for label, rows in blocks.items() if store_line in rows]
+    end = [label for label, rows in blocks.items() if any(line.strip() == 'ret ptr ' + returns[0] for line in rows)]
+    assert len(start) == len(end) == 1
+    pending, seen = start[:], set()
+    while pending:
+        block = pending.pop()
+        if block == end[0]:
+            break
+        if block in seen:
+            continue
+        seen.add(block)
+        rows = blocks[block]
+        # Do not cross an alternative return-value overwrite.
+        if any('pcc_gc_store_return_root(' in row and root in row and row != store_line for row in rows):
+            continue
+        pending.extend(label for row in rows for label in re.findall(r'\blabel (%[\w.$]+)', row) if label in blocks)
+    else:
+        raise AssertionError('bound mutation result does not reach its shared return')
+
+
+_POINTER_ARGUMENT_SOURCE = """
+def _unsafe_ptr_arg(self, expr: Expr) -> ir.Value:
+    ptr = self._emit_expr(expr)
+    if isinstance(ptr.type, ir.PointerType):
+        if isinstance(getattr(expr, "ty", None), IntType) and self._raw_addresses_are_ints():
+            return self.builder.inttoptr(
+                self._unsafe_checked_i64_value(ptr, expr), _CSTR,
+                name=self._fresh("unsafe.int.addr"),
+            )
+        if not self._ir_type_matches(ptr.type, _CSTR):
+            ptr = self.builder.bitcast(ptr, _CSTR, name=self._fresh("unsafe.ptr.cast"))
+        return ptr
+    if isinstance(ptr.type, ir.IntType):
+        expr_ty = getattr(expr, "ty", None)
+        if isinstance(expr_ty, (FloatType, BoolType)):
+            raise NotImplementedError("pcc.unsafe pointer argument must be a pointer or address value")
+        if ptr.type.width == 64:
+            return self.builder.inttoptr(ptr, _CSTR)
+        if ptr.type.width < 64:
+            return self.builder.inttoptr(self.builder.zext(ptr, _I64), _CSTR)
+        return self.builder.inttoptr(self.builder.trunc(ptr, _I64), _CSTR)
+    raise NotImplementedError("pcc.unsafe pointer argument must be a pointer-typed value")
+"""
+
+
+def _require_pointer_argument_helper(source, section, definition):
+    """The new required helper itself has two intentional invalid-type errors."""
+    owner = next(node for node in ast.parse(source).body
+                 if isinstance(node, ast.ClassDef) and node.name == 'UnsafeIntrinsicMixin')
+    methods = [node for node in owner.body if isinstance(node, ast.FunctionDef)
+               and node.name == '_unsafe_ptr_arg']
+    assert len(methods) == 1
+    assert ast.dump(methods[0], include_attributes=False) == ast.dump(
+        ast.parse(_POINTER_ARGUMENT_SOURCE).body[0], include_attributes=False)
+    body = definition.group('body')
+    flow = _Flow(body, exact_addresses=True)
+    errors = [args for _r, callee, args, _ in flow.calls
+              if callee in ('py_exc_new', 'py_exc_new_with_value') and args and args[0] == 'i64 11']
+    assert len(errors) == 2
+    for message in ('pcc.unsafe pointer argument must be a pointer or address value',
+                    'pcc.unsafe pointer argument must be a pointer-typed value'):
+        names = _binding_cstrings(section, message)
+        assert sum(len(args) == 2 and len(_tokens(args[1])) == 1
+                   and _tokens(args[1]) <= names for args in errors) == 1
+    assert not re.search(r'@"?py_exc_new_with_value"?\(\s*i64\s+11\s*,', body)
+    assert re.search(r'\bbr i1\b', body)
+    conversions = {}
+    for operation, count in (('inttoptr', 4), ('bitcast', 1), ('zext', 1), ('trunc', 1)):
+        callee = 'user_pcc_ir_ir_IRBuilder_' + operation
+        values = [(result, args) for result, target, args, _ in flow.calls
+                  if result and target == callee and len(args) == 4]
+        assert len(values) == count, operation
+        conversions[operation] = values
+    stores = [args for _r, callee, args, _ in flow.calls
+              if callee == 'pcc_gc_store_return_root' and len(args) == 2 and args[1] != 'ptr null']
+    assert len(stores) == 5 and len({args[0] for args in stores}) == 1
+    root = stores[0][0]
+    assert any(callee == 'pcc_gc_load_ptr' and args == ['ptr null', root]
+               and result and re.search(r'^\s*ret ptr ' + re.escape(result) + '$', body, re.M)
+               for result, callee, args, _ in flow.calls)
+    # All supported conversion values, not merely calls in dead scaffolding,
+    # supply the normal return root. Narrow/wide integer casts feed inttoptr.
+    for result, _args in conversions['inttoptr']:
+        assert sum(flow.reaches(args[1], {result}) for args in stores) == 1
+    # The pointer-return branch joins the same local value with its retained
+    # borrowed arm; admit only that exact two-arm identity, not general PHIs.
+    bitcast = conversions['bitcast'][0][0]
+    phi_returns = []
+    for args in stores:
+        token = next(iter(_tokens(args[1])), '')
+        phi = re.search(r'^\s*' + re.escape(token) +
+                        r' = phi ptr \[(%[\w.$]+), %[^\]]+\], \[(%[\w.$]+), %[^\]]+\]$',
+                        body, re.M)
+        if (phi and any(result == phi[2] and callee == 'pcc_gc_retain'
+                        and operands == ['ptr ' + phi[1]] for result, callee, operands, _ in flow.calls)
+                and flow.reaches(phi[1], {bitcast})):
+            phi_returns.append(phi[1])
+    assert len(phi_returns) == 1
+    _dynamic_attribute_call(section, body, '_emit_expr', receiver={'%self'})
+    for operation in ('zext', 'trunc'):
+        result = conversions[operation][0][0]
+        assert sum(flow.reaches(args[1], {result}) for _r, args in conversions['inttoptr']) == 1
+    _literal(section, body, 'unsafe.int.addr')
+    _literal(section, body, 'unsafe.ptr.cast')
+
+
 def require_tar_unsafe_methods(source, section, initializer_body, require_definition):
     """Only these two real compiler methods may contain their own NI branches."""
     _method_source(source)
@@ -670,9 +1078,46 @@ def require_tar_unsafe_methods(source, section, initializer_body, require_defini
     assert len(re.findall(r'\bcall\b[^\n]*@"?py_exc_new"?\(\s*i64\s+11\s*,', body)) == 6
     assert not re.search(r'@"?py_exc_new_with_value"?\(\s*i64\s+11\s*,', body)
     for callee in ("user_pcc_ir_ir_IRBuilder_call2", "user_pcc_ir_ir_IRBuilder_sext",
-                   _METHOD_PREFIX + "_unsafe_expect_arity", _METHOD_PREFIX + "_unsafe_ptr_arg",
-                   _METHOD_PREFIX + "_target_sys_platform_text"):
+                   _METHOD_PREFIX + "_unsafe_expect_arity"):
         _call(body, callee)
+    pointer_symbols = []
+    if re.search(r'\bcall\b[^\n]*' + _reference(_POINTER_ARGUMENT_METHOD) + r'\(', body) is None:
+        _require_bound_unsafe_ptr_arguments(source, section, body)
+        helper = _definition(section, _POINTER_ARGUMENT_METHOD)
+        assert re.fullmatch(r'\s+(?:external\s+)?ptr\s+', helper.group('header'))
+        assert helper.group('args') == 'ptr %self, ptr %expr'
+        _require_pointer_argument_helper(source, section, helper)
+        adapter = _POINTER_ARGUMENT_METHOD + '_method_native_adapter'
+        adapter_definition = _definition(section, adapter)
+        assert re.fullmatch(r'\s+(?:external\s+)?ptr\s+', adapter_definition.group('header'))
+        adapter_args = adapter_definition.group('args').split(',')
+        assert len(adapter_args) == 2 and all(re.match(r'\s*ptr\s+%', arg) for arg in adapter_args)
+        _call(adapter_definition.group('body'), _POINTER_ARGUMENT_METHOD)
+        _require_method_class_binding(section, initializer_body, _POINTER_ARGUMENT_METHOD)
+        # The exact two invalid-type branches above are intentional and
+        # locally proved; the unchanged generic strict oracle applies to
+        # the adapter and all of the previous required definitions.
+        require_definition(section, adapter)
+        pointer_symbols.extend((_POINTER_ARGUMENT_METHOD, adapter))
+    else:
+        _call(body, _POINTER_ARGUMENT_METHOD)
+    if re.search(r'\bcall\b[^\n]*' + _reference(_PLATFORM_TEXT_METHOD) + r'\(', body) is None:
+        _require_bound_platform_text(source, section, body)
+        helper = _definition(section, _PLATFORM_TEXT_METHOD)
+        assert re.fullmatch(r'\s+(?:external\s+)?ptr\s+', helper.group('header'))
+        assert helper.group('args') == 'ptr %self'
+        adapter = _PLATFORM_TEXT_METHOD + '_method_native_adapter'
+        adapter_definition = _definition(section, adapter)
+        assert re.fullmatch(r'\s+(?:external\s+)?ptr\s+', adapter_definition.group('header'))
+        adapter_args = adapter_definition.group('args').split(',')
+        assert len(adapter_args) == 2 and all(re.match(r'\s*ptr\s+%', arg) for arg in adapter_args)
+        _call(adapter_definition.group('body'), _PLATFORM_TEXT_METHOD)
+        _require_method_class_binding(section, initializer_body, _PLATFORM_TEXT_METHOD)
+        for symbol in (_PLATFORM_TEXT_METHOD, adapter):
+            require_definition(section, symbol)
+            pointer_symbols.append(symbol)
+    else:
+        _call(body, _PLATFORM_TEXT_METHOD)
     for literal in ("utime_file", "utime", "unsafe.utime_file.i32", "unsafe.utime_file",
                     *_MUTATION_DIAGNOSTICS):
         _literal(section, body, literal)
@@ -682,12 +1127,121 @@ def require_tar_unsafe_methods(source, section, initializer_body, require_defini
     body = dispatch.group("body")
     assert len(re.findall(r'\bcall\b[^\n]*@"?py_exc_new_with_value"?\(\s*i64\s+11\s*,', body)) == 1
     assert not re.search(r'@"?py_exc_new"?\(\s*i64\s+11\s*,', body)
-    for callee in (MUTATION_METHOD, "user_" + _WINDOWS.replace(".", "_") + "_handles",
+    if re.search(r'\bcall\b[^\n]*' + _reference(MUTATION_METHOD) + r'\(', body) is None:
+        _require_bound_file_mutation_dispatch(source, section, body)
+    else:
+        _call(body, MUTATION_METHOD)
+    for callee in ("user_" + _WINDOWS.replace(".", "_") + "_handles",
                    "user_" + _WINDOWS.replace(".", "_") + "_emit"):
         _call(body, callee)
     _literal(section, body, "win32")
     _literal(section, body, "unknown pcc.unsafe intrinsic ")
-    return [MUTATION_METHOD, DISPATCH_METHOD, *adapters]
+    return [MUTATION_METHOD, DISPATCH_METHOD, *adapters, *pointer_symbols]
+
+
+def _require_owned_registry_copy(section, body):
+    """Only the class registry's exact authoritative-global root-copy seam."""
+    lines = body.splitlines()
+    assignments, blocks = {}, {}
+    block = None
+    for line in lines:
+        if re.fullmatch(r'[\w.$]+:', line):
+            block = '%' + line[:-1]
+            blocks[block] = []
+        elif block is not None:
+            blocks[block].append(line.strip())
+        match = re.fullmatch(r'\s*(%[^=]+?)\s*=\s*(.*)', line)
+        if match:
+            token = next(iter(_tokens(match[1])))
+            assert token not in assignments
+            assignments[token] = match[2]
+    flow = _Flow(body, exact_addresses=True)
+
+    def unique(rows):
+        assert len(rows) == 1, 'missing or ambiguous owned registry copy'
+        return rows[0]
+
+    def global_pointer(name):
+        definitions = [m['value'] for m in _GLOBAL.finditer(section) if m['symbol'].strip('"') == name]
+        assert len(definitions) == 1 and re.fullmatch(r'(?:internal\s+)?global\s+ptr\s+null', definitions[0])
+        return '@' + name
+
+    registry = global_pointer('.modvar.' + _UNSAFE.replace('.', '_') + '.UNSAFE_INTRINSICS')
+    status, args, instruction = unique([(r, a, line) for r, c, a, line in flow.calls
+        if r and c == 'pcc_gc_root_copy' and len(a) == 2 and a[1] == 'ptr ' + registry
+        and line.startswith('call i64 ')])
+    assert re.fullmatch(r'ptr %[\w.$]+', args[0])
+    slot = args[0][4:]
+    assert assignments.get(slot) == 'alloca ptr'
+    assert lines.count('  store ptr null, ptr ' + slot) == 1
+    assert not flow.edges.get('*' + slot), 'foreign owning-root write'
+    # No aliasing of this exact local or use by another ABI operation.
+    allowed = {'pcc_gc_frame_enter_lifo_local', 'pcc_gc_root_copy',
+               'py_cleanup_one_root_preserving_exception', 'pcc_gc_frame_leave_lifo_local',
+               'pcc_gc_store_root'}
+    for result, callee, operands, _line in flow.calls:
+        if not any(slot in _tokens(operand) for operand in operands):
+            continue
+        assert callee in allowed
+        if callee == 'pcc_gc_root_copy':
+            assert result == status and operands == args
+        elif callee == 'pcc_gc_store_root':
+            assert operands == ['ptr ' + slot, 'ptr null']
+        elif callee in ('pcc_gc_frame_leave_lifo_local', 'py_cleanup_one_root_preserving_exception'):
+            assert operands == ['ptr ' + slot]
+        else:
+            assert len(operands) == 2 and operands[1] == 'ptr ' + slot
+    for result, rhs in assignments.items():
+        if slot in _tokens(rhs) and not rhs.startswith('call '):
+            assert rhs == 'load ptr, ptr ' + slot
+
+    def status_edges(value, containing=None):
+        test = unique([t for t, rhs in assignments.items() if rhs == f'icmp slt i64 {value}, 0'])
+        rows = containing if containing is not None else [row for block_rows in blocks.values() for row in block_rows]
+        return unique([m.groups() for row in rows
+                       if (m := re.fullmatch(r'br i1 ' + re.escape(test) + r', label (%[\w.$]+), label (%[\w.$]+)', row))])
+
+    copy_block = unique([label for label, rows in blocks.items()
+                         if status + ' = ' + instruction in rows])
+    registration = unique([line for line in blocks[copy_block]
+                           if 'call void' in line and 'pcc_gc_frame_enter_lifo_local(' in line
+                           and line.endswith('ptr ' + slot + ')')])
+    assert blocks[copy_block].index(registration) < blocks[copy_block].index(status + ' = ' + instruction)
+    failure, success = status_edges(status, blocks[copy_block])
+    assert failure != success and failure in blocks and success in blocks
+    cleanup = unique([m[1] for row in blocks[failure]
+                      if (m := re.fullmatch(r'br label (%[\w.$]+)', row))])
+    assert cleanup in blocks
+    assert any('py_cleanup_one_root_preserving_exception(ptr ' + slot + ')' in row for row in blocks[cleanup])
+    assert any('pcc_gc_frame_leave_lifo_local(ptr ' + slot + ')' in row for row in blocks[cleanup])
+
+    names = _binding_cstrings(section, '_UNSAFE_INTRINSICS')
+    class_names = _binding_cstrings(section, 'UnsafeIntrinsicMixin')
+    classes = {r for r, c, a, line in flow.calls if r and c == 'py_class_new'
+               and line.startswith('call ptr ') and len(a) == 5
+               and all(arg.startswith(kind) for arg, kind in zip(a, ('ptr ', 'ptr ', 'i32 ', 'ptr ', 'i32 ')))
+               and _exact_address(a[0], assignments, class_names, '[21 x i8]')}
+    assert len(classes) == 1
+    class_global = global_pointer('.class.' + _UNSAFE.replace('.', '_') + '.UnsafeIntrinsicMixin')
+    assert _binding_origin(flow, class_global, classes, rooted=True)
+    setter, operands, setter_line = unique([(r, a, line) for r, c, a, line in flow.calls
+        if r and c == 'py_class_setattr_raw' and len(a) == 3 and line.startswith('call i64 ')
+        and _exact_address(a[1], assignments, names, '[19 x i8]')])
+    assert _binding_origin(flow, operands[0], classes)
+    loaded = unique(list(_tokens(operands[2])))
+    assert assignments.get(loaded) == 'load ptr, ptr ' + slot
+    load_line = loaded + ' = ' + assignments[loaded]
+    publication = setter + ' = ' + setter_line
+    assert load_line in blocks[success] and publication in blocks[success]
+    assert blocks[success].index(load_line) < blocks[success].index(publication)
+    setter_failure, setter_success = status_edges(setter)
+    assert setter_failure != setter_success and setter_failure in blocks and setter_success in blocks
+    assert 'br label ' + cleanup in blocks[setter_failure]
+    clear = unique([i for i, line in enumerate(blocks[setter_success])
+                    if 'pcc_gc_store_root(ptr ' + slot + ', ptr null)' in line])
+    leave = unique([i for i, line in enumerate(blocks[setter_success])
+                    if 'pcc_gc_frame_leave_lifo_local(ptr ' + slot + ')' in line])
+    assert clear < leave
 
 
 def require_tar_attribute_module(name, source, section, remaining_sections, require_definition, *, bodies=None):
@@ -769,7 +1323,8 @@ def require_tar_attribute_module(name, source, section, remaining_sections, requ
         _table_use(body, getters)
         flow = _Flow(initializer_body)
         registry = _global_root(initializer_body, name, 'UNSAFE_INTRINSICS')
-        assert any(callee == 'py_class_setattr_raw' and len(args) == 3 and flow.reaches(args[1], names)
-                   and flow.reaches(args[2], registry) for _result, callee, args, _ in flow.calls)
+        if not any(callee == 'py_class_setattr_raw' and len(args) == 3 and flow.reaches(args[1], names)
+                   and flow.reaches(args[2], registry) for _result, callee, args, _ in flow.calls):
+            _require_owned_registry_copy(section, initializer_body)
         required.append(symbol)
     return required
