@@ -8,6 +8,7 @@ from __future__ import annotations
 import ast
 from functools import partial
 import os
+import inspect
 from pathlib import Path
 import platform
 import re
@@ -38,6 +39,8 @@ SOURCE = ROOT / "pcc/runtime/py/freestanding_linux_libc.py"
 HEADERS = ROOT / "utils/fake_libc_include"
 FIXTURE = Path(__file__).parent / "fixtures/owned_linux_c_exports/errno_ownership.c"
 LINUX_TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
+_STDLIB_POPEN = subprocess.Popen
+_STDLIB_SPAWN_CODE = getattr(getattr(_STDLIB_POPEN, "_posix_spawn", None), "__code__", None)
 
 
 @pytest.fixture
@@ -256,10 +259,13 @@ def _compile_errno_runtime_ir(request, source, output, target):
     expected = [compiler, "--backend", "self", "--ir-scaffold", "on", "--target", target,
                 "--python-library", "--emit-llvm", str(output), str(source)]
     popen = subprocess.Popen
+    posix_spawn = getattr(os, "posix_spawn", None)
     launches = 0
+    active_launch = None
+    spawned = False
 
     def native_only(argv, *args, **kwargs):
-        nonlocal launches
+        nonlocal launches, active_launch
         assert isinstance(argv, (tuple, list)) and list(argv) == expected
         assert not args and not kwargs.get("shell") and kwargs.get("executable") is None
         env = kwargs["env"]
@@ -269,23 +275,41 @@ def _compile_errno_runtime_ir(request, source, output, target):
         assert env["PCC_NO_AUTO_PCC1"] == env["PCC_TEST_COMPILER_ROUTED"] == "1"
         launches += 1
         assert launches == 1, "errno runtime IR must launch exactly one native compiler"
-        return popen(argv, **kwargs)
+        active_launch = (compiler, tuple(argv), dict(env))
+        try:
+            return popen(argv, **kwargs)
+        finally:
+            active_launch = None
 
     def forbidden(*args, **kwargs):
         raise AssertionError("errno runtime IR attempted an unadmitted external process")
+
+    def internal_spawn(path, argv, env, **kwargs):
+        nonlocal spawned
+        # CPython may implement the admitted Popen via posix_spawn rather
+        # than its internal fork/exec. Do not admit any independent os call.
+        caller = sys._getframe(1)
+        if (active_launch is None or spawned or popen is not _STDLIB_POPEN
+                or _STDLIB_SPAWN_CODE is None or caller.f_code is not _STDLIB_SPAWN_CODE
+                or not isinstance(caller.f_locals.get("self"), _STDLIB_POPEN)
+                or (path, tuple(argv), env) != active_launch):
+            return forbidden()
+        spawned = True
+        return posix_spawn(path, argv, env, **kwargs)
 
     monkeypatch = request.getfixturevalue("monkeypatch")
     with monkeypatch.context() as native:
         native.setattr(subprocess, "Popen", native_only)
         for name in ("system", "fork", "posix_spawn", "posix_spawnp"):
             if hasattr(os, name):
-                native.setattr(os, name, forbidden)
+                native.setattr(os, name, internal_spawn if name == "posix_spawn" else forbidden)
         owned_runtime_build._compile_runtime_module(source.stem, str(source), str(output), target)
     assert launches == 1, "errno runtime IR must launch exactly one native compiler"
 
 
 @pytest.mark.parametrize("mutation", (
-    "none", "none-arm", "wrong-target", "wrong-output", "wrong-source", "wrong-compiler",
+    "none", "none-arm", "real-popen", "direct-spawn", "nested-spawn",
+    "spawn-wrong-path", "spawn-wrong-argv", "spawn-wrong-env", "wrong-target", "wrong-output", "wrong-source", "wrong-compiler",
     "wrong-compiler-env", "wrong-runtime", "host-python", "host-cc", "unrouted", "no-auto",
     "nonstrict", "shell", "executable", "os-system", "two-launches", "no-launch",
     "missing-python-route",
@@ -298,7 +322,14 @@ def test_errno_runtime_ir_strict_route_launch_boundary_model(tmp_path, request, 
     from pcc.frontends.c.evaluator import c_evaluator
     from tests import pcc1_route
 
-    compiler = sys.executable
+    real_popen = mutation == "real-popen" or mutation.startswith("spawn-wrong-")
+    if real_popen:
+        if not (sys.platform.startswith("linux") and Path("/usr/bin/true").is_file()
+                and getattr(subprocess, "_USE_POSIX_SPAWN", False)):
+            pytest.skip("real posix_spawn path unavailable")
+    if mutation in ("direct-spawn", "nested-spawn") and not hasattr(os, "posix_spawn"):
+        pytest.skip("posix_spawn unavailable")
+    compiler = "/usr/bin/true" if real_popen else sys.executable
     runtime = tmp_path / "modeled-runtime.a"
     runtime.touch()
     log = tmp_path / "modeled-routing.jsonl"
@@ -323,8 +354,10 @@ def test_errno_runtime_ir_strict_route_launch_boundary_model(tmp_path, request, 
 
     class ModelProcess:
         def __init__(self, argv, *args, **kwargs):
-            launches.append(tuple(argv))
             assert argv == expected and not args
+            if mutation == "nested-spawn":
+                os.posix_spawn(compiler, argv, kwargs["env"])
+            launches.append(tuple(argv))
             self.args = argv
             output.write_text("modeled launch only")
 
@@ -341,7 +374,24 @@ def test_errno_runtime_ir_strict_route_launch_boundary_model(tmp_path, request, 
         def poll(self):
             return 0
 
-    monkeypatch.setattr(subprocess, "Popen", ModelProcess)
+    if not real_popen:
+        monkeypatch.setattr(subprocess, "Popen", ModelProcess)
+    elif mutation.startswith("spawn-wrong-"):
+        # Mutate the actual CPython child setup AFTER the outer Popen
+        # arguments have been admitted. No altered command may reach spawn.
+        execute_child = subprocess.Popen._execute_child
+        signature = inspect.signature(execute_child)
+
+        def mutate_child(*args, **kwargs):
+            bound = signature.bind(*args, **kwargs)
+            if mutation == "spawn-wrong-path":
+                bound.arguments["executable"] = "/usr/bin/false"
+            elif mutation == "spawn-wrong-argv":
+                bound.arguments["args"] = list(bound.arguments["args"]) + ["unexpected"]
+            else:
+                bound.arguments["env"] = dict(bound.arguments["env"], PCC_RUNTIME_CC="/wrong")
+            return execute_child(*bound.args, **bound.kwargs)
+        monkeypatch.setattr(subprocess.Popen, "_execute_child", mutate_child)
     run = subprocess.run
 
     def mutated_run(argv, **kwargs):
@@ -369,7 +419,19 @@ def test_errno_runtime_ir_strict_route_launch_boundary_model(tmp_path, request, 
             return os.system("exit 0")
         elif mutation == "no-launch":
             return subprocess.CompletedProcess(args, 0, "", "")
+        elif mutation == "direct-spawn":
+            return os.posix_spawn(compiler, args, kwargs["env"])
+        if real_popen:
+            # Select the real CPython posix_spawn branch even on libc without
+            # POSIX_SPAWN_CLOSEFROM; do not change the actual compiler route.
+            kwargs["close_fds"] = False
         result = run(args, **kwargs)
+        if mutation == "real-popen":
+            # /usr/bin/true only exercises actual CPython process mechanics;
+            # this is not a compiler qualification or actual IR.
+            assert result.returncode == 0
+            launches.append(tuple(args))
+            output.write_text("modeled launch only")
         if mutation == "two-launches":
             run(args, **kwargs)
         return result
@@ -377,7 +439,7 @@ def test_errno_runtime_ir_strict_route_launch_boundary_model(tmp_path, request, 
     monkeypatch.setattr(subprocess, "run", mutated_run)
     if mutation == "missing-python-route":
         monkeypatch.setattr(pipeline, "compile_python", lambda *args, **kwargs: None)
-    if mutation in ("none", "none-arm"):
+    if mutation in ("none", "none-arm", "real-popen"):
         _compile_errno_runtime_ir(request, SOURCE, output, target)
         assert launches == [tuple(expected)]
         assert output.read_text() == "modeled launch only"
@@ -387,7 +449,7 @@ def test_errno_runtime_ir_strict_route_launch_boundary_model(tmp_path, request, 
     else:
         message = ("exactly one native compiler" if mutation in ("two-launches", "no-launch") else
                    "strict native Python route is not installed" if mutation == "missing-python-route" else
-                   "unadmitted external process" if mutation == "os-system" else None)
+                   "unadmitted external process" if mutation in ("os-system", "direct-spawn", "nested-spawn") or mutation.startswith("spawn-wrong-") else None)
         with pytest.raises(AssertionError, match=message):
             _compile_errno_runtime_ir(request, SOURCE, output, target)
         assert launches == ([tuple(expected)] if mutation == "two-launches" else [])
