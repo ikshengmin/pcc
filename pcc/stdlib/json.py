@@ -5,6 +5,11 @@ No dependencies beyond the pcc-native list / dict / str / int / float
 """
 from __future__ import annotations
 
+import sys
+from pcc.extern import c_int64, c_obj, extern
+
+_try_dumps_default = extern("pcc_json_try_dumps_default", (c_obj, c_int64, c_obj, c_obj, c_obj), c_obj)
+
 
 _INF = float("inf")
 
@@ -61,6 +66,16 @@ def dumps(
         key_sep = ": "
     pad = _indent_text(indent)
     newline = indent is not None
+    # The runtime capability is unavailable under interpreted CPython. The
+    # original provider remains the authority for all other option values.
+    if (indent is None and separators is None and ensure_ascii is True
+            and allow_nan is True and (sort_keys is True or sort_keys is False)
+            and sys.implementation.name == "pcc"
+            and (type(obj) is dict or type(obj) is list or type(obj) is tuple)
+            and bool(obj)):
+        result = _try_dumps_default(obj, 1 if sort_keys is True else 0, _encode, _key_text, _encode_str)
+        if result is not None:
+            return result
     buf: list[str] = []
     _encode(
         obj, buf, pad, 0, sort_keys, item_sep, key_sep, newline,

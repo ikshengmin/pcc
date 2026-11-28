@@ -6,7 +6,7 @@ The production pcc-Python archive owns these symbols through this module
 
 __pcc_runtime_port__ = True
 
-from pcc.runtime.py.py_abi_constants import PY_TYPE_BOOL, PY_TYPE_DICT, PY_TYPE_FLOAT, PY_TYPE_INT, PY_TYPE_LIST, PY_TYPE_STR
+from pcc.runtime.py.py_abi_constants import PY_TYPE_BOOL, PY_TYPE_DICT, PY_TYPE_FLOAT, PY_TYPE_INT, PY_TYPE_LIST, PY_TYPE_STR, PY_TYPE_TUPLE
 
 from pcc.extern import c_abi_export, c_double, c_int32, c_int64, c_ptr, c_void, extern
 from pcc.unsafe import (
@@ -1339,3 +1339,590 @@ def pcc_json_owned_ast_v2_token_value(text, start: int, end: int, kind: int):
         if end - start == 5 and _literal_matches(data, end, start, cstr("false"), 5) != 0:
             return pcc_gc_retain(global_load_ptr("py_False"))
     return pcc_gc_retain(global_load_ptr("py_None"))
+
+# Default-options provider writer. The original provider remains the authority
+# for any unsupported node or key. Flush only before a generic subtree; join
+# all fragments at the end so a later error has the original precedence.
+py_dict_items = extern("py_dict_items", (c_ptr,), c_ptr)
+py_tuple_get = extern("py_tuple_get", (c_ptr, c_int64), c_ptr)
+py_tuple_new = extern("py_tuple_new", (c_int64,), c_ptr)
+py_tuple_set_item = extern("py_tuple_set_item", (c_ptr, c_int64, c_ptr), c_void)
+py_obj_private_for_begin = extern("py_obj_private_for_begin", (c_ptr, c_ptr), c_ptr)
+py_obj_private_for_next = extern("py_obj_private_for_next", (c_ptr, c_ptr), c_ptr)
+py_obj_sorted_slots = extern("py_obj_sorted_slots", (c_ptr, c_ptr, c_ptr, c_int64, c_ptr), c_int64)
+py_obj_call_slots_sync = extern("py_obj_call_slots_sync", (c_ptr, c_ptr, c_ptr, c_ptr), c_int64)
+py_obj_truthy_rooted = extern("py_obj_truthy_rooted", (c_ptr,), c_int64)
+py_str_join = extern("py_str_join", (c_ptr, c_ptr), c_ptr)
+py_recursion_enter = extern("py_recursion_enter", (), c_int64)
+py_recursion_leave = extern("py_recursion_leave", (c_int64,), c_void)
+
+
+def _default_json_error() -> int:
+    if py_err_occurred() == 0:
+        py_raise_owned(py_exc_new(19, cstr("JSON writer operation failed")))
+    return -1
+
+
+def _default_json_take(slot, value) -> int:
+    if ptr_is_null(value) != 0:
+        return _default_json_error()
+    pcc_gc_store_root_take(slot, value)
+    if py_err_occurred() != 0:
+        return -1
+    return 0
+
+
+def _default_json_clear(first, count: int, exc):
+    # Preserve the original error across destruction of temporary owners.
+    py_tls_exc_swap_slot(exc)
+    i: int = count - 1
+    while i >= 0:
+        slot = ptr_add(first, i * 8)
+        if ptr_is_null(load_ptr(slot, 0)) == 0:
+            pcc_gc_store_root_take(slot, null())
+        i = i - 1
+    if ptr_is_null(load_ptr(exc, 0)) == 0:
+        py_clear_exception()
+        py_tls_exc_swap_slot(exc)
+
+
+def _default_json_utf8_scalar(data, n: int, i: int, out) -> int:
+    # Conservative subset of the provider's byte iterator plus ord decoder.
+    # Well-formed UTF-8 and surrogate codepoints have the same scalar value;
+    # anything else stays on the original provider before emitting this node.
+    if i < 0 or i >= n:
+        return 0
+    b0: int = _byte_at(data, i)
+    if b0 < 128:
+        store_i64(out, 0, b0)
+        return 1
+    if b0 >= 194 and b0 <= 223:
+        if i + 1 >= n:
+            return 0
+        b1: int = _byte_at(data, i + 1)
+        if (b1 & 192) != 128:
+            return 0
+        store_i64(out, 0, ((b0 & 31) << 6) | (b1 & 63))
+        return 2
+    if b0 >= 224 and b0 <= 239:
+        if i + 2 >= n:
+            return 0
+        b1 = _byte_at(data, i + 1)
+        b2: int = _byte_at(data, i + 2)
+        if (b1 & 192) != 128 or (b2 & 192) != 128:
+            return 0
+        point: int = ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63)
+        if point < 2048:
+            return 0
+        store_i64(out, 0, point)
+        return 3
+    if b0 >= 240 and b0 <= 244:
+        if i + 3 >= n:
+            return 0
+        b1 = _byte_at(data, i + 1)
+        b2 = _byte_at(data, i + 2)
+        b3: int = _byte_at(data, i + 3)
+        if (b1 & 192) != 128 or (b2 & 192) != 128 or (b3 & 192) != 128:
+            return 0
+        point = ((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63)
+        if point < 65536 or point > 1114111:
+            return 0
+        store_i64(out, 0, point)
+        return 4
+    return 0
+
+
+def _default_json_string_kind(obj) -> int:
+    if ptr_is_null(obj) != 0 or _type_of(obj) != PY_TYPE_STR:
+        return 0
+    n: int = py_str_byte_len(obj)
+    data = py_str_utf8(obj)
+    if py_err_occurred() != 0:
+        return -1
+    if n < 0 or ptr_is_null(data) != 0:
+        return _default_json_error()
+    if n > 65536:
+        return 0
+    # 1: whole printable ASCII; 2: validated exact string needing escapes.
+    kind: int = 1
+    scalar = stack_alloc(8)
+    i: int = 0
+    while i < n:
+        c: int = _byte_at(data, i)
+        if c < 128:
+            if c < 32 or c > 126 or c == 34 or c == 92:
+                kind = 2
+            i = i + 1
+        else:
+            width: int = _default_json_utf8_scalar(data, n, i, scalar)
+            if width == 0:
+                return 0
+            kind = 2
+            i = i + width
+    return kind
+
+
+def _default_json_u16(buf, point: int) -> int:
+    digits = cstr("0123456789abcdef")
+    text = stack_alloc(6)
+    store_i8(text, 0, 92)
+    store_i8(text, 1, 117)
+    store_i8(text, 2, _byte_at(digits, (point >> 12) & 15))
+    store_i8(text, 3, _byte_at(digits, (point >> 8) & 15))
+    store_i8(text, 4, _byte_at(digits, (point >> 4) & 15))
+    store_i8(text, 5, _byte_at(digits, point & 15))
+    return _buf_append_bytes(buf, text, 6)
+
+
+def _default_json_quote(buf, obj, kind: int) -> int:
+    if _buf_append_char(buf, 34) != 0:
+        return _default_json_error()
+    data = py_str_utf8(obj)
+    n: int = py_str_byte_len(obj)
+    if kind == 1:
+        if _buf_append_bytes(buf, data, n) != 0:
+            return _default_json_error()
+    else:
+        scalar = stack_alloc(8)
+        i: int = 0
+        run: int = 0
+        while i < n:
+            c: int = _byte_at(data, i)
+            if c >= 32 and c <= 126 and c != 34 and c != 92:
+                i = i + 1
+                continue
+            if i > run and _buf_append_bytes(buf, ptr_add(data, run), i - run) != 0:
+                return _default_json_error()
+            width: int = 1
+            if c == 34 or c == 92:
+                if _buf_append_char(buf, 92) != 0 or _buf_append_char(buf, c) != 0:
+                    return _default_json_error()
+            elif c == 8:
+                if _buf_append_literal(buf, cstr("\\b"), 2) != 0:
+                    return _default_json_error()
+            elif c == 12:
+                if _buf_append_literal(buf, cstr("\\f"), 2) != 0:
+                    return _default_json_error()
+            elif c == 10:
+                if _buf_append_literal(buf, cstr("\\n"), 2) != 0:
+                    return _default_json_error()
+            elif c == 13:
+                if _buf_append_literal(buf, cstr("\\r"), 2) != 0:
+                    return _default_json_error()
+            elif c == 9:
+                if _buf_append_literal(buf, cstr("\\t"), 2) != 0:
+                    return _default_json_error()
+            else:
+                point: int = c
+                if c >= 128:
+                    width = _default_json_utf8_scalar(data, n, i, scalar)
+                    if width == 0:
+                        return _default_json_error()
+                    point = load_i64(scalar, 0)
+                if point > 65535:
+                    point = point - 65536
+                    if _default_json_u16(buf, 55296 + (point >> 10)) != 0:
+                        return _default_json_error()
+                    if _default_json_u16(buf, 56320 + (point & 1023)) != 0:
+                        return _default_json_error()
+                elif _default_json_u16(buf, point) != 0:
+                    return _default_json_error()
+            i = i + width
+            run = i
+        if i > run and _buf_append_bytes(buf, ptr_add(data, run), i - run) != 0:
+            return _default_json_error()
+    if _buf_append_char(buf, 34) != 0:
+        return _default_json_error()
+    return 0
+
+def _default_json_flush(buf, ctx) -> int:
+    fragments = ptr_add(ctx, 32)
+    scratch = ptr_add(ctx, 72)
+    if ptr_is_null(load_ptr(fragments, 0)) != 0:
+        if _default_json_take(fragments, py_list_new(0)) != 0:
+            return -1
+    length: int = load_i64(buf, 8)
+    if length == 0:
+        return 0
+    if _default_json_take(scratch, py_str_new(load_ptr(buf, 0), length)) != 0:
+        return -1
+    py_list_append(load_ptr(fragments, 0), load_ptr(scratch, 0))
+    _default_json_clear(scratch, 1, ptr_add(ctx, 48))
+    if py_err_occurred() != 0:
+        return -1
+    store_i64(buf, 8, 0)
+    return 0
+
+
+def _default_json_arg_tuple(ctx, count: int) -> int:
+    return _default_json_take(ptr_add(ctx, 56), py_tuple_new(count))
+
+
+def _default_json_arg(ctx, index: int, value):
+    if py_err_occurred() == 0:
+        py_tuple_set_item(load_ptr(ctx, 56), index, value)
+
+
+def _default_json_call(ctx, callable_offset: int) -> int:
+    args = ptr_add(ctx, 56)
+    result = ptr_add(ctx, 64)
+    status: int = -1
+    if py_err_occurred() == 0:
+        status = py_obj_call_slots_sync(ptr_add(ctx, callable_offset), args, null(), result)
+    _default_json_clear(args, 1, ptr_add(ctx, 48))
+    if status != 0 or py_err_occurred() != 0:
+        return _default_json_error()
+    return 0
+
+
+def _default_json_context_literals(ctx) -> int:
+    # These values are lazily created only for the original provider callback.
+    if ptr_is_null(load_ptr(ctx, 80)) != 0:
+        if _default_json_take(ptr_add(ctx, 80), py_str_new(cstr(""), 0)) != 0:
+            return -1
+        if _default_json_take(ptr_add(ctx, 88), py_str_new(cstr(", "), 2)) != 0:
+            return -1
+        if _default_json_take(ptr_add(ctx, 96), py_str_new(cstr(": "), 2)) != 0:
+            return -1
+    return 0
+
+
+def _default_json_fallback_value(buf, ctx, source, depth: int, sort_keys: int) -> int:
+    if _default_json_flush(buf, ctx) != 0 or _default_json_context_literals(ctx) != 0:
+        return -1
+    if _default_json_take(ptr_add(ctx, 104), py_int_from_i64(depth)) != 0:
+        return -1
+    if _default_json_arg_tuple(ctx, 10) != 0:
+        return -1
+    _default_json_arg(ctx, 0, load_ptr(source, 0))
+    _default_json_arg(ctx, 1, load_ptr(ctx, 32))
+    _default_json_arg(ctx, 2, load_ptr(ctx, 80))
+    _default_json_arg(ctx, 3, load_ptr(ctx, 104))
+    sort_obj = global_load_ptr("py_False")
+    if sort_keys != 0:
+        sort_obj = global_load_ptr("py_True")
+    _default_json_arg(ctx, 4, sort_obj)
+    _default_json_arg(ctx, 5, load_ptr(ctx, 88))
+    _default_json_arg(ctx, 6, load_ptr(ctx, 96))
+    _default_json_arg(ctx, 7, global_load_ptr("py_False"))
+    _default_json_arg(ctx, 8, global_load_ptr("py_True"))
+    _default_json_arg(ctx, 9, global_load_ptr("py_True"))
+    status: int = _default_json_call(ctx, 8)
+    _default_json_clear(ptr_add(ctx, 64), 1, ptr_add(ctx, 48))
+    _default_json_clear(ptr_add(ctx, 104), 1, ptr_add(ctx, 48))
+    if status != 0 or py_err_occurred() != 0:
+        return -1
+    return 0
+
+
+def _default_json_fallback_str(buf, ctx, source) -> int:
+    if _default_json_flush(buf, ctx) != 0 or _default_json_arg_tuple(ctx, 3) != 0:
+        return -1
+    _default_json_arg(ctx, 0, load_ptr(source, 0))
+    _default_json_arg(ctx, 1, load_ptr(ctx, 32))
+    _default_json_arg(ctx, 2, global_load_ptr("py_True"))
+    status: int = _default_json_call(ctx, 24)
+    _default_json_clear(ptr_add(ctx, 64), 1, ptr_add(ctx, 48))
+    if status != 0 or py_err_occurred() != 0:
+        return -1
+    return 0
+
+
+def _default_json_key(buf, ctx, key) -> int:
+    obj = load_ptr(key, 0)
+    if _type_of(obj) == PY_TYPE_STR:
+        # Mirror the original _key_text and _encode_str activation boundaries.
+        entered: int = py_recursion_enter()
+        if entered == 0:
+            return -1
+        py_recursion_leave(entered)
+        kind: int = _default_json_string_kind(obj)
+        if kind < 0:
+            return -1
+        if kind == 0:
+            return _default_json_fallback_str(buf, ctx, key)
+        entered = py_recursion_enter()
+        if entered == 0:
+            return -1
+        status: int = _default_json_quote(buf, load_ptr(key, 0), kind)
+        py_recursion_leave(entered)
+        return status
+    # Nonexact keys go through both original callbacks, after the same sort.
+    if _default_json_flush(buf, ctx) != 0 or _default_json_arg_tuple(ctx, 2) != 0:
+        return -1
+    _default_json_arg(ctx, 0, load_ptr(key, 0))
+    _default_json_arg(ctx, 1, global_load_ptr("py_True"))
+    if _default_json_call(ctx, 16) != 0:
+        return -1
+    text = ptr_add(ctx, 112)
+    if _default_json_take(text, pcc_gc_retain(load_ptr(ctx, 64))) != 0:
+        return -1
+    _default_json_clear(ptr_add(ctx, 64), 1, ptr_add(ctx, 48))
+    status = _default_json_fallback_str(buf, ctx, text)
+    _default_json_clear(text, 1, ptr_add(ctx, 48))
+    if status != 0 or py_err_occurred() != 0:
+        return -1
+    return 0
+
+
+def _default_json_container(buf, roots, ctx, owner, depth: int, sort_keys: int, tag: int) -> int:
+    snapshot = ptr_add(owner, 8)
+    iterator = ptr_add(owner, 16)
+    item = ptr_add(owner, 24)
+    key = ptr_add(owner, 32)
+    value = ptr_add(owner, 40)
+    truth: int = py_obj_truthy_rooted(owner)
+    if py_err_occurred() != 0:
+        return -1
+    if truth == 0:
+        if tag == PY_TYPE_DICT:
+            if _buf_append_literal(buf, cstr("{}"), 2) != 0:
+                return _default_json_error()
+        else:
+            if _buf_append_literal(buf, cstr("[]"), 2) != 0:
+                return _default_json_error()
+        return 0
+    if tag == PY_TYPE_DICT:
+        if _buf_append_char(buf, 123) != 0:
+            return _default_json_error()
+        if _default_json_take(snapshot, py_dict_items(load_ptr(owner, 0))) != 0:
+            return -1
+        pairs = snapshot
+        if sort_keys != 0:
+            # The same snapshot is sorted exactly once, including any custom
+            # comparator callbacks and their existing exception order.
+            if py_obj_sorted_slots(snapshot, null(), null(), 0, iterator) != 0:
+                return _default_json_error()
+            if ptr_is_null(load_ptr(iterator, 0)) != 0 or py_err_occurred() != 0:
+                return _default_json_error()
+            pairs = iterator
+        count: int = py_list_len(load_ptr(pairs, 0))
+        if count < 0:
+            return _default_json_error()
+        j: int = 0
+        while j < count:
+            if j > 0 and _buf_append_literal(buf, cstr(", "), 2) != 0:
+                return _default_json_error()
+            if _default_json_take(item, py_list_get(load_ptr(pairs, 0), j)) != 0:
+                return -1
+            if _default_json_take(key, py_tuple_get(load_ptr(item, 0), 0)) != 0:
+                return -1
+            if _default_json_take(value, py_tuple_get(load_ptr(item, 0), 1)) != 0:
+                return -1
+            if _default_json_key(buf, ctx, key) != 0:
+                return -1
+            if _buf_append_literal(buf, cstr(": "), 2) != 0:
+                return _default_json_error()
+            if _default_json_value(buf, roots, ctx, value, depth + 1, sort_keys) != 0:
+                return -1
+            j = j + 1
+        if _buf_append_char(buf, 125) != 0:
+            return _default_json_error()
+        return 0
+    if _buf_append_char(buf, 91) != 0:
+        return _default_json_error()
+    cursor = stack_alloc(8)
+    if _default_json_take(iterator, py_obj_private_for_begin(load_ptr(owner, 0), cursor)) != 0:
+        return -1
+    j = 0
+    while True:
+        next_item = py_obj_private_for_next(iterator, cursor)
+        if ptr_is_null(next_item) != 0:
+            if py_err_occurred() != 0:
+                return -1
+            break
+        if _default_json_take(value, next_item) != 0:
+            return -1
+        if j > 0 and _buf_append_literal(buf, cstr(", "), 2) != 0:
+            return _default_json_error()
+        if _default_json_value(buf, roots, ctx, value, depth + 1, sort_keys) != 0:
+            return -1
+        j = j + 1
+    if _buf_append_char(buf, 93) != 0:
+        return _default_json_error()
+    return 0
+
+
+def _default_json_supported(obj) -> int:
+    if ptr_is_null(obj) != 0:
+        return 0
+    if ptr_eq(obj, global_load_ptr("py_None")) != 0 or ptr_eq(obj, global_load_ptr("py_True")) != 0 or ptr_eq(obj, global_load_ptr("py_False")) != 0:
+        return 1
+    tag: int = _type_of(obj)
+    if tag == PY_TYPE_STR:
+        return _default_json_string_kind(obj)
+    if tag == PY_TYPE_INT:
+        return 1 if is_tagged_int(obj) != 0 else 0
+    if tag == PY_TYPE_FLOAT:
+        return 1
+    if tag == PY_TYPE_DICT or tag == PY_TYPE_LIST or tag == PY_TYPE_TUPLE:
+        return 1
+    return 0
+
+
+def _default_json_value(buf, roots, ctx, source, depth: int, sort_keys: int) -> int:
+    if py_err_occurred() != 0:
+        return -1
+    if depth >= 16:
+        # Original provider resumes here, never repeats a consumed parent.
+        return _default_json_fallback_value(buf, ctx, source, depth, sort_keys)
+    obj = load_ptr(source, 0)
+    supported: int = _default_json_supported(obj)
+    if supported < 0:
+        return -1
+    if supported == 0:
+        return _default_json_fallback_value(buf, ctx, source, depth, sort_keys)
+    tag: int = _type_of(obj)
+    if tag == PY_TYPE_DICT or tag == PY_TYPE_LIST or tag == PY_TYPE_TUPLE:
+        j: int = 0
+        while j < depth:
+            if ptr_eq(obj, load_ptr(roots, j * 48)) != 0:
+                return _default_json_fallback_value(buf, ctx, source, depth, sort_keys)
+            j = j + 1
+    entered: int = py_recursion_enter()  # _encode
+    if entered == 0:
+        return -1
+    owner = ptr_add(roots, depth * 48)
+    status: int = _default_json_take(owner, pcc_gc_retain(load_ptr(source, 0)))
+    if status == 0:
+        status = _default_json_value_body(buf, roots, ctx, owner, depth, sort_keys, supported)
+    _default_json_clear(owner, 6, ptr_add(ctx, 48))
+    py_recursion_leave(entered)
+    if status != 0 or py_err_occurred() != 0:
+        return -1
+    return 0
+
+
+def _default_json_value_body(buf, roots, ctx, owner, depth: int, sort_keys: int, supported: int) -> int:
+    obj = load_ptr(owner, 0)
+    if ptr_eq(obj, global_load_ptr("py_None")) != 0:
+        return 0 if _buf_append_literal(buf, cstr("null"), 4) == 0 else _default_json_error()
+    if ptr_eq(obj, global_load_ptr("py_True")) != 0:
+        return 0 if _buf_append_literal(buf, cstr("true"), 4) == 0 else _default_json_error()
+    if ptr_eq(obj, global_load_ptr("py_False")) != 0:
+        return 0 if _buf_append_literal(buf, cstr("false"), 5) == 0 else _default_json_error()
+    tag: int = _type_of(obj)
+    if tag == PY_TYPE_STR:
+        entered: int = py_recursion_enter()  # _encode_str
+        if entered == 0:
+            return -1
+        status: int = _default_json_quote(buf, obj, supported)
+        py_recursion_leave(entered)
+        return status
+    if tag == PY_TYPE_INT:
+        tmp = ptr_add(owner, 40)
+        if _default_json_take(tmp, py_obj_repr(obj)) != 0:
+            return -1
+        obj = load_ptr(tmp, 0)
+        if _buf_append_bytes(buf, py_str_utf8(obj), py_str_byte_len(obj)) != 0:
+            return _default_json_error()
+        return 0
+    if tag == PY_TYPE_FLOAT:
+        entered = py_recursion_enter()  # _float_text
+        if entered == 0:
+            return -1
+        value: float = py_float_to_f64(obj)
+        status = 0
+        if value != value:
+            status = _buf_append_literal(buf, cstr("NaN"), 3)
+        else:
+            inf: float = strtod_c(cstr("inf"), null())
+            if value == inf:
+                status = _buf_append_literal(buf, cstr("Infinity"), 8)
+            elif value == 0.0 - inf:
+                status = _buf_append_literal(buf, cstr("-Infinity"), 9)
+            else:
+                tmp = ptr_add(owner, 40)
+                status = _default_json_take(tmp, py_obj_repr(obj))
+                if status == 0:
+                    text = load_ptr(tmp, 0)
+                    status = _buf_append_bytes(buf, py_str_utf8(text), py_str_byte_len(text))
+        py_recursion_leave(entered)
+        if status != 0 or py_err_occurred() != 0:
+            return _default_json_error()
+        return 0
+    entered = py_recursion_enter()  # _encode_array or _encode_object
+    if entered == 0:
+        return -1
+    status = _default_json_container(buf, roots, ctx, owner, depth, sort_keys, tag)
+    # Container locals retire before its logical activation leaves.
+    _default_json_clear(ptr_add(owner, 8), 5, ptr_add(ctx, 48))
+    py_recursion_leave(entered)
+    return status
+
+
+@c_abi_export("pcc_json_try_dumps_default")
+def pcc_json_try_dumps_default(obj, sort_keys: int, encode, key_text, encode_str):
+    # NEW None only means root not admitted, before any traversal or callback.
+    # NEW str means the whole original operation completed; NULL is an error.
+    if py_err_occurred() != 0:
+        return null()
+    supported: int = _default_json_supported(obj)
+    if supported < 0:
+        return null()
+    if supported == 0 or (sort_keys != 0 and sort_keys != 1):
+        return pcc_gc_retain(global_load_ptr("py_None"))
+    buf = stack_alloc(24)
+    _buf_init(buf)
+    # 16 x six cells and 15 context cells (including result/exception and
+    # lazily allocated callback argument/fragment ownership).
+    roots = stack_alloc(888)
+    memset(roots, 0, 888)
+    frame_map = stack_alloc(16)
+    memset(frame_map, 0, 16)
+    store_i32(frame_map, 0, 111)
+    node = pcc_gc_register_continuation_root_node(frame_map, roots)
+    if ptr_is_null(node) != 0:
+        _default_json_error()
+        return null()
+    ctx = ptr_add(roots, 768)
+    result_slot = ptr_add(ctx, 40)
+    exc = ptr_add(ctx, 48)
+    status: int = _default_json_take(ctx, pcc_gc_retain(obj))
+    if status == 0:
+        status = _default_json_take(ptr_add(ctx, 8), pcc_gc_retain(encode))
+    if status == 0:
+        status = _default_json_take(ptr_add(ctx, 16), pcc_gc_retain(key_text))
+    if status == 0:
+        status = _default_json_take(ptr_add(ctx, 24), pcc_gc_retain(encode_str))
+    if status == 0:
+        status = _default_json_value(buf, roots, ctx, ctx, 0, sort_keys)
+    if status == 0 and py_err_occurred() == 0:
+        if ptr_is_null(load_ptr(ctx, 32)) != 0:
+            status = _default_json_take(result_slot, py_str_new(load_ptr(buf, 0), load_i64(buf, 8)))
+        else:
+            status = _default_json_flush(buf, ctx)
+            if status == 0:
+                status = _default_json_context_literals(ctx)
+            if status == 0:
+                status = _default_json_take(result_slot, py_str_join(load_ptr(ctx, 80), load_ptr(ctx, 32)))
+    if status != 0 and py_err_occurred() == 0:
+        _default_json_error()
+    # All active value frames have retired. The context cleanup preserves the
+    # operation exception separately from the successful result.
+    py_tls_exc_swap_slot(exc)
+    i: int = 14
+    while i >= 0:
+        slot = ptr_add(ctx, i * 8)
+        if ptr_eq(slot, result_slot) == 0 and ptr_eq(slot, exc) == 0:
+            if ptr_is_null(load_ptr(slot, 0)) == 0:
+                pcc_gc_store_root_take(slot, null())
+        i = i - 1
+    _buf_dispose(buf)
+    if ptr_is_null(load_ptr(exc, 0)) != 0 and py_err_occurred() != 0:
+        py_tls_exc_swap_slot(exc)
+    result = null()
+    if status == 0 and ptr_is_null(load_ptr(exc, 0)) != 0:
+        result = pcc_gc_retain(load_ptr(result_slot, 0))
+    pcc_gc_store_root_take(result_slot, null())
+    if ptr_is_null(load_ptr(exc, 0)) == 0:
+        py_clear_exception()
+        py_tls_exc_swap_slot(exc)
+    pcc_gc_unregister_continuation_root_node(node)
+    if py_err_occurred() != 0:
+        if ptr_is_null(result) == 0:
+            py_decref(result)
+        return null()
+    if ptr_is_null(result) != 0:
+        _default_json_error()
+    return result
