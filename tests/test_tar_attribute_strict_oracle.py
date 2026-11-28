@@ -206,6 +206,57 @@ def test_six_strict_compiler_modules_require_real_tables_and_consumers(name, rec
     section, remaining = _fixture(name)
     required = oracle.require_tar_attribute_module(name, _source(), section, remaining, require_definition)
     assert bool(required) == (name != oracle._FREESTANDING)
+    if name == oracle._FREESTANDING:
+        # Exact fused_protocol_pass lowering of a local root read. Only the
+        # identity of the loaded contents matters, not a writable alias.
+        null_word = "@.pcc.gc.null.slot = internal constant ptr null"
+        fused = section + null_word + "\n"
+        for index in (0, 1):
+            slot = f"%local{index}"
+            value = f"%table{index}"
+            old = f"  {value} = load ptr, ptr {slot}\n"
+            new = (
+                f"  {value}.pcc.null = icmp eq ptr {slot}, null\n"
+                f"  {value}.pcc.slot = select i1 {value}.pcc.null, ptr @.pcc.gc.null.slot, ptr {slot}\n"
+                f"  {value} = load ptr, ptr {value}.pcc.slot\n"
+            )
+            assert fused.count(old) == 1
+            fused = fused.replace(
+                f"  call i64 @pcc_gc_root_copy_borrowed_lease(ptr {slot},",
+                f"  {slot} = alloca ptr\n  call i64 @pcc_gc_root_copy_borrowed_lease(ptr {slot},",
+                1,
+            ).replace(old, new, 1)
+        oracle.require_tar_attribute_module(name, _source(), fused, remaining, require_definition)
+        damages = [
+            (null_word, null_word.replace("constant", "global")),
+            (null_word, null_word.replace("ptr null", "ptr @unrelated")),
+            (null_word, ""),
+            (null_word, null_word + "\n" + null_word),
+        ]
+        for index in (0, 1):
+            slot = f"%local{index}"
+            value = f"%table{index}"
+            guard = f"{value}.pcc.null = icmp eq ptr {slot}, null"
+            choice = f"{value}.pcc.slot = select i1 {value}.pcc.null, ptr @.pcc.gc.null.slot, ptr {slot}"
+            load = f"{value} = load ptr, ptr {value}.pcc.slot"
+            damages.extend((
+                (guard, guard.replace("icmp eq", "icmp ne")),
+                (guard, guard.replace(slot, "%unrelated")),
+                (choice, choice.replace(f"i1 {value}.pcc.null", "i1 true")),
+                (choice, choice.replace(f"ptr @.pcc.gc.null.slot, ptr {slot}",
+                                        f"ptr {slot}, ptr @.pcc.gc.null.slot")),
+                (choice, choice.replace("ptr @.pcc.gc.null.slot", "ptr @unrelated")),
+                (choice, choice.replace(f"ptr {slot}", "ptr %unrelated")),
+                (load, load.replace(f"{value}.pcc.slot", "%unrelated")),
+                (f"{slot} = alloca ptr", f"{slot} = alloca i64"),
+                (f"{slot} = alloca ptr", ""),
+                (choice + "\n", choice + "\n  call void @unrelated()\n"),
+            ))
+        for old, damaged in damages:
+            assert fused.count(old) == 1, old
+            with pytest.raises(AssertionError, match="no bound table operation"):
+                oracle.require_tar_attribute_module(name, _source(), fused.replace(old, damaged, 1),
+                                                    remaining, require_definition)
     if name == oracle._UNSAFE:
         assert oracle.MUTATION_METHOD in required and oracle.DISPATCH_METHOD in required
         assert len(required) == 6

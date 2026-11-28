@@ -6,6 +6,7 @@ Consumer IR and real Windows execution stay in test_windows_tar_attributes.
 """
 
 import ast
+from collections import Counter
 import re
 
 
@@ -144,6 +145,36 @@ def _zero_gep_source(instruction):
     return _tokens(parts[1])
 
 
+def _fused_local_root_reads(section, body):
+    """Recognize only the fused_protocol_pass null-safe local root read.
+
+    This is a value read from a proven local pointer slot, not a general
+    select/phi identity or an address alias for stores. The null arm is the
+    immutable null word supplied by that pass, never another object's root.
+    """
+    definitions = [match.group('value') for match in _GLOBAL.finditer(section)
+                   if match.group('symbol').strip('"') == '.pcc.gc.null.slot']
+    if definitions != ['internal constant ptr null']:
+        return {}
+    local = r'%[A-Za-z0-9_.$]+'
+    pattern = re.compile(
+        r'^ *' + r'(?P<value>' + local + r')\.pcc\.null = icmp eq ptr (?P<slot>' + local + r'), null\n'
+        r' *' + r'(?P=value)\.pcc\.slot = select i1 (?P=value)\.pcc\.null, ptr @\.pcc\.gc\.null\.slot, ptr (?P=slot)\n'
+        r' *' + r'(?P=value) = load ptr, ptr (?P=value)\.pcc\.slot$', re.M,
+    )
+    assignments = Counter(re.findall(r'^ *(' + local + r') = ', body, re.M))
+    allocas = Counter(re.findall(r'^ *(' + local + r') = alloca ptr$', body, re.M))
+    reads = {}
+    for match in pattern.finditer(body):
+        value, slot = match.group('value'), match.group('slot')
+        if allocas[slot] != 1:
+            continue
+        if any(assignments[name] != 1 for name in (slot, value, value + '.pcc.null', value + '.pcc.slot')):
+            continue
+        reads[value] = slot
+    return reads
+
+
 class _Flow:
     """Small fail-closed identity-flow oracle, not a general LLVM verifier.
 
@@ -151,7 +182,7 @@ class _Flow:
     identities. Calls never inherit arbitrary operand identities. Whole IR is
     still checked by the pre-existing verifier; these edges establish binding.
     """
-    def __init__(self, body, *, exact_addresses=False):
+    def __init__(self, body, *, exact_addresses=False, fused_root_reads=None):
         self.calls, self.edges = [], {}
         casts = []
         for line in body.splitlines():
@@ -205,6 +236,9 @@ class _Flow:
             elif callee in ('pcc_gc_retain', 'pcc_gc_resolve_owned_ptr') and len(args) == 1 and result:
                 # Retain/resolution of an owned value preserves object identity.
                 self._edge(result, _tokens(args[0]))
+        if fused_root_reads:
+            for value, slot in fused_root_reads.items():
+                self._edge(value, {'*' + slot})
         # Address aliases also name the same root contents.
         for destination, sources in tuple(self.edges.items()):
             if not destination.startswith('*'):
@@ -287,8 +321,9 @@ def _global_root(body, module, table):
     return {'*@' + symbol}
 
 
-def _table_use(body, identities):
-    flow = _Flow(body)
+def _table_use(body, identities, *, imported_section=None):
+    fused = _fused_local_root_reads(imported_section, body) if imported_section is not None else None
+    flow = _Flow(body, fused_root_reads=fused)
     consumers = ('py_set_contains', 'py_obj_contains', 'py_dict_contains', 'py_dict_getitem',
                  'py_obj_getitem', 'py_obj_getitem_i64', 'py_obj_subscript', 'py_obj_subscript_i64',
                  'py_tuple_getitem', 'py_obj_len',
@@ -307,7 +342,7 @@ def _imported_table(section, body, module, member):
             for value, getter, operands, _ in flow.calls:
                 if (value and getter == 'py_obj_getattr' and len(operands) == 2
                         and flow.reaches(operands[0], {imported}) and flow.reaches(operands[1], members)):
-                    _table_use(body, {value})
+                    _table_use(body, {value}, imported_section=section)
                     return
     raise AssertionError((module, member, 'missing owned import/member consumer'))
 
