@@ -29,7 +29,7 @@ class CInitializerLoweringMixin:
                 )
             else:
                 try:
-                    val = self._eval_const_expr(expr)
+                    val = self._eval_const_numeric(expr)
                     c = self._ir_constant_from_value(actual_elem, val)
                     str(c)  # verify serializable
                     values.append(c)
@@ -269,15 +269,15 @@ class CInitializerLoweringMixin:
     def _designator_index_bounds(self, designator):
         if isinstance(designator, c_ast.RangeDesignator):
             try:
-                start = int(self._eval_const_expr(designator.start))
-                end = int(self._eval_const_expr(designator.end))
+                start = int(self._eval_const_numeric(designator.start))
+                end = int(self._eval_const_numeric(designator.end))
             except Exception:
                 return None
             if end < start:
                 start, end = end, start
             return start, end
         try:
-            index = int(self._eval_const_expr(designator))
+            index = int(self._eval_const_numeric(designator))
         except Exception:
             return None
         return index, index
@@ -648,7 +648,7 @@ class CInitializerLoweringMixin:
             ):
                 return None
             try:
-                idx_val = int(self._eval_const_expr(init_node.subscript))
+                idx_val = int(self._eval_const_numeric(init_node.subscript))
             except Exception:
                 return None
             idx0 = ir.Constant(int64_t, 0)
@@ -675,7 +675,7 @@ class CInitializerLoweringMixin:
             ):
                 return None
             try:
-                idx_val = int(self._eval_const_expr(offset_node))
+                idx_val = int(self._eval_const_numeric(offset_node))
             except Exception:
                 return None
             if init_node.op == "-":
@@ -743,7 +743,7 @@ class CInitializerLoweringMixin:
                 return self._build_pointer_const(init_node.exprs[0], ir_type)
             return ir.Constant(ir_type, None)
         if isinstance(init_node, c_ast.TernaryOp):
-            condition = self._eval_const_expr(init_node.cond)
+            condition = self._eval_const_numeric(init_node.cond)
             chosen = init_node.iftrue if condition else init_node.iffalse
             return self._build_pointer_const(chosen, ir_type)
         if isinstance(init_node, c_ast.Cast):
@@ -804,7 +804,7 @@ class CInitializerLoweringMixin:
                 if isinstance(addr.type, ir.PointerType):
                     return addr.bitcast(ir_type)
         try:
-            val = self._eval_const_expr(init_node)
+            val = self._eval_const_numeric(init_node)
         except Exception:
             return None
         if isinstance(val, bool) or not isinstance(val, int):
@@ -935,9 +935,9 @@ class CInitializerLoweringMixin:
                     try:
                         value = self._parse_float_constant(scalar_node.value)
                     except ValueError:
-                        value = float(self._eval_const_expr(scalar_node))
+                        value = float(self._eval_const_numeric(scalar_node))
                 else:
-                    value = float(self._eval_const_expr(scalar_node))
+                    value = float(self._eval_const_numeric(scalar_node))
                 fmt = "d" if isinstance(ir_type, ir.DoubleType) else "f"
                 packed = struct.pack(
                     ("<" if self._is_little_endian() else ">") + fmt,
@@ -951,7 +951,7 @@ class CInitializerLoweringMixin:
             scalar_node = self._scalar_init_node(init_node)
             if scalar_node is None:
                 return self._zero_bytes(size)
-            return self._const_int_to_bytes(self._eval_const_expr(scalar_node), size)
+            return self._const_int_to_bytes(self._eval_const_numeric(scalar_node), size)
 
         if isinstance(ir_type, ir.ArrayType):
             if self._is_array_string_initializer(init_node, ir_type):
@@ -994,7 +994,7 @@ class CInitializerLoweringMixin:
                         if scalar_node is None:
                             continue
                         try:
-                            field_value = int(self._eval_const_expr(scalar_node))
+                            field_value = int(self._eval_const_numeric(scalar_node))
                         except Exception:
                             continue
                         storage_size = layout.storage_span or self._ir_type_size(layout.storage_ir_type)
@@ -1041,7 +1041,7 @@ class CInitializerLoweringMixin:
         if scalar_node is None:
             return self._zero_bytes(size)
         try:
-            return self._const_int_to_bytes(self._eval_const_expr(scalar_node), size)
+            return self._const_int_to_bytes(self._eval_const_numeric(scalar_node), size)
         except Exception:
             return self._zero_bytes(size)
 
@@ -1086,9 +1086,9 @@ class CInitializerLoweringMixin:
                     try:
                         value = self._parse_float_constant(scalar_node.value)
                     except ValueError:
-                        value = float(self._eval_const_expr(scalar_node))
+                        value = float(self._eval_const_numeric(scalar_node))
                 else:
-                    value = float(self._eval_const_expr(scalar_node))
+                    value = float(self._eval_const_numeric(scalar_node))
                 return self._ir_constant_from_value(ir_type, value)
             except Exception as exc:
                 raise ValueError(
@@ -1189,7 +1189,7 @@ class CInitializerLoweringMixin:
                             if scalar_node is None:
                                 continue
                             try:
-                                field_value = int(self._eval_const_expr(scalar_node))
+                                field_value = int(self._eval_const_numeric(scalar_node))
                             except Exception:
                                 continue
                             layout = field_layouts_by_index[field_index]
@@ -1228,7 +1228,7 @@ class CInitializerLoweringMixin:
             return self._zero_initializer(ir_type)
 
         try:
-            val = self._eval_const_expr(init_node)
+            val = self._eval_const_numeric(init_node)
             result = self._ir_constant_from_value(ir_type, val)
             str(result)
             return result

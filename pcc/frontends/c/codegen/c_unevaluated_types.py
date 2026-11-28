@@ -66,7 +66,7 @@ class CUnevaluatedTypeMixin:
                 if self._query_bound_is_constant(node.dim):
                     # Canonicalize a proved extent while its declaration scope
                     # is active; a later same-named object cannot rebind it.
-                    result.dim = c_ast.Constant('int', str(int(self._eval_const_expr(node.dim))), coord=node.dim.coord)
+                    result.dim = c_ast.Constant('int', str(int(self._eval_const_numeric(node.dim))), coord=node.dim.coord)
             if isinstance(node, c_ast.FuncDecl) and node.args is not None:
                 result.args = copy(node.args)
                 result.args.params = []
@@ -114,7 +114,7 @@ class CUnevaluatedTypeMixin:
                 raise CodegenError('array bound requires an integer type')
             if not self._query_bound_is_constant(node.dim):
                 return UnevaluatedVLAType(element, node)
-            bound = self._eval_const_expr(node.dim)
+            bound = self._eval_const_numeric(node.dim)
             if not isinstance(bound, int) or bound < 0:
                 raise CodegenError('array bound must be nonnegative')
             if isinstance(element, UnevaluatedVLAType):
@@ -267,7 +267,7 @@ class CUnevaluatedTypeMixin:
             self._validate_query_expression(node.cond)
             if not self._query_bound_is_constant(node.cond):
                 raise CodegenError('static assertion requires a constant expression')
-            if not self._eval_const_expr(node.cond):
+            if not self._eval_const_numeric(node.cond):
                 raise CodegenError('static assertion failed in unevaluated block')
         elif isinstance(node, c_ast.Return):
             self._validate_query_expression(node.expr)

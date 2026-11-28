@@ -152,16 +152,15 @@ def _validate_call_arity(function_type, arg_count: int) -> None:
         raise SemanticError("call argument count does not match the function type")
 
 
-class ConstIntValue(int):
-    def __new__(cls, value, width, is_unsigned):
-        obj = int.__new__(cls, value)
-        obj.width = width
-        obj.is_unsigned = is_unsigned
-        return obj
+class ConstIntValue:
+    """An owned C integer value with its arithmetic type."""
 
-    @property
-    def value(self):
-        return int(self)
+    __slots__ = ("value", "width", "is_unsigned")
+
+    def __init__(self, value, width, is_unsigned):
+        self.value = value
+        self.width = width
+        self.is_unsigned = is_unsigned
 
 def _is_unsigned_names(names):
     """Check if a type name list represents an unsigned type."""
@@ -2014,7 +2013,7 @@ class CCodeGenerator(
                 if attribute.args:
                     if len(attribute.args) != 1:
                         raise CodegenError(f"GNU {kind} takes at most one priority")
-                    priority = self._eval_const_expr(attribute.args[0])
+                    priority = self._eval_const_numeric(attribute.args[0])
                     if not 0 <= priority <= 65535:
                         raise CodegenError(f"GNU {kind} priority {priority} is outside 0..65535")
                 entries = self.__dict__.setdefault("_gnu_initializers", {"constructor": [], "destructor": []})
@@ -2192,7 +2191,7 @@ class CCodeGenerator(
                 raise SemanticError(
                     "_Static_assert condition is not an integer constant expression"
                 )
-            if val == 0:
+            if val.value == 0:
                 msg = node.message
                 if hasattr(msg, 'value'):
                     msg = msg.value.strip('"')
@@ -2990,7 +2989,7 @@ class CCodeGenerator(
         max_value = None
         for enumerator in enumerators:
             if enumerator.value is not None:
-                current = int(self._eval_const_expr(enumerator.value))
+                current = int(self._eval_const_numeric(enumerator.value))
             if min_value is None or current < min_value:
                 min_value = current
             if max_value is None or current > max_value:
@@ -3135,7 +3134,7 @@ class CCodeGenerator(
         if isinstance(dim_node, c_ast.Constant):
             v = dim_node.value.rstrip("uUlL")
             return int(v, 0)  # handles hex/octal/decimal
-        return self._eval_const_expr(dim_node)
+        return self._eval_const_numeric(dim_node)
 
     def _infer_array_count_from_initializer(self, init_node, elem_ir_type=None):
         if init_node is None:
@@ -3527,7 +3526,7 @@ class CCodeGenerator(
             if isinstance(value, c_ast.Typename):
                 values.append(self._ir_type_align(self._resolve_ast_type(value.type)))
                 continue
-            alignment = self._eval_const_expr(value)
+            alignment = self._eval_const_numeric(value)
             if alignment == 0:
                 continue
             if alignment < 0 or alignment & (alignment - 1):
@@ -3536,13 +3535,13 @@ class CCodeGenerator(
         if gnu:
             from pcc.frontends.c.codegen.c_gnu_attributes import TypedefAlignment, gnu_alignment
             attributes = getattr(decl, "attributes", ()) or ()
-            gnu_value = gnu_alignment(attributes, self._eval_const_expr)
+            gnu_value = gnu_alignment(attributes, self._eval_const_numeric)
             if gnu_value is not None:
                 inherited = [attribute for attribute in attributes if isinstance(attribute, TypedefAlignment)]
                 if inherited:
                     natural = self._ir_type_align(self._resolve_ast_type(decl.type))
                     for attribute in inherited:
-                        value = gnu_alignment([attribute], self._eval_const_expr)
+                        value = gnu_alignment([attribute], self._eval_const_numeric)
                         if value < natural:
                             raise CodegenError(
                                 f"GNU attribute 'aligned({value})' on typedef '{attribute.typedef}' "
@@ -3737,7 +3736,7 @@ class CCodeGenerator(
         reaches past the field's bytes. Returns None for a zero-width field.
         """
         declared = self._bitfield_storage_ir_type(decl)
-        bit_width = self._eval_const_expr(decl.bitsize)
+        bit_width = self._eval_const_numeric(decl.bitsize)
         if bit_width == 0:
             return None
         start = current_bit // 8
@@ -3883,7 +3882,7 @@ class CCodeGenerator(
             if decl.bitsize is not None:
                 storage_ir_type = self._bitfield_storage_ir_type(decl)
                 storage_bits = storage_ir_type.width
-                bit_width = self._eval_const_expr(decl.bitsize)
+                bit_width = self._eval_const_numeric(decl.bitsize)
                 max_align = max(max_align, self._ir_type_align(storage_ir_type))
                 if bit_width == 0:
                     current_bit = self._align_up(current_bit, storage_bits)
@@ -3949,7 +3948,7 @@ class CCodeGenerator(
                 requested = self._declared_alignment(decl)
                 if requested is not None:
                     max_align = max(max_align, requested)
-        record_alignment = gnu_alignment(getattr(node, "attributes", ()), self._eval_const_expr)
+        record_alignment = gnu_alignment(getattr(node, "attributes", ()), self._eval_const_numeric)
         if record_alignment is not None:
             max_align = max(max_align, record_alignment)
         size_bits = self._align_up(current_bit, max_align * 8)
@@ -4321,7 +4320,7 @@ class CCodeGenerator(
         if not isinstance(node, c_ast.Cast):
             return False
         try:
-            return int(self._eval_const_expr(node.expr)) == 0
+            return int(self._eval_const_numeric(node.expr)) == 0
         except Exception:
             return False
 
@@ -4646,7 +4645,7 @@ class CCodeGenerator(
             dim = None
             if node_type.dim is not None:
                 try:
-                    dim = int(self._eval_const_expr(node_type.dim))
+                    dim = int(self._eval_const_numeric(node_type.dim))
                 except Exception:
                     dim = None
             return (
@@ -4806,7 +4805,7 @@ class CCodeGenerator(
                             if not self._query_bound_is_constant(bound):
                                 raise CodegenError('array designator requires an integer constant expression')
                             self._validate_generic_designator_constant_names(bound)
-                            index = int(self._eval_const_expr(bound, integer_constant=True))
+                            index = int(self._eval_const_numeric(bound, integer_constant=True))
                             if index < 0 or (not (incomplete and depth == 0) and index >= current.count):
                                 raise CodegenError('array designator is outside the declared extent')
                             indices.append(index)
@@ -5221,7 +5220,7 @@ class CCodeGenerator(
 
     def codegen_TernaryOp(self, node):
         try:
-            cond_const = self._eval_const_expr(node.cond)
+            cond_const = self._eval_const_numeric(node.cond)
         except Exception:
             cond_const = None
 
@@ -6204,7 +6203,7 @@ class CCodeGenerator(
         if not node.args or not node.args.exprs:
             return ir.Constant(voidptr_t, None), None
         try:
-            level = int(self._eval_const_expr(node.args.exprs[0]))
+            level = int(self._eval_const_numeric(node.args.exprs[0]))
         except Exception:
             level = 0
         if level != 0 or self.builder is None:
@@ -6619,7 +6618,7 @@ class CCodeGenerator(
             # low 16 bits.  A runtime order cannot be represented directly in
             # LLVM IR, so conservatively use seq_cst rather than silently
             # weakening it to monotonic.
-            return int(self._eval_const_expr(node)) & 0xFFFF
+            return int(self._eval_const_numeric(node)) & 0xFFFF
         except Exception:
             return None
 
@@ -7601,7 +7600,7 @@ class CCodeGenerator(
         union_packed = bool(attributes_named(getattr(node, "attributes", ()), "packed"))
         if union_packed:
             max_align = max([1] + [self._declared_alignment(decl) or 1 for decl in node.decls])
-        record_alignment = gnu_alignment(getattr(node, "attributes", ()), self._eval_const_expr)
+        record_alignment = gnu_alignment(getattr(node, "attributes", ()), self._eval_const_numeric)
         if record_alignment is not None:
             max_align = max(max_align, record_alignment)
         # Use a struct {align_type, [padding x i8]} to preserve alignment
@@ -8154,7 +8153,7 @@ class CCodeGenerator(
             max_value = None
             for enumerator in node.values.enumerators:
                 if enumerator.value:
-                    current_val = self._eval_const_expr(enumerator.value)
+                    current_val = self._eval_const_numeric(enumerator.value)
                 enum_constant = ir.Constant(int32_t, current_val)
                 self.define(enumerator.name, (int32_t, enum_constant))
                 # Declaration identity is separate from an unrelated outer
@@ -8211,13 +8210,13 @@ class CCodeGenerator(
             self._validate_integer_constant_operands(node.left, evaluated=evaluated)
             rhs_evaluated = evaluated
             if evaluated and node.op in ("&&", "||"):
-                lhs = self._eval_const_expr(node.left, integer_constant=True)
+                lhs = self._eval_const_numeric(node.left, integer_constant=True)
                 rhs_evaluated = bool(lhs) if node.op == "&&" else not bool(lhs)
             self._validate_integer_constant_operands(node.right, evaluated=rhs_evaluated)
             return
         if isinstance(node, c_ast.TernaryOp):
             self._validate_integer_constant_operands(node.cond, evaluated=evaluated)
-            selected_true = bool(self._eval_const_expr(node.cond, integer_constant=True)) if evaluated else False
+            selected_true = bool(self._eval_const_numeric(node.cond, integer_constant=True)) if evaluated else False
             self._validate_integer_constant_operands(node.iftrue, evaluated=evaluated and selected_true)
             self._validate_integer_constant_operands(node.iffalse, evaluated=evaluated and not selected_true)
             return
@@ -8230,6 +8229,13 @@ class CCodeGenerator(
                 self._offsetof_keyword_value(node)
                 return
         raise CodegenError("invalid operand in integer constant expression: " + type(node).__name__)
+
+    def _eval_const_numeric(self, node, *, integer_constant=False):
+        """Strip C integer metadata only at a consumer's numeric boundary."""
+        value = self._eval_const_expr(node, integer_constant=integer_constant)
+        if isinstance(value, ConstIntValue):
+            return value.value
+        return value
 
     def _eval_const_expr(self, node, *, integer_constant=False):
         """Evaluate without runtime IR, preserving C integer widths/signs.
@@ -8258,7 +8264,7 @@ class CCodeGenerator(
 
         def make_int(value, width=32, is_unsigned=False):
             return ConstIntValue(
-                cast_int_value(value, width, is_unsigned),
+                cast_int_value(numeric_value(value), width, is_unsigned),
                 width,
                 is_unsigned,
             )
@@ -8436,7 +8442,7 @@ class CCodeGenerator(
                         promoted.is_unsigned,
                     )
             if node.op == "-":
-                return -val
+                return -numeric_value(val)
             if node.op == "+":
                 return val
             if node.op == "!":
