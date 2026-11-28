@@ -296,6 +296,8 @@ def _runtime_identity_matches(runtime, identity):
 def _stage_compiler_environment(environment, out_dir, stage, gc_backend, *, stage1_worker_traceback=False,
                                 stage1_function_map_output=None, stage1_admission_log=""):
     stage_env = environment.copy()
+    if stage != 2:
+        stage_env.pop("PCC_PROFILE_WORKER_GC_DETAIL", None)
     # The low-level request names one actual final output. Never inherit a
     # previous diagnostic's path into a different stage or its canary.
     stage_env.pop("PCC_OWNED_ELF_FUNCTION_MAP_FOR", None)

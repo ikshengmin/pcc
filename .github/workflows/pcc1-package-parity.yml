@@ -1625,6 +1625,9 @@ jobs:
         if: ${{ !cancelled() && needs.validation-plan.outputs.legacy == 'true' && steps.stage1_export.outcome == 'success' && !inputs.full_chain && inputs.pytest_selection != 'not integration' }}
         env:
           PCC_PROFILE_COORDINATOR_MEMORY: "1"
+          # One explicit checkpoint, existing Stage2 owner only.
+          PCC_PROFILE_WORKER_GC: ${{ github.event_name == 'push' && matrix.platform == 'linux-x86_64' && contains(github.event.head_commit.message, '[stage2-gc-detail]') && '1' || '0' }}
+          PCC_PROFILE_WORKER_GC_DETAIL: ${{ github.event_name == 'push' && matrix.platform == 'linux-x86_64' && contains(github.event.head_commit.message, '[stage2-gc-detail]') && '1' || '0' }}
         run: uv run --frozen --no-sync python scripts/ci_pytest_markers.py --marker integration --partition bootstrap --in-place --platform ${{ matrix.platform }} --bundle build/stage1-native-export --out build/bootstrap-owner
 
       - name: Preserve platform-local bootstrap owner and consumed budget

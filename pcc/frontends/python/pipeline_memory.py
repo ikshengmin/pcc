@@ -154,6 +154,69 @@ def _worker_gc_emit(line: str) -> None:
     print(line, file=sys.stderr, flush=True)
 
 
+def worker_gc_detail_enabled(module_name: str) -> bool:
+    """Only the two selected actual compiler owners, under explicit opt-ins."""
+    return (module_name in (
+        "pcc.frontends.python.codegen.ownership_lowering",
+        "pcc.frontends.python.codegen.class_gen",
+    ) and os.environ.get("PCC_PROFILE_WORKER_GC", "") == "1"
+        and os.environ.get("PCC_PROFILE_WORKER_GC_DETAIL", "") == "1")
+
+
+def worker_gc_detail_stamp() -> list[int]:
+    # Existing cumulative i64 counters. No reset, heap walk, clock, or
+    # per-operation sampling. A read can flush caller-local metric batches.
+    try:
+        if sys.implementation.name == "pcc":
+            return [_worker_gc_metric(0), _worker_gc_metric(120)]
+    except Exception:
+        pass
+    return []
+
+
+def worker_gc_detail_emit(module_name: str, kind: str, owner: str, route: str,
+                          boundaries: tuple, stamps: tuple) -> None:
+    """Absolute process counts permit offline subtraction of nested owners.
+
+    Snapshot overhead and other work are inclusive, non-atomic. Never report
+    a partial/negative/reset counter sequence as a valid measurement.
+    """
+    try:
+        available = len(stamps) == len(boundaries)
+        valid = available
+        prev_allocations = 0
+        prev_stw = 0
+        for stamp in stamps:
+            if stamp is None or len(stamp) != 2:
+                available = False
+                valid = False
+                break
+            if stamp[0] < prev_allocations or stamp[1] < prev_stw:
+                valid = False
+            prev_allocations = stamp[0]
+            prev_stw = stamp[1]
+        line = ("pcc worker gc detail pid=" + str(os.getpid())
+                + " module=" + module_name + " kind=" + kind
+                + " owner=" + owner + " route=" + route
+                + " gc_available=" + str(int(available))
+                + " gc_valid=" + str(int(valid))
+                + " gc_scope=process gc_snapshot=non_atomic"
+                + " gc_snapshot_overhead=inclusive")
+        if valid:
+            for i in range(len(boundaries)):
+                line = (line + " allocations_" + boundaries[i] + "=" + str(stamps[i][0])
+                        + " stw_us_" + boundaries[i] + "=" + str(stamps[i][1]))
+        _worker_gc_emit(line)
+    except Exception:
+        # Diagnostic failures cannot affect the compiler's ordinary result.
+        pass
+
+
+def worker_gc_detail_span(module_name: str, kind: str, owner: str, start: list[int]) -> None:
+    worker_gc_detail_emit(module_name, kind, owner, "ordinary", ("start", "end"),
+                          (start, worker_gc_detail_stamp()))
+
+
 class WorkerGcPhaseTiming:
     """One opt-in actual worker phase at a time, never per emitted operation.
 

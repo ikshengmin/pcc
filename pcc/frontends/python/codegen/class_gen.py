@@ -51,6 +51,7 @@ from __future__ import annotations
 
 from pcc.frontends.python.codegen.generator_lowering import emit_function_auto_park_role
 from pcc.frontends.python.private_names import mangle_private_name as _mangle_private_name
+from pcc.frontends.python import pipeline_memory
 
 import os
 import sys
@@ -4267,7 +4268,12 @@ class ClassLowering:
         timed = str(os.environ.get("PCC_PY_FRONTEND_WORKER_TIMING", "") or "").strip().lower() in (
             "1", "true", "yes", "on",
         )
+        detail = (timed and os.environ.get("PCC_PROFILE_WORKER_GC_DETAIL", "") == "1"
+                  and pipeline_memory.worker_gc_detail_enabled(parent.ast_module.name or "<module>"))
         started = time.monotonic() if timed else 0.0
+        gc_stamps = [None] * 8 if detail else None
+        if detail:
+            gc_stamps[0] = pipeline_memory.worker_gc_detail_stamp()
         snapshot_end = 0.0
         binding_end = 0.0
         boundness_end = 0.0
@@ -4360,6 +4366,8 @@ class ClassLowering:
         kind = info.method_kinds.get(fd.name, "instance")
         if timed:
             snapshot_end = time.monotonic()
+            if detail:
+                gc_stamps[1] = pipeline_memory.worker_gc_detail_stamp()
 
         try:
             # Foreign-local tags and SSA ownership belong to one function's
@@ -4385,9 +4393,17 @@ class ClassLowering:
                 if timed:
                     route = "continuation"
                     binding_end = snapshot_end
+                    if detail:
+                        gc_stamps[2] = gc_stamps[1]
                     boundness_end = snapshot_end
+                    if detail:
+                        gc_stamps[3] = gc_stamps[1]
                     body_end = time.monotonic()
+                    if detail:
+                        gc_stamps[4] = pipeline_memory.worker_gc_detail_stamp()
                     return_end = body_end
+                    if detail:
+                        gc_stamps[5] = gc_stamps[4]
                     completed = True
                 return
 
@@ -4675,10 +4691,14 @@ class ClassLowering:
                 prepare_rebound_object_parameters(parent, fd, boxed_param_names)
             if timed:
                 binding_end = time.monotonic()
+                if detail:
+                    gc_stamps[2] = pipeline_memory.worker_gc_detail_stamp()
             prepare_local_boundness(parent, fd)
             parent._emit_application_safepoint()
             if timed:
                 boundness_end = time.monotonic()
+                if detail:
+                    gc_stamps[3] = pipeline_memory.worker_gc_detail_stamp()
 
             # Emit statements via the parent's normal emitter. In debug mode,
             # mirror L1CodeGen._emit_user_function's direct statement tracing so
@@ -4766,6 +4786,8 @@ class ClassLowering:
                 parent._emit_stmts(fd.body)
             if timed:
                 body_end = time.monotonic()
+                if detail:
+                    gc_stamps[4] = pipeline_memory.worker_gc_detail_stamp()
 
             # Default-return for missing terminator.
             if not parent._builder_block_is_terminated():
@@ -4781,6 +4803,8 @@ class ClassLowering:
                     parent.builder.ret(parent._zero_of(fn.function_type.return_type))
             if timed:
                 return_end = time.monotonic()
+                if detail:
+                    gc_stamps[5] = pipeline_memory.worker_gc_detail_stamp()
                 completed = True
         except CPythonValueRequired as exc:
             # The stub below replaces the body that holds the CPython value.
@@ -4792,9 +4816,17 @@ class ClassLowering:
                 # lowering interval under its distinct deferred-stub route.
                 route = "deferred_stub"
                 binding_end = snapshot_end
+                if detail:
+                    gc_stamps[2] = gc_stamps[1]
                 boundness_end = snapshot_end
+                if detail:
+                    gc_stamps[3] = gc_stamps[1]
                 body_end = time.monotonic()
+                if detail:
+                    gc_stamps[4] = pipeline_memory.worker_gc_detail_stamp()
                 return_end = body_end
+                if detail:
+                    gc_stamps[5] = gc_stamps[4]
                 completed = True
         except BaseException as exc:
             parent._codegen_trace_dump(exc)
@@ -4805,6 +4837,8 @@ class ClassLowering:
                 parent._instrument_python_activation(fn)
             if timed and completed:
                 finalize_end = time.monotonic()
+                if detail:
+                    gc_stamps[6] = pipeline_memory.worker_gc_detail_stamp()
                 if stubbed and route == "ordinary":
                     route = "ordinary_stub"
             parent.builder = saved_builder
@@ -4863,6 +4897,13 @@ class ClassLowering:
                 parent._codegen_current_expr_kind = saved_trace_expr_kind
             if timed and completed:
                 ended = time.monotonic()
+                if detail:
+                    gc_stamps[7] = pipeline_memory.worker_gc_detail_stamp()
+                    pipeline_memory.worker_gc_detail_emit(
+                        parent.ast_module.name or "<module>", "method", fn.name, route,
+                        ("start", "snapshot", "binding", "boundness", "body", "return", "finalize", "end"),
+                        tuple(gc_stamps),
+                    )
                 # Absolute same-clock boundaries permit offline subtraction
                 # of nested method intervals. These are inclusive method
                 # measurements, not independent worker CPU samples.

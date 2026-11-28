@@ -14,6 +14,7 @@ from pcc.frontends.python.py_ast import Assign, AugAssign, ClassDef, Delete, Rai
 from pcc.frontends.python.py_ast import Call, ListExpr, TupleExpr
 from pcc.frontends.python.codegen.layer1_support import _import_from_module_or_empty, _import_names_from_stmt, _is_import_from_stmt, _is_import_stmt
 from pcc.frontends.python.codegen import marshal
+from pcc.frontends.python import pipeline_memory
 from pcc.frontends.python.codegen.hoist_lowering import hoist_nested_funcdefs
 from pcc.frontends.python.codegen.errors import L1CodegenError
 from pcc.frontends.python.codegen.debug_info_lowering import debug_source_path
@@ -365,10 +366,13 @@ class GenerationLoweringMixin:
 
     def _emit_module_definitions(self, debug_codegen: bool, worker_timing: bool) -> None:
         """Emit top-level function/class bodies in their original source order."""
+        detail = (worker_timing and os.environ.get("PCC_PROFILE_WORKER_GC_DETAIL", "") == "1"
+                  and pipeline_memory.worker_gc_detail_enabled(self.ast_module.name or "<module>"))
         stmt_index = 0
         for stmt in self.ast_module.body:
             if isinstance(stmt, FuncDef):
                 emit_started = time.monotonic() if worker_timing else 0.0
+                gc_start = pipeline_memory.worker_gc_detail_stamp() if detail else None
                 if worker_timing:
                     sys.stderr.write(
                         "pcc frontend function start module="
@@ -383,6 +387,8 @@ class GenerationLoweringMixin:
                     "emit func begin " + str(stmt_index) + " " + stmt.name,
                 )
                 self._emit_user_function(stmt)
+                if detail:
+                    pipeline_memory.worker_gc_detail_span(self.ast_module.name or "<module>", "function", stmt.name, gc_start)
                 if worker_timing:
                     sys.stderr.write(
                         "pcc frontend function done module="
@@ -400,6 +406,7 @@ class GenerationLoweringMixin:
                 )
             elif isinstance(stmt, ClassDef):
                 emit_started = time.monotonic() if worker_timing else 0.0
+                gc_start = pipeline_memory.worker_gc_detail_stamp() if detail else None
                 if worker_timing:
                     sys.stderr.write(
                         "pcc frontend class start module="
@@ -414,6 +421,8 @@ class GenerationLoweringMixin:
                     "emit class begin " + str(stmt_index) + " " + stmt.name,
                 )
                 self.class_lowering.emit_methods(stmt)
+                if detail:
+                    pipeline_memory.worker_gc_detail_span(self.ast_module.name or "<module>", "class", stmt.name, gc_start)
                 if worker_timing:
                     sys.stderr.write(
                         "pcc frontend class done module="
@@ -443,7 +452,10 @@ class GenerationLoweringMixin:
         phase_timing = str(
             os.environ.get("PCC_PY_FRONTEND_WORKER_TIMING", "") or ""
         ).strip().lower() in ("1", "true", "yes", "on")
+        detail = (phase_timing and os.environ.get("PCC_PROFILE_WORKER_GC_DETAIL", "") == "1"
+                  and pipeline_memory.worker_gc_detail_enabled(self.ast_module.name or "<module>"))
         phase_started = time.monotonic() if phase_timing else 0.0
+        gc_start = pipeline_memory.worker_gc_detail_stamp() if detail else None
 
         proof_input = self.ast_module if module is None else module
         closure = self._closed_young_closure
@@ -1091,15 +1103,21 @@ class GenerationLoweringMixin:
                     self._native_extension_modules()[definition.name] = slot
         self._predeclare_native_builtin_module_attr_stores(tuple(self.ast_module.body))
         _frontend_phase_timing(self, phase_timing, "prepare", phase_started)
+        if detail:
+            pipeline_memory.worker_gc_detail_span(self.ast_module.name or "<module>", "generation", "prepare", gc_start)
 
         # Phase, body and render diagnostics use one decision per generation.
         # Environment changes become visible to the next generation, not halfway
         # through this one's prepare/body boundary.
         worker_timing = phase_timing
+        gc_start = pipeline_memory.worker_gc_detail_stamp() if detail else None
         GenerationLoweringMixin._emit_module_definitions(
             self, debug_codegen, worker_timing,
         )
+        if detail:
+            pipeline_memory.worker_gc_detail_span(self.ast_module.name or "<module>", "generation", "definitions", gc_start)
         phase_started = time.monotonic() if phase_timing else 0.0
+        gc_start = pipeline_memory.worker_gc_detail_stamp() if detail else None
         for decl in module_block_decls:
             if isinstance(decl, FuncDef):
                 _codegen_log(self, debug_codegen, "emit block func begin " + decl.name)
@@ -1110,8 +1128,11 @@ class GenerationLoweringMixin:
                 self.class_lowering.emit_methods(decl)
                 _codegen_log(self, debug_codegen, "emit block class end " + decl.name)
         _frontend_phase_timing(self, phase_timing, "block_bodies", phase_started)
+        if detail:
+            pipeline_memory.worker_gc_detail_span(self.ast_module.name or "<module>", "generation", "block_bodies", gc_start)
 
         phase_started = time.monotonic() if phase_timing else 0.0
+        gc_start = pipeline_memory.worker_gc_detail_stamp() if detail else None
         # Multi-file compile mode: non-entry modules emit a
         # ``_pcc_py_module_top_<mod>()`` initialiser instead of the
         # program entry ``@main``. The entry module's @main is
@@ -1128,8 +1149,11 @@ class GenerationLoweringMixin:
             self._emit_program_main(main_body)
             _codegen_log(self, debug_codegen, "program main end")
         _frontend_phase_timing(self, phase_timing, "module_init", phase_started)
+        if detail:
+            pipeline_memory.worker_gc_detail_span(self.ast_module.name or "<module>", "generation", "module_init", gc_start)
 
         phase_started = time.monotonic() if phase_timing else 0.0
+        gc_start = pipeline_memory.worker_gc_detail_stamp() if detail else None
         if not self._freestanding_module:
             _codegen_log(self, debug_codegen, "module teardown begin")
             self._emit_module_teardown()
@@ -1145,6 +1169,8 @@ class GenerationLoweringMixin:
         # The static str literal pool is complete only now as well.
         self._finalize_static_literal_init()
         _frontend_phase_timing(self, phase_timing, "finalize", phase_started)
+        if detail:
+            pipeline_memory.worker_gc_detail_span(self.ast_module.name or "<module>", "generation", "finalize", gc_start)
 
         if (
             not saved_direct_retain_text
@@ -1152,7 +1178,10 @@ class GenerationLoweringMixin:
             .strip().lower() in ("1", "true", "yes", "on")
         ):
             direct_started = time.monotonic() if worker_timing else 0.0
+            gc_start = pipeline_memory.worker_gc_detail_stamp() if detail else None
             self._direct_indexed_module = self.module.direct_indexed_module()
+            if detail:
+                pipeline_memory.worker_gc_detail_span(self.ast_module.name or "<module>", "generation", "direct_capture", gc_start)
             if worker_timing:
                 from pcc.ir.direct_indexed_kernel import (
                     direct_indexed_module_cfg_stats,
@@ -1185,6 +1214,7 @@ class GenerationLoweringMixin:
                 )
         _codegen_log(self, debug_codegen, "module str begin")
         render_started = time.monotonic() if worker_timing else 0.0
+        gc_start = pipeline_memory.worker_gc_detail_stamp() if detail else None
         direct_only = (
             str(os.environ.get("PCC_DIRECT_INDEXED_KERNEL_EMIT", "") or "")
             .strip()
@@ -1208,6 +1238,8 @@ class GenerationLoweringMixin:
             _mark_freestanding_no_builtins(self)
             out = str(self.module)
             out = postprocess_varargs_ir(out)
+        if detail:
+            pipeline_memory.worker_gc_detail_span(self.ast_module.name or "<module>", "generation", "render", gc_start)
         if worker_timing:
             sys.stderr.write(
                 "pcc llvm text render module="
