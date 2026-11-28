@@ -267,6 +267,7 @@ L1_CODEGEN_HOST_ATTRS = (
     "_for_unpack_temporary_names",
     "_slot_call_cleanup_function",
     "_slot_call_cleanup_blocks",
+    "_owned_frozen_scope_input",
 )
 L1_CODEGEN_HOST_METHODS = (
     "_store_unpack_root_target",
