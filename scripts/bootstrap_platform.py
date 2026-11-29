@@ -270,6 +270,10 @@ def _stage_environment(gc_backend, jobs=1, rss_limit=17179869184):
     environment = os.environ.copy()
     environment.pop("LC_ALL", None)
     environment.pop("PCC_STAGE2_EXPORT_EVIDENCE_DIR", None)
+    # Stage2 sampling launch identity must never reach another stage/canary.
+    for name in tuple(environment):
+        if name.startswith("PCC_STAGE2_WORKER_CPU_ASM_") or name == "PCC_BOOTSTRAP_STAGE2_WORKER_CPU_PC":
+            environment.pop(name, None)
     environment.update({
         "PCC_GC_BACKEND": str(gc_backend), "PCC_SELF_LINK": "pcc", "PCC_SELF_OBJ": "pcc",
         "PCC_IR_TO_OBJ_EMITTER": "pcc", "PCC_RUNTIME_CC": "pcc", "PCC_RUNTIME_HIGH": "py",
@@ -364,6 +368,7 @@ def run_chain(gc_backend, out_dir, *, stage_limit=3, timeout=2400, stage1_timeou
     failure_command = None
     runtime_identity = None
     configuration = build_configuration(target)
+    stage2_worker_cpu_pc = os.environ.get("PCC_BOOTSTRAP_STAGE2_WORKER_CPU_PC", "") == "1"
     environment = _stage_environment(gc_backend, jobs, rss_limit)
     stage1_worker_traceback = environment.pop("PCC_BOOTSTRAP_STAGE1_WORKER_TRACEBACK", "") == "1"
     stage1_admission_log = environment.pop("PCC_BOOTSTRAP_STAGE1_ADMISSION_LOG", "")
@@ -471,9 +476,22 @@ def run_chain(gc_backend, out_dir, *, stage_limit=3, timeout=2400, stage1_timeou
                         profile_installed = profiled_env is not stage_env
                         stage_env = profiled_env
                     output.unlink(missing_ok=True)
+                    stage2_observation = {}
+                    if (stage2_worker_cpu_pc and stage == 2 and str(gc_backend) == "0"
+                            and target == "x86_64-unknown-linux-gnu" and shared is not None):
+                        try:
+                            from scripts import ci_stage2_worker_cpu_asm
+
+                            sample_env, observe = ci_stage2_worker_cpu_asm.prepare(
+                                command, source, runtime, out_dir / f"stage{stage}.log")
+                            stage_env.update(sample_env)
+                            stage2_observation["observe_stage2_launch"] = observe
+                        except Exception:
+                            # Do not change the ordinary stage's route or result.
+                            pass
                     record = guarded(command, cwd=ROOT, env=stage_env, log_path=out_dir / f"stage{stage}.log",
                                  timeout=stage1_timeout if stage == 1 and stage1_timeout is not None else timeout,
-                                 rss_limit=rss_limit, native=stage > 1, observe_stage1=stage == 1)
+                                 rss_limit=rss_limit, native=stage > 1, observe_stage1=stage == 1, **stage2_observation)
                     if profile_directory is not None:
                         # A killed worker may have claimed the sole attempt but
                         # left no terminal stats. Never call this baseline data.

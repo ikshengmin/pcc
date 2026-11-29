@@ -343,7 +343,7 @@ def linux_sample(root, known, *, cpu_observations=None):
 
 
 def run(command, *, cwd, env, log_path, timeout, rss_limit, native=False, cancel=None,
-        observe_stage1=False):
+        observe_stage1=False, observe_stage2_launch=None):
     log_path = Path(log_path)
     log_path.parent.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
@@ -369,6 +369,13 @@ def run(command, *, cwd, env, log_path, timeout, rss_limit, native=False, cancel
             process = subprocess.Popen(launch_command, cwd=cwd, env=child_env, stdout=log, stderr=subprocess.STDOUT,
                                        creationflags=0x204 if job else 0,
                                        start_new_session=job is None)
+            if observe_stage2_launch is not None:
+                try:
+                    observe_stage2_launch(process.pid, launch_command)
+                except Exception:
+                    # Optional ownership evidence cannot replace the actual
+                    # process launch, guard or eventual ordinary result.
+                    pass
             if job:
                 job.attach(process, before_resume=lambda: _publish_windows_root_guard(
                     guard_path, process, rss_limit, started + timeout,
