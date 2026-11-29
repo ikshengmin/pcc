@@ -182,3 +182,11 @@ def test_independent_launch_and_actual_input_output_binding(tmp_path, damage):
         with files[path].open("ab") as stream: stream.write(b"changed")
     _json(files["launch_path"], launch)
     with pytest.raises(ValueError): _owner().build_report(**files)
+
+
+def test_backend_sample_period_is_not_existing_pco_or_frontend_period():
+    from scripts import pcc_worker_cpu_pc_report as report
+    assert report.PERIOD_NS==2000000
+    assert report.ASM_PERIOD_NS==20000000
+    assert report.ASM_BACKEND_PERIOD_NS==40000000
+    assert report.PHASE=='frontend_generate' and report.ASM_BACKEND_PHASE=='backend_call'

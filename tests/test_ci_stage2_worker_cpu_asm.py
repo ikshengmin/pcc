@@ -348,3 +348,37 @@ def test_real_stage_owner_prepare_refusal_does_not_replace_compile_error(tmp_pat
     assert refusal['phase']=='source-identity' and refusal['error_type']=='ValueError'
     assert refusal['argv']==attempts[0][0] and refusal['source']==attempts[0][1]
     assert json.loads((out/'failure.json').read_text())['error']==str(failure)
+
+
+@pytest.mark.parametrize('bad',['','marker','owner','terminal','sample','period'])
+def test_backend_report_independent_phase_owner(tmp_path,monkeypatch,bad):
+    m,files,p,l,t,log,resources,outer,outer_owner=model(tmp_path,monkeypatch)
+    pre=json.loads(p.read_text());terminal=json.loads(t.read_text());launcher=json.loads(l.read_text())
+    guard=json.loads(outer.read_text());owner_receipt=json.loads(outer_owner.read_text())
+    pre.update(schema='pcc.worker-cpu-pc-asm-owner.v2',phase='frontend_generate' if bad=='owner' else 'backend_call')
+    terminal.update(schema='pcc.worker-cpu-pc-asm-terminal.v2',phase='frontend_generate' if bad=='terminal' else 'backend_call')
+    sample=t.parent/terminal['files']['sample']['name'];lines=sample.read_text().splitlines();header=json.loads(lines[0])
+    header.update(phase='frontend_generate' if bad=='sample' else 'backend_call',period_ns=20000000 if bad=='period' else 40000000)
+    sample.write_text(json.dumps(header)+'\n'+'\n'.join(lines[1:])+'\n')
+    terminal['files']['sample'].update(sha256=file(sample)['sha256'],bytes=sample.stat().st_size)
+    guard['environment'][m.MARKER]='1' if bad=='marker' else 'backend'
+    emit(p,pre);launcher['owner_sha256']=file(p)['sha256'];emit(l,launcher);emit(t,terminal)
+    emit(outer,guard);owner_receipt['guard_result_sha256']=file(outer)['sha256'];emit(outer_owner,owner_receipt)
+    args={k:v for k,v in files.items() if k not in ('capture_path','runtime_path')}
+    def check():return m.build_report(**args,owner_path=p,launch_path=l,terminal_path=t,log_path=log,resources_path=resources,outer_guard_path=outer,outer_owner_path=outer_owner)
+    if bad:
+        with pytest.raises(ValueError):check()
+    else:
+        result=check()
+        assert result['schema']=='pcc.worker-cpu-pc-asm-report.v2' and result['phase']=='backend_call' and result['period_ns']==40000000
+        assert result['outer_guard_status']=='TIMEOUT' and result['outer_owner_status']=='FAIL'
+
+
+def test_backend_marker_exclusive_and_map_required():
+    text=(ROOT/'.github/workflows/pcc1-package-parity.yml').read_text()
+    block=text.split('id: bootstrap_owner',1)[1].split('      - name: Verify the compiled sibling',1)[0]
+    env=next(line for line in block.splitlines() if 'PCC_BOOTSTRAP_STAGE2_WORKER_CPU_PC:' in line)
+    assert "[stage2-x64-worker-pc-backend]" in env and "'backend'" in env
+    assert "!contains(github.event.head_commit.message, '[stage2-x64-worker-pc]')" in env
+    assert "!contains(github.event.head_commit.message, '[stage2-x64-worker-pc-backend]')" in env
+    assert "steps.stage1_function_map.outcome == 'success'" in env

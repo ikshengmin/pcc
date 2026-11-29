@@ -166,3 +166,21 @@ def test_asm_sample_restore_and_independent_zero_marker(tmp_path,monkeypatch):
     assert marker.read_text()=='0\n'
     marker.write_text('old');m.mark_asm_zero(r)
     assert marker.read_text()=='old'
+
+
+@pytest.mark.parametrize('bad',['','phase','period'])
+def test_backend_parent_terminal_phase_bound(tmp_path,monkeypatch,bad):
+    d,argv,vec,task,art,result,_=inputs(tmp_path,monkeypatch);m=owner()
+    monkeypatch.setenv(PREFIX+'_PHASE','backend_call')
+    state=m.prepare([task],[(argv,vec)],native=True)
+    new=m.bind_start(state,0,argv,vec,'d'*64,0)
+    assert 'PCC_PROFILE_WORKER_CPU_PC_PHASE=backend_call' in new
+    m.note_started(state,0,42,'d'*64);completed(art,result)
+    sample=art/'worker-cpu-pc-0-42.samples';lines=sample.read_text().splitlines();header=json.loads(lines[0])
+    header.update(phase='frontend_generate' if bad=='phase' else 'backend_call',period_ns=20000000 if bad=='period' else 40000000)
+    sample.write_text(json.dumps(header)+'\n'+'\n'.join(lines[1:])+'\n')
+    m.retire(state,0,42,'d'*64)
+    if bad: assert not (d/'terminal.json').exists()
+    else:
+        terminal=json.loads((d/'terminal.json').read_text())
+        assert terminal['schema']=='pcc.worker-cpu-pc-asm-terminal.v2' and terminal['phase']=='backend_call'

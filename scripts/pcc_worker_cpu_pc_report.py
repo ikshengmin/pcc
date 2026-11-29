@@ -25,6 +25,8 @@ MANIFEST_SCHEMA = "pcc.frontends.python.codegen_worker.v4"
 PHASE = "frontend_generate"
 PERIOD_NS = 2_000_000
 ASM_PERIOD_NS = 20_000_000
+ASM_BACKEND_PHASE = "backend_call"
+ASM_BACKEND_PERIOD_NS = 40_000_000
 CAPACITY = 8192
 MAX_SAMPLE_BYTES = 1024 * 1024
 MAX_MANIFEST_BYTES = 4 * 1024 * 1024
@@ -159,16 +161,18 @@ def _guard(data, argv, pid, manifest_path):
              "guard lacks exact observed worker PID/argv/manifest")
 
 
-def _samples(data, launch, binding, *, asm=False):
+def _samples(data, launch, binding, *, asm=False, phase=PHASE):
+    _require(phase == PHASE or (asm and phase == ASM_BACKEND_PHASE), "unsupported sample phase")
+    period = ASM_BACKEND_PERIOD_NS if phase == ASM_BACKEND_PHASE else (ASM_PERIOD_NS if asm else PERIOD_NS)
     _require(data.endswith(b"\n"), "sample file is incomplete")
     lines = data[:-1].split(b"\n")
     header = transport._json(lines[0])
     _keys(header, _HEADER_KEYS, "worker sample header")
     _require(header["schema"] == SAMPLE_SCHEMA and header["status"] == "ok" and header["phase_complete"] is True
-             and header["phase"] == PHASE and header["module"] == launch["module"]
+             and header["phase"] == phase and header["module"] == launch["module"]
              and type(header["index"]) is int and header["index"] == launch["index"]
              and type(header["pid"]) is int and header["pid"] == launch["pid"]
-             and type(header["period_ns"]) is int and header["period_ns"] == (ASM_PERIOD_NS if asm else PERIOD_NS)
+             and type(header["period_ns"]) is int and header["period_ns"] == period
              and type(header["capacity"]) is int and header["capacity"] == CAPACITY,
              "worker sample phase or identity differs")
     _require(header["compiler_image_sha256"] == binding["compiler_sha256"]

@@ -19,6 +19,7 @@ _PREFIX = 'PCC_PROFILE_WORKER_CPU_PC'
 _CAPACITY = 8192
 _PERIOD_NS = 2000000
 _ASM_PERIOD_NS = 20000000
+_ASM_BACKEND_PERIOD_NS = 40000000
 
 
 def _canonical_path(path):
@@ -63,6 +64,9 @@ def prepare_request(manifest_path, manifest, *, native, ordinary, timing, handof
     kind = os.environ.get(_PREFIX + '_OUTPUT_KIND', 'PCO')
     if kind not in ('PCO', 'ASM'):
         return None
+    phase = os.environ.get(_PREFIX + '_PHASE', 'frontend_generate')
+    if phase != 'frontend_generate' and not (phase == 'backend_call' and kind == 'ASM'):
+        return None
     if kind == 'ASM' and (module != 'pcc.frontends.python.codegen.class_gen'
                           or os.environ.get('PCC_DIRECT_INDEXED_NATIVE_OBJECT', '') != '0'):
         return None
@@ -86,8 +90,9 @@ def prepare_request(manifest_path, manifest, *, native, ordinary, timing, handof
         return None
     pid = os.getpid()
     return {'schema': 'pcc.worker-cpu-pc.v1', 'module': module, 'index': index,
-            'pid': pid, 'phase': 'frontend_generate',
-            'period_ns': _ASM_PERIOD_NS if kind == 'ASM' else _PERIOD_NS,
+            'pid': pid, 'phase': phase,
+            'period_ns': (_ASM_BACKEND_PERIOD_NS if phase == 'backend_call' else
+                          (_ASM_PERIOD_NS if kind == 'ASM' else _PERIOD_NS)),
             'capacity': _CAPACITY, 'count': 0, 'dropped': 0,
             'compiler_image_sha256': image, 'source_commit': commit,
             'source_sha256': source, 'manifest_sha256': manifest_digest,
@@ -170,6 +175,40 @@ def generate_sampled(codegen, request):
 
 def generate_asm_sampled(codegen, request):
     return generate_sampled(codegen, request)
+
+
+def backend_asm_sampled(module, stack_map_plans_out, phase_timing, request):
+    """Sample only the original indexed ASM emitter, never a second pass."""
+    from pcc.backend.target_objects import emit_indexed_assembly
+
+    buffer = stack_alloc(65536)
+    started = _start(buffer, _CAPACITY, _ASM_BACKEND_PERIOD_NS)
+    if started < -15 or started > 0:
+        _fatal(71)
+    if started != 0:
+        return emit_indexed_assembly(
+            module, optimize=True, stack_map_plans_out=stack_map_plans_out,
+            phase_timing=phase_timing,
+        )
+    completed = False
+    count = -1
+    try:
+        generated = emit_indexed_assembly(
+            module, optimize=True, stack_map_plans_out=stack_map_plans_out,
+            phase_timing=phase_timing,
+        )
+        completed = True
+    finally:
+        count = _stop()
+        if count != -3 and (count < 0 or count > _CAPACITY):
+            _fatal(71)
+    if completed and count >= 0:
+        try:
+            dropped = _dropped()
+            _publish(request, buffer, count, dropped)
+        except Exception:
+            pass
+    return generated
 
 
 def mark_asm_zero(request):

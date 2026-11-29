@@ -34,6 +34,9 @@ OWNER_SCHEMA='pcc.worker-cpu-pc-asm-owner.v1'
 COORDINATOR_SCHEMA='pcc.worker-cpu-pc-asm-coordinator.v1'
 TERMINAL_SCHEMA='pcc.worker-cpu-pc-asm-terminal.v1'
 REPORT_SCHEMA='pcc.worker-cpu-pc-asm-report.v1'
+BACKEND_OWNER_SCHEMA='pcc.worker-cpu-pc-asm-owner.v2'
+BACKEND_TERMINAL_SCHEMA='pcc.worker-cpu-pc-asm-terminal.v2'
+BACKEND_REPORT_SCHEMA='pcc.worker-cpu-pc-asm-report.v2'
 _RUNTIME=('', '.provenance.json', '.capi_syms')
 _require=report._require
 
@@ -105,11 +108,13 @@ class PrepareRefusal(ValueError):
         super().__init__('ASM prepare refused at '+phase+' ('+cause_type+')')
 
 
-def prepare(command,source,runtime,log_path):
+def prepare(command,source,runtime,log_path,*,phase=report.PHASE):
     """Optional prelaunch identity; called only by existing actual Stage2 owner."""
     from scripts import bootstrap_platform
+    sample_phase=phase
     phase='stage1-transport'
     try:
+        _require(sample_phase in (report.PHASE,report.ASM_BACKEND_PHASE),'unsupported ASM sample phase')
         args=_paths()
         binding=transport.validate_transport(**args)
         stage,_=_read(args['stage_receipt_path'])
@@ -138,6 +143,9 @@ def prepare(command,source,runtime,log_path):
         owner={'schema':OWNER_SCHEMA,'status':'prepared','producer':args['lease'],'source':source,
                'compiler':image,'runtime':runtime_records,'map_binding_sha256':_record(args['binding_path'])['sha256'],
                'argv':command,'log_path':str(log_path),'capture_dir':str(capture)}
+        if sample_phase==report.ASM_BACKEND_PHASE:
+            owner['schema']=BACKEND_OWNER_SCHEMA
+            owner['phase']=sample_phase
         launch._write_new(receipt,owner)
         owner_record=_record(receipt)
     except Exception as exc:
@@ -154,6 +162,8 @@ def prepare(command,source,runtime,log_path):
         os.replace(partial,WORK/'launch.json')
     env={PREFIX+'_DIR':str(capture),PREFIX+'_IMAGE':image['path'],PREFIX+'_IMAGE_SHA256':image['sha256'],
          PREFIX+'_SOURCE_COMMIT':source['commit'],PREFIX+'_SOURCE_SHA256':source['source_sha256']}
+    if sample_phase==report.ASM_BACKEND_PHASE:
+        env[PREFIX+'_PHASE']=sample_phase
     return env,observed
 
 
@@ -228,10 +238,16 @@ def build_report(*,image_path,map_path,binding_path,stage_receipt_path,shared_re
     stage,_=_read(stage_receipt_path);shared,_=_read(shared_receipt_path);bundle_record=_record(bundle_manifest_path)
     owner,owner_record=_read(owner_path);coordinator,coordinator_record=_read(launch_path)
     terminal,terminal_record=_read(terminal_path)
-    report._keys(owner,{'schema','status','producer','source','compiler','runtime','map_binding_sha256','argv','log_path','capture_dir'},'ASM stage owner')
+    backend=owner.get('schema')==BACKEND_OWNER_SCHEMA
+    sample_phase=report.ASM_BACKEND_PHASE if backend else report.PHASE
+    owner_keys={'schema','status','producer','source','compiler','runtime','map_binding_sha256','argv','log_path','capture_dir'}
+    if backend:
+        owner_keys.add('phase')
+        _require(owner.get('phase')==sample_phase,'ASM owner phase differs')
+    report._keys(owner,owner_keys,'ASM stage owner')
     report._record(owner['compiler']);_runtime_bound(owner['runtime'],stage)
     source=_source_bound(owner['source'],binding,stage,shared)
-    _require(owner['schema']==OWNER_SCHEMA and owner['status']=='prepared' and owner['producer']==lease==binding['producer']
+    _require(owner['schema']==(BACKEND_OWNER_SCHEMA if backend else OWNER_SCHEMA) and owner['status']=='prepared' and owner['producer']==lease==binding['producer']
              and owner['map_binding_sha256']==_record(binding_path)['sha256']
              and owner['compiler']=={'path':binding['compiler_producer_path'],'sha256':binding['compiler_sha256'],'bytes':binding['compiler_bytes']},
              'ASM owner image/source/map/lease differs')
@@ -244,10 +260,14 @@ def build_report(*,image_path,map_path,binding_path,stage_receipt_path,shared_re
     _require(coordinator['schema']==COORDINATOR_SCHEMA and coordinator['status']=='launched'
              and coordinator['owner_sha256']==owner_record['sha256'] and coordinator['argv']==argv
              and report._uint(coordinator['pid']) and coordinator['pid']>0,'ASM coordinator actual Popen differs')
-    report._keys(terminal,{'schema','status','module','index','pid','coordinator_pid','attempt_token','argv','returncode','artifact_kind',
-                           'compiler_image_sha256','source_commit','source_sha256','files'},'ASM selected terminal')
+    terminal_keys={'schema','status','module','index','pid','coordinator_pid','attempt_token','argv','returncode','artifact_kind',
+                   'compiler_image_sha256','source_commit','source_sha256','files'}
+    if backend:
+        terminal_keys.add('phase')
+        _require(terminal.get('phase')==sample_phase,'ASM terminal phase differs')
+    report._keys(terminal,terminal_keys,'ASM selected terminal')
     index=terminal['index'];pid=terminal['pid']
-    _require(terminal['schema']==TERMINAL_SCHEMA and terminal['status']=='ok' and terminal['module']==MODULE
+    _require(terminal['schema']==(BACKEND_TERMINAL_SCHEMA if backend else TERMINAL_SCHEMA) and terminal['status']=='ok' and terminal['module']==MODULE
              and report._uint(index) and report._uint(pid) and pid>0 and pid!=coordinator['pid']
              and terminal['coordinator_pid']==coordinator['pid'] and type(terminal['returncode']) is int and terminal['returncode']==0
              and terminal['artifact_kind']=='ASM' and bundle.valid_digest(terminal['attempt_token'])
@@ -278,7 +298,7 @@ def build_report(*,image_path,map_path,binding_path,stage_receipt_path,shared_re
     samples=_captured_file(directory,files['sample'],report.MAX_SAMPLE_BYTES,keep=True)
     header=transport._json(samples.split(b'\n',1)[0])
     sample_meta={**files['sample'],'count':header['count'],'dropped':header['dropped']}
-    pcs,dropped=report._samples(samples,{'module':MODULE,'index':index,'pid':pid,'manifest':files['manifest'],'sample':sample_meta},binding,asm=True)
+    pcs,dropped=report._samples(samples,{'module':MODULE,'index':index,'pid':pid,'manifest':files['manifest'],'sample':sample_meta},binding,asm=True,phase=sample_phase)
     log_record,resources_record=_observations(log_path,resources_path,owner,terminal)
     outer,outer_record=_read(outer_guard_path);outer_owner,outer_owner_record=_read(outer_owner_path)
     guard_env=outer.get('environment',{})
@@ -288,7 +308,7 @@ def build_report(*,image_path,map_path,binding_path,stage_receipt_path,shared_re
              and outer_owner.get('guard_result_sha256')==outer_record['sha256'] and _full_source(outer_owner.get('source'))==source
              and outer_owner.get('producer')==lease and outer_owner.get('manifest_sha256')==bundle_record['sha256']
              and outer.get('cwd')==original_root and outer.get('timeout_s')==1800
-             and type(guard_env) is dict and guard_env.get(MARKER)=='1'
+             and type(guard_env) is dict and guard_env.get(MARKER)==('backend' if backend else '1')
              and guard_env.get('PCC_CI_STAGE1_MANIFEST_SHA256')==bundle_record['sha256']
              and guard_env.get('PCC_CI_STAGE1_MANIFEST')==str(Path(original_root)/transport.BUNDLE_MANIFEST)
              and guard_env.get('PCC_CURRENT_PCC1')==owner['compiler']['path']
@@ -304,15 +324,15 @@ def build_report(*,image_path,map_path,binding_path,stage_receipt_path,shared_re
     _require(gc in ('0','1') and gc_detail in ('0','1') and (gc_detail=='0' or gc=='1'),
              'actual outer GC recording flags differ')
     totals,unique,ambiguous,unknown=report._attribute(image_path,map_path,binding,pcs)
-    return {'schema':REPORT_SCHEMA,'status':'ok' if pcs else 'no_samples','producer':lease,'source':source,
+    return {'schema':BACKEND_REPORT_SCHEMA if backend else REPORT_SCHEMA,'status':'ok' if pcs else 'no_samples','producer':lease,'source':source,
             'compiler_sha256':binding['compiler_sha256'],'map_sha256':binding['map_sha256'],'map_binding_sha256':owner['map_binding_sha256'],
             'owner_sha256':owner_record['sha256'],'coordinator_sha256':coordinator_record['sha256'],'terminal_sha256':terminal_record['sha256'],
             'outer_guard_sha256':outer_record['sha256'],'outer_owner_sha256':outer_owner_record['sha256'],
             'outer_guard_status':outer['status'],'outer_guard_returncode':outer['returncode'],'outer_owner_status':outer_owner['status'],
             'stage_log_sha256':log_record['sha256'],'stage_resources_sha256':resources_record['sha256'],
-            'module':MODULE,'index':index,'pid':pid,'coordinator_pid':coordinator['pid'],'artifact_kind':'ASM','phase':report.PHASE,
+            'module':MODULE,'index':index,'pid':pid,'coordinator_pid':coordinator['pid'],'artifact_kind':'ASM','phase':sample_phase,
             'artifact_sha256':files['artifact']['sha256'],'input_sha256':{k:files[k]['sha256'] for k in ('manifest','source','ast','exports')},
-            'sample_sha256':files['sample']['sha256'],'period_ns':report.ASM_PERIOD_NS,'capacity':report.CAPACITY,
+            'sample_sha256':files['sample']['sha256'],'period_ns':report.ASM_BACKEND_PERIOD_NS if backend else report.ASM_PERIOD_NS,'capacity':report.CAPACITY,
             'worker_gc_recording':{'gc':gc=='1','detail':gc_detail=='1'},
             'capture_censored':bool(dropped),'counts':{'stored':len(pcs),'dropped':dropped,**totals},
             'unique_functions':unique,'ambiguous_pcs':ambiguous,'unknown_pcs':unknown,

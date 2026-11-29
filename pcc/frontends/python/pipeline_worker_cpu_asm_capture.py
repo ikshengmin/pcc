@@ -45,6 +45,9 @@ def prepare(tasks, specs, *, native):
         directory = os.environ.get(_PREFIX + '_DIR', '')
         if not native or not directory or not _path(directory) or _exists(directory):
             return None
+        phase = os.environ.get(_PREFIX + '_PHASE', 'frontend_generate')
+        if phase not in ('frontend_generate', 'backend_call'):
+            return None
         image = os.environ.get(_PREFIX + '_IMAGE', '')
         image_sha = os.environ.get(_PREFIX + '_IMAGE_SHA256', '')
         commit = os.environ.get(_PREFIX + '_SOURCE_COMMIT', '')
@@ -96,7 +99,7 @@ def prepare(tasks, specs, *, native):
             if not _path(ir_dir) or not _path(result):
                 return None
             state = {'directory': directory, 'image': image, 'image_sha256': image_sha,
-                     'source_commit': commit, 'source_sha256': source_sha,
+                     'source_commit': commit, 'source_sha256': source_sha, 'phase': phase,
                      'position': position, 'index': index, 'argv': list(argv),
                      'paths': paths, 'hashes': hashes, 'ir_dir': ir_dir, 'result': result,
                      'token': '', 'pid': 0, 'attempted': False, 'refused': False}
@@ -121,6 +124,8 @@ def bind_start(state, position, argv, vector, token, retries):
               '_MANIFEST': state['paths'][0], '_IMAGE_SHA256': state['image_sha256'],
               '_SOURCE_COMMIT': state['source_commit'], '_SOURCE_SHA256': state['source_sha256'],
               '_MANIFEST_SHA256': state['hashes'][0], '_OUTPUT_KIND': 'ASM'}
+    if state['phase'] == 'backend_call':
+        values['_PHASE'] = state['phase']
     clean = [entry for entry in clean if not entry.startswith(_SAMPLE + '_') and not entry.startswith(_SAMPLE + '=')]
     for suffix in values:
         clean.append(_SAMPLE + suffix + '=' + values[suffix])
@@ -194,7 +199,8 @@ def _publish(state, pid):
             or header.get('source_commit') != state['source_commit']
             or header.get('source_sha256') != state['source_sha256']
             or header.get('status') != 'ok' or header.get('phase_complete') is not True
-            or header.get('phase') != 'frontend_generate' or header.get('period_ns') != 20000000
+            or header.get('phase') != state['phase']
+            or header.get('period_ns') != (40000000 if state['phase'] == 'backend_call' else 20000000)
             or header.get('capacity') != 8192):
         return
     count = header.get('count')
@@ -229,6 +235,9 @@ def _publish(state, pid):
                 'artifact_kind': 'ASM', 'compiler_image_sha256': state['image_sha256'],
                 'source_commit': state['source_commit'], 'source_sha256': state['source_sha256'],
                 'files': files}
+    if state['phase'] == 'backend_call':
+        terminal['schema'] = 'pcc.worker-cpu-pc-asm-terminal.v2'
+        terminal['phase'] = state['phase']
     partial = os.path.join(directory, 'terminal.json.partial')
     final = os.path.join(directory, 'terminal.json')
     with open(partial, 'x', encoding='utf-8') as stream:

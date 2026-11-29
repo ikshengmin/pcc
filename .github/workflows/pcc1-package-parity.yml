@@ -1626,7 +1626,7 @@ jobs:
         env:
           PCC_PROFILE_COORDINATOR_MEMORY: "1"
           # Only this original native Stage2 owner, never a second compile.
-          PCC_BOOTSTRAP_STAGE2_WORKER_CPU_PC: ${{ github.event_name == 'push' && matrix.platform == 'linux-x86_64' && steps.stage1_function_map.outcome == 'success' && contains(github.event.head_commit.message, '[stage2-x64-worker-pc]') && '1' || '0' }}
+          PCC_BOOTSTRAP_STAGE2_WORKER_CPU_PC: ${{ github.event_name == 'push' && matrix.platform == 'linux-x86_64' && steps.stage1_function_map.outcome == 'success' && contains(github.event.head_commit.message, '[stage2-x64-worker-pc-backend]') && !contains(github.event.head_commit.message, '[stage2-x64-worker-pc]') && 'backend' || (github.event_name == 'push' && matrix.platform == 'linux-x86_64' && steps.stage1_function_map.outcome == 'success' && contains(github.event.head_commit.message, '[stage2-x64-worker-pc]') && !contains(github.event.head_commit.message, '[stage2-x64-worker-pc-backend]') && '1' || '0') }}
           # One explicit checkpoint, existing Stage2 owner only.
           PCC_PROFILE_WORKER_GC: ${{ github.event_name == 'push' && matrix.platform == 'linux-x86_64' && contains(github.event.head_commit.message, '[stage2-gc-detail]') && '1' || '0' }}
           PCC_PROFILE_WORKER_GC_DETAIL: ${{ github.event_name == 'push' && matrix.platform == 'linux-x86_64' && contains(github.event.head_commit.message, '[stage2-gc-detail]') && '1' || '0' }}
@@ -1643,7 +1643,7 @@ jobs:
 
       - name: Validate optional original Stage2 ASM worker CPU PCs
         id: stage2_worker_cpu_pc
-        if: ${{ !cancelled() && needs.validation-plan.outputs.legacy == 'true' && github.event_name == 'push' && matrix.platform == 'linux-x86_64' && steps.stage1_function_map.outcome == 'success' && contains(github.event.head_commit.message, '[stage2-x64-worker-pc]') && (steps.bootstrap_owner.outcome == 'success' || steps.bootstrap_owner.outcome == 'failure') }}
+        if: ${{ !cancelled() && needs.validation-plan.outputs.legacy == 'true' && github.event_name == 'push' && matrix.platform == 'linux-x86_64' && steps.stage1_function_map.outcome == 'success' && ((contains(github.event.head_commit.message, '[stage2-x64-worker-pc]') && !contains(github.event.head_commit.message, '[stage2-x64-worker-pc-backend]')) || (contains(github.event.head_commit.message, '[stage2-x64-worker-pc-backend]') && !contains(github.event.head_commit.message, '[stage2-x64-worker-pc]'))) && (steps.bootstrap_owner.outcome == 'success' || steps.bootstrap_owner.outcome == 'failure') }}
         timeout-minutes: 2
         run: uv run --frozen --no-sync python scripts/ci_stage2_worker_cpu_asm.py --optional-ci
 

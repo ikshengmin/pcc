@@ -164,3 +164,54 @@ def test_selected_generation_route_refuses_pidx_sidecar():
     for key in ('validate_direct','emit_text_control','direct_passes'):
         assert not eval(condition, {}, {**ordinary,key:True})
     assert not eval(condition, {}, {**ordinary,'worker_cpu_pc_request':None})
+
+
+def test_backend_phase_requires_actual_asm_selection(tmp_path,monkeypatch):
+    m=owner();path,manifest,out=fixture(tmp_path,monkeypatch)
+    monkeypatch.setenv('PCC_PROFILE_WORKER_CPU_PC_PHASE','backend_call')
+    assert request(m,path,manifest) is None
+    manifest['module_names']=['pcc.frontends.python.codegen.class_gen']
+    monkeypatch.setenv('PCC_PROFILE_WORKER_CPU_PC_MODULE',manifest['module_names'][0])
+    monkeypatch.setenv('PCC_PROFILE_WORKER_CPU_PC_OUTPUT_KIND','ASM')
+    monkeypatch.setenv('PCC_DIRECT_INDEXED_NATIVE_OBJECT','0')
+    r=request(m,path,manifest)
+    assert r['phase']=='backend_call' and r['period_ns']==40000000
+    monkeypatch.setenv('PCC_PROFILE_WORKER_CPU_PC_PHASE','unknown')
+    assert request(m,path,manifest) is None
+
+
+@pytest.mark.parametrize('problem',['','error','refused','restore-fatal'])
+def test_backend_sample_actual_emitter_arguments_and_restore(tmp_path,monkeypatch,problem):
+    from pcc.backend import target_objects
+    m=owner();path,manifest,out=fixture(tmp_path,monkeypatch)
+    manifest['module_names']=['pcc.frontends.python.codegen.class_gen']
+    monkeypatch.setenv('PCC_PROFILE_WORKER_CPU_PC_MODULE',manifest['module_names'][0])
+    monkeypatch.setenv('PCC_PROFILE_WORKER_CPU_PC_OUTPUT_KIND','ASM')
+    monkeypatch.setenv('PCC_PROFILE_WORKER_CPU_PC_PHASE','backend_call')
+    monkeypatch.setenv('PCC_DIRECT_INDEXED_NATIVE_OBJECT','0')
+    r=request(m,path,manifest);events=[];model(m,monkeypatch,events,stop=-100 if problem=='restore-fatal' else 3)
+    def begin(buffer,count,period):
+        assert (buffer,count,period)==(123,8192,40000000)
+        events.append('start')
+        return -3 if problem=='refused' else 0
+    monkeypatch.setattr(m,'_start',begin)
+    module=object(); timing=object(); plans=object(); error=ValueError('original')
+    def emitter(actual,*,optimize,stack_map_plans_out,phase_timing):
+        assert actual is module and optimize is True and stack_map_plans_out is plans and phase_timing is timing
+        events.append('emit')
+        if problem=='error': raise error
+        return 'exact emitted ASM'
+    monkeypatch.setattr(target_objects,'emit_indexed_assembly',emitter)
+    if problem=='error':
+        with pytest.raises(ValueError) as caught:m.backend_asm_sampled(module,plans,timing,r)
+        assert caught.value is error and events==['alloc','start','emit','stop']
+    elif problem=='restore-fatal':
+        with pytest.raises(SystemExit):m.backend_asm_sampled(module,plans,timing,r)
+        assert events==['alloc','start','emit','stop','fatal']
+    else:
+        assert m.backend_asm_sampled(module,plans,timing,r)=='exact emitted ASM'
+        assert events==(['alloc','start','emit'] if problem=='refused' else ['alloc','start','emit','stop','drop','read','read','read'])
+    if problem: assert list(out.iterdir())==[]
+    else:
+        [sample]=list(out.iterdir());h=json.loads(sample.read_text().splitlines()[0])
+        assert h['phase']=='backend_call' and h['period_ns']==40000000

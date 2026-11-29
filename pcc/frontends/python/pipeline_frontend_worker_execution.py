@@ -938,6 +938,7 @@ def run_codegen_worker(
 
                         generated_module = generate_sampled(codegen, worker_cpu_pc_request)
                     elif (worker_cpu_pc_request is not None and worker_cpu_pc_request['asm']
+                            and worker_cpu_pc_request['phase'] == 'frontend_generate'
                             and scoped_owner and emit_direct and not native_object_output
                             and not indexed_sidecar_output and not validate_direct
                             and not emit_text_control and not direct_passes):
@@ -1047,6 +1048,7 @@ def run_codegen_worker(
                                 )
                             )
                         if (worker_cpu_pc_request is not None and worker_cpu_pc_request['asm']
+                                and worker_cpu_pc_request['phase'] == 'frontend_generate'
                                 and not native_object_output
                                 and codegen.module._direct_indexed_fallback_records == 0):
                             from pcc.frontends.python.pipeline_worker_cpu_sampler import mark_asm_zero
@@ -1219,15 +1221,31 @@ def run_codegen_worker(
                                 phase_timing.add(2, phase_started)
                         elif not indexed_sidecar_output:
                             phase_started = phase_timing.start() if phase_timing is not None else 0
-                            direct_asm = emit_indexed_assembly(
-                                direct_module,
-                                optimize=True,
-                                stack_map_plans_out=(
-                                    direct_stack_map_plans
-                                    if direct_packed_stack_maps else None
-                                ),
-                                phase_timing=phase_timing,
-                            )
+                            if (worker_cpu_pc_request is not None and worker_cpu_pc_request['asm']
+                                    and worker_cpu_pc_request['phase'] == 'backend_call'
+                                    and scoped_owner and emit_direct and not native_object_output
+                                    and not indexed_sidecar_output and not validate_direct
+                                    and not emit_text_control and not direct_passes
+                                    and direct_target == 'x86_64-unknown-linux-gnu'
+                                    and codegen.module._direct_indexed_fallback_records == 0):
+                                from pcc.frontends.python.pipeline_worker_cpu_sampler import backend_asm_sampled, mark_asm_zero
+
+                                direct_asm = backend_asm_sampled(
+                                    direct_module,
+                                    direct_stack_map_plans if direct_packed_stack_maps else None,
+                                    phase_timing, worker_cpu_pc_request,
+                                )
+                                mark_asm_zero(worker_cpu_pc_request)
+                            else:
+                                direct_asm = emit_indexed_assembly(
+                                    direct_module,
+                                    optimize=True,
+                                    stack_map_plans_out=(
+                                        direct_stack_map_plans
+                                        if direct_packed_stack_maps else None
+                                    ),
+                                    phase_timing=phase_timing,
+                                )
                             if phase_timing is not None:
                                 phase_timing.add(2, phase_started)
                         if (

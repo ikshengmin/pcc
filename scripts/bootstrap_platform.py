@@ -401,7 +401,7 @@ def run_chain(gc_backend, out_dir, *, stage_limit=3, timeout=2400, stage1_timeou
     failure_command = None
     runtime_identity = None
     configuration = build_configuration(target)
-    stage2_worker_cpu_pc = os.environ.get("PCC_BOOTSTRAP_STAGE2_WORKER_CPU_PC", "") == "1"
+    stage2_worker_cpu_pc = os.environ.get("PCC_BOOTSTRAP_STAGE2_WORKER_CPU_PC", "")
     environment = _stage_environment(gc_backend, jobs, rss_limit)
     stage1_worker_traceback = environment.pop("PCC_BOOTSTRAP_STAGE1_WORKER_TRACEBACK", "") == "1"
     stage1_admission_log = environment.pop("PCC_BOOTSTRAP_STAGE1_ADMISSION_LOG", "")
@@ -510,13 +510,18 @@ def run_chain(gc_backend, out_dir, *, stage_limit=3, timeout=2400, stage1_timeou
                         stage_env = profiled_env
                     output.unlink(missing_ok=True)
                     stage2_observation = {}
-                    if (stage2_worker_cpu_pc and stage == 2 and str(gc_backend) == "0"
+                    if (stage2_worker_cpu_pc in ("1", "backend") and stage == 2 and str(gc_backend) == "0"
                             and target == "x86_64-unknown-linux-gnu" and shared is not None):
                         try:
                             from scripts import ci_stage2_worker_cpu_asm
 
-                            sample_env, observe = ci_stage2_worker_cpu_asm.prepare(
-                                command, source, runtime, out_dir / f"stage{stage}.log")
+                            if stage2_worker_cpu_pc == "backend":
+                                sample_env, observe = ci_stage2_worker_cpu_asm.prepare(
+                                    command, source, runtime, out_dir / f"stage{stage}.log",
+                                    phase="backend_call")
+                            else:
+                                sample_env, observe = ci_stage2_worker_cpu_asm.prepare(
+                                    command, source, runtime, out_dir / f"stage{stage}.log")
                             stage_env.update(sample_env)
                             stage2_observation["observe_stage2_launch"] = observe
                         except Exception as exc:
