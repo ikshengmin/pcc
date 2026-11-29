@@ -676,15 +676,18 @@ def test_backend_prior_byte_binding_is_exact_and_detects_stale_task_mutation():
         case.doCleanups()
 
 
+@pytest.mark.parametrize("target", ["arm64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-pc-windows-msvc"])
 @pytest.mark.parametrize("frontend_model", ["host-codegen-v1", "host-codegen-module-v1"])
 @pytest.mark.parametrize("frontend_host,backend_host", [(False, False), (False, True), (True, False), (True, True)])
 def test_split_models_classify_frontend_and_backend_prefixes_independently(
-        tmp_path, monkeypatch, frontend_host, backend_host, frontend_model):
+        tmp_path, monkeypatch, frontend_host, backend_host, frontend_model, target):
     from tests.python import test_host_indexed_process_split as fixture
     from pcc.frontends.python import pipeline_frontend_indexed_stage as stage
     from pcc.frontends.python import worker_process_pool as pool
 
     prepared = fixture._stage_fixture(tmp_path, monkeypatch, count=1)
+    from pcc.frontends.python import pipeline_targets
+    monkeypatch.setattr(pipeline_targets, "host_target_triple", lambda: target)
     if frontend_host:
         prepared["frontend_tasks"][0]["startup_prior_model"] = frontend_model
     captured = []
@@ -704,5 +707,87 @@ def test_split_models_classify_frontend_and_backend_prefixes_independently(
     )
     assert len(captured) == 2
     assert captured[0].get("startup_prior_model") == ("host-indexed-frontend-v1" if frontend_host else None)
-    assert captured[1].get("startup_prior_model") == ("host-indexed-backend-v2" if backend_host else None)
+    expected = "host-indexed-backend-v3" if backend_host and target == "arm64-apple-darwin" else "host-indexed-backend-v2"
+    assert captured[1].get("startup_prior_model") == (expected if backend_host else None)
+    assert "|" + expected + "|PCO|optimize=1" in captured[1]["class"]
     assert prepared["frontend_tasks"][0].get("startup_prior_model") == (frontend_model if frontend_host else None)
+
+def test_backend_v3_fixed_floor_and_conservative_zero_denominator():
+    model = "host-indexed-backend-v3"
+    floor = policy.peak_reservation(64 * MIB)
+    item = task(model)
+    item.update(inputs=[100, 3, 2, 10, 4], input_ready=True, prior_input_bytes=180)
+    prior = floor + 6 * (50 * 10 + 60 * 4)
+    assert policy.task_startup_prior_bytes(item) == prior
+    assert policy.task_startup_prior_bytes(dict(item, input_ready=False)) == 0
+    assert policy.task_startup_prior_bytes(dict(item, startup_prior_model="host-indexed-backend-v2")) == floor + 740
+    for bad in ([1] * 46, [1, 1, 1, -1, 0]):
+        with pytest.raises(policy.WorkerMemoryError, match="sealed kernel shape"):
+            policy.task_startup_prior_bytes(dict(item, inputs=bad))
+    zero = dict(item, inputs=[100, 3, 2, 0, 0])
+    assert policy.task_startup_prior_bytes(zero) == floor
+    for sample_prior, peak in ((floor, 64*MIB), (floor, 80*MIB), (floor+37, 2**100+1)):
+        row = (item["class"], [], peak, (model, sample_prior))
+        padded = policy.peak_reservation(peak)
+        expected = max(prior, (prior*padded+floor-1)//floor) if sample_prior == floor else max(prior, floor + ((prior-floor)*max(0,padded-floor)+sample_prior-floor-1)//(sample_prior-floor))
+        assert policy.estimated_task_bytes(item, [row]) == expected
+        assert policy._choose_task_estimate(item, [row], {}) == expected
+        assert policy.estimated_task_bytes(dict(item, input_ready=False), [row]) == 0
+    with pytest.raises(policy.WorkerMemoryError, match="prior binding"):
+        policy.estimated_task_bytes(item, [(item["class"], [], 64*MIB, (model, floor-1))])
+    assert policy.estimated_task_bytes(dict(item, incomplete_peak_bytes=2**30), []) == policy.peak_reservation(2**30)
+
+
+# Actual sealed 47-lane shapes and observed RSS from Mac CI Stage1 #661
+# (training), #662/#663 (holdouts). This is a small representative subset;
+# the full 1,896-row chronological replay is retained outside the repository.
+def test_backend_v3_historical_sealed_shapes_keep_fixed_cost_unscaled():
+    rows = [
+        (661, 'class_gen', 661.60392075, 777.859182791, 1609433088,
+         [11749626, 727, 7088, 1699552, 209056, 1381924, 179076, 294704, 34208, 1415360, 171056, 353840, 42764, 1415360, 171056, 121163, 14017, 484652, 56068, 13524, 3168, 29704, 6336, 17963, 1604, 0, 0, 589408, 68416, 147352, 17104, 3672, 348, 3440, 328, 112000, 13656, 147352, 17104, 12812, 2222, 1389720, 165152, 173715, 20644, 366398, 43364]),
+        (661, 'type_infer', 955.331534166, 1037.542208083, 1609646080,
+         [9449049, 540, 6593, 1262952, 133392, 992532, 109336, 252844, 39380, 1090784, 126000, 272696, 31500, 1090784, 126000, 98176, 12691, 392704, 50764, 28130, 4416, 57824, 8832, 10543, 855, 2, 2, 505688, 78760, 126422, 19690, 3542, 682, 3280, 680, 84656, 7904, 126422, 19690, 8224, 754, 1099104, 119296, 137388, 14912, 286729, 34959]),
+        (661, '_l1_codegen_static_methods', 2418.969796625, 2426.808226833, 202981376,
+         [2088336, 208, 2438, 101888, 7872, 76828, 9488, 8568, 2228, 71964, 7564, 17991, 1891, 71964, 7564, 3662, 628, 14648, 2512, 2862, 568, 6000, 1136, 34, 22, 0, 0, 17136, 4456, 4284, 1114, 280, 272, 280, 272, 5792, 576, 4284, 1114, 310, 138, 74376, 10064, 9297, 1258, 17074, 1944]),
+        (661, 'urllib', 4981.122528958, 4981.333874458, 43663360,
+         [8314, 3, 15, 88, 64, 72, 60, 44, 20, 108, 72, 27, 18, 108, 72, 12, 6, 48, 24, 20, 20, 40, 40, 0, 0, 0, 0, 88, 40, 22, 10, 0, 0, 0, 0, 0, 0, 22, 10, 0, 0, 176, 120, 22, 15, 14, 10]),
+        (662, 'class_gen', 825.68292425, 951.362810291, 1865236480,
+         [11749626, 727, 7088, 1699552, 209056, 1381924, 179076, 294704, 34208, 1415360, 171056, 353840, 42764, 1415360, 171056, 121163, 14017, 484652, 56068, 13524, 3168, 29704, 6336, 17963, 1604, 0, 0, 589408, 68416, 147352, 17104, 3672, 348, 3440, 328, 112000, 13656, 147352, 17104, 12812, 2222, 1389720, 165152, 173715, 20644, 366398, 43364]),
+        (662, 'type_infer', 951.718873875, 1049.255783791, 1719566336,
+         [9449049, 540, 6593, 1262952, 133392, 992532, 109336, 252844, 39380, 1090784, 126000, 272696, 31500, 1090784, 126000, 98176, 12691, 392704, 50764, 28130, 4416, 57824, 8832, 10543, 855, 2, 2, 505688, 78760, 126422, 19690, 3542, 682, 3280, 680, 84656, 7904, 126422, 19690, 8224, 754, 1099104, 119296, 137388, 14912, 286729, 34959]),
+        (662, '_l1_codegen_static_methods', 2583.075633875, 2588.847789208, 200720384,
+         [2088336, 208, 2438, 101888, 7872, 76828, 9488, 8568, 2228, 71964, 7564, 17991, 1891, 71964, 7564, 3662, 628, 14648, 2512, 2862, 568, 6000, 1136, 34, 22, 0, 0, 17136, 4456, 4284, 1114, 280, 272, 280, 272, 5792, 576, 4284, 1114, 310, 138, 74376, 10064, 9297, 1258, 17074, 1944]),
+        (662, 'urllib', 4728.630182166, 4728.852974375, 43122688,
+         [8314, 3, 15, 88, 64, 72, 60, 44, 20, 108, 72, 27, 18, 108, 72, 12, 6, 48, 24, 20, 20, 40, 40, 0, 0, 0, 0, 88, 40, 22, 10, 0, 0, 0, 0, 0, 0, 22, 10, 0, 0, 176, 120, 22, 15, 14, 10]),
+        (663, 'class_gen', 857.559062375, 1036.269455375, 1722908672,
+         [11860677, 727, 7143, 1723168, 232448, 1400192, 197196, 297420, 36916, 1431680, 187212, 357920, 46803, 1431680, 187212, 122418, 15263, 489672, 61052, 13712, 3176, 30080, 6352, 18212, 1853, 0, 0, 594840, 73832, 148710, 18458, 3740, 348, 3492, 328, 113760, 15400, 148710, 18458, 12998, 2408, 1404264, 179520, 175533, 22440, 370620, 47561]),
+        (663, 'type_infer', 1216.877298583, 1346.322708, 1621688320,
+         [9449049, 540, 6593, 1262952, 133392, 992532, 109336, 252844, 39380, 1090784, 126000, 272696, 31500, 1090784, 126000, 98176, 12691, 392704, 50764, 28130, 4416, 57824, 8832, 10543, 855, 2, 2, 505688, 78760, 126422, 19690, 3542, 682, 3280, 680, 84656, 7904, 126422, 19690, 8224, 754, 1099104, 119296, 137388, 14912, 286729, 34959]),
+        (663, '_l1_codegen_static_methods', 3182.856996541, 3192.303540375, 193953792,
+         [2088336, 208, 2438, 101888, 7872, 76828, 9488, 8568, 2228, 71964, 7564, 17991, 1891, 71964, 7564, 3662, 628, 14648, 2512, 2862, 568, 6000, 1136, 34, 22, 0, 0, 17136, 4456, 4284, 1114, 280, 272, 280, 272, 5792, 576, 4284, 1114, 310, 138, 74376, 10064, 9297, 1258, 17074, 1944]),
+        (663, 'urllib', 5560.6322455, 5560.895955875, 44171264,
+         [8314, 3, 15, 88, 64, 72, 60, 44, 20, 108, 72, 27, 18, 108, 72, 12, 6, 48, 24, 20, 20, 40, 40, 0, 0, 0, 0, 88, 40, 22, 10, 0, 0, 0, 0, 0, 0, 22, 10, 0, 0, 176, 120, 22, 15, 14, 10]),
+    ]
+    floor = policy.peak_reservation(64 * MIB)
+    for run in (661, 662, 663):
+        observations = []
+        events = []
+        for source_run, name, start, retire, peak, shape in rows:
+            if source_run != run:
+                continue
+            item = task("host-indexed-backend-v3")
+            item.update(inputs=shape, input_ready=True,
+                        prior_input_bytes=shape[0] + 8 * sum(shape[3::2]))
+            events.extend([(start, False, item, peak), (retire, True, item, peak)])
+        for _, retired, item, peak in sorted(events, key=lambda event: event[0]):
+            var = 50 * sum(item["inputs"][3::2]) + 60 * sum(item["inputs"][4::2])
+            assert policy.task_startup_prior_bytes(item) == floor + 6 * var
+            if retired:
+                observations.append(policy.completed_task_observation(item, peak))
+            else:
+                forecast = policy.estimated_task_bytes(item, observations)
+                assert forecast == policy._choose_task_estimate(item, observations, {})
+                assert forecast >= policy.peak_reservation(peak)
+                # In these held-out samples the initial slope six is sufficient:
+                # none of the preceding completions increases it.
+                assert forecast == floor + 6 * var

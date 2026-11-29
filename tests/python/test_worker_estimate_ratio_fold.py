@@ -75,7 +75,7 @@ def assert_selection_equal(tasks, observations, active=(), available=2**40, widt
 
 
 def test_all_modeled_priors_and_exact_integer_ratios():
-    owners = [task(), task(model="host-indexed-backend-v1")]
+    owners = [task(), task(model="host-indexed-backend-v1"), task(model="host-indexed-backend-v3")]
     for model in ("host-export-v1", "host-summary-v1", "host-codegen-v1",
                   "host-indexed-frontend-v1"):
         owner = task(execution_class=model, model=model)

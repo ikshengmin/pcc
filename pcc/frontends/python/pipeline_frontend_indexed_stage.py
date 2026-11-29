@@ -77,6 +77,9 @@ def run_host_indexed_stage(commands, manifest_paths, result_paths, chunks,
             task["startup_prior_model"] = "host-indexed-frontend-v1"
     backend_host_prior = (sys.implementation.name == "cpython"
                           and list(worker_prefix) == [sys.executable, "-m", "pcc"])
+    backend_model = "host-indexed-backend-v2"
+    if backend_host_prior and target == "arm64-apple-darwin":
+        backend_model = "host-indexed-backend-v3"
     order, _bands = resource_task_order(frontend_tasks)
     width = min(jobs, count)
     all_commands = []
@@ -126,7 +129,7 @@ def run_host_indexed_stage(commands, manifest_paths, result_paths, chunks,
         backend_command += " ".join(shell_quote_arg(part) for part in (sidecar, output, "PCO"))
         all_commands.append(backend_command)
         all_tasks.append({
-            "class": task["class"] + "|host-indexed-backend-v2|PCO|optimize=1",
+            "class": task["class"] + "|" + backend_model + "|PCO|optimize=1",
             "inputs": [0] * 47,
             "estimate_bytes": 0,
             "report_path": output + ".rss",
@@ -142,7 +145,7 @@ def run_host_indexed_stage(commands, manifest_paths, result_paths, chunks,
             "input_ready": False,
         })
         if backend_host_prior:
-            all_tasks[-1]["startup_prior_model"] = "host-indexed-backend-v2"
+            all_tasks[-1]["startup_prior_model"] = backend_model
         outputs[index] = (sidecar, output)
     budget = worker_tree_budget_bytes(os.environ.get("PCC_WORKER_TREE_BUDGET_BYTES", ""))
     run_resource_worker_processes(

@@ -386,7 +386,7 @@ def test_malformed_history_keeps_exact_error_and_lazy_width_exit(bad):
 def test_independent_differential_all_models_floors_retries_and_large_integers():
     rng = random.Random(714223)
     models = ["host-export-v1", "host-summary-v1", "host-codegen-v1",
-              "host-indexed-frontend-v1", "host-indexed-backend-v1", "host-indexed-backend-v2", ""]
+              "host-indexed-frontend-v1", "host-indexed-backend-v1", "host-indexed-backend-v2", "host-indexed-backend-v3", ""]
     for _ in range(120):
         owners = [task(rng.randrange(1, 10000), str(rng.randrange(3))) for _ in range(7)]
         for owner in owners:

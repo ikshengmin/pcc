@@ -24,6 +24,8 @@ RESOURCE_REPORT_ENV = "PCC_WORKER_RESOURCE_REPORT"
 RESOURCE_TOKEN_ENV = "PCC_WORKER_RESOURCE_TOKEN"
 RESOURCE_REPORT_SCHEMA = "pcc.worker-resource.v2"
 RSS_HEADROOM_BYTES = 134217728
+# Existing 64 MiB base with the existing 5/4 margin and RSS headroom.
+_INDEXED_BACKEND_FIXED_BYTES = 218103808
 STATE_MAX_AGE_SECONDS = 2.0
 
 
@@ -98,8 +100,9 @@ def acquire_shared_pool_slot(tree_path: str, tree_budget: int):
 
 
 def is_indexed_backend_prior_model(model) -> bool:
-    """Backend priors sized from a sealed PIDX handoff (v1 bytes, v2 shape)."""
-    return model == "host-indexed-backend-v1" or model == "host-indexed-backend-v2"
+    """Backend priors sized from a sealed PIDX handoff (v1 bytes, v2/v3 shape)."""
+    return (model == "host-indexed-backend-v1" or model == "host-indexed-backend-v2"
+            or model == "host-indexed-backend-v3")
 
 
 def peak_reservation(peak_bytes: int) -> int:
@@ -157,7 +160,13 @@ def task_startup_prior_bytes(task) -> int:
         if (len(shape) < 5 or len(shape) % 2 == 0
                 or any(type(value) is not int or value < 0 for value in shape)):
             raise WorkerMemoryError("indexed worker prior needs the sealed kernel shape")
-        return peak_reservation(64 * mib + 40 * sum(shape[3::2]) + 48 * sum(shape[4::2]))
+        variable = 40 * sum(shape[3::2]) + 48 * sum(shape[4::2])
+        if model == "host-indexed-backend-v3":
+            # CPython Darwin split backends: #661 max variable-only ratio
+            # 5.81; round up to six. Both #662/#663 held-out runs covered
+            # all 632 padded completion peaks. This is a soft forecast.
+            variable *= 6
+        return peak_reservation(64 * mib + variable)
     inputs = task["inputs"]
     if len(inputs) != 6 or any(type(value) is not int or value < 0 for value in inputs):
         raise WorkerMemoryError("host worker prior needs nonnegative source/AST/export bytes")
@@ -240,7 +249,23 @@ def estimated_task_bytes(task, observations) -> int:
                 raise WorkerMemoryError("worker observation prior binding differs")
             # Arbitrary-precision integer ceil avoids float precision loss,
             # division by zero, and fixed-width intermediate overflow.
-            scaled = (prior * peak_reservation(peak) + fitted[1] - 1) // fitted[1]
+            if model == "host-indexed-backend-v3":
+                if fitted[1] < _INDEXED_BACKEND_FIXED_BYTES:
+                    raise WorkerMemoryError("worker observation prior binding differs")
+                padded = peak_reservation(peak)
+                if prior == 0:
+                    scaled = 0
+                elif fitted[1] == _INDEXED_BACKEND_FIXED_BYTES:
+                    # Zero-variable observations cannot define a variable slope.
+                    # An excess uses the conservative original whole ratio.
+                    scaled = (prior * padded + fitted[1] - 1) // fitted[1]
+                else:
+                    variable_prior = prior - _INDEXED_BACKEND_FIXED_BYTES
+                    variable_fit = fitted[1] - _INDEXED_BACKEND_FIXED_BYTES
+                    variable_peak = max(0, padded - _INDEXED_BACKEND_FIXED_BYTES)
+                    scaled = _INDEXED_BACKEND_FIXED_BYTES + (variable_prior * variable_peak + variable_fit - 1) // variable_fit
+            else:
+                scaled = (prior * peak_reservation(peak) + fitted[1] - 1) // fitted[1]
             estimate = max(estimate, scaled)
         elif input_envelope_covers(inputs, task["inputs"]):
             estimate = max(estimate, peak_reservation(peak))
@@ -277,9 +302,19 @@ def _modeled_observation_ratio(observations, execution_class, model):
                 or type(peak) is not int or peak <= 0):
             return None
         padded = peak_reservation(peak)
-        if padded * denominator > numerator * fitted[1]:
+        fit = fitted[1]
+        if model == "host-indexed-backend-v3":
+            if fit < _INDEXED_BACKEND_FIXED_BYTES:
+                return None
+            if fit == _INDEXED_BACKEND_FIXED_BYTES:
+                if padded > fit:
+                    return None  # Whole-ratio fallback cannot share this fold.
+                continue
+            fit -= _INDEXED_BACKEND_FIXED_BYTES
+            padded = max(0, padded - _INDEXED_BACKEND_FIXED_BYTES)
+        if padded * denominator > numerator * fit:
             numerator = padded
-            denominator = fitted[1]
+            denominator = fit
     return numerator, denominator
 
 
@@ -322,6 +357,8 @@ def _choose_task_estimate(task, observations, ratio_cache) -> int:
     # ceil is monotone, so max(ceil(P * each ratio)) equals this one ceil.
     # Keep arbitrary-precision cross products and the existing raw/fixed floors.
     numerator, denominator = ratio
+    if model == "host-indexed-backend-v3" and prior > 0:
+        return max(estimate, _INDEXED_BACKEND_FIXED_BYTES + ((prior - _INDEXED_BACKEND_FIXED_BYTES) * numerator + denominator - 1) // denominator)
     return max(estimate, (prior * numerator + denominator - 1) // denominator)
 
 
