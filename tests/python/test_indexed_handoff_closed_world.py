@@ -176,36 +176,41 @@ def test_handoff_provider_closed_world_aarch64(tmp_path, monkeypatch):
         # all owned providers itself; nothing is reconstructed by the test.
         compile_python_multi([str(SOURCE)], str(output), module_names=[PROVIDER],
                              entry_module=PROVIDER, **options)
+        with output.open("rb") as stream:
+            receipt["ir_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
         text = output.read_text(encoding="utf-8")
-        receipt["ir_sha256"] = _sha256(output.read_bytes())
         receipt["phase"] = "closure-and-bodies"
         markers = list(SECTION.finditer(text))
         assert markers and not text[:markers[0].start()].strip()
         names = [match.group(1) for match in markers]
         assert len(names) == len(set(names)), "duplicate provider sections"
         assert set(names) == set(sources), ("unexpected/missing owned provider", names)
-        sections = {match.group(1): text[match.end():markers[index + 1].start()
-                    if index + 1 < len(markers) else len(text)]
-                    for index, match in enumerate(markers)}
         receipt["closure_modules"] = names
         # Reject native fallback stubs and executed CPython dependencies in
         # the entire closure. Legitimate provider exception branches remain
         # legal; NotImplementedError rejection is specific to helper bodies.
         assert "strict.nolib.stub" not in text, "closure contains native fallback stub"
         assert not CPY_CALL.search(text), "closure contains a CPython fallback call"
-        provider_text = sections[PROVIDER]
-        for name in declared:
-            symbol = "user_" + PROVIDER.replace(".", "_") + "_" + name
-            _function(provider_text, symbol)
-            receipt["verified_functions"].append(name)
-        receipt["body_guard_negative_controls"] = _check_body_guard(
-            provider_text, "user_" + PROVIDER.replace(".", "_") + "_" + declared[0])
         receipt["phase"] = "owned-whole-output-verification"
         whole = verify_ir_text(text)
         assert Counter(function.name for function in whole.functions) == Counter(
             DEFINITION.findall(text)), "owned parser omitted or duplicated a definition"
         receipt["verified_closure_definition_count"] = len(whole.functions)
         del whole
+        # Only the helper needs a separate section. The whole closure and
+        # its parsed representation must not overlap with all section copies.
+        provider_index = names.index(PROVIDER)
+        provider_end = (markers[provider_index + 1].start()
+                        if provider_index + 1 < len(markers) else len(text))
+        provider_text = text[markers[provider_index].end():provider_end]
+        del markers, text
+        receipt["phase"] = "closure-and-bodies"
+        for name in declared:
+            symbol = "user_" + PROVIDER.replace(".", "_") + "_" + name
+            _function(provider_text, symbol)
+            receipt["verified_functions"].append(name)
+        receipt["body_guard_negative_controls"] = _check_body_guard(
+            provider_text, "user_" + PROVIDER.replace(".", "_") + "_" + declared[0])
         receipt["phase"] = "indexed-aarch64-emission"
         provider_module = verify_ir_text(provider_text)
         assert provider_module.triple == target
