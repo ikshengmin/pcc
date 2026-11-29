@@ -757,7 +757,9 @@ class SourceParser:
                 # Bounded constructor payload field declarations, never
                 # instance methods, arbitrary types or mutable fields.
                 if not (mods == {"private", "final"} and self.peek().text == "int"
-                        and self.peek(2).text in {";", ",", "="}):
+                        and (self.peek(2).text in {";", ",", "="}
+                             or (self.peek(1).text == "[" and self.peek(2).text == "]"
+                                 and self.peek(4).text in {";", ",", "="}))):
                     self.peek().error("only ordinary static source methods are implemented", code="java.unsupported.instance-methods")
             if self.peek().text == "<":
                 self.peek().error("source method results require boolean, integral primitives or void",
@@ -774,7 +776,8 @@ class SourceParser:
             if self.peek().text != "(":
                 self.require_no_override("a field")
                 if (not self.class_model and isinstance(result_type, ArrayType) and
-                        not {"static", "final"} <= mods):
+                        not {"static", "final"} <= mods
+                        and not (mods == {"private", "final"} and result_type == ArrayType("int"))):
                     result.error("array fields require shared Java storage and class initialization",
                                  code="java.unsupported.array-storage")
                 if (not self.class_model and isinstance(result_type, NamedType) and
@@ -1212,11 +1215,11 @@ class SourceParser:
                     node = Node("receiver_field", member, member.text)
         elif token.text == "null":
             node = Node("null", token)
-        elif not self.class_model and not self.static_initializer_depth and token.text == "new" and self.peek().text in ARRAY_COMPONENTS:
+        elif not self.class_model and not self.static_initializer_depth and not self.native_constructor_depth and token.text == "new" and self.peek().text in ARRAY_COMPONENTS:
             # The native array domain admits only top-level local initializers.
             token.error("array creation expressions require shared NullPointerException/NegativeArraySizeException "
                         "support and managed root ownership", code="java.unsupported.array-storage")
-        elif (self.class_model or self.static_initializer_depth) and token.text == "new" and self.peek().text in ARRAY_COMPONENTS:
+        elif (self.class_model or self.static_initializer_depth or self.native_constructor_depth) and token.text == "new" and self.peek().text in ARRAY_COMPONENTS:
             node = self.primitive_array_creation(token)
         elif (token.text == "new" and
               re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", self.peek().text) and

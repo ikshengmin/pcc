@@ -176,6 +176,8 @@ class SourceLowerer:
             return ir.Constant(self.i32, array_length(self.method, node.symbol))
         if kind == "array_access":
             return self.arrays.load(self.statics.slot(node.symbol), node.dtype, self.array_index(node.children[1]))
+        if kind == "native_instance_array_length":
+            return self.references.read_array_field_length(node)
         if kind == "native_instance_int":
             return self.references.read_scalar_field(node)
         if kind == "name":

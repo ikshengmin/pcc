@@ -458,3 +458,153 @@ def test_scalar_constructor_rechecks_current_plan_and_read_lineage(mutation):
         field.initializer = Node("null", field.initializer.token, dtype="null")
     with pytest.raises(UnsupportedJava):
         SourceLowerer(program, "x86_64-unknown-linux-gnu", project.programs).lower(("run", "()I"))
+
+
+# The next reduced component preserves the two original int-array declarations
+# and allocation statements. The original loops/reference fields are not
+# replaced or claimed as compiled.
+ARRAY_FIELD_CONSTRUCTOR = SCALAR_CONSTRUCTOR.replace(
+    "  private final int size;",
+    "  private final int[] expTable;\n  private final int[] logTable;\n  private final int size;"
+).replace(
+    "    this.generatorBase = b;",
+    "    this.generatorBase = b;\n\n    expTable = new int[size];\n    logTable = new int[size];"
+).replace("next(1),next(2),next(3)", "next(1),2,next(3)").replace(
+    "(FIRST==ALIAS?100:0)+SECOND.size;",
+    "(FIRST==ALIAS?100:0)+SECOND.size+FIRST.expTable.length+FIRST.logTable.length+ALIAS.expTable.length+SECOND.logTable.length;"
+)
+
+
+def test_zxing_array_constructor_prefix_owns_real_child_edges_and_known_length(monkeypatch):
+    import hashlib
+    from pathlib import Path
+    original = (Path(__file__).resolve().parents[2] /
+        "projects/zxing-3.5.4/core/src/main/java/com/google/zxing/common/reedsolomon/GenericGF.java").read_bytes()
+    assert hashlib.sha256(original).hexdigest() == "512a921b17327a5f4228a203e8dc73cb8c9dff9d6f9a8a9094afd5654aa4a982"
+    for fragment in (b"  private final int[] expTable;\n  private final int[] logTable;",
+                     b"    expTable = new int[size];\n    logTable = new int[size];"):
+        assert fragment in original and fragment in ARRAY_FIELD_CONSTRUCTOR.encode()
+    forbid_bytecode_or_external_owner(monkeypatch)
+    from pcc.frontends.java.artifact import method_symbol
+    compiled = compile_source(ARRAY_FIELD_CONSTRUCTOR, filename="GenericGF.java")
+    text = str(compiled.module)
+    assert compiled.managed_runtime and compiled.emit_object().startswith(b"\x7fELF")
+    assert "[i64 1, i64 12, i64 0, i64 4, i64 2, i64 0]" in text
+    assert "[i64 1, i64 0, i64 4, i64 4, i64 0, i64 0]" in text
+    make = compiled.module.globals[method_symbol("GenericGF","make","()LGenericGF;")].render()
+    alloc_rows = [line for line in make.splitlines() if "call" in line and "@pcc_rt_managed_alloc" in line]
+    calls = [line for line in make.splitlines() if "call" in line and method_symbol("GenericGF","next","(I)I") in line]
+    assert len(alloc_rows) == 3 and len(calls) == 2
+    assert "i32 1" in calls[0] and "i32 3" in calls[1]
+    assert make.index(alloc_rows[0]) < make.index(calls[0]) < make.index(calls[1]) < make.index(alloc_rows[1]) < make.index(alloc_rows[2])
+    stores = [line for line in make.splitlines() if "call" in line and "@pcc_rt_managed_ref_store" in line]
+    assert len(stores) == 2 and "i64 0" in stores[0] and "i64 1" in stores[1]
+    owner = "GenericGF".encode().hex()
+    init = compiled.module.globals["__pcc_java_static_"+owner+"_initialize"].render()
+    assert init.count("@pcc_rt_managed_ref_store") == 4
+    assert "java_object_array_allocation_failed" in init and "java_object_array_store_failed" in init
+    for block in init.split("\n\n"):
+        if block.startswith("java_object_array_allocation_failed"):
+            assert "@pcc_rt_managed_drop" in block and "@pcc_rt_java_class_publish" in block and "i32 0)" in block
+            assert "load ptr" not in block and "unreachable" in block
+        if block.startswith("java_object_array_store_failed"):
+            assert block.count("@pcc_rt_managed_drop") == 2 and "@pcc_rt_java_class_publish" in block and "i32 0)" in block
+            assert "unreachable" in block
+    run = compiled.module.globals[compiled.entry_symbol].render()
+    assert run.count("@pcc_rt_managed_ref_load") == 4
+    assert run.count("@pcc_rt_managed_element_count") == 4
+    assert run.count("@pcc_rt_managed_drop") >= 4
+
+
+@pytest.mark.parametrize("fragment", [
+    "private final int[] data;private A(int n){this.value=n;data=new int[n+1];}static int run(){return 42;}",
+    "private final int[] data;private A(int n){data=new int[n];this.value=n;}static int run(){return 42;}",
+    "private final int[] data;private A(int n){this.value=n;data=new int[n];data=new int[n];}static int run(){return 42;}",
+    "private final int[] data;private A(int n){this.value=n;}static int run(){return 42;}",
+    "private final int[] data;private A(int data){this.value=data;data=new int[data];}static int run(){return 42;}",
+    "private final long[] data;private A(int n){this.value=n;data=new int[n];}static int run(){return 42;}",
+    "private final int[] data;private A(int n){this.value=n;data=new int[n];}static A make(int n){return new A(n);}static int run(){return 42;}",
+    "private final int[] data;private A(int n){this.value=n;data=new int[n];}static int run(){new A(-1);return 42;}",
+    "private final int[] data;private A(int n){this.value=n;data=new int[n];}static int run(){new A(65537);return 42;}",
+    "private final int[] data;private A(int n){this.value=n;data=new int[n];}static final A X=null;static int run(){return X.data.length;}",
+    "private final int[] data;private A(int n){this.value=n;data=new int[n];}static final A X=new A(2);static int run(){return X.data[0];}",
+    "private final int[] data;private A(int n){this.value=n;data=new int[n];}static final A X=new A(2);static int run(){A X=null;return X.data.length;}",
+])
+def test_array_field_constructor_rejects_dynamic_or_unowned_shapes_before_ir(fragment, monkeypatch):
+    from pcc.frontends.java.source_lowering import SourceLowerer
+    monkeypatch.setattr(SourceLowerer,"lower",lambda *_:pytest.fail("unowned constructor reached IR"))
+    with pytest.raises(JavaError):
+        compile_source("class A{private final int value;"+fragment+"}")
+
+
+@pytest.mark.integration
+@pytest.mark.xdist_group(name="java-raw-reference")
+@pytest.mark.pcc_gate(unavailable=None if os.environ.get("PCC_JAVA_RAW_REFERENCE") else
+                      "select an existing development JDK with PCC_JAVA_RAW_REFERENCE")
+def test_array_field_constructor_identical_source_selected_jdk(tmp_path):
+    from pathlib import Path
+    from tests.java.test_source_raw_reference import JVM_LIMITS, record_process, tool_identity
+    java = Path(os.environ["PCC_JAVA_RAW_REFERENCE"]).resolve(strict=True)
+    before = tool_identity(java)
+    source = tmp_path / "GenericGF.java"
+    source.write_bytes(ARRAY_FIELD_CONSTRUCTOR.encode())
+    observer = tmp_path / "PccArrayFieldObserve.java"
+    observer.write_text("""public class PccArrayFieldObserve {
+      public static void main(String[] args) throws Exception {
+        System.out.println(GenericGF.run());
+        GenericGF x=GenericGF.make();
+        System.out.println(GenericGF.order());
+        for(String n:new String[]{"size","primitive","generatorBase"}){
+          var f=GenericGF.class.getDeclaredField(n);f.setAccessible(true);
+          System.out.println(f.getInt(x));
+        }
+        var exp=GenericGF.class.getDeclaredField("expTable");
+        var log=GenericGF.class.getDeclaredField("logTable");
+        exp.setAccessible(true);log.setAccessible(true);
+        int[] a=(int[])exp.get(x),b=(int[])log.get(x);
+        System.out.println(a!=b);
+        System.out.println(a.length);System.out.println(b.length);
+        System.out.println(a[0]+a[1]+b[0]+b[1]);
+      }
+    }""")
+    compiler = record_process((str(java), *JVM_LIMITS, "--module", "jdk.compiler/com.sun.tools.javac.Main",
+                               "-proc:none", "-encoding", "UTF-8", "-source", "21", "-target", "21",
+                               "-classpath", str(tmp_path), "-d", str(tmp_path), str(source), str(observer)),
+                              tmp_path, "compile", 20)
+    assert compiler[0] == 0, compiler
+    actual = record_process((str(java), *JVM_LIMITS, "-cp", str(tmp_path), "PccArrayFieldObserve"),
+                            tmp_path, "execute", 20)
+    assert actual == (0,b"258\n13\n2\n1\n3\ntrue\n2\n2\n0\n",b"")
+    assert source.read_bytes() == ARRAY_FIELD_CONSTRUCTOR.encode()
+    assert tool_identity(java) == before
+
+
+@pytest.mark.parametrize("mutation", ("size-value", "size-token", "dimension-binding", "duplicate-edge"))
+def test_array_field_constructor_rechecks_exact_current_bound_and_edges(mutation):
+    from pcc.frontends.java.source_lowering import SourceLowerer
+    from pcc.frontends.java.source_project import SourceProject
+    from pcc.frontends.java.source_syntax import SourceParser
+    program = SourceParser(ARRAY_FIELD_CONSTRUCTOR, "GenericGF.java").parse()
+    project = SourceProject([program]).analyze()
+    ctor = program.constructors[0]
+    if mutation == "size-value":
+        program.fields[0].initializer.children[1].constant = 65537
+    elif mutation == "size-token":
+        program.fields[0].initializer.children[1].value = "65537"
+    elif mutation == "dimension-binding":
+        ctor.body.children[3].children[0].children[0].symbol = ctor.parameters[0]
+    else:
+        ctor.body.children.append(ctor.body.children[3])
+    with pytest.raises(UnsupportedJava):
+        SourceLowerer(program, "x86_64-unknown-linux-gnu", project.programs).lower(("run", "()I"))
+
+
+@pytest.mark.parametrize("count", (0, 65536))
+def test_array_field_constructor_bounds_admit_only_exact_literal_endpoints(count, monkeypatch):
+    forbid_bytecode_or_external_owner(monkeypatch)
+    source = ("class A{private final int value;private final int[] data;"
+              "private A(int n){this.value=n;data=new int[n];}"
+              "static final A X=new A("+str(count)+");static int run(){return X.data.length;}}")
+    program = compile_source(source)
+    assert program.managed_runtime and program.emit_object().startswith(b"\x7fELF")
+    assert "@pcc_rt_managed_ref_store" in str(program.module)

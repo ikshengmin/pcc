@@ -55,6 +55,7 @@ class NativeReferenceLowering:
     def begin_frame(self):
         self.copy_output = None
         self.allocation_output = None
+        self.child_output = None
 
     def borrowed_copy(self, value):
         """Use one entry alloca per method, never allocate stack slots in a loop.
@@ -107,9 +108,9 @@ class NativeReferenceLowering:
         if owner is None:
             owner = lower.method.owner
         program = next(p for p in lower.programs if p.name == owner)
-        from .source_static_constructors import check_static_constructor_declarations, scalar_constructor_plan
+        from .source_static_constructors import check_static_constructor_declarations, native_constructor_plan, check_constructor_array_arguments
         check_static_constructor_declarations(program)
-        plan = scalar_constructor_plan(program, program.constructors[0]) if len(program.constructors) == 1 else None
+        plan = native_constructor_plan(program, program.constructors[0]) if len(program.constructors) == 1 else None
         if (program.enclosing_name is not None or program.superclass is not None
                 or program.interfaces or len(program.constructors) != 1
                 or len(node.children) != len(program.constructors[0].parameters)
@@ -119,7 +120,10 @@ class NativeReferenceLowering:
                 or node.value.arguments or node.value.diamond):
             node.token.error("unproven empty constructor binding",
                              code="java.unsupported.constructor-execution")
+        check_constructor_array_arguments(plan, node)
         lower.statics.trigger(owner)
+        scalar_count = sum(1 for field, _, _ in plan or () if field.dtype == "int")
+        reference_count = len(plan or ()) - scalar_count
         if owner not in self.object_descriptors:
             word = ir.IntType(64)
             descriptor = ir.GlobalVariable(lower.module, ir.ArrayType(word, 6),
@@ -127,8 +131,7 @@ class NativeReferenceLowering:
             descriptor.linkage = "private"
             descriptor.global_constant = True
             descriptor.initializer = ir.Constant(descriptor.value_type, [
-                ir.Constant(word, n) for n in (1, 4 * len(plan) if plan is not None else 0, 0,
-                                                4 if plan is not None else 1, 0, 0)])
+                ir.Constant(word, n) for n in (1, 4 * scalar_count, 0, 4 if scalar_count else 1, reference_count, 0)])
             self.object_descriptors[owner] = descriptor
         if self.allocation_output is None:
             entry = ir.IRBuilder(lower.function.entry_basic_block)
@@ -166,9 +169,84 @@ class NativeReferenceLowering:
             payload = self.external("pcc_rt_managed_data", self.pointer, [self.pointer])
             base = builder.call(payload, [result])
             for field, offset, index in plan:
-                place = builder.gep(base, [ir.Constant(ir.IntType(64), offset)])
-                builder.store(arguments[index], builder.bitcast(place, lower.i32.as_pointer()), align=4)
+                if field.dtype == "int":
+                    place = builder.gep(base, [ir.Constant(ir.IntType(64), offset)])
+                    builder.store(arguments[index], builder.bitcast(place, lower.i32.as_pointer()), align=4)
+                else:
+                    self.construct_array_field(node, result, offset, arguments[index])
         return result
+
+    def child_scratch(self):
+        lower = self.lowerer
+        if self.child_output is None:
+            entry = ir.IRBuilder(lower.function.entry_basic_block)
+            entry.position_at_start(lower.function.entry_basic_block)
+            self.child_output = entry.alloca(self.pointer, name="java_object_child_out")
+            lower.builder.position_at_end(lower.builder.block)
+        return self.child_output
+
+    def child_failure(self, status, label, owners):
+        lower = self.lowerer
+        builder = lower.builder
+        ready = lower.function.append_basic_block(label + "_ready")
+        failed = lower.function.append_basic_block(label + "_failed")
+        builder.cbranch(builder.icmp_unsigned("==", status, ir.Constant(lower.i32, 0)), ready, failed)
+        builder.position_at_end(failed)
+        for owner in owners:
+            self.drop(owner)
+        if lower.statics.initializing is not None:
+            lower.statics.publish(False)
+        message = lower.arrays.failure_message()
+        fatal = self.external("pcc_debug_fatal_py", ir.VoidType(), [self.pointer])
+        zero = ir.Constant(lower.i32, 0)
+        builder.call(fatal, [builder.gep(message, [zero, zero])])
+        builder.unreachable()
+        builder.position_at_end(ready)
+
+    def construct_array_field(self, node, parent, index, length):
+        lower = self.lowerer
+        builder = lower.builder
+        output = self.child_scratch()
+        i64 = ir.IntType(64)
+        allocate = self.external("pcc_rt_managed_alloc", lower.i32,
+                                 [self.pointer, i64, self.pointer.as_pointer()])
+        descriptor = builder.bitcast(lower.arrays.descriptor("int"), self.pointer)
+        status = builder.call(allocate, [descriptor, builder.sext(length, i64), output])
+        self.child_failure(status, "java_object_array_allocation", [parent])
+        child = builder.load(output)
+        store = self.external("pcc_rt_managed_ref_store", lower.i32, [self.pointer, i64, self.pointer])
+        status = builder.call(store, [parent, ir.Constant(i64, index), child])
+        self.child_failure(status, "java_object_array_store", [child, parent])
+        # The parent's real traced edge now owns the child. Retire only
+        # the temporary root, never smuggle a raw pointer into the payload.
+        self.drop(child)
+
+    def read_array_field_length(self, node):
+        lower = self.lowerer
+        builder = lower.builder
+        binding, field = node.symbol
+        from .source_native_statics import known_nonnull_nominal
+        program = next(p for p in lower.programs if p.name == lower.method.owner)
+        qualifier, member, suffix = node.value.split(".")
+        fields = tuple(f for f in program.fields if "static" not in f.modifiers and f.dtype == ArrayType("int"))
+        indices = [i for i,f in enumerate(fields) if f is field]
+        if (suffix != "length" or len(indices) != 1 or field.token.text != member
+                or binding.field.token.text != qualifier or binding.field.owner != program.name
+                or binding.field.native_storage is not binding or not known_nonnull_nominal(binding)
+                or binding.dtype != ClassType(program.name)):
+            node.token.error("unproven native array field length", code="java.unsupported.array-storage")
+        parent = builder.load(lower.statics.slot(binding))
+        output = self.child_scratch()
+        i64 = ir.IntType(64)
+        load = self.external("pcc_rt_managed_ref_load", lower.i32,
+                             [self.pointer, i64, self.pointer.as_pointer()])
+        status = builder.call(load, [parent, ir.Constant(i64, indices[0]), output])
+        self.child_failure(status, "java_object_array_load", [])
+        child = builder.load(output)
+        count = self.external("pcc_rt_managed_element_count", i64, [self.pointer])
+        length = builder.call(count, [child])
+        self.drop(child)
+        return builder.trunc(length, lower.i32)
 
     def read_scalar_field(self, node):
         lower = self.lowerer
@@ -177,7 +255,7 @@ class NativeReferenceLowering:
         from .source_native_statics import known_nonnull_nominal
         program = next(p for p in lower.programs if p.name == lower.method.owner)
         qualifier, member = node.value.split(".")
-        fields = tuple(f for f in program.fields if "static" not in f.modifiers)
+        fields = tuple(f for f in program.fields if "static" not in f.modifiers and f.dtype == "int")
         offsets = [4*i for i,f in enumerate(fields) if f is field]
         if (len(offsets) != 1 or field.dtype != "int" or field.token.text != member
                 or binding.field.token.text != qualifier or binding.field.owner != program.name

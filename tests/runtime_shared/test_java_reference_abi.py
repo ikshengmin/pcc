@@ -291,3 +291,81 @@ def test_scalar_constructor_native_payload_and_roots_survive_collection(tmp_path
     result = subprocess.run([str(executable)], capture_output=True, timeout=8)
     assert (result.returncode, result.stdout, result.stderr) == (0, b"", b"")
     assert object_identity(ROOT, selected.parent) == identity
+
+@pytest.mark.integration
+@pytest.mark.xdist_group(name="java-managed-reference")
+@pytest.mark.pcc_gate(probe=lambda: bool(os.environ.get("PCC_RUNTIME_ARCHIVE")) and
+                      (os.environ.get("PCC_CI_REQUIRE_JAVA_MANAGED_INPUT")=="1" or bool(os.environ.get("PCC_JAVA_MANAGED_OBJECT"))) and sys.platform=="linux"
+                      and platform.machine()=="x86_64")
+def test_array_field_constructor_native_child_edges_survive_collection(tmp_path, monkeypatch):
+    from pcc.driver.project import TranslationUnit
+    from pcc.frontends.c.evaluator.c_evaluator import CEvaluator
+    from scripts.ci_validation_java_managed import object_identity
+    from tests.owned_runtime_c_fixture import admitted_runtime
+    from tests.java.test_source_frontend import forbid_bytecode_or_external_owner
+    from tests.java.test_source_managed_reference_calls import ARRAY_FIELD_CONSTRUCTOR
+
+    archive = admitted_runtime()
+    selected = Path(os.environ["PCC_JAVA_MANAGED_OBJECT"]).resolve(strict=True)
+    assert selected.name == "py_shared_managed.o"
+    identity = object_identity(ROOT, selected.parent)
+    local = tmp_path / selected.name
+    payload = selected.read_bytes()
+    assert hashlib.sha256(payload).hexdigest() == identity["sha256"]
+    local.write_bytes(payload)
+    with monkeypatch.context() as patch:
+        forbid_bytecode_or_external_owner(patch)
+        program = compile_sources({"GenericGF.java": ARRAY_FIELD_CONSTRUCTOR}, entry_class="GenericGF")
+        assert program.managed_runtime
+        obj = tmp_path / "array-field-constructor.o"
+        obj.write_bytes(program.emit_object())
+        get = method_symbol("GenericGF", "make", "()LGenericGF;")
+        order = method_symbol("GenericGF", "order", "()I")
+        observer = (
+            "extern int " + program.entry_symbol + "(void);"
+            "extern void *" + get + "(void);"
+            "extern int " + order + "(void);"
+            "extern long pcc_gc_scheduler_root_count(void);"
+            "extern long pcc_rt_managed_collect(void);"
+            "extern int pcc_rt_managed_identity_equal(void *,void *);"
+            "extern void pcc_rt_managed_drop(void *);"
+            "extern void *pcc_rt_managed_data(void *);"
+            "extern long pcc_rt_managed_payload_size(void *);"
+            "extern long pcc_rt_managed_element_count(void *);"
+            "extern int pcc_rt_managed_ref_load(void *,long,void **);"
+            "int main(void){long before=pcc_gc_scheduler_root_count();int i=0;"
+            "for(;i<8;i++){if(" + program.entry_symbol + "()!=258)return 66;"
+            "if(pcc_gc_scheduler_root_count()!=before+4)return 67;"
+            "void *a=" + get + "();if(!a||" + order + "()!=13)return 68;"
+            "void *b=" + get + "();if(!b||" + order + "()!=13||pcc_rt_managed_identity_equal(a,b))return 69;"
+            "if(pcc_gc_scheduler_root_count()!=before+6)return 70;"
+            "pcc_rt_managed_collect();"
+            "int *pa=(int*)pcc_rt_managed_data(a),*pb=(int*)pcc_rt_managed_data(b);"
+            "if(pa[0]!=2||pa[1]!=1||pa[2]!=3||pb[0]!=2||pb[1]!=1||pb[2]!=3)return 71;"
+            "if(pcc_rt_managed_payload_size(a)!=12)return 72;"
+            "void *x=0,*y=0,*z=0,*w=0;"
+            "if(pcc_rt_managed_ref_load(a,0,&x)||pcc_rt_managed_ref_load(a,1,&y)||"
+            "pcc_rt_managed_ref_load(b,0,&z)||pcc_rt_managed_ref_load(b,1,&w))return 73;"
+            "if(!x||!y||!z||!w||pcc_rt_managed_identity_equal(x,y)||pcc_rt_managed_identity_equal(x,z)||"
+            "pcc_rt_managed_identity_equal(y,w)||pcc_rt_managed_identity_equal(z,w))return 74;"
+            "if(pcc_gc_scheduler_root_count()!=before+10)return 75;"
+            "if(pcc_rt_managed_element_count(x)!=2||pcc_rt_managed_element_count(y)!=2||"
+            "pcc_rt_managed_element_count(z)!=2||pcc_rt_managed_element_count(w)!=2)return 76;"
+            "int *px=(int*)pcc_rt_managed_data(x),*py=(int*)pcc_rt_managed_data(y),"
+            "*pz=(int*)pcc_rt_managed_data(z),*pw=(int*)pcc_rt_managed_data(w);"
+            "if(px[0]||px[1]||py[0]||py[1]||pz[0]||pz[1]||pw[0]||pw[1])return 77;"
+            "pcc_rt_managed_drop(w);pcc_rt_managed_drop(z);pcc_rt_managed_drop(y);pcc_rt_managed_drop(x);"
+            "pcc_rt_managed_collect();if(pcc_gc_scheduler_root_count()!=before+6)return 78;"
+            "if(pcc_rt_managed_ref_load(a,0,&x)||!x||pcc_rt_managed_element_count(x)!=2)return 79;"
+            "pcc_rt_managed_drop(x);pcc_rt_managed_drop(b);pcc_rt_managed_drop(a);"
+            "pcc_rt_managed_collect();if(pcc_gc_scheduler_root_count()!=before+4)return 80;}"
+            "return 0;}"
+        )
+        evaluator = CEvaluator(backend="self", target_triple=TARGET)
+        units = evaluator.compile_translation_units([TranslationUnit("observe.c", "observe.c", observer)],
+                                                    use_system_cpp=False, use_compile_cache=False)
+        executable = tmp_path / "observe-array-field-constructor"
+        evaluator.emit_executable(units, str(executable), link_args=[str(obj), str(local), str(archive)])
+    result = subprocess.run([str(executable)], capture_output=True, timeout=8)
+    assert (result.returncode, result.stdout, result.stderr) == (0, b"", b"")
+    assert object_identity(ROOT, selected.parent) == identity

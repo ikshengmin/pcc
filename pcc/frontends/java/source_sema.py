@@ -20,7 +20,7 @@ from .source_native_statics import (
 )
 from .source_native_references import reference, resolve_named
 from .source_blank_final import check_blank_final_locals
-from .source_static_constructors import check_static_constructor_declarations, scalar_constructor_plan
+from .source_static_constructors import check_static_constructor_declarations, native_constructor_plan, check_constructor_array_arguments
 
 
 from .source_string_model import MAX_STRING_UNITS, StringSourceConstant
@@ -482,6 +482,20 @@ class SourceAnalyzer(NativeArrayAnalyzer, LocalInferenceAnalyzer):
         assigned.add(node.symbol)
 
     def type_expression(self, node, assigned):
+        if (self.native_array_domain and self.current_field is None
+                and self.current_native_initializer is None and self.method is not None
+                and node.kind == "name" and node.value.count(".") == 2
+                and node.value.endswith(".length")):
+            qualifier, member, _ = node.value.split(".")
+            if not any(qualifier in scope for scope in self.scopes):
+                field = self.instance_fields.get(member)
+                root = self.fields.get(qualifier)
+                if (field is not None and field.dtype == ArrayType("int") and root is not None
+                        and root.dtype == ClassType(self.program.name)
+                        and known_nonnull_nominal(root.native_storage)):
+                    node.kind, node.dtype = "native_instance_array_length", "int"
+                    node.symbol = (root.native_storage, field)
+                    return
         if self.native_array_domain and self.native_array_expression(node, assigned):
             return
         kind, op = node.kind, node.value
@@ -499,11 +513,12 @@ class SourceAnalyzer(NativeArrayAnalyzer, LocalInferenceAnalyzer):
                     and len(program.constructors) == 1):
                 check_static_constructor_declarations(program)
                 constructor = program.constructors[0]
-                scalar_constructor_plan(program, constructor)
+                plan = native_constructor_plan(program, constructor)
                 if len(node.children) == len(constructor.parameters):
                     for argument in node.children:
                         self.expression(argument, assigned)
                         self.assignment_value(argument, "int")
+                    check_constructor_array_arguments(plan, node)
                     node.symbol = constructor
                     node.dtype = ClassType(program.name)
                     return
@@ -549,7 +564,7 @@ class SourceAnalyzer(NativeArrayAnalyzer, LocalInferenceAnalyzer):
                 if not any(qualifier in scope for scope in self.scopes):
                     field = self.instance_fields.get(member)
                     root = self.fields.get(qualifier)
-                    if (field is not None and root is not None and root.dtype == ClassType(self.program.name)
+                    if (field is not None and field.dtype == "int" and root is not None and root.dtype == ClassType(self.program.name)
                             and root.native_storage is not None
                             and known_nonnull_nominal(root.native_storage)):
                         node.kind, node.dtype = "native_instance_int", "int"

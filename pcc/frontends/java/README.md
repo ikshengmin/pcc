@@ -133,10 +133,20 @@ left-to-right arguments, the handle keeps the object rooted, and payload storage
 is resolved only after argument callbacks; fields use declaration-order i32
 offsets. Instance fields never enter static storage. A same-class direct read
 from an earlier constructed static-final owner or its proved alias uses this
-layout; nullable/general receivers, reference fields, arrays as instance fields,
-other constructor bodies, inheritance and dispatch remain rejected. The reduced
-ZXing component retains only the original three scalar declarations and first
-three assignments: the untouched whole project remains unsupported.
+layout; nullable/general receivers and other reference fields,
+other constructor bodies, inheritance and dispatch remain rejected. The next
+constructor slice admits blank private final int[] fields initialized after
+scalar stores from an exact formal parameter (new int[size]). Each call site
+proves the size by an actual nonnegative int literal within the existing
+65536-element bound. The object owns each independently allocated child via
+the shared traced reference slots; temporary child roots are retired only
+after successful storage, and failure drops unpublished owners. A direct
+same-class known-nonnull static reference may read the child array length
+via a checked rooted load. No general array field access, element mutation,
+constructor loops, reference-typed instance fields or dynamic sizes are
+admitted. The reduced ZXing component retains the original three scalar and
+two array declarations/first five assignments: the untouched whole project
+remains unsupported.
 The richer separate class model keeps its existing constructor-body checks.
 
 Complete unchanged source maps exercise this static native path and independent
