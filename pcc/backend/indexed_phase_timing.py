@@ -359,6 +359,80 @@ def _write_event(scope, phase, parent, event, clock_ok, duration_ns, module_name
         pass
 
 
+# Separate ownership from the x86 globals-index marker. Split backend workers
+# are entitled to the canonical finalize observer, but not other optimizations.
+_ORIGINAL_FINALIZE_BEGIN = getattr(ModulePhaseTiming, "begin_backend_finalize", None)
+_ORIGINAL_FINALIZE_COMPLETE = getattr(ModulePhaseTiming, "complete_backend_finalize", None)
+_ORIGINAL_FINALIZE_LOG = _write_event
+_ORIGINAL_FINALIZE_NAME = _bounded_module_name
+if sys.implementation.name == "cpython":
+    import io
+    # The stream seen at import may already be a public observer. Anchor to
+    # CPython's actual stdio object and exact implementation class instead.
+    _ORIGINAL_FINALIZE_STREAM = sys.__stderr__
+    _ORIGINAL_FINALIZE_STREAM_TYPE = io.TextIOWrapper
+    _ORIGINAL_FINALIZE_STREAM_WRITE = getattr(_ORIGINAL_FINALIZE_STREAM_TYPE, "write", None)
+    _ORIGINAL_FINALIZE_STREAM_FLUSH = getattr(_ORIGINAL_FINALIZE_STREAM_TYPE, "flush", None)
+else:
+    _ORIGINAL_FINALIZE_STREAM = sys.stderr
+    _ORIGINAL_FINALIZE_STREAM_TYPE = type(sys.stderr)
+    _ORIGINAL_FINALIZE_STREAM_WRITE = None
+    _ORIGINAL_FINALIZE_STREAM_FLUSH = None
+
+
+def mark_worker_owned_finalize_timing(timer) -> None:
+    if type(timer) is _ORIGINAL_MODULE_PHASE_TIMING:
+        timer._worker_owned_finalize = True
+
+
+def worker_owned_finalize_timing_is_stable(timer) -> bool:
+    if (type(timer) is not _ORIGINAL_MODULE_PHASE_TIMING
+            or ModulePhaseTiming is not _ORIGINAL_MODULE_PHASE_TIMING):
+        return False
+    if sys.implementation.name == "cpython":
+        if (ModulePhaseTiming.__getattribute__ is not object.__getattribute__
+                or ModulePhaseTiming.__setattr__ is not object.__setattr__):
+            return False
+    if getattr(timer, "_worker_owned_finalize", False) is not True:
+        return False
+    if (_ORIGINAL_FINALIZE_BEGIN is None or _ORIGINAL_FINALIZE_COMPLETE is None
+            or _ORIGINAL_MODULE_PHASE_START is None
+            or getattr(ModulePhaseTiming, "begin_backend_finalize", None) is not _ORIGINAL_FINALIZE_BEGIN
+            or getattr(ModulePhaseTiming, "complete_backend_finalize", None) is not _ORIGINAL_FINALIZE_COMPLETE
+            or getattr(ModulePhaseTiming, "start", None) is not _ORIGINAL_MODULE_PHASE_START
+            or _write_event is not _ORIGINAL_FINALIZE_LOG
+            or _bounded_module_name is not _ORIGINAL_FINALIZE_NAME):
+        return False
+    if sys.implementation.name == "cpython":
+        if time.perf_counter_ns is not _ORIGINAL_MODULE_PHASE_CLOCK:
+            return False
+    attrs = getattr(timer, "__dict__", None)
+    if (type(attrs) is not dict or "begin_backend_finalize" in attrs
+            or "complete_backend_finalize" in attrs or "start" in attrs
+            or type(timer.failed) is not bool or type(timer.module_name) is not str):
+        return False
+    stream = sys.stderr
+    if (stream is not _ORIGINAL_FINALIZE_STREAM
+            or type(stream) is not _ORIGINAL_FINALIZE_STREAM_TYPE):
+        return False
+    if sys.implementation.name == "cpython":
+        if (stream is not sys.__stderr__
+                or _ORIGINAL_FINALIZE_STREAM_WRITE is None
+                or _ORIGINAL_FINALIZE_STREAM_FLUSH is None
+                or getattr(type(stream), "write", None) is not _ORIGINAL_FINALIZE_STREAM_WRITE
+                or getattr(type(stream), "flush", None) is not _ORIGINAL_FINALIZE_STREAM_FLUSH):
+            return False
+        attrs = getattr(stream, "__dict__", None)
+        if type(attrs) is dict and ("write" in attrs or "flush" in attrs):
+            return False
+    # Native builtin sys.stderr.write in the unchanged logger lowers to the
+    # fixed fd2 py_sys_stderr_write helper; flush is a native no-op. Neither
+    # dispatches through the file object, and that builtin has no instance
+    # attribute override or string name. The cached stream identity/type and
+    # unchanged logger/method/clock checks above retain the native authority.
+    return True
+
+
 # Fixed x86 module boundaries: receipt-only, overlapping aggregate 2.
 _X86_BACKEND_PROGRESS_PHASES = (
     "prepare_verify", "prepare_layout", "target_memory_passes",

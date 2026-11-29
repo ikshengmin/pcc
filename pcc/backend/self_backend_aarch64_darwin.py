@@ -246,6 +246,7 @@ class _NativeAArch64Emission:
 
     def __init__(self, *, optimize: bool = False, owned_stack_windows: bool = False) -> None:
         self._owned_stack_windows = owned_stack_windows
+        self._owns_window_mask: bool = False
         self._span_owner_transfer: _SpanOwnerTransfer | None = None
         self._peephole_boundary_retirement: _PeepholeBoundaryRetirement | None = None
         direct_semantics = borrow_direct_instruction_semantics() if optimize else None
@@ -504,7 +505,10 @@ class _NativeAArch64Emission:
     def finish_optimized_instructions(self, metadata_labels, cold_fallthrough_edges, phase_timing=None) -> None:
         from .self_backend_aarch64_typed_peepholes import _run_aarch64_typed_peepholes, run_aarch64_typed_peepholes, _owned_timer_is_canonical, _observe_peephole_boundary_permission, _retire_owned_peephole_span
         from .self_backend_aarch64_typed_cfg import run_aarch64_typed_cfg_passes
+        from .self_backend_aarch64_window_mask import NecessaryWindowMask
+        from .self_backend_aarch64_typed_peepholes import _observe_window_mask
         cfg_midpoint_retirement: _PeepholeBoundaryRetirement | None = None
+        window_mask: NecessaryWindowMask | None = None
         try:
             boundary_retirement = self._peephole_boundary_retirement
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
@@ -526,12 +530,27 @@ class _NativeAArch64Emission:
                 _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
                 phase_timing.complete_backend_finalize("typed_validate", started)
                 _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            if self._owns_window_mask and not self.fragments.semantics.verify_each:
+                window_mask = _observe_window_mask(NecessaryWindowMask(), phase_timing)
             if self._owned_stack_windows:
+                if window_mask is not None:
+                    span = _run_aarch64_typed_peepholes(
+                        self.fragments, self.fragments.semantics, self.module_span,
+                        phase_timing=phase_timing, owned_stack_windows=True,
+                        span_owner_transfer=self._span_owner_transfer,
+                        boundary_retirement=boundary_retirement, window_mask=window_mask,
+                    )
+                else:
+                    span = _run_aarch64_typed_peepholes(
+                        self.fragments, self.fragments.semantics, self.module_span,
+                        phase_timing=phase_timing, owned_stack_windows=True,
+                        span_owner_transfer=self._span_owner_transfer,
+                        boundary_retirement=boundary_retirement,
+                    )
+            elif window_mask is not None:
                 span = _run_aarch64_typed_peepholes(
                     self.fragments, self.fragments.semantics, self.module_span,
-                    phase_timing=phase_timing, owned_stack_windows=True,
-                    span_owner_transfer=self._span_owner_transfer,
-                    boundary_retirement=boundary_retirement,
+                    phase_timing=phase_timing, window_mask=window_mask,
                 )
             else:
                 span = run_aarch64_typed_peepholes(
@@ -555,7 +574,14 @@ class _NativeAArch64Emission:
                     and self.fragments.spans.generation == prior_generation + 1
                     and _owned_timer_is_canonical(phase_timing)):
                 cfg_midpoint_retirement = _PeepholeBoundaryRetirement(self.fragments)
-            if cfg_midpoint_retirement is None:
+            window_mask = _observe_window_mask(window_mask, phase_timing)
+            if window_mask is not None:
+                span = run_aarch64_typed_cfg_passes(
+                    self.fragments, self.fragments.semantics, span, metadata_labels,
+                    cold_fallthrough_edges, phase_timing=phase_timing,
+                    _midpoint_retirement=cfg_midpoint_retirement, _window_mask=window_mask,
+                )
+            elif cfg_midpoint_retirement is None:
                 span = run_aarch64_typed_cfg_passes(
                     self.fragments, self.fragments.semantics, span, metadata_labels,
                     cold_fallthrough_edges, phase_timing=phase_timing,
@@ -1117,6 +1143,13 @@ def _emit_prepared_aarch64_darwin_lines(
             if native_undefined is not None:
                 from .self_backend_aarch64_typed_peepholes import _owned_timer_is_canonical
                 native_sink = _NativeAArch64Emission(optimize=optimize, owned_stack_windows=_owned_timer_is_canonical(phase_timing))
+                # Only this factory owns the complete private live event stream.
+                # Public sinks and arbitrary timer observers retain every pass.
+                if optimize:
+                    from .indexed_phase_timing import worker_owned_finalize_timing_is_stable
+                    native_sink._owns_window_mask = (
+                        phase_timing is None or worker_owned_finalize_timing_is_stable(phase_timing)
+                    )
                 # Only this factory owns the entire fresh capture lifecycle.
                 # Public sink construction and native scalar storage never grant
                 # permission to consume the old span-owner after mode1.

@@ -22,6 +22,7 @@ from .self_backend_aarch64_fragments import (
     EMISSION_RECORD_DIRECTIVE,
 )
 from .self_backend_value_arena import CompilerInt2, CompilerInt4, CompilerIntArena, CompilerRecordSpanArena
+from .self_backend_aarch64_window_mask import NecessaryWindowMask, ZERO_TEST, CSET_BRANCH, SIGN_LOAD
 
 _RENAMEABLE = frozenset((
     "add", "adds", "sub", "subs", "adrp", "orr", "orn", "and", "ands",
@@ -126,6 +127,9 @@ def _host_positions(p, opcodes: tuple):
         else:
             codes = bytes(map(_HOST_OPCODE_BYTES.__getitem__, headers[0:total * 4:4]))
         sequence = bytes(map(codes.__getitem__, p.ids._values))
+        summary = p.window_mask
+        if summary is not None and not summary.ready:
+            summary.observe_host_initial(sequence)
     except IndexError:
         return None
     pattern = _HOST_PATTERNS.get(opcodes)
@@ -257,8 +261,10 @@ def _retire_owned_peephole_span(fragments, span, permission, phase_timing, run_k
 class _Pass:
     # A pass built without __init__ shares no decoded records.
     decoded_limit: int = 0
+    window_mask: NecessaryWindowMask | None = None
 
-    def __init__(self, fragments, semantics, span):
+    def __init__(self, fragments, semantics, span, window_mask: NecessaryWindowMask | None = None):
+        self.window_mask = window_mask
         self.fragments = fragments
         self.semantics = semantics
         # The opcode view shared with TypedPassContext (see its
@@ -284,6 +290,12 @@ class _Pass:
             records = fragments.records
             record_count = len(records) // 4
             index = len(self.ids) if checked else 0
+            capture_native = (window_mask is not None and window_mask.valid and not window_mask.ready
+                              and self.ids._address != 0 and not checked)
+            if window_mask is not None and not window_mask.ready and (
+                    fragments.spans.length(span) != len(self.ids)
+                    or checked and self.ids._address != 0):
+                window_mask.revoke()
             if (not checked and semantics is fragments.semantics and not semantics.verify_each
                     and getattr(semantics, "complete_records", -1) == record_count
                     and self.ids._address == 0 and type(self.ids._values) is list
@@ -298,8 +310,17 @@ class _Pass:
                     raise EncodeError("AArch64 fragment record ID is invalid")
                 encoded = records.get4_unchecked(record_id)
                 if encoded.second >= 0:
-                    semantics.require_header(record_id)
+                    header = semantics.require_header(record_id)
+                    if capture_native and window_mask is not None:
+                        window_mask.observe_initial(header.first)
+                elif capture_native and window_mask is not None:
+                    if encoded.second not in (EMISSION_RECORD_LABEL, EMISSION_RECORD_EMPTY,
+                                               EMISSION_RECORD_DIRECTIVE, EMISSION_RECORD_MEMORY_PAIR_BARRIER):
+                        window_mask.revoke()
+                    window_mask.observe_initial(0)
                 index += 1
+            if capture_native and window_mask is not None:
+                window_mask.finish_initial()
             self.result = fragments.new_fragment()
         except Exception:
             self.output.close()
@@ -577,6 +598,8 @@ class _Pass:
         return self.new(op, t, word, fixup=kind, symbol=symbol.second)
 
     def finish(self):
+        if self.window_mask is not None:
+            self.window_mask.finish_edits(self.output, self.semantics.headers)
         # New records were transactionally staged on result; the returned root
         # is rebuilt from selected IDs so staging cannot duplicate instructions.
         result = self.fragments.new_fragment()
@@ -584,11 +607,12 @@ class _Pass:
         return result
 
 
-def _run(fragments, semantics, span, mode, owned_matcher_only: bool = False):
-    p = _Pass(fragments, semantics, span)
+def _run(fragments, semantics, span, mode, owned_matcher_only: bool = False, window_mask: NecessaryWindowMask | None = None):
+    p = _Pass(fragments, semantics, span, window_mask) if window_mask is not None else _Pass(fragments, semantics, span)
     try:
         changed = False
         index = 0
+        retained_start: int = 0 if window_mask is not None and window_mask.valid and not owned_matcher_only and mode != 9 and mode != 14 else -1
         function_end = 0
         in_function = False
         loaded = []
@@ -655,6 +679,7 @@ def _run(fragments, semantics, span, mode, owned_matcher_only: bool = False):
             a, b, c, d = (p.rid(index + n) for n in range(4))
             replacement = -2
             consumed = 0
+            dirty_start: int = -1
             if mode in (1, 2):
                 last = b if mode == 1 else c
                 if last >= 0:
@@ -669,6 +694,10 @@ def _run(fragments, semantics, span, mode, owned_matcher_only: bool = False):
                             continue
                         replacement = p.new_move(load[0], store[0], load_op == "ldurb")
                         if replacement != -2:
+                            if retained_start >= 0 and retained_start < index:
+                                p.output.extend_from(p.ids, retained_start, index - retained_start)
+                                retained_start = index
+                            dirty_start = len(p.output)
                             p.output.append(a)
                             if mode == 2:
                                 p.output.append(b)
@@ -707,6 +736,10 @@ def _run(fragments, semantics, span, mode, owned_matcher_only: bool = False):
                 if move and branch and move[0] == branch[1] and _class(move[0]) == "w" and _class(move[1]) == "w" and move[1] != sem.REGISTER_WSP and _scratch(move[0]) and p.false_path(index + 2):
                     replacement = p.new_branch(branch[0], branch[2], move[1])
                     # The taken target may observe the scratch definition.
+                    if retained_start >= 0 and retained_start < index:
+                        p.output.extend_from(p.ids, retained_start, index - retained_start)
+                        retained_start = index
+                    dirty_start = len(p.output)
                     p.output.append(a)
                     consumed = 2
             elif mode == 8 and b >= 0:
@@ -728,6 +761,7 @@ def _run(fragments, semantics, span, mode, owned_matcher_only: bool = False):
                         and p.register(previous, 0) == move[1]
                         and not any(token.first == sem.TOKEN_ADDRESS and token.second in (sem.ADDRESS_PREINDEX, sem.ADDRESS_POSTINDEX) for token in t[1:])):
                         p.output.truncate(len(p.output) - 1)
+                        dirty_start = len(p.output)
                         if p.op(previous) == "mov" and len(t) == 2 and p.register(previous, 1) == move[0]:
                             replacement = p.new_move(move[0], move[0])
                         else:
@@ -749,6 +783,10 @@ def _run(fragments, semantics, span, mode, owned_matcher_only: bool = False):
                     replacement = p.new_branch("b", branch[2]) if branch[0] == "cbz" else a
                     # The taken target can still observe the zero definition.
                     if branch[0] == "cbz":
+                        if retained_start >= 0 and retained_start < index:
+                            p.output.extend_from(p.ids, retained_start, index - retained_start)
+                            retained_start = index
+                        dirty_start = len(p.output)
                         p.output.append(a)
                     consumed = 2
             elif mode == 12 and d >= 0:
@@ -759,6 +797,10 @@ def _run(fragments, semantics, span, mode, owned_matcher_only: bool = False):
                     and dst >= 0 and src >= 0 and _class(dst) == _class(src) == "w"
                     and _same(t[2], CompilerInt4(sem.TOKEN_IMMEDIATE, 255, 16, sem.IMMEDIATE_HASH))
                     and store[0] == src == cset[0] and branch[1] == dst and dst == src):
+                    if retained_start >= 0 and retained_start < index:
+                        p.output.extend_from(p.ids, retained_start, index - retained_start)
+                        retained_start = index
+                    dirty_start = len(p.output)
                     p.output.append(a)
                     p.output.append(b)
                     replacement = p.new_branch(branch[0], branch[2], cset[0])
@@ -768,6 +810,10 @@ def _run(fragments, semantics, span, mode, owned_matcher_only: bool = False):
                 if cset and store and branch:
                     cond = cset[1] if branch[0] == "cbnz" else _INVERSE.get(cset[1], "")
                     if cond and store[0] == branch[1] == cset[0]:
+                        if retained_start >= 0 and retained_start < index:
+                            p.output.extend_from(p.ids, retained_start, index - retained_start)
+                            retained_start = index
+                        dirty_start = len(p.output)
                         p.output.append(a)
                         p.output.append(b)
                         p.output.append(c)
@@ -792,6 +838,10 @@ def _run(fragments, semantics, span, mode, owned_matcher_only: bool = False):
                 if in_function and index + 3 < function_end and p.op(a) in ("cmp", "fcmp"):
                     cset, store = p.cset(b), p.stack(c, "sturb")
                     if cset and store and p.op(d).startswith("b.") and store[0] == cset[0] and not any(_same(store[1], offset) for offset in loaded):
+                        if retained_start >= 0 and retained_start < index:
+                            p.output.extend_from(p.ids, retained_start, index - retained_start)
+                            retained_start = index
+                        dirty_start = len(p.output)
                         p.output.append(a)
                         # Register liveness and aliased stack loads are not
                         # proved by the textual-offset load inventory.
@@ -801,11 +851,20 @@ def _run(fragments, semantics, span, mode, owned_matcher_only: bool = False):
                         consumed = 4
             if consumed:
                 changed = True
+                if retained_start >= 0 and retained_start < index:
+                    p.output.extend_from(p.ids, retained_start, index - retained_start)
+                if dirty_start < 0:
+                    dirty_start = len(p.output)
                 if replacement >= 0:
                     p.output.append(replacement)
+                if window_mask is not None:
+                    window_mask.note_edit(dirty_start, len(p.output))
                 index += consumed
+                if retained_start >= 0:
+                    retained_start = index
             else:
-                p.output.append(a)
+                if retained_start < 0:
+                    p.output.append(a)
                 index += 1
         if not changed and fragments.spans.length(span) == len(p.ids):
             # No rewrite selected: keep a distinct mutable root, but snapshot
@@ -814,6 +873,8 @@ def _run(fragments, semantics, span, mode, owned_matcher_only: bool = False):
             result = fragments.new_fragment()
             fragments.extend_fragment(result, span)
             return result
+        if retained_start >= 0 and retained_start < index:
+            p.output.extend_from(p.ids, retained_start, index - retained_start)
         return p.finish()
     finally:
         p.close()
@@ -875,7 +936,7 @@ def fold_mov_arith_self_update(
     return _run(fragments, semantics, span, 8)
 
 
-def fold_sign_extending_load(fragments, semantics, span):
+def fold_sign_extending_load(fragments, semantics, span, *, _window_mask: NecessaryWindowMask | None = None):
     """``ldr``/``ldur wN, [xB{, #imm}]`` then ``sxtw xM, wN`` -> ``ldrsw xM``.
 
     ``ldur`` becomes ``ldursw``. With M == N both leave the same register
@@ -883,7 +944,7 @@ def fold_sign_extending_load(fragments, semantics, span):
     x base with a plain immediate qualifies, as in the text counterpart
     (``_fold_sign_extending_load``). Kept outside the frozen ``_run``.
     """
-    p = _Pass(fragments, semantics, span)
+    p = _Pass(fragments, semantics, span, _window_mask) if _window_mask is not None else _Pass(fragments, semantics, span)
     try:
         changed = False
         index = 0
@@ -937,7 +998,10 @@ def fold_sign_extending_load(fragments, semantics, span):
                                   else EMITTED_INSTRUCTION_SCALAR)
                         replacement = p.new(signed_op, [_reg(wide)] + list(t[1:]), word, family)
             if replacement >= 0:
+                dirty_start = len(p.output)
                 p.output.append(replacement)
+                if _window_mask is not None:
+                    _window_mask.note_edit(dirty_start, len(p.output))
                 changed = True
                 index += 2
             else:
@@ -994,20 +1058,45 @@ def drop_dead_cset_branch_stores(
     return _run(fragments, semantics, span, 14)
 
 
+def _observe_window_mask(summary: NecessaryWindowMask | None, phase_timing) -> NecessaryWindowMask | None:
+    if summary is None or not summary.valid:
+        return None
+    if phase_timing is not None:
+        from .indexed_phase_timing import worker_owned_finalize_timing_is_stable
+        if not worker_owned_finalize_timing_is_stable(phase_timing):
+            summary.revoke()
+            return None
+    return summary
+
+
+def _snapshot_unchanged_window_span(fragments, span):
+    # The private owner established complete live validation. Preserve the
+    # old no-rewrite distinct-root result without re-reading every event.
+    result = fragments.new_fragment()
+    fragments.extend_fragment(result, span)
+    return result
+
+
 def _run_aarch64_typed_peepholes(
     fragments: AArch64EmissionFragments, semantics: sem.AArch64InstructionSemantics,
     span: CompilerInt2, *, phase_timing=None, owned_stack_windows: bool = False,
     span_owner_transfer: _SpanOwnerTransfer | None = None,
     boundary_retirement: _PeepholeBoundaryRetirement | None = None,
+    window_mask: NecessaryWindowMask | None = None,
 ) -> CompilerInt2:
     """Apply the original ordered first-fourteen module-stream passes."""
     try:
+        if window_mask is not None and (semantics is not fragments.semantics or semantics.verify_each):
+            window_mask.revoke()
+        window_mask = _observe_window_mask(window_mask, phase_timing)
         if span_owner_transfer is not None and not _owned_timer_is_canonical(phase_timing):
             span_owner_transfer.revoke()
         if phase_timing is not None:
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
             started = phase_timing.begin_backend_finalize("typed_peephole_validate")
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
         if span_owner_transfer is not None and not _owned_timer_is_canonical(phase_timing):
             span_owner_transfer.revoke()
         semantics.require_complete(fragments.records, len(fragments.symbol_names))
@@ -1015,155 +1104,295 @@ def _run_aarch64_typed_peepholes(
             span_owner_transfer.revoke()
         if phase_timing is not None:
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
             phase_timing.complete_backend_finalize("typed_peephole_validate", started)
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
         if span_owner_transfer is not None and not _owned_timer_is_canonical(phase_timing):
             span_owner_transfer.revoke()
         if phase_timing is not None:
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
             started = phase_timing.begin_backend_finalize("typed_forward_adjacent_stack_store_load")
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
         if owned_stack_windows and _owned_timer_is_canonical(phase_timing):
             if span_owner_transfer is not None and span_owner_transfer.valid:
-                span = _run_owned_stack(fragments, semantics, span, 1, span_owner_transfer)
+                span = (_run_owned_stack(fragments, semantics, span, 1, span_owner_transfer, window_mask)
+                        if window_mask is not None else _run_owned_stack(fragments, semantics, span, 1, span_owner_transfer))
             else:
-                span = _run_owned_stack(fragments, semantics, span, 1)
+                span = (_run_owned_stack(fragments, semantics, span, 1, window_mask=window_mask)
+                        if window_mask is not None else _run_owned_stack(fragments, semantics, span, 1))
         else:
             if span_owner_transfer is not None:
                 span_owner_transfer.revoke()
-            span = forward_adjacent_stack_store_load(fragments, semantics, span)
+            span = (_run(fragments, semantics, span, 1, window_mask=window_mask)
+                    if window_mask is not None else forward_adjacent_stack_store_load(fragments, semantics, span))
         if phase_timing is not None:
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
             phase_timing.complete_backend_finalize("typed_forward_adjacent_stack_store_load", started)
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
         if phase_timing is not None:
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
             started = phase_timing.begin_backend_finalize("typed_forward_one_intervening_stack_store_load")
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
-        span = _run_owned_stack(fragments, semantics, span, 2) if owned_stack_windows and _owned_timer_is_canonical(phase_timing) else forward_one_intervening_stack_store_load(fragments, semantics, span)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
+        if owned_stack_windows and _owned_timer_is_canonical(phase_timing):
+            span = (_run_owned_stack(fragments, semantics, span, 2, window_mask=window_mask)
+                    if window_mask is not None else _run_owned_stack(fragments, semantics, span, 2))
+        else:
+            span = (_run(fragments, semantics, span, 2, window_mask=window_mask)
+                    if window_mask is not None else forward_one_intervening_stack_store_load(fragments, semantics, span))
         if phase_timing is not None:
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
             phase_timing.complete_backend_finalize("typed_forward_one_intervening_stack_store_load", started)
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
         if phase_timing is not None:
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
             started = phase_timing.begin_backend_finalize("typed_fold_zero_store_source")
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
-        span = _run_owned_store(fragments, semantics, span, 3) if owned_stack_windows and _owned_timer_is_canonical(phase_timing) else fold_zero_store_source(fragments, semantics, span)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
+        if owned_stack_windows and _owned_timer_is_canonical(phase_timing):
+            span = (_run_owned_store(fragments, semantics, span, 3, window_mask=window_mask)
+                    if window_mask is not None else _run_owned_store(fragments, semantics, span, 3))
+        else:
+            span = (_run(fragments, semantics, span, 3, window_mask=window_mask)
+                    if window_mask is not None else fold_zero_store_source(fragments, semantics, span))
         if phase_timing is not None:
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
             phase_timing.complete_backend_finalize("typed_fold_zero_store_source", started)
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
         if phase_timing is not None:
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
             started = phase_timing.begin_backend_finalize("typed_fold_mov_store_source")
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
-        span = _run_owned_store(fragments, semantics, span, 4) if owned_stack_windows and _owned_timer_is_canonical(phase_timing) else fold_mov_store_source(fragments, semantics, span)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
+        if owned_stack_windows and _owned_timer_is_canonical(phase_timing):
+            span = (_run_owned_store(fragments, semantics, span, 4, window_mask=window_mask)
+                    if window_mask is not None else _run_owned_store(fragments, semantics, span, 4))
+        else:
+            span = (_run(fragments, semantics, span, 4, window_mask=window_mask)
+                    if window_mask is not None else fold_mov_store_source(fragments, semantics, span))
         if phase_timing is not None:
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
             phase_timing.complete_backend_finalize("typed_fold_mov_store_source", started)
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
         if phase_timing is not None:
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
             started = phase_timing.begin_backend_finalize("typed_fold_zero_compare_immediate")
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
-        span = _run_owned_zero_compare(fragments, semantics, span) if owned_stack_windows and _owned_timer_is_canonical(phase_timing) else fold_zero_compare_immediate(fragments, semantics, span)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
+        if owned_stack_windows and _owned_timer_is_canonical(phase_timing):
+            span = (_run_owned_zero_compare(fragments, semantics, span, window_mask=window_mask)
+                    if window_mask is not None else _run_owned_zero_compare(fragments, semantics, span))
+        else:
+            span = (_run(fragments, semantics, span, 5, window_mask=window_mask)
+                    if window_mask is not None else fold_zero_compare_immediate(fragments, semantics, span))
         if phase_timing is not None:
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
             phase_timing.complete_backend_finalize("typed_fold_zero_compare_immediate", started)
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
         if phase_timing is not None:
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
             started = phase_timing.begin_backend_finalize("typed_fold_mov_compare_source")
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
-        span = _run_owned_move_matchers(fragments, semantics, span, 6) if owned_stack_windows and _owned_timer_is_canonical(phase_timing) else fold_mov_compare_source(fragments, semantics, span)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
+        if owned_stack_windows and _owned_timer_is_canonical(phase_timing):
+            span = (_run_owned_move_matchers(fragments, semantics, span, 6, window_mask=window_mask)
+                    if window_mask is not None else _run_owned_move_matchers(fragments, semantics, span, 6))
+        else:
+            span = (_run(fragments, semantics, span, 6, window_mask=window_mask)
+                    if window_mask is not None else fold_mov_compare_source(fragments, semantics, span))
         if phase_timing is not None:
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
             phase_timing.complete_backend_finalize("typed_fold_mov_compare_source", started)
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
         if phase_timing is not None:
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
             started = phase_timing.begin_backend_finalize("typed_fold_mov_zero_branch_source")
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
-        span = _run_owned_move_matchers(fragments, semantics, span, 7) if owned_stack_windows and _owned_timer_is_canonical(phase_timing) else fold_mov_zero_branch_source(fragments, semantics, span)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
+        if owned_stack_windows and _owned_timer_is_canonical(phase_timing):
+            span = (_run_owned_move_matchers(fragments, semantics, span, 7, window_mask=window_mask)
+                    if window_mask is not None else _run_owned_move_matchers(fragments, semantics, span, 7))
+        else:
+            span = (_run(fragments, semantics, span, 7, window_mask=window_mask)
+                    if window_mask is not None else fold_mov_zero_branch_source(fragments, semantics, span))
         if phase_timing is not None:
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
             phase_timing.complete_backend_finalize("typed_fold_mov_zero_branch_source", started)
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
         if phase_timing is not None:
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
             started = phase_timing.begin_backend_finalize("typed_fold_mov_arith_self_update")
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
-        span = _run_owned_arith(fragments, semantics, span) if owned_stack_windows and _owned_timer_is_canonical(phase_timing) else fold_mov_arith_self_update(fragments, semantics, span)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
+        if owned_stack_windows and _owned_timer_is_canonical(phase_timing):
+            span = (_run_owned_arith(fragments, semantics, span, window_mask=window_mask)
+                    if window_mask is not None else _run_owned_arith(fragments, semantics, span))
+        else:
+            span = (_run(fragments, semantics, span, 8, window_mask=window_mask)
+                    if window_mask is not None else fold_mov_arith_self_update(fragments, semantics, span))
         if phase_timing is not None:
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
             phase_timing.complete_backend_finalize("typed_fold_mov_arith_self_update", started)
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
         if phase_timing is not None:
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
             started = phase_timing.begin_backend_finalize("typed_fold_scratch_def_into_move")
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
-        span = _run_owned_sparse(fragments, semantics, span, 9) if owned_stack_windows and _owned_timer_is_canonical(phase_timing) else fold_scratch_def_into_move(fragments, semantics, span)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
+        if owned_stack_windows and _owned_timer_is_canonical(phase_timing):
+            span = (_run_owned_sparse(fragments, semantics, span, 9, window_mask=window_mask)
+                    if window_mask is not None else _run_owned_sparse(fragments, semantics, span, 9))
+        else:
+            span = (_run(fragments, semantics, span, 9, window_mask=window_mask)
+                    if window_mask is not None else fold_scratch_def_into_move(fragments, semantics, span))
         if phase_timing is not None:
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
             phase_timing.complete_backend_finalize("typed_fold_scratch_def_into_move", started)
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
         if phase_timing is not None:
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
             started = phase_timing.begin_backend_finalize("typed_fold_mov_mov_chain")
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
-        span = _run_owned_move_matchers(fragments, semantics, span, 10) if owned_stack_windows and _owned_timer_is_canonical(phase_timing) else fold_mov_mov_chain(fragments, semantics, span)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
+        if owned_stack_windows and _owned_timer_is_canonical(phase_timing):
+            span = (_run_owned_move_matchers(fragments, semantics, span, 10, window_mask=window_mask)
+                    if window_mask is not None else _run_owned_move_matchers(fragments, semantics, span, 10))
+        else:
+            span = (_run(fragments, semantics, span, 10, window_mask=window_mask)
+                    if window_mask is not None else fold_mov_mov_chain(fragments, semantics, span))
         if phase_timing is not None:
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
             phase_timing.complete_backend_finalize("typed_fold_mov_mov_chain", started)
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
         if phase_timing is not None:
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
             started = phase_timing.begin_backend_finalize("typed_fold_zero_test_branch")
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
-        span = _run_owned_zero_branch(fragments, semantics, span) if owned_stack_windows and _owned_timer_is_canonical(phase_timing) else fold_zero_test_branch(fragments, semantics, span)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
+        if window_mask is not None and window_mask.absent(ZERO_TEST):
+            span = _snapshot_unchanged_window_span(fragments, span)
+        elif owned_stack_windows and _owned_timer_is_canonical(phase_timing):
+            span = (_run_owned_zero_branch(fragments, semantics, span, window_mask=window_mask)
+                    if window_mask is not None else _run_owned_zero_branch(fragments, semantics, span))
+        else:
+            span = (_run(fragments, semantics, span, 11, window_mask=window_mask)
+                    if window_mask is not None else fold_zero_test_branch(fragments, semantics, span))
         if phase_timing is not None:
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
             phase_timing.complete_backend_finalize("typed_fold_zero_test_branch", started)
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
         if phase_timing is not None:
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
             started = phase_timing.begin_backend_finalize("typed_fold_forwarded_cset_branch")
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
-        span = _run_owned_cset(fragments, semantics, span) if owned_stack_windows and _owned_timer_is_canonical(phase_timing) else fold_forwarded_cset_branch(fragments, semantics, span)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
+        if owned_stack_windows and _owned_timer_is_canonical(phase_timing):
+            span = (_run_owned_cset(fragments, semantics, span, window_mask=window_mask)
+                    if window_mask is not None else _run_owned_cset(fragments, semantics, span))
+        else:
+            span = (_run(fragments, semantics, span, 12, window_mask=window_mask)
+                    if window_mask is not None else fold_forwarded_cset_branch(fragments, semantics, span))
         if phase_timing is not None:
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
             phase_timing.complete_backend_finalize("typed_fold_forwarded_cset_branch", started)
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
         if phase_timing is not None:
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
             started = phase_timing.begin_backend_finalize("typed_fold_cset_zero_branch")
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
-        span = _run_owned_sparse(fragments, semantics, span, 13) if owned_stack_windows and _owned_timer_is_canonical(phase_timing) else fold_cset_zero_branch(fragments, semantics, span)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
+        if window_mask is not None and window_mask.absent(CSET_BRANCH):
+            span = _snapshot_unchanged_window_span(fragments, span)
+        elif owned_stack_windows and _owned_timer_is_canonical(phase_timing):
+            span = (_run_owned_sparse(fragments, semantics, span, 13, window_mask=window_mask)
+                    if window_mask is not None else _run_owned_sparse(fragments, semantics, span, 13))
+        else:
+            span = (_run(fragments, semantics, span, 13, window_mask=window_mask)
+                    if window_mask is not None else fold_cset_zero_branch(fragments, semantics, span))
         if phase_timing is not None:
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
             phase_timing.complete_backend_finalize("typed_fold_cset_zero_branch", started)
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
         if phase_timing is not None:
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
             started = phase_timing.begin_backend_finalize("typed_drop_dead_cset_branch_stores")
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
-        span = _run_owned_move_matchers(fragments, semantics, span, 14) if owned_stack_windows and _owned_timer_is_canonical(phase_timing) else drop_dead_cset_branch_stores(fragments, semantics, span)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
+        if owned_stack_windows and _owned_timer_is_canonical(phase_timing):
+            span = (_run_owned_move_matchers(fragments, semantics, span, 14, window_mask=window_mask)
+                    if window_mask is not None else _run_owned_move_matchers(fragments, semantics, span, 14))
+        else:
+            span = (_run(fragments, semantics, span, 14, window_mask=window_mask)
+                    if window_mask is not None else drop_dead_cset_branch_stores(fragments, semantics, span))
         if phase_timing is not None:
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
             phase_timing.complete_backend_finalize("typed_drop_dead_cset_branch_stores", started)
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
         if phase_timing is not None:
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
             started = phase_timing.begin_backend_finalize("typed_fold_sign_extending_load")
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
-        span = fold_sign_extending_load(fragments, semantics, span)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
+        if window_mask is not None and window_mask.absent(SIGN_LOAD):
+            span = _snapshot_unchanged_window_span(fragments, span)
+        else:
+            span = (fold_sign_extending_load(fragments, semantics, span, _window_mask=window_mask)
+                    if window_mask is not None else fold_sign_extending_load(fragments, semantics, span))
         if phase_timing is not None:
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
             phase_timing.complete_backend_finalize("typed_fold_sign_extending_load", started)
             _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
+            window_mask = _observe_window_mask(window_mask, phase_timing)
         return span
     except BaseException:
+        if window_mask is not None:
+            window_mask.revoke()
         if boundary_retirement is not None:
             boundary_retirement.revoke()
         raise
@@ -1192,14 +1421,14 @@ def _compact_stack_record_snapshot(records) -> bool:
     return True
 
 
-def _run_owned_stack(fragments, semantics, span, mode, transfer: _SpanOwnerTransfer | None = None):
+def _run_owned_stack(fragments, semantics, span, mode, transfer: _SpanOwnerTransfer | None = None, window_mask: NecessaryWindowMask | None = None):
     from .self_backend_aarch64_owned_stack import decide
     # Only the private driver selects this route. Native arena storage retains
     # the original implementation until the owned carrier is independently qualified.
     if fragments.records._address != 0 or semantics.headers._address != 0 or semantics.tokens._address != 0:
         if transfer is not None:
             transfer.revoke()
-        return _run(fragments, semantics, span, mode)
+        return _run(fragments, semantics, span, mode, window_mask=window_mask) if window_mask is not None else _run(fragments, semantics, span, mode)
     old_owner: CompilerRecordSpanArena = fragments.spans
     can_transfer: bool = (transfer is not None and transfer.valid and mode == 1
         and transfer.owner is old_owner and type(old_owner) is CompilerRecordSpanArena
@@ -1209,7 +1438,7 @@ def _run_owned_stack(fragments, semantics, span, mode, transfer: _SpanOwnerTrans
         transfer.revoke()
     pending: CompilerRecordSpanArena | None = None
     try:
-        p = _Pass(fragments, semantics, span)
+        p = _Pass(fragments, semantics, span, window_mask) if window_mask is not None else _Pass(fragments, semantics, span)
     except Exception:
         if transfer is not None:
             transfer.revoke()
@@ -1217,6 +1446,11 @@ def _run_owned_stack(fragments, semantics, span, mode, transfer: _SpanOwnerTrans
     try:
         try:
             record_snapshot = list(fragments.records._values)
+            if window_mask is not None and not window_mask.ready:
+                for family in set(record_snapshot[1::4]):
+                    if family < 0 and family not in (EMISSION_RECORD_LABEL, EMISSION_RECORD_EMPTY,
+                                                    EMISSION_RECORD_DIRECTIVE, EMISSION_RECORD_MEMORY_PAIR_BARRIER):
+                        window_mask.revoke()
             compact_records = mode == 2 and _compact_stack_record_snapshot(record_snapshot)
             view = (record_snapshot, list(semantics.headers._values), list(semantics.tokens._values))
             index = 0
@@ -1242,6 +1476,7 @@ def _run_owned_stack(fragments, semantics, span, mode, transfer: _SpanOwnerTrans
                             count = min(1024, index - prior)
                             p.output.extend_from(p.ids, prior, count)
                             prior += count
+                    dirty_start = len(p.output)
                     replacement = p.new_move(decision[1], decision[2], decision[3] != 0)
                     if replacement == -2:
                         raise EncodeError("owned stack decision disagrees with producer")
@@ -1250,6 +1485,8 @@ def _run_owned_stack(fragments, semantics, span, mode, transfer: _SpanOwnerTrans
                         p.output.append(p.rid(index + 1))
                     if replacement >= 0:
                         p.output.append(replacement)
+                    if window_mask is not None:
+                        window_mask.note_edit(dirty_start, len(p.output))
                     changed = True
                     index += decision[0]
                 else:
@@ -1267,6 +1504,8 @@ def _run_owned_stack(fragments, semantics, span, mode, transfer: _SpanOwnerTrans
                 p.output.extend_from(p.ids, 0, len(p.ids))
             if not can_transfer:
                 return p.finish()
+            if window_mask is not None:
+                window_mask.finish_edits(p.output, semantics.headers)
             pending = CompilerRecordSpanArena()
             pending.generation = old_owner.generation + 1
             result = pending.new_span()
@@ -1318,11 +1557,11 @@ def _owned_timer_is_canonical(phase_timing) -> bool:
             and start.__self__ is phase_timing)
 
 
-def _run_owned_cset(fragments, semantics, span):
+def _run_owned_cset(fragments, semantics, span, window_mask: NecessaryWindowMask | None = None):
     from .self_backend_aarch64_owned_cset import CSET, decide
     if fragments.records._address != 0 or semantics.headers._address != 0 or semantics.tokens._address != 0:
-        return _run(fragments, semantics, span, 12)
-    p = _Pass(fragments, semantics, span)
+        return _run(fragments, semantics, span, 12, window_mask=window_mask) if window_mask is not None else _run(fragments, semantics, span, 12)
+    p = _Pass(fragments, semantics, span, window_mask) if window_mask is not None else _Pass(fragments, semantics, span)
     try:
         view = (list(fragments.records._values), list(semantics.headers._values), list(semantics.tokens._values))
         index = 0
@@ -1339,12 +1578,15 @@ def _run_owned_cset(fragments, semantics, span):
             b = p.rid(index + 1)
             decision = decide(view, a, b, p.rid(index + 2), p.rid(index + 3))
             if decision[0] != 0:
+                dirty_start = len(p.output)
                 symbol = CompilerInt4(decision[3], decision[4], decision[5], decision[6])
                 p.output.append(a)
                 p.output.append(b)
                 replacement = p.new_branch(sem.OPCODE_NAMES[decision[2]], symbol, decision[1])
                 if replacement >= 0:
                     p.output.append(replacement)
+                if window_mask is not None:
+                    window_mask.note_edit(dirty_start, len(p.output))
                 changed = True
                 index += decision[0]
             else:
@@ -1359,11 +1601,11 @@ def _run_owned_cset(fragments, semantics, span):
         p.close()
 
 
-def _run_owned_arith(fragments, semantics, span):
+def _run_owned_arith(fragments, semantics, span, window_mask: NecessaryWindowMask | None = None):
     from .self_backend_aarch64_owned_arith import MOV, decide
     if fragments.records._address != 0 or semantics.headers._address != 0 or semantics.tokens._address != 0:
-        return _run(fragments, semantics, span, 8)
-    p = _Pass(fragments, semantics, span)
+        return _run(fragments, semantics, span, 8, window_mask=window_mask) if window_mask is not None else _run(fragments, semantics, span, 8)
+    p = _Pass(fragments, semantics, span, window_mask) if window_mask is not None else _Pass(fragments, semantics, span)
     try:
         view = (list(fragments.records._values), list(semantics.headers._values), list(semantics.tokens._values))
         index = 0
@@ -1380,9 +1622,12 @@ def _run_owned_arith(fragments, semantics, span):
             b = p.rid(index + 1)
             decision = decide(view, a, b)
             if decision[0] >= 0 and not any(p.token_uses(token, decision[0]) for token in p.tokens(b)[2:]):
+                dirty_start = len(p.output)
                 replacement = p.changed_register(b, 1, decision[1], 5)
                 if replacement >= 0:
                     p.output.append(replacement)
+                if window_mask is not None:
+                    window_mask.note_edit(dirty_start, len(p.output))
                 changed = True
                 index += 2
             else:
@@ -1397,11 +1642,11 @@ def _run_owned_arith(fragments, semantics, span):
         p.close()
 
 
-def _run_owned_zero_compare(fragments, semantics, span):
+def _run_owned_zero_compare(fragments, semantics, span, window_mask: NecessaryWindowMask | None = None):
     from .self_backend_aarch64_owned_compare import MOVZ, decide
     if fragments.records._address != 0 or semantics.headers._address != 0 or semantics.tokens._address != 0:
-        return _run(fragments, semantics, span, 5)
-    p = _Pass(fragments, semantics, span)
+        return _run(fragments, semantics, span, 5, window_mask=window_mask) if window_mask is not None else _run(fragments, semantics, span, 5)
+    p = _Pass(fragments, semantics, span, window_mask) if window_mask is not None else _Pass(fragments, semantics, span)
     try:
         view = (list(fragments.records._values), list(semantics.headers._values), list(semantics.tokens._values))
         index = 0
@@ -1417,10 +1662,13 @@ def _run_owned_zero_compare(fragments, semantics, span):
             a = p.rid(index)
             decision = decide(view, a, p.rid(index + 1))
             if decision[0] >= 0 and p.dead(index + 2, decision[1]):
+                dirty_start = len(p.output)
                 lhs = decision[0]
                 replacement = p.new("cmp", [_reg(lhs), CompilerInt4(sem.TOKEN_IMMEDIATE, 0, 10, sem.IMMEDIATE_HASH)], encode_emitted_compare_immediate_parts(_spelling(lhs), 0))
                 if replacement >= 0:
                     p.output.append(replacement)
+                if window_mask is not None:
+                    window_mask.note_edit(dirty_start, len(p.output))
                 changed = True
                 index += 2
             else:
@@ -1435,11 +1683,11 @@ def _run_owned_zero_compare(fragments, semantics, span):
         p.close()
 
 
-def _run_owned_zero_branch(fragments, semantics, span):
+def _run_owned_zero_branch(fragments, semantics, span, window_mask: NecessaryWindowMask | None = None):
     from .self_backend_aarch64_owned_zero_branch import CBZ, MOVZ, decide
     if fragments.records._address != 0 or semantics.headers._address != 0 or semantics.tokens._address != 0:
-        return _run(fragments, semantics, span, 11)
-    p = _Pass(fragments, semantics, span)
+        return _run(fragments, semantics, span, 11, window_mask=window_mask) if window_mask is not None else _run(fragments, semantics, span, 11)
+    p = _Pass(fragments, semantics, span, window_mask) if window_mask is not None else _Pass(fragments, semantics, span)
     try:
         view = (list(fragments.records._values), list(semantics.headers._values), list(semantics.tokens._values))
         index = 0
@@ -1455,6 +1703,7 @@ def _run_owned_zero_branch(fragments, semantics, span):
             a = p.rid(index)
             decision = decide(view, a, p.rid(index + 1))
             if decision[0] >= 0:
+                dirty_start = len(p.output)
                 replacement = a
                 if decision[0] == CBZ:
                     symbol = CompilerInt4(decision[1], decision[2], decision[3], decision[4])
@@ -1462,6 +1711,8 @@ def _run_owned_zero_branch(fragments, semantics, span):
                     p.output.append(a)
                 if replacement >= 0:
                     p.output.append(replacement)
+                if window_mask is not None:
+                    window_mask.note_edit(dirty_start, len(p.output))
                 changed = True
                 index += 2
             else:
@@ -1476,20 +1727,20 @@ def _run_owned_zero_branch(fragments, semantics, span):
         p.close()
 
 
-def _run_owned_store(fragments, semantics, span, mode):
+def _run_owned_store(fragments, semantics, span, mode, window_mask: NecessaryWindowMask | None = None):
     if fragments.records._address != 0 or semantics.headers._address != 0 or semantics.tokens._address != 0:
-        return _run(fragments, semantics, span, mode)
-    return _run(fragments, semantics, span, mode, True)
+        return _run(fragments, semantics, span, mode, window_mask=window_mask) if window_mask is not None else _run(fragments, semantics, span, mode)
+    return _run(fragments, semantics, span, mode, True, window_mask) if window_mask is not None else _run(fragments, semantics, span, mode, True)
 
 
-def _run_owned_move_matchers(fragments, semantics, span, mode):
+def _run_owned_move_matchers(fragments, semantics, span, mode, window_mask: NecessaryWindowMask | None = None):
     if fragments.records._address != 0 or semantics.headers._address != 0 or semantics.tokens._address != 0:
-        return _run(fragments, semantics, span, mode)
-    return _run(fragments, semantics, span, mode, True)
+        return _run(fragments, semantics, span, mode, window_mask=window_mask) if window_mask is not None else _run(fragments, semantics, span, mode)
+    return _run(fragments, semantics, span, mode, True, window_mask) if window_mask is not None else _run(fragments, semantics, span, mode, True)
 
 
-def _run_owned_sparse(fragments, semantics, span, mode):
+def _run_owned_sparse(fragments, semantics, span, mode, window_mask: NecessaryWindowMask | None = None):
     """Modes 9 and 13 on the host: evaluate only windows that can start a rewrite."""
     if fragments.records._address != 0 or semantics.headers._address != 0 or semantics.tokens._address != 0:
-        return _run(fragments, semantics, span, mode)
-    return _run(fragments, semantics, span, mode, True)
+        return _run(fragments, semantics, span, mode, window_mask=window_mask) if window_mask is not None else _run(fragments, semantics, span, mode)
+    return _run(fragments, semantics, span, mode, True, window_mask) if window_mask is not None else _run(fragments, semantics, span, mode, True)

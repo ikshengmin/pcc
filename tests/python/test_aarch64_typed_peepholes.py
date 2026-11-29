@@ -112,8 +112,9 @@ _FIXTURE_WORDS = {
 }
 
 
-def _fixture(items):
-    f, s = AArch64EmissionFragments(), sem.AArch64InstructionSemantics()
+def _fixture(items, *, owned=False):
+    f = AArch64EmissionFragments(capture_semantics=owned)
+    s = f.semantics if owned else sem.AArch64InstructionSemantics()
     span = f.new_fragment()
     lines = []
     for item in items:
@@ -124,7 +125,8 @@ def _fixture(items):
                 f._append_record(span, CompilerInt4(0, EMISSION_RECORD_EMPTY, 0, -1))
             else:
                 f._append_record(span, CompilerInt4(0, EMISSION_RECORD_DIRECTIVE, 0, -1))
-            s.append_unproven()
+            if not owned:
+                s.append_unproven()
             lines.append(item)
             continue
         op, raw = item
@@ -680,3 +682,37 @@ def test_bound_function_label_names_failure_precedes_second_code():
         owner.function_label(7)
     assert caught.value is error
     assert calls == [("code", 7), "names"]
+
+
+@pytest.mark.parametrize("items,minimum_skips", [
+    (["_fn:", I("ret"), "", "L_end:", I("ret")], 4),
+    (["_fn:", I("stur", R("x9"), A()), I("ldur", R("x10"), A()),
+      I("mov", R("x19"), R("x10")), I("ret"), "L_end:", I("ret")], 4),
+    (["_fn:", I("movz",R("w9"),N(0)), I("cbz",R("w9"),S()),
+      I("ret"), "L_end:", I("ret")], 3),
+])
+def test_private_monotone_pipeline_exact_raw_planes(monkeypatch, items, minimum_skips):
+    from pcc.backend.self_backend_aarch64_window_mask import NecessaryWindowMask
+    from pcc.backend.self_backend_aarch64_typed_cfg import run_aarch64_typed_cfg_passes
+    original = typed._snapshot_unchanged_window_span
+    snapshots=[]
+    def snapshot(f, span):
+        snapshots.append(_ids(f,span))
+        return original(f,span)
+    monkeypatch.setattr(typed,"_snapshot_unchanged_window_span",snapshot)
+    outputs=[]
+    for private in (False,True):
+        f,s,span,_=_fixture(items,owned=True)
+        try:
+            # Same canonical host matcher route; only private history differs.
+            mask=NecessaryWindowMask() if private else None
+            result=typed._run_aarch64_typed_peepholes(f,s,span,owned_stack_windows=True,window_mask=mask)
+            result=run_aarch64_typed_cfg_passes(f,s,result,set(),[],_window_mask=mask)
+            s.require_complete(f.records,len(f.symbol_names))
+            outputs.append((_ids(f,result),list(f.records._values),list(s.headers._values),list(s.tokens._values),list(f.symbol_names)))
+        finally:
+            f.close()
+        if not private:
+            assert not snapshots
+    assert outputs[0]==outputs[1]
+    assert len(snapshots)>=minimum_skips

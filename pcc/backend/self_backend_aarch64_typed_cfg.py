@@ -615,7 +615,7 @@ def drop_unreferenced_empty_local_labels(fragments, semantics, span, metadata_la
 
 def run_aarch64_typed_cfg_passes(
     fragments, semantics, span, metadata_labels, cold_fallthrough_edges,
-    *, phase_timing=None, _midpoint_retirement=None,
+    *, phase_timing=None, _midpoint_retirement=None, _window_mask=None,
 ):
     """Final six passes in the original order, over the whole module, then
     the loop-separator ``nop`` cleanup, which needs the final instructions.
@@ -628,12 +628,23 @@ def run_aarch64_typed_cfg_passes(
     from .self_backend_aarch64_typed_pair import pair_adjacent_aarch64_64bit_memory_ops
     from .self_backend_aarch64_typed_peepholes import (
         _observe_peephole_boundary_permission, _retire_owned_peephole_span,
+        _observe_window_mask, _snapshot_unchanged_window_span,
     )
+    from .self_backend_aarch64_window_mask import TLV_CALL
+    _window_mask = _observe_window_mask(_window_mask, phase_timing)
+    # Custom proof iterables can call arbitrary code. Only the private
+    # producer's exact containers and semantic owner retain a live summary.
+    if _window_mask is not None and (type(metadata_labels) is not set
+            or type(cold_fallthrough_edges) is not list
+            or semantics is not fragments.semantics or semantics.verify_each):
+        _window_mask.revoke()
+        _window_mask = None
     try:
         if phase_timing is not None:
             if _midpoint_retirement is not None:
                 _observe_peephole_boundary_permission(_midpoint_retirement, phase_timing)
             started = phase_timing.begin_backend_finalize("typed_cfg_proofs")
+            _window_mask = _observe_window_mask(_window_mask, phase_timing)
             if _midpoint_retirement is not None:
                 _observe_peephole_boundary_permission(_midpoint_retirement, phase_timing)
         metadata_ids = set()
@@ -654,12 +665,14 @@ def run_aarch64_typed_cfg_passes(
             if _midpoint_retirement is not None:
                 _observe_peephole_boundary_permission(_midpoint_retirement, phase_timing)
             phase_timing.complete_backend_finalize("typed_cfg_proofs", started)
+            _window_mask = _observe_window_mask(_window_mask, phase_timing)
             if _midpoint_retirement is not None:
                 _observe_peephole_boundary_permission(_midpoint_retirement, phase_timing)
         if phase_timing is not None:
             if _midpoint_retirement is not None:
                 _observe_peephole_boundary_permission(_midpoint_retirement, phase_timing)
             started = phase_timing.begin_backend_finalize("typed_thread_trampoline_branches")
+            _window_mask = _observe_window_mask(_window_mask, phase_timing)
             if _midpoint_retirement is not None:
                 _observe_peephole_boundary_permission(_midpoint_retirement, phase_timing)
         result = thread_trampoline_branches(fragments, semantics, span, metadata_ids)
@@ -667,12 +680,14 @@ def run_aarch64_typed_cfg_passes(
             if _midpoint_retirement is not None:
                 _observe_peephole_boundary_permission(_midpoint_retirement, phase_timing)
             phase_timing.complete_backend_finalize("typed_thread_trampoline_branches", started)
+            _window_mask = _observe_window_mask(_window_mask, phase_timing)
             if _midpoint_retirement is not None:
                 _observe_peephole_boundary_permission(_midpoint_retirement, phase_timing)
         if phase_timing is not None:
             if _midpoint_retirement is not None:
                 _observe_peephole_boundary_permission(_midpoint_retirement, phase_timing)
             started = phase_timing.begin_backend_finalize("typed_fold_cond_branch_to_fallthrough")
+            _window_mask = _observe_window_mask(_window_mask, phase_timing)
             if _midpoint_retirement is not None:
                 _observe_peephole_boundary_permission(_midpoint_retirement, phase_timing)
         result = fold_cond_branch_to_fallthrough(
@@ -682,12 +697,14 @@ def run_aarch64_typed_cfg_passes(
             if _midpoint_retirement is not None:
                 _observe_peephole_boundary_permission(_midpoint_retirement, phase_timing)
             phase_timing.complete_backend_finalize("typed_fold_cond_branch_to_fallthrough", started)
+            _window_mask = _observe_window_mask(_window_mask, phase_timing)
             if _midpoint_retirement is not None:
                 _observe_peephole_boundary_permission(_midpoint_retirement, phase_timing)
         if phase_timing is not None:
             if _midpoint_retirement is not None:
                 _observe_peephole_boundary_permission(_midpoint_retirement, phase_timing)
             started = phase_timing.begin_backend_finalize("typed_drop_fallthrough_uncond_branches")
+            _window_mask = _observe_window_mask(_window_mask, phase_timing)
             if _midpoint_retirement is not None:
                 _observe_peephole_boundary_permission(_midpoint_retirement, phase_timing)
         result = drop_fallthrough_uncond_branches(fragments, semantics, result)
@@ -695,12 +712,14 @@ def run_aarch64_typed_cfg_passes(
             if _midpoint_retirement is not None:
                 _observe_peephole_boundary_permission(_midpoint_retirement, phase_timing)
             phase_timing.complete_backend_finalize("typed_drop_fallthrough_uncond_branches", started)
+            _window_mask = _observe_window_mask(_window_mask, phase_timing)
             if _midpoint_retirement is not None:
                 _observe_peephole_boundary_permission(_midpoint_retirement, phase_timing)
         if phase_timing is not None:
             if _midpoint_retirement is not None:
                 _observe_peephole_boundary_permission(_midpoint_retirement, phase_timing)
             started = phase_timing.begin_backend_finalize("typed_drop_unreferenced_empty_local_labels")
+            _window_mask = _observe_window_mask(_window_mask, phase_timing)
             if _midpoint_retirement is not None:
                 _observe_peephole_boundary_permission(_midpoint_retirement, phase_timing)
         result = drop_unreferenced_empty_local_labels(fragments, semantics, result, metadata_ids)
@@ -708,6 +727,7 @@ def run_aarch64_typed_cfg_passes(
             if _midpoint_retirement is not None:
                 _observe_peephole_boundary_permission(_midpoint_retirement, phase_timing)
             phase_timing.complete_backend_finalize("typed_drop_unreferenced_empty_local_labels", started)
+            _window_mask = _observe_window_mask(_window_mask, phase_timing)
             if _midpoint_retirement is not None:
                 _observe_peephole_boundary_permission(_midpoint_retirement, phase_timing)
         if _midpoint_retirement is not None:
@@ -719,17 +739,35 @@ def run_aarch64_typed_cfg_passes(
             _midpoint_retirement.revoke()
     if phase_timing is not None:
         started = phase_timing.begin_backend_finalize("typed_elide_dead_tlv_resolver_saves")
-    result = elide_dead_tlv_resolver_saves(fragments, semantics, result)
+        _window_mask = _observe_window_mask(_window_mask, phase_timing)
+    # The preceding CFG passes cannot introduce the required adjacent TLV
+    # prefix: retarget keeps opcode; conditional folding leaves a branch;
+    # trampoline deletion ends at a retained boundary (or end of stream);
+    # fallthrough deletion retains its label/empty events; unused local
+    # label deletion retains the following local/function label. Thus no
+    # new four-instruction adjacency is formed by canonical CFG output.
+    if _window_mask is not None and _window_mask.absent(TLV_CALL):
+        semantics.require_complete(fragments.records, len(fragments.symbol_names))
+        result = _snapshot_unchanged_window_span(fragments, result)
+    else:
+        result = elide_dead_tlv_resolver_saves(fragments, semantics, result)
+    if _window_mask is not None:
+        _window_mask.revoke()
     if phase_timing is not None:
         phase_timing.complete_backend_finalize("typed_elide_dead_tlv_resolver_saves", started)
+        _window_mask = _observe_window_mask(_window_mask, phase_timing)
     if phase_timing is not None:
         started = phase_timing.begin_backend_finalize("typed_pair_adjacent_aarch64_64bit_memory_ops")
+        _window_mask = _observe_window_mask(_window_mask, phase_timing)
     result = pair_adjacent_aarch64_64bit_memory_ops(fragments, semantics, result, enabled=True)
     if phase_timing is not None:
         phase_timing.complete_backend_finalize("typed_pair_adjacent_aarch64_64bit_memory_ops", started)
+        _window_mask = _observe_window_mask(_window_mask, phase_timing)
     if phase_timing is not None:
         started = phase_timing.begin_backend_finalize("typed_drop_loop_separator_nops")
+        _window_mask = _observe_window_mask(_window_mask, phase_timing)
     result = drop_loop_separator_nops(fragments, semantics, result)
     if phase_timing is not None:
         phase_timing.complete_backend_finalize("typed_drop_loop_separator_nops", started)
+        _window_mask = _observe_window_mask(_window_mask, phase_timing)
     return result

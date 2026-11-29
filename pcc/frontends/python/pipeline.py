@@ -1210,11 +1210,12 @@ def run_self_backend_indexed_emit_worker(
                 os.environ.get("PCC_PY_FRONTEND_WORKER_TIMING", ""),
             ):
                 try:
-                    from pcc.backend.indexed_phase_timing import ModulePhaseTiming
+                    from pcc.backend.indexed_phase_timing import ModulePhaseTiming, mark_worker_owned_finalize_timing
 
                     phase_timing = ModulePhaseTiming(request["module"])
                     phase_timing.target = request["target"]
                     phase_timing.route = "indexed-sidecar-backend"
+                    mark_worker_owned_finalize_timing(phase_timing)
                 except Exception:
                     pass
             _emit_indexed_module_file(
