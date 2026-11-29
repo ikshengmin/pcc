@@ -553,6 +553,17 @@ def run_codegen_worker(
             read_native_exports_wire_for_module = read_verified_module_exports
             read_ast_wire = read_verified_ast
         worker_timing = worker_timing_enabled()
+        worker_cpu_pc_request = None
+        if (os.environ.get("PCC_PROFILE_WORKER_CPU_PC", "") == "1"
+                and sys.implementation.name == "pcc"):
+            from pcc.frontends.python.pipeline_worker_cpu_sampler import prepare_request
+            from pcc.frontends.python.pipeline_targets import host_target_triple
+
+            worker_cpu_pc_request = prepare_request(
+                manifest_path, manifest, native=bool(native_worker_executable()),
+                ordinary=owned_frozen_scope_input, timing=worker_timing,
+                handoff=bool(handoff_request), target=host_target_triple(),
+            )
         worker_gc_timing = None
         try:
             if worker_timing and os.environ.get("PCC_PROFILE_WORKER_GC", "") == "1":
@@ -918,7 +929,15 @@ def run_codegen_worker(
                 if scoped_owner:
                     codegen._owned_frozen_scope_input = True
                 try:
-                    generated_module = codegen._generate_initial_module()
+                    if (worker_cpu_pc_request is not None and scoped_owner
+                            and emit_direct and native_object_output and not indexed_sidecar_output
+                            and require_zero_direct_fallback and not validate_direct
+                            and not emit_text_control and not direct_passes):
+                        from pcc.frontends.python.pipeline_worker_cpu_sampler import generate_sampled
+
+                        generated_module = generate_sampled(codegen, worker_cpu_pc_request)
+                    else:
+                        generated_module = codegen._generate_initial_module()
                 finally:
                     if scoped_owner:
                         codegen._owned_frozen_scope_input = False

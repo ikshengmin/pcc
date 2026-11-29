@@ -101,6 +101,7 @@ FREESTANDING_PY_MODULES += freestanding_gc_deferred_free
 FREESTANDING_PY_MODULES += freestanding_gc_alloc_stage
 FREESTANDING_OBJS_PY = $(patsubst %,$(OBJDIR_PY)/%.o,$(FREESTANDING_PY_MODULES))
 FREESTANDING_PY_MODULES += freestanding_process_main
+FREESTANDING_PY_MODULES += freestanding_worker_cpu_sampler_unavailable
 
 # Keep the explicit host/Make reference builder on the same target-specific
 # membership contract as the in-process owned builder. In particular Linux

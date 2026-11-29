@@ -163,6 +163,7 @@ def runtime_modules(runtime_dir: str, target: str, threads: bool = True,
         if target.startswith(("arm64-", "aarch64-")):
             names.append("freestanding_linux_aarch64")
         if is_x86_64_linux_triple(target):
+            names = [name for name in names if name != "freestanding_worker_cpu_sampler_unavailable"]
             names.append("freestanding_linux_worker_sampler")
     elif target_os_name(target) == "darwin":
         names.append("freestanding_darwin_main")
