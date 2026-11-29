@@ -16,11 +16,11 @@ from .source_native_arrays import MAX_INITIALIZER_COMPONENTS, NativeArrayAnalyze
 from .source_native_statics import (
     StaticBinding, analyze_array_field, analyze_blank_array_store, analyze_static_blocks,
     analyze_nominal_field,
-    before_runtime_field, read_only_initializer,
+    before_runtime_field, known_nonnull_nominal, read_only_initializer,
 )
 from .source_native_references import reference, resolve_named
 from .source_blank_final import check_blank_final_locals
-from .source_static_constructors import check_static_constructor_declarations
+from .source_static_constructors import check_static_constructor_declarations, scalar_constructor_plan
 
 
 from .source_string_model import MAX_STRING_UNITS, StringSourceConstant
@@ -83,6 +83,7 @@ class SourceAnalyzer(NativeArrayAnalyzer, LocalInferenceAnalyzer):
         self.project = project
         self.methods = {}
         self.fields = {}
+        self.instance_fields = {}
         self.field_states = {}
         self.current_field = None
         self.method = None
@@ -95,7 +96,7 @@ class SourceAnalyzer(NativeArrayAnalyzer, LocalInferenceAnalyzer):
         self.current_native_initializer = None
 
     def check_constructor_declarations(self):
-        check_static_constructor_declarations(self.program)
+        check_static_constructor_declarations(self.program, bind=True)
 
     def declare_methods(self):
         if self.program.name == "java/lang/Object":
@@ -114,8 +115,11 @@ class SourceAnalyzer(NativeArrayAnalyzer, LocalInferenceAnalyzer):
 
     def declare_fields(self):
         for field in self.program.fields:
-            if field.token.text in self.fields:
+            if field.token.text in self.fields or field.token.text in self.instance_fields:
                 field.token.error("duplicate field name " + field.token.text)
+            if self.native_array_domain and "static" not in field.modifiers:
+                self.instance_fields[field.token.text] = field
+                continue
             self.fields[field.token.text] = field
             if self.native_array_domain and field.initializer is None:
                 field.native_storage = StaticBinding(field, "blank")
@@ -488,15 +492,21 @@ class SourceAnalyzer(NativeArrayAnalyzer, LocalInferenceAnalyzer):
             program = self.program
             if (self.native_array_domain and self.project is not None
                     and program.enclosing_name is None and program.superclass is None
-                    and not program.interfaces and not node.children
+                    and not program.interfaces
                     and isinstance(op, NamedType) and len(op.tokens) == 1
                     and not op.arguments and not op.diamond
                     and self.project.visible_simple_type(program, op.tokens[0].text, op.tokens[0]) is program
                     and len(program.constructors) == 1):
                 check_static_constructor_declarations(program)
-                node.symbol = program.constructors[0]
-                node.dtype = ClassType(program.name)
-                return
+                constructor = program.constructors[0]
+                scalar_constructor_plan(program, constructor)
+                if len(node.children) == len(constructor.parameters):
+                    for argument in node.children:
+                        self.expression(argument, assigned)
+                        self.assignment_value(argument, "int")
+                    node.symbol = constructor
+                    node.dtype = ClassType(program.name)
+                    return
             node.token.error("class instance creation requires the shared managed object model",
                              code="java.unsupported.object-expressions")
         if kind == "null":
@@ -531,6 +541,19 @@ class SourceAnalyzer(NativeArrayAnalyzer, LocalInferenceAnalyzer):
                             node.token.error("local variable is not definitely assigned: " + node.symbol.name)
                         node.dtype = node.symbol.dtype
                         node.constant = self.constant_locals.get(node.symbol)
+                        return
+            if (self.native_array_domain and self.current_field is None
+                    and self.current_native_initializer is None and self.method is not None
+                    and op.count(".") == 1):
+                qualifier, member = op.split(".")
+                if not any(qualifier in scope for scope in self.scopes):
+                    field = self.instance_fields.get(member)
+                    root = self.fields.get(qualifier)
+                    if (field is not None and root is not None and root.dtype == ClassType(self.program.name)
+                            and root.native_storage is not None
+                            and known_nonnull_nominal(root.native_storage)):
+                        node.kind, node.dtype = "native_instance_int", "int"
+                        node.symbol = (root.native_storage, field)
                         return
             field = self.project.resolve_field(self, node)
             if isinstance(field.dtype, NamedType):

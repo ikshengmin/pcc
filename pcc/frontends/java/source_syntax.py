@@ -338,6 +338,7 @@ class SourceParser:
         self.class_model = class_model
         self.inferred_initializer_depth = 0
         self.static_initializer_depth = 0
+        self.native_constructor_depth = 0
 
     def peek(self, distance=0):
         return self.tokens[min(self.position + distance, len(self.tokens) - 1)]
@@ -736,7 +737,14 @@ class SourceParser:
                 # methods. Native sema admits only private, no-argument,
                 # syntactically empty declarations; it never emits a
                 # constructor or treats its implicit super() as a no-op.
-                constructors.append(SourceMethod(constructor, "void", parameters, self.block(),
+                if not self.class_model:
+                    self.native_constructor_depth += 1
+                try:
+                    body = self.block()
+                finally:
+                    if not self.class_model:
+                        self.native_constructor_depth -= 1
+                constructors.append(SourceMethod(constructor, "void", parameters, body,
                                                  owner=owner, modifiers=frozenset(mods),
                                                  parameter_types=parameter_types, parameter_final=parameter_final,
                                                  is_constructor=True))
@@ -746,7 +754,11 @@ class SourceParser:
             if mods & {"abstract", "native", "synchronized"}:
                 self.peek().error("only ordinary static source methods are implemented", code="java.unsupported.special-method-modifiers")
             if not self.class_model and "static" not in mods:
-                self.peek().error("only ordinary static source methods are implemented", code="java.unsupported.instance-methods")
+                # Bounded constructor payload field declarations, never
+                # instance methods, arbitrary types or mutable fields.
+                if not (mods == {"private", "final"} and self.peek().text == "int"
+                        and self.peek(2).text in {";", ",", "="}):
+                    self.peek().error("only ordinary static source methods are implemented", code="java.unsupported.instance-methods")
             if self.peek().text == "<":
                 self.peek().error("source method results require boolean, integral primitives or void",
                                   code="java.unsupported.generic-declarations")
@@ -776,7 +788,7 @@ class SourceParser:
                     result.error("a field cannot have void type")
                 if mods - {"public", "private", "protected", "static", "final"}:
                     result.error("invalid constant-field modifier")
-                instance = self.class_model and "static" not in mods
+                instance = "static" not in mods
                 if not instance and "final" not in mods:
                     result.error("mutable static fields require shared Java class initialization", code="java.unsupported.static-initialization")
                 while True:
@@ -1038,7 +1050,7 @@ class SourceParser:
 
     def simple(self, allow_declaration=False, *, allow_enhanced=False):
         token = self.peek()
-        if self.class_model and token.text == "this" and self.peek(1).text == "." and self.peek(3).text in ASSIGNMENTS | {"++", "--"}:
+        if (self.class_model or self.native_constructor_depth) and token.text == "this" and self.peek(1).text == "." and self.peek(3).text in ASSIGNMENTS | {"++", "--"}:
             self.take()
             self.expect(".")
             member = self.identifier()

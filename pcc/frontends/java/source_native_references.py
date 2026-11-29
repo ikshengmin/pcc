@@ -94,12 +94,12 @@ class NativeReferenceLowering:
         return builder.load(self.copy_output)
 
     def construct_empty(self, node):
-        """Allocate a fresh root for the exact checked empty constructor.
+        """Allocate a fresh root for an exact checked constructor.
 
         java.lang.Object has no superclass, instance fields or constructor
-        actions in this domain. The explicitly empty source constructor
-        likewise has no actions after allocation. The envelope, not a raw
-        address or the descriptor, supplies Java object identity.
+        actions in this domain. The explicit constructor performs only its proved scalar parameter stores
+        (or no actions for the empty shape). The envelope, not a raw address
+        or the descriptor, supplies Java object identity.
         """
         lower = self.lowerer
         builder = lower.builder
@@ -107,10 +107,12 @@ class NativeReferenceLowering:
         if owner is None:
             owner = lower.method.owner
         program = next(p for p in lower.programs if p.name == owner)
-        from .source_static_constructors import check_static_constructor_declarations
+        from .source_static_constructors import check_static_constructor_declarations, scalar_constructor_plan
         check_static_constructor_declarations(program)
+        plan = scalar_constructor_plan(program, program.constructors[0]) if len(program.constructors) == 1 else None
         if (program.enclosing_name is not None or program.superclass is not None
-                or program.interfaces or node.children or len(program.constructors) != 1
+                or program.interfaces or len(program.constructors) != 1
+                or len(node.children) != len(program.constructors[0].parameters)
                 or node.symbol is not program.constructors[0]
                 or node.dtype != ClassType(owner) or not isinstance(node.value, NamedType)
                 or len(node.value.tokens) != 1 or node.value.tokens[0].text != program.simple_name
@@ -125,7 +127,8 @@ class NativeReferenceLowering:
             descriptor.linkage = "private"
             descriptor.global_constant = True
             descriptor.initializer = ir.Constant(descriptor.value_type, [
-                ir.Constant(word, n) for n in (1, 0, 0, 1, 0, 0)])
+                ir.Constant(word, n) for n in (1, 4 * len(plan) if plan is not None else 0, 0,
+                                                4 if plan is not None else 1, 0, 0)])
             self.object_descriptors[owner] = descriptor
         if self.allocation_output is None:
             entry = ir.IRBuilder(lower.function.entry_basic_block)
@@ -154,7 +157,38 @@ class NativeReferenceLowering:
         builder.call(fatal, [builder.gep(self.allocation_message, [zero, zero])])
         builder.unreachable()
         builder.position_at_end(ready)
-        return builder.load(self.allocation_output)
+        # Preserve the actual newly registered root before evaluating any
+        # user argument (which may itself allocate or reach a safepoint).
+        result = builder.load(self.allocation_output)
+        if plan is not None:
+            arguments = [lower.coerce(lower.expression(arg), "int") for arg in node.children]
+            # Resolve the payload only after all possible argument callbacks.
+            payload = self.external("pcc_rt_managed_data", self.pointer, [self.pointer])
+            base = builder.call(payload, [result])
+            for field, offset, index in plan:
+                place = builder.gep(base, [ir.Constant(ir.IntType(64), offset)])
+                builder.store(arguments[index], builder.bitcast(place, lower.i32.as_pointer()), align=4)
+        return result
+
+    def read_scalar_field(self, node):
+        lower = self.lowerer
+        builder = lower.builder
+        binding, field = node.symbol
+        from .source_native_statics import known_nonnull_nominal
+        program = next(p for p in lower.programs if p.name == lower.method.owner)
+        qualifier, member = node.value.split(".")
+        fields = tuple(f for f in program.fields if "static" not in f.modifiers)
+        offsets = [4*i for i,f in enumerate(fields) if f is field]
+        if (len(offsets) != 1 or field.dtype != "int" or field.token.text != member
+                or binding.field.token.text != qualifier or binding.field.owner != program.name
+                or binding.field.native_storage is not binding
+                or not known_nonnull_nominal(binding)
+                or binding.dtype != ClassType(program.name)):
+            node.token.error("unproven native scalar field read", code="java.unsupported.instance-methods")
+        handle = builder.load(lower.statics.slot(binding))
+        payload = self.external("pcc_rt_managed_data", self.pointer, [self.pointer])
+        address = builder.gep(builder.call(payload, [handle]), [ir.Constant(ir.IntType(64), offsets[0])])
+        return builder.load(builder.bitcast(address, lower.i32.as_pointer()), align=4)
 
     def drop(self, value):
         drop = self.external("pcc_rt_managed_drop", ir.VoidType(), [self.pointer])

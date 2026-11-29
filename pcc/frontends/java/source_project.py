@@ -296,7 +296,8 @@ class SourceProject(StaticMemberTypes):
         for analyzer in self.analyzers.values():
             analyze_static_blocks(analyzer)
             for field in analyzer.program.fields:
-                analyzer.evaluate_field(field)
+                if not analyzer.native_array_domain or "static" in field.modifiers:
+                    analyzer.evaluate_field(field)
         for analyzer in self.analyzers.values():
             analyzer.analyze()
         return self

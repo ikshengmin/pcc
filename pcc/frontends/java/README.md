@@ -126,6 +126,17 @@ retains its existing guard ownership, and only successful allocation publishes
 a static owner. The ordinary root drop/clone and terminal failure rules apply.
 Explicit `this`/`super` invocation, instance state, inheritance, default and
 nonempty constructors remain unsupported.
+The bounded scalar extension permits a single explicit private/public constructor
+with blank private final int instance fields, each assigned once from one of its
+distinct formal int parameters in an exact straight-line this.field store. Allocation precedes
+left-to-right arguments, the handle keeps the object rooted, and payload storage
+is resolved only after argument callbacks; fields use declaration-order i32
+offsets. Instance fields never enter static storage. A same-class direct read
+from an earlier constructed static-final owner or its proved alias uses this
+layout; nullable/general receivers, reference fields, arrays as instance fields,
+other constructor bodies, inheritance and dispatch remain rejected. The reduced
+ZXing component retains only the original three scalar declarations and first
+three assignments: the untouched whole project remains unsupported.
 The richer separate class model keeps its existing constructor-body checks.
 
 Complete unchanged source maps exercise this static native path and independent

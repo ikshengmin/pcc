@@ -139,6 +139,30 @@ def analyze_array_field(analyzer, field, maximum, assigned):
     field.native_storage = StaticBinding(field, mode, length)
 
 
+def known_nonnull_nominal(binding):
+    """Recheck actual earlier constructed alias lineage, not a mode flag."""
+    seen = set()
+    while isinstance(binding, StaticBinding):
+        field = binding.field
+        if (field.native_storage is not binding or field.initializer is None
+                or field.modifiers & {"static", "final"} != {"static", "final"}
+                or not isinstance(field.dtype, ClassType) or binding in seen):
+            return False
+        seen.add(binding)
+        term = ungroup(field.initializer)
+        if binding.mode == "nominal-construction":
+            return (term.kind == "class_new" and term.dtype == field.dtype
+                    and term.symbol is not None and term.symbol.owner == field.owner)
+        if binding.mode != "nominal-constructed-alias" or term.kind != "name":
+            return False
+        earlier = term.symbol
+        if (not isinstance(earlier, StaticBinding) or earlier.field.owner != field.owner
+                or earlier.field.ordinal >= field.ordinal or earlier.dtype != field.dtype):
+            return False
+        binding = earlier
+    return False
+
+
 def analyze_nominal_field(analyzer, field, assigned):
     """Null, empty same-class construction and earlier rooted aliases."""
     initializer = field.initializer
@@ -148,14 +172,17 @@ def analyze_nominal_field(analyzer, field, assigned):
     if term.kind == "null":
         field.native_storage = StaticBinding(field, "nominal-null")
         return
-    if term.kind == "class_new" and term.dtype == field.dtype:
+    if (term.kind == "class_new" and term.dtype == field.dtype
+            and all(read_only_initializer(arg) for arg in term.children)):
         field.native_storage = StaticBinding(field, "nominal-construction")
         return
     if (term.kind == "name" and isinstance(term.symbol, StaticBinding)
-            and term.symbol.mode in {"nominal-null", "nominal-alias", "nominal-construction"}
+            and term.symbol.mode in {"nominal-null", "nominal-alias", "nominal-construction", "nominal-constructed-alias"}
             and term.symbol.field.owner == field.owner
             and term.symbol.field.ordinal < field.ordinal):
-        field.native_storage = StaticBinding(field, "nominal-alias")
+        mode = ("nominal-constructed-alias" if term.symbol.mode in {"nominal-construction", "nominal-constructed-alias"}
+                else "nominal-alias")
+        field.native_storage = StaticBinding(field, mode)
         return
     gap(term.token, "nominal static initialization requires null, empty same-class construction or an earlier same-class reference")
 

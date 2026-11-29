@@ -320,3 +320,141 @@ def test_checked_empty_constructor_site_revalidates_actual_binding(mutation):
         node.value = NamedType((node.token,), (), False)
     with pytest.raises(UnsupportedJava, match="unproven empty constructor binding"):
         SourceLowerer(program, "x86_64-unknown-linux-gnu", project.programs).lower(("run", "()I"))
+
+
+# Reduced constructor component, NOT the whole unchanged ZXing package.
+# The three final int declarations, constructor signature and initial three
+# assignments are byte-for-byte retained from the pinned upstream unit.
+SCALAR_CONSTRUCTOR = """public final class GenericGF {
+  public static final GenericGF FIRST = new GenericGF(13, 17, 19);
+  public static final GenericGF ALIAS = FIRST;
+  public static final GenericGF SECOND = new GenericGF(23, 29, 31);
+  private static final int[] ORDER = {0};
+  private final int size;
+  private final int primitive;
+  private final int generatorBase;
+  public GenericGF(int primitive, int size, int b) {
+    this.primitive = primitive;
+    this.size = size;
+    this.generatorBase = b;
+  }
+  static int next(int n){ORDER[0]=ORDER[0]*10+n;return n;}
+  static GenericGF make(){ORDER[0]=0;return new GenericGF(next(1),next(2),next(3));}
+  static int order(){return ORDER[0];}
+  static int run(){return FIRST.size+FIRST.primitive+FIRST.generatorBase+
+      (FIRST==ALIAS?100:0)+SECOND.size;}
+}"""
+
+
+def test_zxing_scalar_constructor_prefix_is_real_owned_payload_and_order(monkeypatch):
+    import hashlib
+    from pathlib import Path
+    original = (Path(__file__).resolve().parents[2] /
+        "projects/zxing-3.5.4/core/src/main/java/com/google/zxing/common/reedsolomon/GenericGF.java").read_bytes()
+    assert hashlib.sha256(original).hexdigest() == "512a921b17327a5f4228a203e8dc73cb8c9dff9d6f9a8a9094afd5654aa4a982"
+    fields = b"  private final int size;\n  private final int primitive;\n  private final int generatorBase;"
+    prefix = b"  public GenericGF(int primitive, int size, int b) {\n    this.primitive = primitive;\n    this.size = size;\n    this.generatorBase = b;"
+    for fragment in (fields,prefix):
+        assert fragment in original and fragment in SCALAR_CONSTRUCTOR.encode()
+    forbid_bytecode_or_external_owner(monkeypatch)
+    from pcc.frontends.java.artifact import method_symbol
+    compiled = compile_source(SCALAR_CONSTRUCTOR, filename="GenericGF.java")
+    text = str(compiled.module)
+    assert compiled.managed_runtime and compiled.emit_object().startswith(b"\x7fELF")
+    owner = "GenericGF".encode().hex()
+    assert "[i64 1, i64 12, i64 0, i64 4, i64 0, i64 0]" in text
+    make = compiled.module.globals[method_symbol("GenericGF","make","()LGenericGF;")].render()
+    allocation = make.index("@pcc_rt_managed_alloc")
+    calls = [row for row in make.splitlines() if "call" in row and method_symbol("GenericGF","next","(I)I") in row]
+    assert len(calls) == 3 and all("i32 "+str(n) in row for n,row in enumerate(calls,1))
+    assert allocation < make.index(calls[0]) < make.index(calls[1]) < make.index(calls[2]) < make.index("@pcc_rt_managed_data",make.index(calls[2]))
+    assert "java_object_allocation_failed" in make
+    init = compiled.module.globals["__pcc_java_static_"+owner+"_initialize"].render()
+    assert init.count("@pcc_rt_managed_alloc") == 3  # two objects and one int array
+    assert "@pcc_rt_managed_clone" in init and "i32 0)" in init and "i32 1)" in init
+    for name in ("size", "primitive", "generatorBase"):
+        assert "_field_"+name.encode().hex()+" = " not in text
+    assert "@pcc_rt_managed_data" in compiled.module.globals[compiled.entry_symbol].render()
+
+
+@pytest.mark.parametrize("source", [
+    "class A{private final long x;private A(int x){this.x=x;}static int run(){return 42;}}",
+    "class A{private int x;private A(int x){this.x=x;}static int run(){return 42;}}",
+    "class A{private final int x=1;private A(int x){}static int run(){return 42;}}",
+    "class A{private final int x;private A(int x){this.x=x;this.x=x;}static int run(){return 42;}}",
+    "class A{private final int x;private A(int x){}static int run(){return 42;}}",
+    "class A{private final int x;private A(int x){this.x=x+1;}static int run(){return 42;}}",
+    "class A{private final int x;private A(int x){this.x=notAParam;}static int run(){return 42;}}",
+    "class A{private final int x;private A(int x){this.y=x;}static int run(){return 42;}}",
+    "class A{private final int x;private A(int x){this.x=x;}static int run(){return x;}}",
+    "class A{static final A X=null;private final int x;private A(int x){this.x=x;}static int run(){return X.x;}}",
+    "class A{static final A X=new A(1);private final int x;private A(int x){this.x=x;}static int run(){A X=null;return X.x;}}",
+    "class A{private final int x;private A(int x){this.x=x;}static int f(A a){return a.x;}static int run(){return 42;}}",
+    "class A{private final int x;private A(int x){this.x=x;}static int run(){new A();return 42;}}",
+    "class A{private final int x;private A(int x){this.x=x;}static int run(){new A(1L);return 42;}}",
+])
+def test_scalar_constructor_rejects_unowned_source_shapes_before_ir(source, monkeypatch):
+    from pcc.frontends.java.source_lowering import SourceLowerer
+    monkeypatch.setattr(SourceLowerer, "lower", lambda *_: pytest.fail("unowned constructor reached IR"))
+    with pytest.raises(JavaError):
+        compile_source(source)
+
+
+@pytest.mark.integration
+@pytest.mark.xdist_group(name="java-raw-reference")
+@pytest.mark.pcc_gate(unavailable=None if os.environ.get("PCC_JAVA_RAW_REFERENCE") else
+                      "select an existing development JDK with PCC_JAVA_RAW_REFERENCE")
+def test_scalar_constructor_identical_source_selected_jdk(tmp_path):
+    from pathlib import Path
+    from tests.java.test_source_raw_reference import JVM_LIMITS, record_process, tool_identity
+    java = Path(os.environ["PCC_JAVA_RAW_REFERENCE"]).resolve(strict=True)
+    before = tool_identity(java)
+    source = tmp_path / "GenericGF.java"
+    source.write_bytes(SCALAR_CONSTRUCTOR.encode())
+    observer = tmp_path / "PccScalarObserve.java"
+    observer.write_text("""public class PccScalarObserve {
+      public static void main(String[] args) throws Exception {
+        System.out.println(GenericGF.run());
+        GenericGF x=GenericGF.make();
+        System.out.println(GenericGF.order());
+        for(String n:new String[]{"size","primitive","generatorBase"}){
+          var f=GenericGF.class.getDeclaredField(n);f.setAccessible(true);
+          System.out.println(f.getInt(x));
+        }
+      }
+    }""")
+    compiler = record_process((str(java), *JVM_LIMITS, "--module", "jdk.compiler/com.sun.tools.javac.Main",
+                               "-proc:none", "-encoding", "UTF-8", "-source", "21", "-target", "21",
+                               "-classpath", str(tmp_path), "-d", str(tmp_path), str(source), str(observer)),
+                              tmp_path, "compile", 20)
+    assert compiler[0] == 0, compiler
+    actual = record_process((str(java), *JVM_LIMITS, "-cp", str(tmp_path), "PccScalarObserve"),
+                            tmp_path, "execute", 20)
+    assert actual == (0,b"178\n123\n2\n1\n3\n",b"")
+    assert source.read_bytes() == SCALAR_CONSTRUCTOR.encode()
+    assert tool_identity(java) == before
+
+
+@pytest.mark.parametrize("mutation", ("field-binding", "param-binding", "store-order-duplicate", "missing-store", "null-lineage"))
+def test_scalar_constructor_rechecks_current_plan_and_read_lineage(mutation):
+    from pcc.frontends.java.source_lowering import SourceLowerer
+    from pcc.frontends.java.source_project import SourceProject
+    from pcc.frontends.java.source_syntax import Node, SourceParser
+    program = SourceParser(SCALAR_CONSTRUCTOR, "GenericGF.java").parse()
+    project = SourceProject([program]).analyze()
+    ctor = program.constructors[0]
+    if mutation == "field-binding":
+        ctor.body.children[0].symbol = ctor.body.children[1].symbol
+    elif mutation == "param-binding":
+        ctor.body.children[0].children[0].symbol = ctor.parameters[1]
+    elif mutation == "store-order-duplicate":
+        ctor.body.children.append(ctor.body.children[0])
+    elif mutation == "missing-store":
+        ctor.body.children.pop()
+    else:
+        field = program.fields[0]
+        # Changing a source initializer cannot preserve a nonnull claim by
+        # keeping its old native_storage label.
+        field.initializer = Node("null", field.initializer.token, dtype="null")
+    with pytest.raises(UnsupportedJava):
+        SourceLowerer(program, "x86_64-unknown-linux-gnu", project.programs).lower(("run", "()I"))
