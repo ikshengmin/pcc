@@ -335,7 +335,7 @@ HOST_FILES = ("tests/python/test_worker_size_priors.py", PROCESS_TEST,
               'tests/python/test_worker_observation_scope.py',
               'tests/python/test_lambda_rejection_diagnostics.py',
               'tests/python/test_lambda_scaffold_capture_owner.py')
-# Expected default-marker inventory: 87 modules, 3786 ordinary raw nodes.
+# Expected default-marker inventory: 87 modules, 3804 ordinary raw nodes.
 # Single-collector migration replaces 117 retired relocation tests with one
 # live Stage1 input inventory regression. Historical counts below predate it.
 # Source-matched 87b58370 AArch64 CI collected all 3957: 3956 passed and
@@ -347,11 +347,13 @@ HOST_FILES = ("tests/python/test_worker_size_priors.py", PROCESS_TEST,
 # 45915165347: all 24 collection witnesses agree on indexed phase timing
 # 447 -> 454 (+7 x86 progress controls) and owned cleanup helper IR
 # 18 -> 24 (three-roots replaced by six-roots +6 eligible controls).
+# 46209715174: four-platform preflight AST census found worker priors
+# expanded from 115 to 133 nodes by backend-v3 model controls (+18).
 # Keep exact per-file counts, six-worker witnesses and all report checks.
 # Reconcile source hashes and node identities before updating this receipt;
 # collection is not execution evidence and UNRUN is never counted as PASS.
 HOST_COUNTS = (
-    115, 3, 327, 0, 6, 29, 28, 7, 25, 49, 19, 21, 454, 17,
+    133, 3, 327, 0, 6, 29, 28, 7, 25, 49, 19, 21, 454, 17,
     4, 5, 61, 67, 26, 13, 100, 55, 16, 136, 19, 117, 23, 55,
     89, 12, 51, 115, 34, 1, 17, 1, 8, 1, 9, 1, 8, 1,
     116, 43, 10, 1, 38, 43, 41, 46, 42, 31, 25, 43, 24, 6,
