@@ -265,6 +265,39 @@ def _dependency_receipt_data(data):
             "proof_scope": "PE import table; does not identify statically linked source ownership"}
 
 
+def _record_stage2_prepare_refusal(out_dir, source, command, error):
+    """Retain bounded optional owner failure in the normal compact receipts."""
+    try:
+        from scripts.ci_stage1_bundle import workflow_lease
+        phase=getattr(error,"phase","prepare-import")
+        known_phases=("stage1-transport","source-identity","compiler-image","runtime-triplet",
+                      "stage2-command","runtime-strict-admission","owner-publication","prepare-import")
+        if phase not in known_phases:
+            phase="prepare-import"
+        kind=getattr(error,"cause_type",type(error).__name__)
+        if kind not in ("ValueError","TypeError","KeyError","RuntimeError","OSError","FileNotFoundError",
+                        "FileExistsError","PermissionError","ImportError","ModuleNotFoundError",
+                        "CalledProcessError","Exception"):
+            kind="Exception"
+        directory=out_dir/"stage2-worker-pc-prepare"
+        directory.mkdir(mode=0o700,exist_ok=False)
+        partial=directory/"receipt.json.partial"
+        receipt={"schema":"pcc.worker-cpu-pc-asm-prepare-refusal.v1","status":"unavailable",
+                 "source":source,"producer":workflow_lease(),"argv":command,
+                 "phase":phase,"error_type":kind}
+        text=json.dumps(receipt,sort_keys=True)+"\n"
+        if len(text.encode("utf-8"))>4096:
+            return
+        with partial.open("x",encoding="utf-8") as stream:
+            stream.write(text)
+        final=directory/"receipt.json"
+        if not os.path.lexists(final):
+            os.replace(partial,final)
+    except Exception:
+        # Optional receipt failure cannot change the normal compile or error.
+        pass
+
+
 def _stage_environment(gc_backend, jobs=1, rss_limit=17179869184):
     """Qualification always completes compilation in the supervised process."""
     environment = os.environ.copy()
@@ -486,9 +519,9 @@ def run_chain(gc_backend, out_dir, *, stage_limit=3, timeout=2400, stage1_timeou
                                 command, source, runtime, out_dir / f"stage{stage}.log")
                             stage_env.update(sample_env)
                             stage2_observation["observe_stage2_launch"] = observe
-                        except Exception:
+                        except Exception as exc:
                             # Do not change the ordinary stage's route or result.
-                            pass
+                            _record_stage2_prepare_refusal(out_dir,source,command,exc)
                     record = guarded(command, cwd=ROOT, env=stage_env, log_path=out_dir / f"stage{stage}.log",
                                  timeout=stage1_timeout if stage == 1 and stage1_timeout is not None else timeout,
                                  rss_limit=rss_limit, native=stage > 1, observe_stage1=stage == 1, **stage2_observation)

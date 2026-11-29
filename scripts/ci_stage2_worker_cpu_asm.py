@@ -67,33 +67,85 @@ def _runtime_bound(records,stage):
                  'ASM runtime differs from successful Stage1 bundle')
 
 
+_SOURCE_MAP_KEYS={'commit','source_sha256','clean_commit'}
+_SOURCE_FULL_KEYS=_SOURCE_MAP_KEYS|{'source_file_count','source_scope'}
+_SOURCE_SCOPE='compiler-runtime-headers-build-harness-v1'
+_REFUSAL_SCHEMA='pcc.worker-cpu-pc-asm-prepare-refusal.v1'
+_PREPARE_PHASES={'stage1-transport','source-identity','compiler-image','runtime-triplet','stage2-command',
+                 'runtime-strict-admission','owner-publication','prepare-import'}
+_ERROR_TYPES={'ValueError','TypeError','KeyError','RuntimeError','OSError','FileNotFoundError','FileExistsError',
+              'PermissionError','ImportError','ModuleNotFoundError','CalledProcessError','Exception'}
+
+
+def _full_source(value, *, stage_metadata=False):
+    _require(type(value) is dict and (_SOURCE_FULL_KEYS<=set(value) if stage_metadata else set(value)==_SOURCE_FULL_KEYS),
+             'ASM full source identity shape differs')
+    full={key:value[key] for key in _SOURCE_FULL_KEYS}
+    _require(bundle.valid_digest(full['commit'],40) and bundle.valid_digest(full['source_sha256'])
+             and full['clean_commit'] is True and type(full['source_file_count']) is int
+             and full['source_file_count']>0 and full['source_scope']==_SOURCE_SCOPE,
+             'ASM full source identity differs')
+    return full
+
+
+def _source_bound(source,binding,stage,shared):
+    full=_full_source(source)
+    reduced={key:full[key] for key in _SOURCE_MAP_KEYS}
+    _require(type(binding['source']) is dict and set(binding['source'])==_SOURCE_MAP_KEYS
+             and binding['source']==reduced
+             and _full_source(stage['source'],stage_metadata=True)==full
+             and _full_source(shared['source'])==full,'ASM source identities differ across Stage1 and original owner')
+    return full
+
+
+class PrepareRefusal(ValueError):
+    def __init__(self,phase,cause_type):
+        self.phase=phase
+        self.cause_type=cause_type
+        super().__init__('ASM prepare refused at '+phase+' ('+cause_type+')')
+
+
 def prepare(command,source,runtime,log_path):
     """Optional prelaunch identity; called only by existing actual Stage2 owner."""
     from scripts import bootstrap_platform
-    args=_paths()
-    binding=transport.validate_transport(**args)
-    stage,_=_read(args['stage_receipt_path'])
-    image=_record(args['image_path'])
-    runtime_records=_runtime_records(runtime)
-    _runtime_bound(runtime_records,stage)
-    _require(bundle.host_platform()=='linux-x86_64' and source==binding['source']==bootstrap_platform.source_identity()
-             and image['path']==binding['compiler_producer_path'] and image['sha256']==binding['compiler_sha256']
-             and image['bytes']==binding['compiler_bytes'] and os.access(args['image_path'],os.X_OK)
-             and command==[image['path'],'--backend','self','--ir-scaffold=on',str(ROOT/ENTRY),'-o',str(log_path.parent/'pcc2')]
-             and log_path==ROOT/'build/platform-bootstrap/gc0/stage2.log'
-             and launch.platform_verifier.verify_runtime_archive(Path(runtime),source_root=ROOT,threads=True,refcount='atomic')['source_identity']==source,
-             'actual Stage2 owner/source/runtime does not match admitted map')
-    WORK.mkdir(mode=0o700,exist_ok=False)
-    capture=WORK/'selected'
-    receipt=WORK/'owner.json'
-    owner={'schema':OWNER_SCHEMA,'status':'prepared','producer':args['lease'],'source':source,
-           'compiler':image,'runtime':runtime_records,'map_binding_sha256':_record(args['binding_path'])['sha256'],
-           'argv':command,'log_path':str(log_path),'capture_dir':str(capture)}
-    launch._write_new(receipt,owner)
-    owner_record=_record(receipt)
+    phase='stage1-transport'
+    try:
+        args=_paths()
+        binding=transport.validate_transport(**args)
+        stage,_=_read(args['stage_receipt_path'])
+        shared,_=_read(args['shared_receipt_path'])
+        phase='source-identity'
+        source=_source_bound(source,binding,stage,shared)
+        _require(_full_source(bootstrap_platform.source_identity())==source,'ASM live source differs')
+        phase='compiler-image'
+        image=_record(args['image_path'])
+        _require(bundle.host_platform()=='linux-x86_64' and image['path']==binding['compiler_producer_path']
+                 and image['sha256']==binding['compiler_sha256'] and image['bytes']==binding['compiler_bytes']
+                 and os.access(args['image_path'],os.X_OK),'actual Stage2 compiler differs from admitted map')
+        phase='runtime-triplet'
+        runtime_records=_runtime_records(runtime)
+        _runtime_bound(runtime_records,stage)
+        phase='stage2-command'
+        _require(command==[image['path'],'--backend','self','--ir-scaffold=on',str(ROOT/ENTRY),'-o',str(log_path.parent/'pcc2')]
+                 and log_path==ROOT/'build/platform-bootstrap/gc0/stage2.log','actual Stage2 command differs')
+        phase='runtime-strict-admission'
+        _require(_full_source(launch.platform_verifier.verify_runtime_archive(Path(runtime),source_root=ROOT,
+                 threads=True,refcount='atomic')['source_identity'])==source,'actual runtime source differs')
+        phase='owner-publication'
+        WORK.mkdir(mode=0o700,exist_ok=False)
+        capture=WORK/'selected'
+        receipt=WORK/'owner.json'
+        owner={'schema':OWNER_SCHEMA,'status':'prepared','producer':args['lease'],'source':source,
+               'compiler':image,'runtime':runtime_records,'map_binding_sha256':_record(args['binding_path'])['sha256'],
+               'argv':command,'log_path':str(log_path),'capture_dir':str(capture)}
+        launch._write_new(receipt,owner)
+        owner_record=_record(receipt)
+    except Exception as exc:
+        # Only fixed phase and exception classification escape this boundary;
+        # never serialize arbitrary exception text or ambient environment.
+        cause=type(exc).__name__
+        raise PrepareRefusal(phase,cause if cause in _ERROR_TYPES else 'Exception') from exc
     def observed(pid,argv):
-        # Runs immediately after actual Popen, before any guard polling or
-        # outer watchdog expiry. No success is asserted.
         _require(argv==command and type(pid) is int and pid>0,'actual coordinator launch differs')
         partial=WORK/'launch.json.partial'
         launch._write_new(partial,{'schema':COORDINATOR_SCHEMA,'status':'launched',
@@ -103,6 +155,25 @@ def prepare(command,source,runtime,log_path):
     env={PREFIX+'_DIR':str(capture),PREFIX+'_IMAGE':image['path'],PREFIX+'_IMAGE_SHA256':image['sha256'],
          PREFIX+'_SOURCE_COMMIT':source['commit'],PREFIX+'_SOURCE_SHA256':source['source_sha256']}
     return env,observed
+
+
+def _prepare_refusal():
+    """Read the compact normal-artifact refusal only when actually present."""
+    path=ROOT/'build/platform-bootstrap/gc0/stage2-worker-pc-prepare/receipt.json'
+    if not os.path.lexists(path):
+        return None
+    from scripts import bootstrap_platform
+    value,_=_read(path,4096)
+    report._keys(value,{'schema','status','source','producer','argv','phase','error_type'},'ASM prepare refusal')
+    paths,_=bundle.layout('linux-x86_64')
+    _require(value['schema']==_REFUSAL_SCHEMA and value['status']=='unavailable'
+             and _full_source(value['source'])==_full_source(bootstrap_platform.source_identity())
+             and value['producer']==bundle.workflow_lease()
+             and value['argv']==[str(ROOT/paths['compiler']),'--backend','self','--ir-scaffold=on',str(ROOT/ENTRY),
+                                '-o',str(ROOT/'build/platform-bootstrap/gc0/pcc2')]
+             and value['phase'] in _PREPARE_PHASES and value['error_type'] in _ERROR_TYPES,
+             'ASM prepare refusal identity differs')
+    return value
 
 
 def _captured_file(directory,record,limit,*,keep=False):
@@ -154,13 +225,14 @@ def build_report(*,image_path,map_path,binding_path,stage_receipt_path,shared_re
                  owner_path,launch_path,terminal_path,log_path,resources_path,outer_guard_path,outer_owner_path):
     """Read only real original ASM terminal evidence, possibly relocated."""
     binding=transport.validate_transport(image_path,map_path,binding_path,stage_receipt_path,shared_receipt_path,bundle_manifest_path,lease)
-    stage,_=_read(stage_receipt_path);bundle_record=_record(bundle_manifest_path)
+    stage,_=_read(stage_receipt_path);shared,_=_read(shared_receipt_path);bundle_record=_record(bundle_manifest_path)
     owner,owner_record=_read(owner_path);coordinator,coordinator_record=_read(launch_path)
     terminal,terminal_record=_read(terminal_path)
     report._keys(owner,{'schema','status','producer','source','compiler','runtime','map_binding_sha256','argv','log_path','capture_dir'},'ASM stage owner')
     report._record(owner['compiler']);_runtime_bound(owner['runtime'],stage)
+    source=_source_bound(owner['source'],binding,stage,shared)
     _require(owner['schema']==OWNER_SCHEMA and owner['status']=='prepared' and owner['producer']==lease==binding['producer']
-             and owner['source']==binding['source'] and owner['map_binding_sha256']==_record(binding_path)['sha256']
+             and owner['map_binding_sha256']==_record(binding_path)['sha256']
              and owner['compiler']=={'path':binding['compiler_producer_path'],'sha256':binding['compiler_sha256'],'bytes':binding['compiler_bytes']},
              'ASM owner image/source/map/lease differs')
     argv=owner['argv']
@@ -213,7 +285,7 @@ def build_report(*,image_path,map_path,binding_path,stage_receipt_path,shared_re
     original_root=str(Path(argv[4]).parents[1])
     _require(outer.get('schema')=='pcc.process_tree_sample.v1' and outer.get('status') in ('COMPLETE','TIMEOUT','MEMORY_LIMIT')
              and type(outer.get('returncode')) is int and type(outer.get('command')) is list and outer['command'][-1]==NODE
-             and outer_owner.get('guard_result_sha256')==outer_record['sha256'] and outer_owner.get('source')==binding['source']
+             and outer_owner.get('guard_result_sha256')==outer_record['sha256'] and _full_source(outer_owner.get('source'))==source
              and outer_owner.get('producer')==lease and outer_owner.get('manifest_sha256')==bundle_record['sha256']
              and outer.get('cwd')==original_root and outer.get('timeout_s')==1800
              and type(guard_env) is dict and guard_env.get(MARKER)=='1'
@@ -232,7 +304,7 @@ def build_report(*,image_path,map_path,binding_path,stage_receipt_path,shared_re
     _require(gc in ('0','1') and gc_detail in ('0','1') and (gc_detail=='0' or gc=='1'),
              'actual outer GC recording flags differ')
     totals,unique,ambiguous,unknown=report._attribute(image_path,map_path,binding,pcs)
-    return {'schema':REPORT_SCHEMA,'status':'ok' if pcs else 'no_samples','producer':lease,'source':binding['source'],
+    return {'schema':REPORT_SCHEMA,'status':'ok' if pcs else 'no_samples','producer':lease,'source':source,
             'compiler_sha256':binding['compiler_sha256'],'map_sha256':binding['map_sha256'],'map_binding_sha256':owner['map_binding_sha256'],
             'owner_sha256':owner_record['sha256'],'coordinator_sha256':coordinator_record['sha256'],'terminal_sha256':terminal_record['sha256'],
             'outer_guard_sha256':outer_record['sha256'],'outer_owner_sha256':outer_owner_record['sha256'],
@@ -273,6 +345,8 @@ def _publish_transport(work,destination,lease,result,terminal,owner_path,launch_
 def main():
     from scripts import bootstrap_platform
     args=_paths()
+    refusal=_prepare_refusal()
+    _require(refusal is None,'ASM prepare refusal present; no selected success admission')
     owner_path=WORK/'owner.json';launch_path=WORK/'launch.json'
     owner,_=_read(owner_path);terminal_path=WORK/'selected/terminal.json'
     terminal,_=_read(terminal_path)
@@ -309,7 +383,12 @@ def optional_ci():
     try:
         terminal.lstat()
     except FileNotFoundError:
-        print("Original Stage2 ASM capture unavailable: no selected terminal receipt")
+        refusal=_prepare_refusal()
+        if refusal is None:
+            print("Original Stage2 ASM capture unavailable: no selected terminal receipt")
+        else:
+            print("Original Stage2 ASM capture unavailable: prepare refused at "
+                  +refusal['phase']+" ("+refusal['error_type']+")")
         ready = False
     else:
         _require(main() == 0, "ASM diagnostic validation failed")
