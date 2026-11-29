@@ -4020,6 +4020,38 @@ in the relevant section or issue and removes the entry.
        the codegen workers or fewer records (safepoints at calls that cannot
        reach a collection need a GC-protocol proof first); the workers need
        the allocation model change below and J2's single error landing.
+       Analysis for Codex (Claude, 2026-11-29, from the records above and
+       one proxy profile; the user asked for it). Why cold Stage1 stays
+       about 4x over five minutes: (1) volume: about 43M IR lines, 65 per
+       source line, 221 MiB `__text`; (2) every record is handled on
+       CPython (pcc0 is CPython-only by contract) at about 130-200 us per
+       IR line; (3) most typed passes rewrite almost nothing (16 of 19
+       under 300 rewrites in all, ten none) yet visit every record; (4)
+       per-call-site error paths are 25-30% of the IR because each
+       temporary root has its own LIFO frame (J2's single error landing);
+       (5) the link is single-threaded (15.6M relocations, 9M safepoints,
+       28M stack-map locations, about 148 s CPU, half the budget alone).
+       Constant-factor candidates give 3-15% each against a 4x gap, which
+       is AGENTS.md's "reassess the owner" case. The levers that can close
+       it are structural: less IR (single error landing; no per-site
+       cleanup chains), passes that skip a function with no candidate
+       window or fold into selection, records as packed integers rather
+       than objects, per-object link preparation in the codegen workers,
+       and a fresh cold Stage1 split by wall and CPU (the last one is
+       d2089f80c's 1269 s; needs the maintainer's OK).
+       Proxy profile (Claude, local Mac, host pcc0 at 01ebeb855): IR of
+       `pcc/backend/self_backend_value_arena.py` (80,794 lines) through
+       `emit_owned_object(text, "arm64-apple-darwin")`, 10.84 s CPU, a
+       1,994,056-byte object (about 134 us per IR line). cProfile is flat:
+       the top self-time owner is `CompilerIntArena.get4_unchecked` (6.76M
+       calls, 2.17 s of 35.6 s profiled self time, 4.70 s cumulative,
+       about 13%), building a `CompilerInt4` record per read, spread over
+       15+ callers of under 2.5% each; `len` 15.7M and `list.append` 15.1M
+       calls; IR text parsing is 13.5% here but production workers use the
+       direct-indexed capture, so it is not representative. Per-caller
+       local binding has a ceiling below 3%; the tuple-record variant was
+       already rejected (isinstance(tuple) users). No code change this
+       round: the remaining gain is the structural work above.
        The typed CFG pass input is an immutable producer-owned record stream
        with one aligned opcode header per event. Stage1 host replay
        (Codex, Linux, 2026-11-26, ab8696fc): retain exact event indices and
