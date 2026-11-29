@@ -657,6 +657,11 @@ def append_copied_semantic_instruction(
     try:
         semantics.tokens.extend_list(token_values)
         semantics.headers.append4(opcode_id, form_flags, old_tokens // 4, len(token_values) // 4)
+        import sys
+        if sys.implementation.name == "cpython":
+            from .self_backend_aarch64_host_ordered_capture import _try_ordered_record
+            if _try_ordered_record(fragments, destination, encoded):
+                return old_records // 4
         fragments._append_record(destination, encoded)
     except Exception:
         fragments.records.truncate(old_records)
@@ -681,6 +686,11 @@ def append_semantic_event(
         raise EncodeError("AArch64 semantic event family is unsupported")
     try:
         semantics.append_unproven()
+        import sys
+        if sys.implementation.name == "cpython":
+            from .self_backend_aarch64_host_ordered_capture import _try_ordered_record
+            if _try_ordered_record(fragments, destination, event):
+                return old_records // 4
         fragments._append_record(destination, event)
     except Exception:
         fragments.records.truncate(old_records)

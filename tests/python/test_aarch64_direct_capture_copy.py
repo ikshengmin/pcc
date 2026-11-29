@@ -162,3 +162,164 @@ def test_verify_each_keeps_the_checked_copy(monkeypatch):
     monkeypatch.setenv("PCC_DEBUG_AARCH64_VERIFY_EACH", "1")
     _arenas, _symbols, taken = capture(monkeypatch, True)
     assert taken and not any(taken)
+
+
+def _ordered_capture_case(sink):
+    from pcc.backend import self_backend_aarch64_darwin_mem as producer
+    from pcc.backend.self_backend_aarch64_fragments import EMISSION_DIRECTIVE_TEXT_SECTION
+    sink.append_code_directive(EMISSION_DIRECTIVE_TEXT_SECTION)
+    for n in range(3):
+        sink.append_label("L_f" + str(n))
+        parts = [producer.emitted_direct_call_line("_callee"),
+                 producer.emitted_move_register_line("x9", "x0"),
+                 producer.emitted_branch_line("b", "L_return")]
+        sink.append(parts[0])
+        sink.append_label("L_return")
+        f = sink.fragments
+        child = f.new_fragment()
+        semantic.append_semantic_instruction(
+            f, f.semantics, child,
+            CompilerInt4(0xAA0103E0, EMITTED_INSTRUCTION_MOVE, 0, -1),
+            semantic.semantic_opcode_id("mov"), semantic.FORM_CANONICAL,
+            [register("x0"), register("x1")],
+        )
+        sink.publish_fragment(child)
+        sink.publish_fragment(child)  # duplicate occurrence, not duplicate record
+        sink.publish_fragment(f.new_fragment())
+        sink.extend(parts[1:])
+        sink.release_captured_function()
+    f = sink.fragments
+    f.semantics.require_complete(f.records, len(f.symbol_names))
+    return arenas(f, f.semantics, sink.module_span), list(f.symbol_names), len(f.spans.nodes)//3
+
+
+def test_private_ordered_capture_preserves_exact_ids_and_elides_tree_nodes():
+    from pcc.backend import self_backend_aarch64_darwin_mem as producer
+    from pcc.backend import self_backend_aarch64_host_ordered_capture as host
+    results = []
+    for owned in (False, True):
+        producer.begin_direct_instruction_capture(capture_semantics=True)
+        sink = darwin._NativeAArch64Emission(optimize=True, owned_stack_windows=True)
+        try:
+            if owned:
+                assert host._attach_ordered_ids(sink, None)
+            results.append(_ordered_capture_case(sink))
+        finally:
+            getattr(host, "_detach_ordered_ids", lambda sink: None)(sink)
+            sink.close()
+            producer.end_direct_instruction_capture()
+    assert results[0][:2] == results[1][:2]
+    assert results[1][2] < results[0][2] // 2
+
+
+def test_private_ordered_capture_alias_seals_before_original_self_extend():
+    from pcc.backend import self_backend_aarch64_darwin_mem as producer
+    from pcc.backend import self_backend_aarch64_host_ordered_capture as host
+    producer.begin_direct_instruction_capture(capture_semantics=True)
+    sink = darwin._NativeAArch64Emission(optimize=True, owned_stack_windows=True)
+    try:
+        assert host._attach_ordered_ids(sink, None)
+        sink.append(producer.emitted_move_register_line("x9", "x0"))
+        sink.publish_fragment(sink.module_span)
+        assert host._ordered_ids_for_sink(sink) is None
+        assert arenas(sink.fragments, sink.fragments.semantics, sink.module_span)[3] == [0, 0]
+    finally:
+        getattr(host, "_detach_ordered_ids", lambda sink: None)(sink)
+        sink.close()
+        producer.end_direct_instruction_capture()
+
+
+def test_private_ordered_capture_rejects_observed_or_debug_owner(monkeypatch):
+    from pcc.backend import self_backend_aarch64_darwin_mem as producer
+    from pcc.backend import self_backend_aarch64_host_ordered_capture as host
+    original = AArch64EmissionFragments._append_record
+    monkeypatch.setattr(AArch64EmissionFragments, "_append_record",
+                        lambda self,*args: original(self,*args))
+    producer.begin_direct_instruction_capture(capture_semantics=True)
+    sink = darwin._NativeAArch64Emission(optimize=True, owned_stack_windows=True)
+    try:
+        assert not host._attach_ordered_ids(sink, None)
+        assert host._ordered_ids_for_sink(sink) is None
+        _ordered_capture_case(sink)
+    finally:
+        getattr(host, "_detach_ordered_ids", lambda sink: None)(sink)
+        sink.close()
+        producer.end_direct_instruction_capture()
+
+
+def test_private_ordered_capture_preserves_record_header_rollback(monkeypatch):
+    from pcc.backend import self_backend_aarch64_darwin_mem as producer
+    from pcc.backend import self_backend_aarch64_host_ordered_capture as host
+    class FailingList(list):
+        def append(self, value):
+            raise MemoryError("ordered commit")
+    producer.begin_direct_instruction_capture(capture_semantics=True)
+    sink = darwin._NativeAArch64Emission(optimize=True, owned_stack_windows=True)
+    try:
+        assert host._attach_ordered_ids(sink, None)
+        monkeypatch.setattr(host, "_ordered_ids", FailingList())
+        fragments = sink.fragments
+        span = sink.module_span
+        before = arenas(fragments, fragments.semantics, span)
+        with pytest.raises(MemoryError, match="ordered commit"):
+            semantic.append_semantic_event(
+                fragments, fragments.semantics, span,
+                CompilerInt4(0, -3, 0, -1),
+            )
+        assert arenas(fragments, fragments.semantics, span) == before
+    finally:
+        host._detach_ordered_ids(sink)
+        sink.close()
+        producer.end_direct_instruction_capture()
+
+
+def test_private_ordered_capture_keeps_existing_semantic_signatures():
+    import inspect
+    assert tuple(inspect.signature(semantic.append_semantic_event).parameters) == (
+        "fragments", "semantics", "destination", "event")
+    assert tuple(inspect.signature(semantic.append_copied_semantic_instruction).parameters) == (
+        "fragments", "semantics", "destination", "encoded", "opcode_id", "form_flags", "token_values")
+
+
+def test_private_ordered_child_error_restores_buffer_but_keeps_barrier_prefix():
+    from pcc.backend import self_backend_aarch64_darwin_mem as producer
+    from pcc.backend import self_backend_aarch64_host_ordered_capture as host
+    from pcc.backend.self_backend_aarch64_fragments import EMISSION_RECORD_MEMORY_PAIR_BARRIER
+    producer.begin_direct_instruction_capture(capture_semantics=True)
+    sink = darwin._NativeAArch64Emission(optimize=True, owned_stack_windows=True)
+    try:
+        assert host._attach_ordered_ids(sink, None)
+        sink.append(producer.emitted_move_register_line("x9", "x0"))
+        before = list(host._ordered_ids_for_sink(sink))
+        f = sink.fragments
+        child = f.new_fragment()
+        semantic.append_semantic_event(f, f.semantics, child,
+            CompilerInt4(1, EMISSION_RECORD_MEMORY_PAIR_BARRIER, 0, -1))
+        f.spans.append(child, len(f.records)//4)
+        with pytest.raises(Exception, match="record ID is invalid"):
+            sink.publish_fragment(child)
+        assert host._ordered_ids_for_sink(sink) == before
+        assert sink.barrier_depth == 1
+    finally:
+        getattr(host, "_detach_ordered_ids", lambda sink: None)(sink)
+        sink.close()
+        producer.end_direct_instruction_capture()
+
+
+def test_private_ordered_capture_decline_flushes_before_checked_marker():
+    from pcc.backend import self_backend_aarch64_darwin_mem as producer
+    from pcc.backend import self_backend_aarch64_host_ordered_capture as host
+    producer.begin_direct_instruction_capture(capture_semantics=True)
+    sink = darwin._NativeAArch64Emission(optimize=True, owned_stack_windows=True)
+    try:
+        assert host._attach_ordered_ids(sink, None)
+        sink.append(producer.emitted_move_register_line("x9", "x0"))
+        assert host._ordered_ids_for_sink(sink) == [0]
+        sink.direct_semantics.verify_each = True
+        sink.append(producer.emitted_move_register_line("x0", "x9"))
+        assert host._ordered_ids_for_sink(sink) is None
+        assert arenas(sink.fragments, sink.fragments.semantics, sink.module_span)[3] == [0, 1]
+    finally:
+        getattr(host, "_detach_ordered_ids", lambda sink: None)(sink)
+        sink.close()
+        producer.end_direct_instruction_capture()
