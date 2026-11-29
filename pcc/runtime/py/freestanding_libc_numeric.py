@@ -813,6 +813,33 @@ def pcc_fabs(value: float) -> float:
     return _absolute(value)
 
 
+@c_abi_export("copysign")
+def pcc_copysign(value: float, sign_source: float) -> float:
+    # A binary64 sign transfer is not floating-point arithmetic; keep the
+    # magnitude and payload bits, including signaling NaNs, untouched.
+    magnitude: i64 = f64_bits(value) & 9223372036854775807
+    sign: i64 = f64_bits(sign_source) & -9223372036854775808
+    return _float_from_bits(magnitude | sign)
+
+
+@c_abi_export("trunc")
+def pcc_trunc(value: float) -> float:
+    # Clearing fraction bits rounds toward zero independently of the active
+    # floating-point rounding mode, and preserves negative zero.
+    bits: i64 = f64_bits(value)
+    exponent: i64 = logical_shift_right_i64(bits, 52) & 2047
+    if exponent == 2047:
+        if (bits & 4503599627370495) != 0:
+            return _nan_result(value)
+        return value
+    if exponent < 1023:
+        return _float_from_bits(bits & -9223372036854775808)
+    if exponent >= 1075:
+        return value
+    mask: i64 = -1 << (1075 - exponent)
+    return _float_from_bits(bits & mask)
+
+
 @c_abi_export("floor")
 def pcc_floor(value: float) -> float:
     if _is_nan(value):

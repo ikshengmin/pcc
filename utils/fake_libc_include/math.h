@@ -42,3 +42,7 @@ typedef double double_t;
 double scalbn(double x, int n);
 float scalbnf(float x, int n);
 double scalbln(double x, long n);
+
+/* Binary64 C ABI functions supplied by the owned numeric runtime. */
+double trunc(double x);
+double copysign(double x, double y);
