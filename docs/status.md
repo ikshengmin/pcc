@@ -6351,7 +6351,7 @@ in the relevant section or issue and removes the entry.
 
    Claims:
    - 2026-11-29 accepted Java explicit same-class private empty noarg managed construction: actual installed OpenJDK21 Object.class JRT SHA10cc90d1 unique public init()V code return/no superclass/fields/interfaces, separately pinned Valhalla source. Exact class/constructor AST and owner rechecked, class guard before allocation, descriptor zero payload real owned root and status gate, successful root publication only, original cloning/drop/error paths, all unsupported generic/default/instance/inheritance/foreign retained. Actual RED4/44 pass then350 focused PASS/38 deselected; same exact JDK source result31. Fresh runtime194 source-bound archive e44432fd, companionec26cf66, actual native integration3 PASS10.498s/117MB incl8 GC cycles, static roots+3, distinct returned2 then drop stable, old alias/null controls. Exact8-file patchd9a37fc6; no general constructor/ZXing/full project/whole bootstrap claim. Release scope.
-   - none
+   - Java actual ZXing GenericGF scalar constructor prefix, explicit sole private/public ctor with blank final int fields and direct parameter assignments, known-nonnull same-class static read only, real rooted payload/ordered args JLS and GC: Codex, Linux, 2026-11-29T19:43Z, area frontend-java; exact seven Java source owners+README and three managed/static/native tests; no arrays/ref/general dispatch/project claim.
 5. **NumPy extension chain (Linux first) and the value model.** NumPy: the
    "numpy through uv locks" section below and allstoalls#153, #155. Value
    model (project-intent pillar 3): allstoalls#172, #178, #182. Platform:
