@@ -5618,6 +5618,21 @@ class ClassLowering:
         parent._cpy_operand_cleanup_block = saved_cpy
         return decorated
 
+    def _root_produced_bases(self, base_lifetimes, base_values, base_owned, base_error_target) -> None:
+        while len(base_lifetimes) < len(base_values):
+            position = len(base_lifetimes)
+            root = self.parent._enter_container_temp_root(
+                base_values[position], self._fresh(".base.root"),
+            )
+            base_lifetimes.append((root, base_owned[position]))
+            cleanup = self.parent._make_cpy_operand_cleanup_block(
+                (), (), base_error_target, "class.bases.unwind",
+                rooted_pcc_lifetimes=tuple(base_lifetimes),
+            )
+            self.parent._try_err_block = cleanup
+            self.parent._cpy_operand_cleanup_block = cleanup
+
+
     def _emit_class_init(
         self,
         cd: ClassDef,
@@ -5663,25 +5678,11 @@ class ClassLowering:
         saved_base_try = self.parent._try_err_block
         saved_base_cpy = self.parent._cpy_operand_cleanup_block
 
-        def root_produced_bases() -> None:
-            while len(base_lifetimes) < len(base_values):
-                position = len(base_lifetimes)
-                root = self.parent._enter_container_temp_root(
-                    base_values[position], self._fresh(".base.root"),
-                )
-                base_lifetimes.append((root, base_owned[position]))
-                cleanup = self.parent._make_cpy_operand_cleanup_block(
-                    (), (), base_error_target, "class.bases.unwind",
-                    rooted_pcc_lifetimes=tuple(base_lifetimes),
-                )
-                self.parent._try_err_block = cleanup
-                self.parent._cpy_operand_cleanup_block = cleanup
-
         for base_index, b in enumerate(info.bases_ast):
             if info.dynamic_layout:
                 while len(base_owned) < len(base_values):
                     base_owned.append(False)
-                root_produced_bases()
+                ClassLowering._root_produced_bases(self, base_lifetimes, base_values, base_owned, base_error_target)
                 if info.runtime_bases[base_index]:
                     value = self.parent._emit_expr(b)
                     base_owned.append(self.parent._owned_release_needed(value, b))
@@ -5744,7 +5745,7 @@ class ClassLowering:
         if info.dynamic_layout:
             while len(base_owned) < len(base_values):
                 base_owned.append(False)
-            root_produced_bases()
+            ClassLowering._root_produced_bases(self, base_lifetimes, base_values, base_owned, base_error_target)
             base_values = [
                 builder.call(
                     runtime["pcc_gc_load_ptr"],

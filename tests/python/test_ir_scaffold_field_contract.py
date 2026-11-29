@@ -198,6 +198,7 @@ def test_classgen_helper_parameters_have_only_proven_callers():
     expected_helper_calls = {
         "_classgen_annotation_is_object_param": 2,
         "_classgen_attr_name_ptr": 2,
+        "_classgen_bind_method_arg": 3,
         "_classgen_current_name_load": 7,
         "_classgen_current_param_ref_text": 1,
         "_classgen_dataclass_factory_default": 1,
@@ -541,3 +542,80 @@ def test_classgen_proven_ir_receivers_keep_direct_calls():
             raise AssertionError("proven explicit IRBuilder receiver lost " + symbol)
     if "@py_cpy_" in helper:
         raise AssertionError("proven explicit IRBuilder receiver entered CPython dispatch")
+
+
+def test_classgen_explicit_base_root_helper_provenance():
+    from pcc.frontends.python.codegen.class_gen import ClassLowering
+
+    tree = ast.parse(Path(inspect.getsourcefile(ClassLowering)).read_text(encoding="utf-8"))
+    owner = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "ClassLowering")
+    method = next(node for node in owner.body if isinstance(node, ast.FunctionDef) and node.name == "_emit_class_init")
+    helper = next(node for node in owner.body if isinstance(node, ast.FunctionDef) and node.name == "_root_produced_bases")
+    args = ("self", "base_lifetimes", "base_values", "base_owned", "base_error_target")
+    assert tuple(arg.arg for arg in helper.args.args) == args
+    assert not any(isinstance(node, ast.FunctionDef) and node.name == "root_produced_bases" for node in ast.walk(method))
+    calls = [
+        node for node in ast.walk(method)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+        and node.func.attr == helper.name
+    ]
+    assert len(calls) == 2
+    assert all(ast.unparse(node.func.value) == "ClassLowering" and not node.keywords
+               and tuple(ast.unparse(arg) for arg in node.args) == args for node in calls)
+    writes = [node.lineno for node in ast.walk(method) if isinstance(node, ast.Name)
+              and node.id == "base_values" and isinstance(node.ctx, ast.Store)]
+    assert len(writes) == 2 and min(writes) < min(node.lineno for node in calls)
+    assert max(writes) > max(node.lineno for node in calls)
+    assert not any(isinstance(node, ast.Name) and node.id in args
+                   and isinstance(node.ctx, (ast.Store, ast.Del)) for node in ast.walk(helper))
+
+
+def test_classgen_explicit_base_root_helper_custom_owner_order_and_errors():
+    import pytest
+    from pcc.frontends.python.codegen.class_gen import ClassLowering
+
+    events = []
+    class Parent:
+        def _enter_container_temp_root(self, value, name):
+            events.append(("root", value, name))
+            return "root:" + value
+        def _make_cpy_operand_cleanup_block(self, left, right, target, label, *, rooted_pcc_lifetimes):
+            events.append(("cleanup", left, right, target, label, rooted_pcc_lifetimes))
+            if target == "fail":
+                raise ValueError("cleanup failed")
+            return "cleanup"
+        def __setattr__(self, name, value):
+            events.append(("set", name, value))
+
+    parent = Parent()
+    class Owner:
+        @property
+        def parent(self):
+            events.append("parent")
+            return parent
+        def _fresh(self, name):
+            events.append(("fresh", name))
+            return "fresh:" + name
+
+    owner = Owner()
+    lifetimes = []
+    values = ["a", "b"]
+    owned = [False, True]
+    ClassLowering._root_produced_bases(owner, lifetimes, values, owned, "target")
+    assert lifetimes == [("root:a", False), ("root:b", True)]
+    expected = []
+    for i, value in enumerate(values):
+        expected.extend(["parent", ("fresh", ".base.root"), ("root", value, "fresh:.base.root"),
+                         "parent", ("cleanup", (), (), "target", "class.bases.unwind", tuple(lifetimes[:i+1])),
+                         "parent", ("set", "_try_err_block", "cleanup"),
+                         "parent", ("set", "_cpy_operand_cleanup_block", "cleanup")])
+    assert events == expected
+    ClassLowering._root_produced_bases(owner, lifetimes, values, owned, "target")
+    assert events == expected
+    values.append("c")
+    owned.append(False)
+    with pytest.raises(ValueError, match="cleanup failed"):
+        ClassLowering._root_produced_bases(owner, lifetimes, values, owned, "fail")
+    assert lifetimes[-1] == ("root:c", False)
+    assert events[len(expected):] == ["parent", ("fresh", ".base.root"), ("root", "c", "fresh:.base.root"),
+        "parent", ("cleanup", (), (), "fail", "class.bases.unwind", tuple(lifetimes))]
