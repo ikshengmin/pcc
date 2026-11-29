@@ -175,7 +175,7 @@ GAPS = [
     ('created-member', 'class A{int value;int run(){return new A().value;}}', 'object-expressions'),
     ('grouped-created-length', 'class A{int length;int run(){return (new A()).length;}}', 'object-expressions'),
     ('conditional-created-length', 'class A{int length;int run(){return (true?new A():null).length;}}', 'object-expressions'),
-    ('static-created-reference', 'class A{static final A VALUE=new A();}', 'static-initialization'),
+    # static-created-reference moved verbatim to the positive class-initialization model below.
     ('throw-creation', 'class A{void run(){throw new IllegalArgumentException();}}', 'source-dependency'),
 ]
 
@@ -185,6 +185,24 @@ def test_wider_creation_and_execution_contracts_stay_explicit(name, text, code):
     with pytest.raises(UnsupportedJava) as caught:
         analyze_class_sources({'A.java': text})
     assert caught.value.code == 'java.unsupported.' + code
+
+
+def test_former_static_created_reference_is_a_checked_initialization_step(monkeypatch):
+    # Preserve the former rejection fixture verbatim, and keep native closed.
+    text = 'class A{static final A VALUE=new A();}'
+    project = analyze_class_sources({'A.java': text})
+    result = project.models['A']
+    field, = result.class_initialization_steps
+    slot, = result.static_fields
+    assert field.token.text == 'VALUE' and field.constant is None
+    assert field.initializer.kind == 'class_new'
+    assert field.initializer.symbol.descriptor == '()V'
+    assert slot.field is field and slot.reference and slot.offset is None
+    assert 'static-reference-root' in result.managed_requirements
+    assert not result.runtime_registered
+    forbid_bytecode_or_external_owner(monkeypatch)
+    with pytest.raises(UnsupportedJava, match='reference fields require shared Java storage'):
+        compile_source(text, filename='A.java')
 
 
 @pytest.mark.parametrize('text', [

@@ -172,3 +172,95 @@ def test_native_domain_emits_owned_static_array_fields(name, text, monkeypatch):
 @pytest.mark.xdist_group(name="java-class-initialization-reference")
 def test_class_initialization_originals_against_selected_jdk_only(tmp_path, request):
     check_originals_reference(tmp_path, request, PROGRAMS, [], INVALID, source_input=Path(__file__))
+
+
+def zxing_reference_declarations_program():
+    """A new probe around eight byte-exact upstream declarations, not the library."""
+    from hashlib import sha256
+    path = (Path(__file__).resolve().parents[2] / "projects/zxing-3.5.4/core/src/main/java/"
+            "com/google/zxing/common/reedsolomon/GenericGF.java")
+    original = path.read_bytes()
+    assert sha256(original).hexdigest() == "512a921b17327a5f4228a203e8dc73cb8c9dff9d6f9a8a9094afd5654aa4a982"
+    begin = original.index(b"  public static final GenericGF AZTEC_DATA_12")
+    end = original.index(b";", original.index(b"  public static final GenericGF MAXICODE_FIELD_64")) + 1
+    declarations = original[begin:end]
+    assert sha256(declarations).hexdigest() == "8af8b89a33c3973a01b5879f052a244865618216cf70e9ad183e247a2b0d7e6d"
+    return ("class GenericGF {\n" + declarations.decode("utf-8") + """
+        public GenericGF(int primitive, int size, int b) {}
+        static int run() {
+            if (AZTEC_DATA_8 != DATA_MATRIX_FIELD_256 || MAXICODE_FIELD_64 != AZTEC_DATA_6) return 1;
+            if (QR_CODE_FIELD_256 == DATA_MATRIX_FIELD_256 || AZTEC_DATA_12 == AZTEC_DATA_10) return 2;
+            if (AZTEC_DATA_6 == null || AZTEC_PARAM == null) return 3;
+            return 42;
+        }
+    }""")
+
+
+def test_zxing_source_reference_initialization_obligations(monkeypatch):
+    from pcc.frontends.java.source_construction_model import ClassConstructionObligation, CLASS_CREATION_STEPS
+    from pcc.frontends.java.source_types import ClassType
+    source = zxing_reference_declarations_program()
+    forbid_bytecode_or_external_owner(monkeypatch)
+    project = analyze_class_sources({"GenericGF.java": source})
+    result = project.models["GenericGF"]
+    names = ("AZTEC_DATA_12", "AZTEC_DATA_10", "AZTEC_DATA_6", "AZTEC_PARAM",
+             "QR_CODE_FIELD_256", "DATA_MATRIX_FIELD_256", "AZTEC_DATA_8", "MAXICODE_FIELD_64")
+    fields = result.class_initialization_steps
+    assert tuple(field.token.text for field in fields) == names
+    assert tuple(slot.field for slot in result.static_fields) == fields
+    assert all(slot.reference and slot.offset is None for slot in result.static_fields)
+    assert all(field.dtype == ClassType("GenericGF") and field.constant is None for field in fields)
+    assert all(field.initializer.dtype == ClassType("GenericGF") for field in fields)
+    expected = ((0b1000001101001, 4096, 1), (0b10000001001, 1024, 1),
+                (0b1000011, 64, 1), (0b10011, 16, 1),
+                (0b100011101, 256, 0), (0b100101101, 256, 1))
+    for field, values in zip(fields[:6], expected):
+        init = field.initializer
+        assert init.kind == "class_new" and init.symbol.descriptor == "(III)V"
+        assert tuple(child.constant for child in init.children) == values
+        assert init.runtime_steps == CLASS_CREATION_STEPS
+    for field, target in zip(fields[6:], (fields[5], fields[2])):
+        assert field.initializer.kind == "static_field"
+        assert field.initializer.symbol is target and field.initializer.constant is None
+    constructions = [item for item in result.compiler_context_obligations
+                     if isinstance(item, ClassConstructionObligation)]
+    assert len(constructions) == 6
+    assert all(item.owner == item.type_name == "GenericGF" and item.constructor_descriptor == "(III)V"
+               for item in constructions)
+    obligation, = [item for item in result.compiler_context_obligations
+                   if isinstance(item, ClassInitializationObligation)]
+    assert tuple(token.text for token in obligation.tokens) == names
+    assert obligation.requirements == CLASS_INITIALIZATION_REQUIREMENTS + ("static-reference-root",)
+    assert set(obligation.requirements) <= set(result.managed_requirements)
+    assert not project.class_initialization_context_complete and not project.class_creation_context_complete
+    assert not result.runtime_registered
+    with pytest.raises(UnsupportedJava, match="reference fields require shared Java storage"):
+        compile_source(source, filename="GenericGF.java")
+
+
+def test_source_reference_initialization_negative_controls():
+    invalid = (
+        ("static final A X=1;", "incompatible source reference assignment"),
+        ("static final A X=Y;static final A Y=new A();", "illegal forward"),
+        ("static final A X=X;", "forward or self"),
+        ("static final A X=new A(1);", "no applicable supplied-source constructor"),
+        ("static final A X=new A();static int f(){X=new A();return 42;}", "cannot assign a final"),
+    )
+    for members, message in invalid:
+        with pytest.raises(JavaError, match=message) as caught:
+            analyze_class_sources({"A.java": "class A{" + members + "}"})
+        assert not isinstance(caught.value, UnsupportedJava)
+    for members in ("static A X=new A();", "static final A X;static{X=new A();}"):
+        with pytest.raises(UnsupportedJava) as caught:
+            analyze_class_sources({"A.java": "class A{" + members + "}"})
+        assert caught.value.code == "java.unsupported.static-initialization"
+
+
+@pytest.mark.integration
+@pytest.mark.pcc_gate(unavailable=None if os.environ.get("PCC_JAVA_RAW_REFERENCE") else
+                     "select an existing development JDK with PCC_JAVA_RAW_REFERENCE")
+@pytest.mark.xdist_group(name="java-class-initialization-reference")
+def test_zxing_reference_declarations_against_selected_jdk_only(tmp_path, request):
+    check_originals_reference(tmp_path, request, [("zxing-genericgf-declarations",
+                              zxing_reference_declarations_program())], [], [],
+                              invocation="GenericGF.run()", source_input=Path(__file__))

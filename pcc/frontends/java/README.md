@@ -280,6 +280,18 @@ assignment, same-type/null equality, method/constructor arguments and returns,
 without a guessed reference representation. Reference fields have null default
 metadata and unknown offset, size and alignment; a mixed primitive/reference
 payload has no aggregate layout. These new obligations are execution-unrun.
+
+The class model also checks declaration-initialized static final fields of
+resolved nongeneric supplied-source class type, including object creation with
+a selected constructor and aliases of earlier initialized static fields. These
+references are never folded: the class-initialization plan retains textual
+step-9 order, unknown storage offset, and the static-reference-root obligation.
+A separate source probe uses the eight byte-exact ZXing GenericGF declarations
+(six creations, two aliases) with a probe constructor of the same signature;
+its selected-JDK reference does not execute PCC or the original library's
+constructor body. Mutable and blank source-class static references remain
+explicit boundaries. No static root is registered by this checked model.
+
 Native declarations and lowering remain closed. Missing ordinary class sources,
 qualified/member type metadata, generics, reference arrays, inherited conversions,
 reference casts and managed receiver dereferences remain explicit boundaries.

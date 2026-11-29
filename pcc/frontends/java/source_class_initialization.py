@@ -22,22 +22,23 @@ nested in a statement or expression is an explicit gap.
 
 This is the checked nonlowering model only. The retained steps and slots
 are obligations: no initialization state/lock, ExceptionInInitializerError
-path, static root or trigger is emitted or registered. Static final
-fields of source-class type, mutable static fields and nested blank-final
-assignments remain explicit gaps, as do all of these in the native
-static-only domain.
+path, static root or trigger is emitted or registered. Declaration-initialized
+static final fields of supplied source-class type retain only checked
+reference/root obligations. Blank source-class reference fields, mutable
+static fields and nested blank-final assignments remain explicit gaps, as do
+all of these in the native static-only domain.
 """
 from dataclasses import dataclass, field as dataclass_field
 
 from .floating_semantics import converted_constant
-from .source_types import ArrayType, NUMERIC
+from .source_types import ArrayType, ClassType, NUMERIC
 
 
 @dataclass(frozen=True)
 class StaticFieldSlot:
     """A class variable initialized in step 9; no storage address is assigned."""
     field: object
-    reference: bool  # a primitive-array reference, which a static root must own
+    reference: bool  # a reference whose static root remains a runtime obligation
     offset: None = None
 
 
@@ -242,9 +243,9 @@ class ClassInitializationAnalyzer:
         if state == "evaluating":
             field.token.error("cyclic field initialization requires the shared Java initialization contract",
                               code="java.unsupported.cyclic-initialization")
-        if field.dtype not in NUMERIC | {"boolean"} and not isinstance(field.dtype, ArrayType):
-            # Source-class references need managed static roots and the
-            # construction domain; only a constant String variable folds.
+        if field.dtype not in NUMERIC | {"boolean"} and not isinstance(field.dtype, (ArrayType, ClassType)):
+            # Only the supplied-source reference model may retain unresolved
+            # static root and construction obligations; nothing is emitted.
             field.token.error("nonconstant static initialization requires the shared Java initialization contract",
                               code="java.unsupported.static-initialization")
         self.field_states[name] = "evaluating"
@@ -255,7 +256,7 @@ class ClassInitializationAnalyzer:
             self.assignment_value(field.initializer, field.dtype)
             # JLS 4.12.4: only a primitive (or String) final variable whose
             # initializer is a constant expression is a constant variable.
-            constant = None if isinstance(field.dtype, ArrayType) else field.initializer.constant
+            constant = None if isinstance(field.dtype, (ArrayType, ClassType)) else field.initializer.constant
             field.constant = (None if constant is None else
                               converted_constant(constant, field.initializer.dtype, field.dtype))
             if field.constant is None:
@@ -289,7 +290,7 @@ def class_initialization_plan(program, recorded):
     if not steps:
         return (), (), ()
     fields = sorted((item for item in recorded if _is_field(item)), key=lambda field: field.ordinal)
-    slots = tuple(StaticFieldSlot(field, isinstance(field.dtype, ArrayType)) for field in fields)
+    slots = tuple(StaticFieldSlot(field, isinstance(field.dtype, (ArrayType, ClassType))) for field in fields)
     requirements = CLASS_INITIALIZATION_REQUIREMENTS + (
         STATIC_REFERENCE_REQUIREMENTS if any(slot.reference for slot in slots) else ())
     obligation = ClassInitializationObligation(program.name, tuple(item.token for item in steps), requirements)
