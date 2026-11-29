@@ -616,3 +616,146 @@ def test_c_cli_freestanding_libc_rejects_python_and_emit_only(
     errors = capsys.readouterr().err
     assert "only valid for C inputs" in errors
     assert "requires a final link/run" in errors
+
+
+@pytest.mark.pcc_gate(probe=lambda: sys.platform.startswith("linux"))
+def test_linux_aarch64_freestanding_archive_uses_owned_object_route(tmp_path, monkeypatch):
+    """Model host admission only; all emitted ARM objects and static link are real."""
+    from pcc.backend import elf_x86_64 as elf, owned_elf_link
+    from tests.freestanding_archive_provider import require_elf_archive_function
+
+    target = "aarch64-unknown-linux-gnu"
+    evaluator = CEvaluator(backend="self", target_triple=target)
+    with monkeypatch.context() as scope:
+        scope.setattr(platform, "machine", lambda: "aarch64")
+        def no_system_compiler():
+            raise AssertionError("ARM freestanding object route invoked system assembler")
+        scope.setattr(evaluator, "_system_cc", no_system_compiler)
+        startup, flags, archives = evaluator._freestanding_link_inputs(
+            str(tmp_path), enabled=True, timeout=30)
+    assert flags == ["-nostdlib", "-static", "-no-pie", "-Wl,-e,_start"]
+    assert len(startup) == 2 and len(archives) == 1
+    start, thread = [elf.parse_relocatable(Path(p).read_bytes()) for p in startup]
+    assert start.machine == thread.machine == elf.EM_AARCH64
+    assert {s.name for s in start.symbols if s.section_index} >= {"_start"}
+    assert {s.name for s in thread.symbols if s.section_index} == {"pcc_linux_set_thread_pointer"}
+    assert {s.name for s in start.symbols if s.section_index == 0} >= {"pcc_linux_set_thread_pointer"}
+    members = elf.read_archive(Path(archives[0]).read_bytes())
+    assert tuple(member.name for member in members) == tuple(
+        module + ".o" for module in FREESTANDING_C_LIBC_PY_MODULES)
+    for member in members:
+        assert member.object.machine == elf.EM_AARCH64
+    for name in ("pcc_process_call_main", "pcc_process_main_boundary"):
+        require_elf_archive_function(
+            archives[0], member_name="freestanding_process_main.o",
+            symbol_name=name, machine=elf.EM_AARCH64)
+    require_elf_archive_function(
+        archives[0], member_name="freestanding_runtime_traps.o",
+        symbol_name="pcc_null_callee_trap", machine=elf.EM_AARCH64)
+    source = tmp_path / "main.c"
+    source.write_text("int main(int argc, char **argv) { return argc == 2 && argv[1][0] == 65 ? 0 : 76; }\n")
+    units, base = collect_translation_units(str(source))
+    compiled = evaluator.compile_translation_units(
+        units, base_dir=base, use_compile_cache=False, use_system_cpp=False)
+    main = tmp_path / "main.o"
+    evaluator._emit_compiled_units_self_backend(compiled, emit_obj=str(main), optimize=False)
+    main_object = elf.parse_relocatable(main.read_bytes())
+    assert main_object.machine == elf.EM_AARCH64
+    roots = {symbol.name for obj in (start, main_object)
+             for symbol in obj.symbols if symbol.name and symbol.section_index == 0}
+    defined = {symbol.name for obj in (start, main_object)
+               for symbol in obj.symbols if symbol.name and symbol.section_index != 0}
+    defined.update({"_GLOBAL_OFFSET_TABLE_", "__init_array_start", "__init_array_end",
+                    "__fini_array_start", "__fini_array_end"})
+    _, unresolved = elf.select_archive_members(members, roots, already_defined=defined)
+    assert unresolved == {"pcc_linux_set_thread_pointer"}
+    selected = []
+    _, unresolved = elf.select_archive_members(
+        members, roots, already_defined=defined | {"pcc_linux_set_thread_pointer"},
+        selected_names=selected)
+    assert not unresolved and "freestanding_process_main.o" in selected
+    # The owned linker supplies the exact same thread-pointer owner itself.
+    # Never claim a cross-target executable was run on this host.
+    result = tmp_path / "static-arm"
+    owned_elf_link.link_inputs(target=target, output=str(result),
+                               objects=[startup[0], str(main)], archives=archives)
+    payload = result.read_bytes()
+    assert elf._ELF_HEADER.unpack_from(payload)[2] == elf.EM_AARCH64
+    assert elf.parse_static_executable(payload)["tls_segments"] == 1
+
+
+@pytest.mark.parametrize("target,machine,system", (
+    ("aarch64-unknown-linux-gnu", "x86_64", "linux"),
+    ("x86_64-unknown-linux-gnu", "aarch64", "linux"),
+    ("aarch64-unknown-linux-gnu", "aarch64", "darwin"),
+    ("x86_64-unknown-linux-gnu", "x86_64", "win32"),
+))
+def test_linux_freestanding_system_link_rejects_foreign_host_before_compilation(
+    tmp_path, monkeypatch, target, machine, system,
+):
+    from pcc.frontends.python import pipeline
+
+    evaluator = CEvaluator(backend="self", target_triple=target)
+    def unexpected(*args, **kwargs):
+        raise AssertionError("foreign host must fail before compilation")
+    monkeypatch.setattr(platform, "machine", lambda: machine)
+    monkeypatch.setattr(sys, "platform", system)
+    monkeypatch.setattr(pipeline, "compile_python", unexpected)
+    monkeypatch.setattr(evaluator, "_system_cc", unexpected)
+    with pytest.raises(RuntimeError, match="cannot cross-link"):
+        evaluator._freestanding_link_inputs(str(tmp_path), enabled=True, timeout=10)
+
+
+@pytest.mark.pcc_gate(
+    unavailable=None
+    if sys.platform.startswith("linux") and platform.machine().lower() in {"aarch64", "arm64"}
+    else "native AArch64 Linux system-link execution required"
+)
+def test_linux_aarch64_freestanding_system_link_executes_main_and_errno(tmp_path, monkeypatch):
+    """Hosted native execution is mandatory on the actual AArch64 Linux owner."""
+    from pcc.backend.elf_x86_64 import EM_AARCH64, parse_relocatable
+    from tests.freestanding_archive_provider import require_elf_archive_function
+
+    target = "aarch64-unknown-linux-gnu"
+    source = tmp_path / "main_errno.c"
+    source.write_text(
+        "int *__errno_location(void);\n"
+        "int main(int argc, char **argv) { int *p = __errno_location();"
+        "if (argc != 2 || argv[1][0] != 65 || *p != 0) return 76;"
+        "*p = 42; return *__errno_location() == 42 ? 0 : 77; }\n",
+        encoding="utf-8",
+    )
+    units, base = collect_translation_units(str(source))
+    evaluator = CEvaluator(backend="self", target_triple=target)
+    compiled = evaluator.compile_translation_units(
+        units, base_dir=base, use_system_cpp=False, use_compile_cache=False)
+    original = evaluator._freestanding_link_inputs
+    witnesses = []
+
+    def observe(tmpdir, *, enabled, timeout):
+        startup, flags, archives = original(tmpdir, enabled=enabled, timeout=timeout)
+        assert enabled and len(startup) == 2 and len(archives) == 1
+        assert all(parse_relocatable(Path(path).read_bytes()).machine == EM_AARCH64
+                   for path in startup)
+        for member, symbol in (
+            ("freestanding_process_main.o", "pcc_process_call_main"),
+            ("freestanding_errno.o", "pcc_errno_location"),
+            ("freestanding_runtime_traps.o", "pcc_null_callee_trap"),
+        ):
+            witnesses.append(require_elf_archive_function(
+                archives[0], member_name=member, symbol_name=symbol, machine=EM_AARCH64))
+        return startup, flags, archives
+
+    monkeypatch.setattr(evaluator, "_freestanding_link_inputs", observe)
+    link_map = tmp_path / "native-arm.map"
+    result = evaluator.run_compiled_translation_units_with_system_cc(
+        compiled, base_dir=base, prog_args=["A"], freestanding_libc=True,
+        link_args=["-Wl,-Map," + str(link_map)],
+    )
+    assert (result.returncode, result.stdout, result.stderr) == (0, "", "")
+    assert len(witnesses) == 3
+    ownership = link_map.read_text(encoding="utf-8")
+    assert "libpcc_freestanding_c.a(freestanding_process_main.o)" in ownership
+    assert "libpcc_freestanding_c.a(freestanding_errno.o)" in ownership
+    assert "freestanding_thread_pointer.o" in ownership
+    assert "libpy_runtime_pcc_py.a" not in ownership and "libc.a" not in ownership

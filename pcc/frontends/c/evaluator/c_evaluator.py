@@ -1797,7 +1797,7 @@ class CEvaluator(object):
         """Return startup inputs and platform flags for one final C link.
 
         Darwin deliberately keeps clang's normal crt/libSystem machine
-        boundary. Linux x86_64 replaces crt and libc with a process entry
+        boundary. Linux x86_64/AArch64 replace crt and libc with a process entry
         authored in strict pcc-Python and a static, no-interpreter link.
         """
         if not enabled:
@@ -1820,21 +1820,22 @@ class CEvaluator(object):
                     + os.path.basename(runtime_archive)
                 )
             return [], self._platform_link_flags(), [runtime_archive]
-        if "linux" not in triple:
+        from pcc.backend.self_backend_target_match import (
+            is_aarch64_linux_triple, is_x86_64_linux_triple,
+        )
+        arm = is_aarch64_linux_triple(triple)
+        x86 = is_x86_64_linux_triple(triple)
+        if not (x86 or arm):
             raise RuntimeError(
-                "--freestanding-libc supports Darwin and Linux x86_64"
+                "--freestanding-libc supports Darwin and Linux x86_64/AArch64"
             )
-        if not (triple.startswith("x86_64") or triple.startswith("amd64")):
-            raise RuntimeError(
-                "--freestanding-libc Linux startup currently requires x86_64"
-            )
-        if not sys.platform.startswith("linux") or platform.machine() not in (
-            "x86_64",
-            "AMD64",
-        ):
+        host_machine = platform.machine().lower()
+        same_arch = (host_machine in ("aarch64", "arm64") if arm
+                     else host_machine in ("x86_64", "amd64"))
+        if not sys.platform.startswith("linux") or not same_arch:
             raise RuntimeError(
                 "--freestanding-libc cannot cross-link the Linux startup with "
-                "the host C linker; run it on Linux x86_64"
+                "the host C linker; use the selected Linux target architecture"
             )
 
         from pcc.frontends.python.pipeline import compile_python
@@ -1855,8 +1856,25 @@ class CEvaluator(object):
         )
         with open(ir_path, "r", encoding="utf-8") as f:
             startup_ir = f.read()
-        with open(asm_path, "w", encoding="utf-8") as f:
-            f.write(emit_self_asm(startup_ir, self.target_triple))
+        if arm:
+            # The AArch64 transport is PCC-owned section/relocation syntax,
+            # not GNU as input. Use the same real object writer as ordinary
+            # AArch64 C units and the existing Linux thread-pointer owner.
+            from pcc.backend.owned_object_emit import emit_owned_object
+            from pcc.backend.owned_elf_link import _thread_pointer_object
+            from pcc.backend.elf_x86_64 import emit_relocatable
+
+            startup_obj = os.path.join(tmpdir, "freestanding_c_linux_start.o")
+            tp_obj = os.path.join(tmpdir, "freestanding_thread_pointer.o")
+            with open(startup_obj, "wb") as f:
+                f.write(emit_owned_object(startup_ir, self.target_triple))
+            with open(tp_obj, "wb") as f:
+                f.write(emit_relocatable(_thread_pointer_object(self.target_triple)))
+            startup_inputs = [startup_obj, tp_obj]
+        else:
+            with open(asm_path, "w", encoding="utf-8") as f:
+                f.write(emit_self_asm(startup_ir, self.target_triple))
+            startup_inputs = [asm_path]
 
         libc_objects = []
         for module_name in FREESTANDING_C_LIBC_PY_MODULES:
@@ -1874,24 +1892,30 @@ class CEvaluator(object):
             )
             with open(module_ir_path, "r", encoding="utf-8") as f:
                 module_ir = f.read()
-            with open(module_asm_path, "w", encoding="utf-8") as f:
-                f.write(emit_self_asm(module_ir, self.target_triple))
-            assemble_run = subprocess.run(
-                [self._system_cc(), "-c", module_asm_path, "-o", module_obj_path],
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-            )
-            if assemble_run.returncode != 0:
-                detail = (
-                    assemble_run.stderr
-                    or assemble_run.stdout
-                    or "unknown assembler error"
-                )[:400]
-                raise RuntimeError(
-                    "freestanding pcc-Python libc object assembly failed: "
-                    + detail
+            if arm:
+                from pcc.backend.owned_object_emit import emit_owned_object
+
+                with open(module_obj_path, "wb") as f:
+                    f.write(emit_owned_object(module_ir, self.target_triple))
+            else:
+                with open(module_asm_path, "w", encoding="utf-8") as f:
+                    f.write(emit_self_asm(module_ir, self.target_triple))
+                assemble_run = subprocess.run(
+                    [self._system_cc(), "-c", module_asm_path, "-o", module_obj_path],
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
                 )
+                if assemble_run.returncode != 0:
+                    detail = (
+                        assemble_run.stderr
+                        or assemble_run.stdout
+                        or "unknown assembler error"
+                    )[:400]
+                    raise RuntimeError(
+                        "freestanding pcc-Python libc object assembly failed: "
+                        + detail
+                    )
             libc_objects.append(module_obj_path)
 
         ar = shutil.which("ar")
@@ -1914,7 +1938,7 @@ class CEvaluator(object):
                 "freestanding pcc-Python libc archive failed: " + detail
             )
         return (
-            [asm_path],
+            startup_inputs,
             ["-nostdlib", "-static", "-no-pie", "-Wl,-e,_start"],
             [archive_path],
         )
