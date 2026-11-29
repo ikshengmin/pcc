@@ -988,3 +988,96 @@ int main(void) {
     ownership = map_path.read_text(encoding="utf-8")
     assert "libpcc_freestanding_c.a(freestanding_libc_numeric.o)" in ownership
     assert "libpy_runtime_pcc_py.a" not in ownership and "libc.a" not in ownership
+
+@pytest.mark.pcc_gate(
+    unavailable=None
+    if sys.platform.startswith("linux")
+    and platform.machine().lower() in {"x86_64", "amd64"}
+    else "the standalone system-cc freestanding archive requires Linux x86_64"
+)
+def test_linux_freestanding_system_link_runs_modf_and_frexp(tmp_path, monkeypatch):
+    from pcc.backend.elf_x86_64 import EM_X86_64, parse_relocatable
+    from tests.freestanding_archive_provider import require_elf_archive_function
+
+    numpy = Path(__file__).resolve().parents[2] / "projects/numpy-2.4.4"
+    stock = (numpy / "numpy/_core/meson.build").read_text()
+    mandatory = re.search(r"mandatory_math_funcs[ ]*=[ ]*\[(.*?)\]", stock, re.S)
+    assert mandatory is not None
+    assert all(repr(name) in mandatory.group(1) for name in ("modf", "frexp"))
+    template = _stock_numpy_meson_prototype_template()
+
+    evaluator = CEvaluator(backend="self", target_triple="x86_64-unknown-linux-gnu")
+    monkeypatch.setenv("PCC_SELF_OBJ", "pcc")
+    probes = []
+    for symbol in ("modf", "frexp"):
+        source = tmp_path / (symbol + "-meson.c")
+        source.write_text(template.format(prefix="#include <math.h>", func=symbol), encoding="utf-8")
+        units, directory = collect_translation_units(str(source))
+        compiled = evaluator.compile_translation_units(
+            units, base_dir=directory, use_compile_cache=False, use_system_cpp=False)
+        obj_path = tmp_path / (symbol + "-meson.o")
+        evaluator.emit_compiled_units(compiled, emit_obj=str(obj_path), optimize=False)
+        obj = parse_relocatable(obj_path.read_bytes())
+        assert obj.machine == EM_X86_64
+        assert any(s.name == symbol and s.section_index == 0 for s in obj.symbols), symbol
+        probes.append((symbol, obj_path))
+
+    source = tmp_path / "pointer_consumer.c"
+    source.write_text(r"""
+#include <math.h>
+#include <errno.h>
+int main(void) {
+    int *error = __errno_location();
+    *error = 123;
+    struct { int before; int exp; int after; } slots = {17, 99, 23};
+    double whole = 0.0;
+    if (frexp(8.0, &slots.exp) != 0.5 || slots.exp != 4) return 1;
+    if (slots.before != 17 || slots.after != 23) return 2;
+    if (frexp(-0.125, &slots.exp) != -0.5 || slots.exp != -2) return 3;
+    if (frexp(-0.0, &slots.exp) != 0 || slots.exp != 0) return 4;
+    if (modf(-3.75, &whole) != -0.75 || whole != -3.0) return 5;
+    if (modf(-4.0, &whole) != 0.0 || !signbit(modf(-4.0, &whole))) return 6;
+    whole = -0.25;
+    if (modf(whole, &whole) != -0.25 || !signbit(whole)) return 7;
+    if (*error != 123) return 8;
+    return 0;
+}
+""", encoding="utf-8")
+    units, directory = collect_translation_units(str(source))
+    compiled = evaluator.compile_translation_units(
+        units, base_dir=directory, use_compile_cache=False, use_system_cpp=False)
+    original = evaluator._freestanding_link_inputs
+    witnesses = []
+    def observe(tmpdir, *, enabled, timeout):
+        startup, flags, archives = original(tmpdir, enabled=enabled, timeout=timeout)
+        assert enabled and len(archives) == 1
+        assert Path(archives[0]).name == "libpcc_freestanding_c.a"
+        for symbol in ("modf", "frexp"):
+            witnesses.append(require_elf_archive_function(
+                archives[0], member_name="freestanding_libc_numeric.o",
+                symbol_name=symbol, machine=EM_X86_64))
+        for symbol, obj_path in probes:
+            product = tmp_path / (symbol + "-meson")
+            map_path = tmp_path / (symbol + "-meson.map")
+            link = subprocess.run([evaluator._system_cc(), str(obj_path), *startup,
+                                   "-o", str(product), *flags,
+                                   "-Wl,-Map," + str(map_path), *archives],
+                                  capture_output=True, text=True, timeout=timeout)
+            assert link.returncode == 0, (link.stdout, link.stderr)
+            assert product.read_bytes()[:4] == b"\x7fELF"
+            ownership = map_path.read_text(encoding="utf-8")
+            assert re.search(r"libpcc_freestanding_c\.a\(freestanding_libc_numeric\.o\)\s+\S+ \(" + symbol + r"\)", ownership)
+            assert "libpy_runtime_pcc_py.a" not in ownership and "libc.a" not in ownership
+        return startup, flags, archives
+    monkeypatch.setattr(evaluator, "_freestanding_link_inputs", observe)
+    map_path = tmp_path / "pointer-consumer.map"
+    result = evaluator.run_compiled_translation_units_with_system_cc(
+        compiled, base_dir=directory, optimize=False, freestanding_libc=True,
+        link_args=["-Wl,-Map," + str(map_path)],
+    )
+    assert (result.returncode, result.stdout, result.stderr) == (0, "", "")
+    assert len(witnesses) == 2
+    assert witnesses[0]["member_sha256"] == witnesses[1]["member_sha256"]
+    ownership = map_path.read_text(encoding="utf-8")
+    assert "libpcc_freestanding_c.a(freestanding_libc_numeric.o)" in ownership
+    assert "libpy_runtime_pcc_py.a" not in ownership and "libc.a" not in ownership

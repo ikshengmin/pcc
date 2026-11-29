@@ -30,6 +30,7 @@ from pcc.unsafe import (
     ptr_is_null,
     stack_alloc,
     store_f64,
+    store_i32,
     store_i64,
     store_ptr,
     unsigned_div_i64,
@@ -838,6 +839,58 @@ def pcc_trunc(value: float) -> float:
         return value
     mask: i64 = -1 << (1075 - exponent)
     return _float_from_bits(bits & mask)
+
+
+@c_abi_export("frexp")
+def pcc_frexp(value: float, exponent_output) -> float:
+    bits: i64 = f64_bits(value)
+    exponent: i64 = logical_shift_right_i64(bits, 52) & 2047
+    fraction: i64 = bits & 4503599627370495
+    if exponent == 2047:
+        store_i32(exponent_output, 0, 0)
+        if fraction != 0:
+            return _nan_result(value)
+        return value
+    if exponent == 0:
+        if fraction == 0:
+            store_i32(exponent_output, 0, 0)
+            return value
+        # Scaling a nonzero binary64 subnormal by 2**54 is exact. The
+        # resulting normal exponent is corrected after extracting its bits.
+        scaled: float = value * 18014398509481984.0
+        bits = f64_bits(scaled)
+        exponent = logical_shift_right_i64(bits, 52) & 2047
+        store_i32(exponent_output, 0, exponent - 1076)
+    else:
+        store_i32(exponent_output, 0, exponent - 1022)
+    return _float_from_bits((bits & -9218868437227405313) | 4602678819172646912)
+
+
+@c_abi_export("modf")
+def pcc_modf(value: float, integral_output) -> float:
+    bits: i64 = f64_bits(value)
+    exponent: i64 = logical_shift_right_i64(bits, 52) & 2047
+    signed_zero: float = _float_from_bits(bits & -9223372036854775808)
+    if exponent == 2047:
+        if (bits & 4503599627370495) != 0:
+            quiet: float = _nan_result(value)
+            store_f64(integral_output, 0, quiet)
+            return quiet
+        store_f64(integral_output, 0, value)
+        return signed_zero
+    if exponent < 1023:
+        store_f64(integral_output, 0, signed_zero)
+        return value
+    if exponent >= 1075:
+        store_f64(integral_output, 0, value)
+        return signed_zero
+    integral: float = pcc_trunc(value)
+    store_f64(integral_output, 0, integral)
+    if f64_bits(integral) == bits:
+        return signed_zero
+    # For finite nonintegral |value| >= 1, Sterbenz's lemma guarantees
+    # this subtraction is exact in every rounding mode.
+    return value - integral
 
 
 @c_abi_export("floor")

@@ -45,4 +45,6 @@ double scalbln(double x, long n);
 
 /* Binary64 C ABI functions supplied by the owned numeric runtime. */
 double trunc(double x);
+double frexp(double x, int *exponent);
+double modf(double x, double *integral);
 double copysign(double x, double y);
