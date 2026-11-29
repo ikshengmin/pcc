@@ -149,6 +149,11 @@ def _math_divzero(negative: i64) -> float:
 @c_abi_export("pcc_numeric_math_overflow")
 def _math_overflow(negative: i64) -> float:
     pcc_errno_set(34)  # ERANGE
+    return _math_overflow_value(negative)
+
+
+@c_abi_export("pcc_numeric_math_overflow_value")
+def _math_overflow_value(negative: i64) -> float:
     factor: float = _float_from_bits((1023 + 769) * 4503599627370496)
     if negative != 0:
         factor = 0.0 - factor
@@ -158,6 +163,11 @@ def _math_overflow(negative: i64) -> float:
 @c_abi_export("pcc_numeric_math_underflow")
 def _math_underflow(negative: i64) -> float:
     pcc_errno_set(34)  # ERANGE
+    return _math_underflow_value(negative)
+
+
+@c_abi_export("pcc_numeric_math_underflow_value")
+def _math_underflow_value(negative: i64) -> float:
     factor: float = _float_from_bits((1023 - 767) * 4503599627370496)
     if negative != 0:
         factor = 0.0 - factor
@@ -751,6 +761,25 @@ def pcc_strtod(text, end_pointer) -> float:
 
 @c_abi_export("scalbn")
 def pcc_scalbn(value: float, exponent: i64) -> float:
+    return _scale_binary64(value, exponent, True)
+
+
+@c_abi_typed_export("ldexp", "f64", ("f64", "i32"))
+def pcc_ldexp(value: float, exponent: i64) -> float:
+    if _is_nan(value):
+        return _nan_result(value)
+    if _is_infinite(value) or value == 0.0:
+        return value
+    scaled: float = _scale_binary64(value, exponent, False)
+    # Unlike the existing scalbn policy, a finite nonzero result (including
+    # a subnormal) does not set errno, even when the scaling rounded.
+    if _is_infinite(scaled) or scaled == 0.0:
+        pcc_errno_set(34)
+    return scaled
+
+
+@c_abi_export("pcc_numeric_scale_binary64")
+def _scale_binary64(value: float, exponent: i64, scalbn_errno: bool) -> float:
     # Native C callers pass the second parameter as i32. On the supported ABIs
     # the argument register is zero-extended; recover negative i32 values when
     # this pcc-Python definition is lowered with its internal i64 integer type.
@@ -773,9 +802,13 @@ def pcc_scalbn(value: float, exponent: i64) -> float:
         input_exponent = highest_bit - 1074
     target_exponent: i64 = input_exponent + exponent
     if target_exponent > 1023:
-        return _math_overflow(f64_signbit(value))
+        if scalbn_errno:
+            return _math_overflow(f64_signbit(value))
+        return _math_overflow_value(f64_signbit(value))
     if target_exponent < -1075:
-        return _math_underflow(f64_signbit(value))
+        if scalbn_errno:
+            return _math_underflow(f64_signbit(value))
+        return _math_underflow_value(f64_signbit(value))
 
     result: float = value
     # Port of musl scalbn: the 2**-969 pre-scaling keeps the final multiply
@@ -800,7 +833,7 @@ def pcc_scalbn(value: float, exponent: i64) -> float:
     factor_slot = stack_alloc(8)
     store_i64(factor_slot, 0, factor_bits)
     scaled: float = result * load_f64(factor_slot, 0)
-    if (
+    if scalbn_errno and (
         _is_infinite(scaled)
         or scaled == 0.0
         or _absolute(scaled) < 2.2250738585072014e-308

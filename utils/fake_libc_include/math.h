@@ -39,6 +39,7 @@ typedef double double_t;
 /* ldexp's siblings; a missing prototype sends the call through the
  * implicit-int path and the double result comes back bit-cast from an
  * integer register (see BUG-P1-CC-SCALBN-RETURNS-INT-PARAM). */
+double ldexp(double x, int n);
 double scalbn(double x, int n);
 float scalbnf(float x, int n);
 double scalbln(double x, long n);

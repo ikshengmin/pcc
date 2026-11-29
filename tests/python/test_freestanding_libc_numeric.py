@@ -45,6 +45,7 @@ MATH_SYMBOLS = {
     "pow",
     "rint",
     "scalbn",
+    "ldexp",
     "sin",
     "sqrt",
     "strtod",
@@ -173,6 +174,7 @@ def test_numeric_object_resolves_a_native_c_math_consumer(tmp_path: Path) -> Non
         extern double pow(double, double);
         extern double rint(double);
         extern double scalbn(double, int);
+        extern double ldexp(double, int);
         extern double sin(double);
         extern double sqrt(double);
 
@@ -181,7 +183,7 @@ def test_numeric_object_resolves_a_native_c_math_consumer(tmp_path: Path) -> Non
             return frexp(value, &exp_out) + modf(value, &whole) + atan2(value, 2.0) + cos(value) + exp(value)
                 + fabs(value) + floor(value) + fmod(value, 3.0)
                 + hypot(value, 4.0) + log(value) + pow(value, 2.5)
-                + rint(value) + scalbn(value, exponent) + sin(value)
+                + rint(value) + scalbn(value, exponent) + ldexp(value, exponent) + sin(value)
                 + sqrt(value) + ceil(value) + log2(value) + log10(value) + tan(value)
                 + trunc(value) + copysign(value, -1.0);
         }
@@ -1192,3 +1194,135 @@ int main(void) {
         if op == 1:
             assert observed[3] >> 32 == 0x24681357
     (tmp_path / "binary64-owned.bin").write_bytes(actual.stdout)
+
+@pytest.mark.pcc_gate(probe=lambda: sys.platform.startswith("linux") and platform.machine() in ("x86_64", "amd64"))
+@pytest.mark.parametrize("symbol", ("scalbn", "ldexp"))
+def test_binary64_scale_range_and_fenv(tmp_path, monkeypatch, symbol):
+    """Owned static leaf against an independent host C/libm reference."""
+    from pcc.backend.elf_x86_64 import link_static_executable, parse_relocatable, parse_static_executable
+    from pcc.backend.owned_elf_link import assemble
+    from tests.python.test_freestanding_linux_libc import _LEAF_BOUNDARIES, _object
+
+    target = "x86_64-unknown-linux-gnu"
+    # Work entirely with raw binary64 bits, including both signed zeros,
+    # positive/negative qNaN and sNaN with payloads, subnormals and integer
+    # boundaries. No Python float conversion may quiet signaling NaNs.
+    sign = 1 << 63
+    values = [
+        0, 1, 0x000fffffffffffff, 0x0010000000000000,
+        0x3fd0000000000000, 0x3fefffffffffffff,
+        0x3ff0000000000000, 0x3ff0000000000001,
+        0x400e000000000000, 0x432fffffffffffff,
+        0x4330000000000000, 0x7fefffffffffffff,
+        0x7ff0000000000000, 0x7ff8000000000042, 0x7ff0000000000042,
+    ]
+    values += [bits | sign for bits in values]
+    rng = random.Random(0xC099F10A)
+    exponents = [-2147483648, -5000, -2098, -1076, -1075, -1074,
+                 -1023, -1022, -54, -53, -1, 0, 1, 52, 53, 1022,
+                 1023, 1024, 1074, 2098, 5000, 2147483647]
+    inputs = [(bits, exponent) for bits in values for exponent in exponents]
+    inputs += [(rng.getrandbits(64), rng.randint(-2150, 2150)) for _ in range(512)]
+    cases = []
+    for mode in (0, 0x2000, 0x4000, 0x6000):
+        for bits, exponent in inputs:
+            cases.append((0, bits, exponent & 0xffffffff, mode))
+    encoded = b"".join(struct.pack("<QQQQ", *case) for case in cases)
+
+    # The reference is explicitly an independent host GCC/Clang + system
+    # libm, never a candidate link input. Volatile function pointers and
+    # -fno-builtin force real libm calls; MXCSR and fenv setup preserve the
+    # raw SSE status/rounding comparison on this exact target.
+    reference_source = tmp_path / "reference.c"
+    reference_source.write_text(r"""
+#include <errno.h>
+#include <fenv.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <xmmintrin.h>
+int main(void) {
+    double (*volatile scale_fn)(double, int) = ldexp;
+    uint64_t row[4], result[3];
+    const int modes[] = { FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO };
+    while (fread(row, sizeof(row), 1, stdin) == 1) {
+        double left, value;
+        memcpy(&left, &row[1], 8);
+        int exponent = (int32_t)row[2];
+        if (fesetround(modes[(row[3] >> 13) & 3]) || feclearexcept(FE_ALL_EXCEPT)) return 2;
+        _mm_setcsr(0x1f80 | (unsigned int)row[3]);
+        errno = 123;
+        value = scale_fn(left, exponent);
+        memcpy(&result[0], &value, 8);
+        result[1] = errno;
+        result[2] = _mm_getcsr() & 63;
+        if (fwrite(result, sizeof(result), 1, stdout) != 1) return 3;
+    }
+    return ferror(stdin) ? 4 : 0;
+}
+""", encoding="utf-8")
+    compiler = shutil.which(os.environ.get("CC", "cc"))
+    assert compiler is not None
+    reference = tmp_path / "reference"
+    build = subprocess.run([compiler, "-std=c11", "-O0", "-fno-builtin",
+                            "-frounding-math", str(reference_source), "-lm",
+                            "-o", str(reference)], capture_output=True, timeout=30)
+    assert build.returncode == 0, (build.stdout, build.stderr)
+    oracle = subprocess.run([str(reference)], input=encoded, capture_output=True, timeout=15)
+    assert oracle.returncode == 0 and oracle.stderr == b"", (oracle.returncode, oracle.stderr)
+    assert len(oracle.stdout) == len(cases) * 24
+    (tmp_path / "binary64-reference.bin").write_bytes(oracle.stdout)
+
+    # The candidate never links libm or libc. Its compact assembly loop uses
+    # the same hardware register boundary as our existing native fenv test.
+    lines = [
+        ".intel_syntax noprefix", ".text", ".globl _start", "_start:",
+        "  and rsp, -16", "  sub rsp, 32",
+        "  lea r12, vectors[rip]", "  lea r13, vectors_end[rip]",
+        "loop_begin:", "  cmp r12, r13", "  je loop_end",
+        "  mov edi, 123", "  call pcc_errno_set",
+        "  mov eax, DWORD PTR [r12 + 24]", "  or eax, 8064",
+        "  mov DWORD PTR [rsp + 24], eax", "  ldmxcsr DWORD PTR [rsp + 24]",
+        "  mov rax, QWORD PTR [r12 + 8]", "  movq xmm0, rax",
+        "  mov edi, DWORD PTR [r12 + 16]",
+        "  call " + symbol,
+        "save_result:", "  movsd QWORD PTR [rsp], xmm0",
+        "  stmxcsr DWORD PTR [rsp + 24]", "  mov eax, DWORD PTR [rsp + 24]",
+        "  and eax, 63", "  mov QWORD PTR [rsp + 16], rax",
+        "  call pcc_errno_get", "  mov QWORD PTR [rsp + 8], rax",
+        "  mov eax, 1", "  mov edi, 1", "  mov rsi, rsp", "  mov edx, 24", "  syscall",
+        "  add r12, 32", "  jmp loop_begin", "loop_end:",
+        "  mov eax, 60", "  xor edi, edi", "  syscall",
+        ".section .rodata", "vectors:",
+    ]
+    for case in cases:
+        for field in case:
+            lines.append("  .quad " + str(field))
+    lines.append("vectors_end:")
+    boundary = tmp_path / "binary64_boundaries.py"
+    boundary.write_text(_LEAF_BOUNDARIES)
+    monkeypatch.setenv("PCC_IR_TO_OBJ_EMITTER", "pcc")
+    numeric = _numeric_object(tmp_path, target_triple=target)
+    image = link_static_executable([
+        parse_relocatable(numeric.read_bytes()),
+        parse_relocatable(_object(boundary, tmp_path, target)[1]),
+        assemble("\n".join(lines) + "\n", target),
+    ])
+    parse_static_executable(image)
+    executable = tmp_path / "binary64"
+    executable.write_bytes(image)
+    executable.chmod(0o755)
+    actual = subprocess.run([str(executable)], capture_output=True, timeout=15)
+    assert actual.returncode == 0 and actual.stderr == b"", (actual.returncode, actual.stderr)
+    assert len(actual.stdout) == len(oracle.stdout)
+    expected_rows = list(struct.iter_unpack("<QQQ", oracle.stdout))
+    actual_rows = list(struct.iter_unpack("<QQQ", actual.stdout))
+    # Preserve the complete historical scalbn output as a separate receipt:
+    # it has a deliberately distinct errno policy, not glibc ldexp's.
+    (tmp_path / "binary64-owned.bin").write_bytes(actual.stdout)
+    for case, expected, observed in zip(cases, expected_rows, actual_rows):
+        if symbol == "ldexp":
+            assert observed == expected, (case, expected, observed)
+        elif case == (0, 0x3ff0000000000000, (-1074) & 0xffffffff, 0):
+            assert observed[0] == 1 and observed[1] == 34
