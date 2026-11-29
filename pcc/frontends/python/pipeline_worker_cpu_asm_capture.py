@@ -194,7 +194,7 @@ def _publish(state, pid):
             or header.get('source_commit') != state['source_commit']
             or header.get('source_sha256') != state['source_sha256']
             or header.get('status') != 'ok' or header.get('phase_complete') is not True
-            or header.get('phase') != 'frontend_generate' or header.get('period_ns') != 2000000
+            or header.get('phase') != 'frontend_generate' or header.get('period_ns') != 20000000
             or header.get('capacity') != 8192):
         return
     count = header.get('count')

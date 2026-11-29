@@ -24,6 +24,7 @@ REPORT_SCHEMA = "pcc.worker-cpu-pc-report.v1"
 MANIFEST_SCHEMA = "pcc.frontends.python.codegen_worker.v4"
 PHASE = "frontend_generate"
 PERIOD_NS = 2_000_000
+ASM_PERIOD_NS = 20_000_000
 CAPACITY = 8192
 MAX_SAMPLE_BYTES = 1024 * 1024
 MAX_MANIFEST_BYTES = 4 * 1024 * 1024
@@ -158,7 +159,7 @@ def _guard(data, argv, pid, manifest_path):
              "guard lacks exact observed worker PID/argv/manifest")
 
 
-def _samples(data, launch, binding):
+def _samples(data, launch, binding, *, asm=False):
     _require(data.endswith(b"\n"), "sample file is incomplete")
     lines = data[:-1].split(b"\n")
     header = transport._json(lines[0])
@@ -167,7 +168,7 @@ def _samples(data, launch, binding):
              and header["phase"] == PHASE and header["module"] == launch["module"]
              and type(header["index"]) is int and header["index"] == launch["index"]
              and type(header["pid"]) is int and header["pid"] == launch["pid"]
-             and type(header["period_ns"]) is int and header["period_ns"] == PERIOD_NS
+             and type(header["period_ns"]) is int and header["period_ns"] == (ASM_PERIOD_NS if asm else PERIOD_NS)
              and type(header["capacity"]) is int and header["capacity"] == CAPACITY,
              "worker sample phase or identity differs")
     _require(header["compiler_image_sha256"] == binding["compiler_sha256"]

@@ -18,6 +18,7 @@ _dropped = extern('pcc_worker_cpu_sampler_dropped', (), c_int64)
 _PREFIX = 'PCC_PROFILE_WORKER_CPU_PC'
 _CAPACITY = 8192
 _PERIOD_NS = 2000000
+_ASM_PERIOD_NS = 20000000
 
 
 def _canonical_path(path):
@@ -85,7 +86,8 @@ def prepare_request(manifest_path, manifest, *, native, ordinary, timing, handof
         return None
     pid = os.getpid()
     return {'schema': 'pcc.worker-cpu-pc.v1', 'module': module, 'index': index,
-            'pid': pid, 'phase': 'frontend_generate', 'period_ns': _PERIOD_NS,
+            'pid': pid, 'phase': 'frontend_generate',
+            'period_ns': _ASM_PERIOD_NS if kind == 'ASM' else _PERIOD_NS,
             'capacity': _CAPACITY, 'count': 0, 'dropped': 0,
             'compiler_image_sha256': image, 'source_commit': commit,
             'source_sha256': source, 'manifest_sha256': manifest_digest,
@@ -140,7 +142,8 @@ def _publish(request, buffer, count, dropped):
 def generate_sampled(codegen, request):
     """Hold the original raw stack buffer across start/generate/stop."""
     buffer = stack_alloc(65536)
-    started = _start(buffer, _CAPACITY, _PERIOD_NS)
+    period_ns = _ASM_PERIOD_NS if request['asm'] else _PERIOD_NS
+    started = _start(buffer, _CAPACITY, period_ns)
     if started < -15 or started > 0:
         _fatal(71)
     if started != 0:

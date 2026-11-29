@@ -206,7 +206,7 @@ def build_report(*,image_path,map_path,binding_path,stage_receipt_path,shared_re
     samples=_captured_file(directory,files['sample'],report.MAX_SAMPLE_BYTES,keep=True)
     header=transport._json(samples.split(b'\n',1)[0])
     sample_meta={**files['sample'],'count':header['count'],'dropped':header['dropped']}
-    pcs,dropped=report._samples(samples,{'module':MODULE,'index':index,'pid':pid,'manifest':files['manifest'],'sample':sample_meta},binding)
+    pcs,dropped=report._samples(samples,{'module':MODULE,'index':index,'pid':pid,'manifest':files['manifest'],'sample':sample_meta},binding,asm=True)
     log_record,resources_record=_observations(log_path,resources_path,owner,terminal)
     outer,outer_record=_read(outer_guard_path);outer_owner,outer_owner_record=_read(outer_owner_path)
     guard_env=outer.get('environment',{})
@@ -227,6 +227,10 @@ def build_report(*,image_path,map_path,binding_path,stage_receipt_path,shared_re
              and outer_owner.get('status') in ('PASS','FAIL')
              and (outer_owner['status']!='PASS' or (outer['status']=='COMPLETE' and outer['returncode']==0)),
              'ordinary outer bootstrap guard/terminal receipt differs')
+    gc=guard_env.get('PCC_PROFILE_WORKER_GC','0')
+    gc_detail=guard_env.get('PCC_PROFILE_WORKER_GC_DETAIL','0')
+    _require(gc in ('0','1') and gc_detail in ('0','1') and (gc_detail=='0' or gc=='1'),
+             'actual outer GC recording flags differ')
     totals,unique,ambiguous,unknown=report._attribute(image_path,map_path,binding,pcs)
     return {'schema':REPORT_SCHEMA,'status':'ok' if pcs else 'no_samples','producer':lease,'source':binding['source'],
             'compiler_sha256':binding['compiler_sha256'],'map_sha256':binding['map_sha256'],'map_binding_sha256':owner['map_binding_sha256'],
@@ -236,10 +240,11 @@ def build_report(*,image_path,map_path,binding_path,stage_receipt_path,shared_re
             'stage_log_sha256':log_record['sha256'],'stage_resources_sha256':resources_record['sha256'],
             'module':MODULE,'index':index,'pid':pid,'coordinator_pid':coordinator['pid'],'artifact_kind':'ASM','phase':report.PHASE,
             'artifact_sha256':files['artifact']['sha256'],'input_sha256':{k:files[k]['sha256'] for k in ('manifest','source','ast','exports')},
-            'sample_sha256':files['sample']['sha256'],'period_ns':report.PERIOD_NS,'capacity':report.CAPACITY,
+            'sample_sha256':files['sample']['sha256'],'period_ns':report.ASM_PERIOD_NS,'capacity':report.CAPACITY,
+            'worker_gc_recording':{'gc':gc=='1','detail':gc_detail=='1'},
             'capture_censored':bool(dropped),'counts':{'stored':len(pcs),'dropped':dropped,**totals},
             'unique_functions':unique,'ambiguous_pcs':ambiguous,'unknown_pcs':unknown,
-            'scope':'Original selected worker CPU-PC samples only; outer bootstrap outcome unchanged; no speed, exact exclusive CPU time or IPC claim.'}
+            'scope':'Original selected worker CPU-PC sample counts only, including enabled diagnostic overhead; dropped samples censor the captured prefix. Outer bootstrap outcome unchanged; no speed, exact exclusive CPU time or IPC claim.'}
 
 
 def _publish_transport(work,destination,lease,result,terminal,owner_path,launch_path,terminal_path,log,resources,outer,outer_owner):

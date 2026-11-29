@@ -46,7 +46,7 @@ def model(tmp_path,monkeypatch):
     result.write_text(f'OK\t0\t{MODULE}\t0\t0\t0\t{art}/module_0.ll\t1\t2\t3\tASM\t{artifact}\n')
     pc=next(x['start'] for x in [json.loads(l) for l in mapping.read_text().splitlines()[1:]] if x['name']=='_start')
     sample=art/'worker-cpu-pc-0-42.samples'
-    h=dict(schema='pcc.worker-cpu-pc.v1',module=MODULE,index=0,pid=42,phase='frontend_generate',period_ns=2000000,capacity=8192,count=1,dropped=0,compiler_image_sha256=file(image)['sha256'],source_commit=SOURCE['commit'],source_sha256=SOURCE['source_sha256'],manifest_sha256=file(manifest)['sha256'],status='ok',phase_complete=True)
+    h=dict(schema='pcc.worker-cpu-pc.v1',module=MODULE,index=0,pid=42,phase='frontend_generate',period_ns=20000000,capacity=8192,count=1,dropped=0,compiler_image_sha256=file(image)['sha256'],source_commit=SOURCE['commit'],source_sha256=SOURCE['source_sha256'],manifest_sha256=file(manifest)['sha256'],status='ok',phase_complete=True)
     sample.write_text(json.dumps(h)+'\n'+str(pc)+'\n')
     fallback=art/(sample.name+'.asm-zero');fallback.write_text('0\n')
     sealed=tmp_path/'sealed';sealed.mkdir()
@@ -72,7 +72,7 @@ def model(tmp_path,monkeypatch):
     outer_owner=emit(tmp_path/'outer-owner.json',dict(status='FAIL',partition='bootstrap',marker='integration',platform='linux-x86_64',timeout_s=1800,source=SOURCE,producer=LEASE,manifest_sha256=file(files['bundle_manifest_path'])['sha256'],guard_result_sha256=file(outer)['sha256']))
     return m,files,prepath,launch,t,stage,resources,outer,outer_owner
 
-@pytest.mark.parametrize('bad',['','parent-pid','worker-pid','wrong-map','bad-source','wrong-artifact','changed-input','outer-running','marker-off','fake-pass','missing-retire','wrong-route','wrong-resources','retry','marker'])
+@pytest.mark.parametrize('bad',['','parent-pid','worker-pid','wrong-map','bad-source','wrong-artifact','changed-input','outer-running','marker-off','fake-pass','missing-retire','wrong-route','wrong-period','wrong-resources','retry','marker'])
 def test_offline_original_asm_binding(tmp_path,monkeypatch,bad):
     m,files,p,l,t,log,resources,outer,outer_owner=model(tmp_path,monkeypatch)
     terminal=json.loads(t.read_text());pre=json.loads(p.read_text());launch=json.loads(l.read_text());guard=json.loads(outer.read_text());owner_receipt=json.loads(outer_owner.read_text())
@@ -87,6 +87,9 @@ def test_offline_original_asm_binding(tmp_path,monkeypatch,bad):
     elif bad=='fake-pass':owner_receipt['status']='PASS'
     elif bad=='missing-retire':log.write_text(log.read_text().split('pcc frontend admission event=retire')[0])
     elif bad=='wrong-route':log.write_text(log.read_text().replace('indexed-assembly','indexed-object'))
+    elif bad=='wrong-period':
+        q=t.parent/terminal['files']['sample']['name'];lines=q.read_text().splitlines();h=json.loads(lines[0]);h['period_ns']=2000000
+        q.write_text(json.dumps(h)+'\n'+'\n'.join(lines[1:])+'\n');terminal['files']['sample'].update(sha256=file(q)['sha256'],bytes=q.stat().st_size)
     elif bad=='wrong-resources':emit(resources,{'elapsed':.2,'rss':10,'processes':[[41,1,str(files['image_path'])]]})
     elif bad=='retry':log.write_text(log.read_text()+log.read_text().splitlines()[0]+'\n')
     elif bad=='marker':(t.parent/terminal['files']['fallback']['name']).write_text('1\n')
@@ -97,7 +100,7 @@ def test_offline_original_asm_binding(tmp_path,monkeypatch,bad):
     if bad:
         with pytest.raises((ValueError,OSError)):check()
     else:
-        result=check();assert result['counts']['unique']==1 and result['artifact_kind']=='ASM' and result['outer_guard_status']=='TIMEOUT'
+        result=check();assert result['counts']['unique']==1 and result['artifact_kind']=='ASM' and result['outer_guard_status']=='TIMEOUT' and result['period_ns']==20000000 and result['worker_gc_recording']=={'gc':False,'detail':False}
 
 def test_workflow_marker_and_ordinary_owner_unchanged():
     text=(ROOT/'.github/workflows/pcc1-package-parity.yml').read_text()
@@ -163,3 +166,38 @@ def test_prelaunch_model_publishes_actual_popen_before_native_error(tmp_path,mon
     assert prepared['status']=='prepared' and launched['status']=='launched'
     assert launched['argv']==command and launched['pid']>0 and launched['owner_sha256']==file(m.WORK/'owner.json')['sha256']
     assert not (m.WORK/'selected/terminal.json').exists()
+
+def test_asm_period_distinct_from_pco_and_actual_gc_flags(tmp_path,monkeypatch):
+    m,files,p,l,t,log,resources,outer,outer_owner=model(tmp_path,monkeypatch)
+    tdata=json.loads(t.read_text());sample=(t.parent/tdata['files']['sample']['name']).read_bytes()
+    binding=json.loads(files['binding_path'].read_text());header=json.loads(sample.splitlines()[0])
+    request={'module':MODULE,'index':0,'pid':42,'manifest':tdata['files']['manifest'],'sample':{'count':header['count'],'dropped':header['dropped']}}
+    with pytest.raises(ValueError):m.report._samples(sample,request,binding)
+    pcs,dropped=m.report._samples(sample,request,binding,asm=True)
+    assert len(pcs)==1 and dropped==0
+    guard=json.loads(outer.read_text());guard['environment'].update(PCC_PROFILE_WORKER_GC='1',PCC_PROFILE_WORKER_GC_DETAIL='1');emit(outer,guard)
+    receipt=json.loads(outer_owner.read_text());receipt['guard_result_sha256']=file(outer)['sha256'];emit(outer_owner,receipt)
+    args={k:v for k,v in files.items() if k not in ('capture_path','runtime_path')}
+    result=m.build_report(**args,owner_path=p,launch_path=l,terminal_path=t,log_path=log,resources_path=resources,outer_guard_path=outer,outer_owner_path=outer_owner)
+    assert result['worker_gc_recording']=={'gc':True,'detail':True}
+
+def test_asm_full_buffer_reports_dropped_prefix_not_full_phase(tmp_path,monkeypatch):
+    m,files,p,l,t,log,resources,outer,outer_owner=model(tmp_path,monkeypatch)
+    terminal=json.loads(t.read_text());q=t.parent/terminal['files']['sample']['name']
+    lines=q.read_text().splitlines();header=json.loads(lines[0]);header.update(count=8192,dropped=11)
+    q.write_text(json.dumps(header)+'\n'+(lines[1]+'\n')*8192)
+    terminal['files']['sample'].update(sha256=file(q)['sha256'],bytes=q.stat().st_size);emit(t,terminal)
+    args={k:v for k,v in files.items() if k not in ('capture_path','runtime_path')}
+    result=m.build_report(**args,owner_path=p,launch_path=l,terminal_path=t,log_path=log,
+                          resources_path=resources,outer_guard_path=outer,outer_owner_path=outer_owner)
+    assert result['capture_censored'] is True and result['counts']['stored']==8192 and result['counts']['dropped']==11
+    assert result['counts']['unique']==8192 and 'prefix' in result['scope']
+
+def test_asm_gc_detail_without_gc_refuses(tmp_path,monkeypatch):
+    m,files,p,l,t,log,resources,outer,outer_owner=model(tmp_path,monkeypatch)
+    guard=json.loads(outer.read_text());guard['environment'].update(PCC_PROFILE_WORKER_GC='0',PCC_PROFILE_WORKER_GC_DETAIL='1');emit(outer,guard)
+    receipt=json.loads(outer_owner.read_text());receipt['guard_result_sha256']=file(outer)['sha256'];emit(outer_owner,receipt)
+    args={k:v for k,v in files.items() if k not in ('capture_path','runtime_path')}
+    with pytest.raises(ValueError):
+        m.build_report(**args,owner_path=p,launch_path=l,terminal_path=t,log_path=log,
+                       resources_path=resources,outer_guard_path=outer,outer_owner_path=outer_owner)

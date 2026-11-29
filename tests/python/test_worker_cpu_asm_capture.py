@@ -40,7 +40,7 @@ def inputs(tmp_path,monkeypatch):
 def completed(art,result,pid=42):
     (art/'module_0.direct.s').write_text('ordinary exact model ASM\n')
     result.write_text('OK\t0\t'+MODULE+'\t0\t0\t0\t'+str(art/'module_0.ll')+'\t1\t2\t3\tASM\t'+str(art/'module_0.direct.s')+'\n')
-    h=dict(schema='pcc.worker-cpu-pc.v1',module=MODULE,index=0,pid=pid,phase='frontend_generate',period_ns=2000000,capacity=8192,count=1,dropped=0,compiler_image_sha256='a'*64,source_commit='b'*40,source_sha256='c'*64,manifest_sha256=sha(art.parent/'worker.manifest'),status='ok',phase_complete=True)
+    h=dict(schema='pcc.worker-cpu-pc.v1',module=MODULE,index=0,pid=pid,phase='frontend_generate',period_ns=20000000,capacity=8192,count=1,dropped=0,compiler_image_sha256='a'*64,source_commit='b'*40,source_sha256='c'*64,manifest_sha256=sha(art.parent/'worker.manifest'),status='ok',phase_complete=True)
     basename=f'worker-cpu-pc-0-{pid}.samples'
     (art/basename).write_text(json.dumps(h)+'\n123\n')
     (art/(basename+'.asm-zero')).write_text('0\n')
@@ -60,7 +60,7 @@ def test_exact_parent_terminal_capture(tmp_path,monkeypatch):
     for row in receipt['files'].values():
         assert sha(d/row['name'])==row['sha256']
 
-@pytest.mark.parametrize('bad',['other-pid','other-token','retry','changed-input','wrong-result','missing-zero','missing-sample','wrong-sample-count','oversize','collision'])
+@pytest.mark.parametrize('bad',['other-pid','other-token','retry','changed-input','wrong-result','missing-zero','missing-sample','wrong-sample-count','wrong-period','oversize','collision'])
 def test_refuses_wrong_attempt_or_output(tmp_path,monkeypatch,bad):
     d,argv,vec,task,art,result,source=inputs(tmp_path,monkeypatch);m=owner()
     state=m.prepare([task],[(argv,vec)],native=True)
@@ -73,6 +73,9 @@ def test_refuses_wrong_attempt_or_output(tmp_path,monkeypatch,bad):
     elif bad=='missing-sample':(art/'worker-cpu-pc-0-42.samples').unlink()
     elif bad=='wrong-sample-count':
         p=art/'worker-cpu-pc-0-42.samples';p.write_text(p.read_text()+'124\n')
+    elif bad=='wrong-period':
+        p=art/'worker-cpu-pc-0-42.samples';lines=p.read_text().splitlines();h=json.loads(lines[0]);h['period_ns']=2000000
+        p.write_text(json.dumps(h)+'\n'+'\n'.join(lines[1:])+'\n')
     elif bad=='oversize':monkeypatch.setattr(m,'MAX_CAPTURE_BYTES',5)
     elif bad=='collision':
         d.mkdir(); (d/'terminal.json').write_text('old')
@@ -92,7 +95,8 @@ def test_asm_selection_is_explicit_and_class_gen_only(tmp_path,monkeypatch):
     monkeypatch.setenv('PCC_DIRECT_INDEXED_NATIVE_OBJECT','0')
     assert request(sampler(),p,manifest) is None
     manifest['module_names']=[MODULE];monkeypatch.setenv('PCC_PROFILE_WORKER_CPU_PC_MODULE',MODULE)
-    assert request(sampler(),p,manifest)['asm'] is True
+    selected=request(sampler(),p,manifest)
+    assert selected['asm'] is True and selected['period_ns']==20000000
     monkeypatch.setenv('PCC_DIRECT_INDEXED_NATIVE_OBJECT','1')
     assert request(sampler(),p,manifest) is None
 
@@ -147,10 +151,15 @@ def test_asm_sample_restore_and_independent_zero_marker(tmp_path,monkeypatch):
     monkeypatch.setenv('PCC_PROFILE_WORKER_CPU_PC_OUTPUT_KIND','ASM')
     monkeypatch.setenv('PCC_DIRECT_INDEXED_NATIVE_OBJECT','0')
     r=request(m,p,manifest);events=[];model(m,monkeypatch,events)
+    def begin(buffer,count,period):
+        assert (buffer,count,period)==(123,8192,20000000)
+        events.append('start');return 0
+    monkeypatch.setattr(m,'_start',begin)
     gen=Generator(events)
     assert m.generate_asm_sampled(gen,r) is gen
     [sample]=list(out.iterdir())
-    assert 'asm' not in json.loads(sample.read_text().splitlines()[0])
+    header=json.loads(sample.read_text().splitlines()[0])
+    assert 'asm' not in header and header['period_ns']==20000000
     assert events==['alloc','start','generate','stop','drop','read','read','read']
     m.mark_asm_zero(r)
     marker=out/(sample.name+'.asm-zero')
