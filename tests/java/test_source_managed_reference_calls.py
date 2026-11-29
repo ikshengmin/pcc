@@ -207,3 +207,116 @@ def test_nominal_static_slots_against_selected_jdk_only(tmp_path, request):
     from tests.java.test_source_array_model import check_originals_reference
     check_originals_reference(tmp_path, request, [("nominal-static-slots", STATIC_NOMINAL)], [], [],
                               invocation="Slots.run()", source_input=Path(__file__))
+
+
+# Identical source bytes exercised by the independent installed JDK.
+EMPTY_CONSTRUCTOR = """public final class ConstructorWitness {
+    private ConstructorWitness() {}
+    static final ConstructorWitness FIRST = new ConstructorWitness();
+    static final ConstructorWitness ALIAS = FIRST;
+    static final ConstructorWitness SECOND = new ConstructorWitness();
+    static ConstructorWitness make() { return new ConstructorWitness(); }
+    static int run() {
+        ConstructorWitness local = make();
+        return (FIRST != null ? 1 : 0)
+            + (FIRST == ALIAS ? 2 : 0)
+            + (FIRST != SECOND ? 4 : 0)
+            + (local != FIRST ? 8 : 0)
+            + (local != make() ? 16 : 0);
+    }
+}
+"""
+
+
+def test_empty_same_class_constructor_uses_owned_descriptor_and_class_guard(monkeypatch):
+    import hashlib
+    assert hashlib.sha256(EMPTY_CONSTRUCTOR.encode()).hexdigest() == "cf83cf79b3a62b55148256cbd5070051724ed1a8541a393a36b8b5007296b5a1"
+    forbid_bytecode_or_external_owner(monkeypatch)
+    compilation = compile_source(EMPTY_CONSTRUCTOR, filename="ConstructorWitness.java")
+    text = str(compilation.module)
+    assert compilation.managed_runtime
+    owner = "ConstructorWitness".encode().hex()
+    guard = "__pcc_java_static_" + owner + "_initialize"
+    descriptor = "__pcc_java_object_descriptor_" + owner
+    assert "@" + descriptor in text
+    assert "[i64 1, i64 0, i64 0, i64 1, i64 0, i64 0]" in text
+    init = compilation.module.globals[guard].render()
+    assert init.count("@pcc_rt_managed_alloc") == 2
+    assert "@pcc_rt_managed_clone" in init
+    assert "call void @" + guard not in init
+    # Error status cannot expose or publish the failed allocation.
+    assert "java_object_allocation_failed" in init
+    assert "pcc_rt_java_class_publish" in init and "i32 0)" in init
+    assert "pcc_debug_fatal_py" in init and "unreachable" in init
+    for suffix in ("", ".1"):
+        fail = init.split("java_object_allocation_failed" + suffix + ":\n", 1)[1].split("\n\n", 1)[0]
+        assert "@pcc_rt_java_class_publish" in fail and "i32 0)" in fail
+        assert "@pcc_debug_fatal_py" in fail and "unreachable" in fail
+        assert "load ptr" not in fail and "store ptr" not in fail
+    assert "pcc_rt_managed_identity_equal" in text and "pcc_rt_managed_drop" in text
+    assert compilation.emit_object().startswith(b"\x7fELF")
+
+
+@pytest.mark.parametrize("source", [
+    "class A{static int run(){new A();return 42;}}",
+    "class A{private A(){}static int run(){new B();return 42;}}class B{private B(){}}",
+    "class A{private A(){}static int run(){new A(1);return 42;}}",
+    "class A{private A(){}int x;static int run(){new A();return 42;}}",
+    "class A{private A(){;}static int run(){new A();return 42;}}",
+    "class A<T>{private A(){}static int run(){new A();return 42;}}",
+    "class A{private A(){}static class B{private B(){}static int run(){new B();return 42;}}}",
+])
+def test_empty_constructor_scope_stays_closed_before_ir(source, monkeypatch):
+    from pcc.frontends.java.source_lowering import SourceLowerer
+    monkeypatch.setattr(SourceLowerer, "lower", lambda *_: pytest.fail("unowned constructor reached IR"))
+    with pytest.raises(UnsupportedJava):
+        compile_source(source)
+
+
+@pytest.mark.integration
+@pytest.mark.xdist_group(name="java-raw-reference")
+@pytest.mark.pcc_gate(unavailable=None if os.environ.get("PCC_JAVA_RAW_REFERENCE") else
+                      "select an existing development JDK with PCC_JAVA_RAW_REFERENCE")
+def test_empty_constructor_identical_source_selected_jdk(tmp_path, request):
+    from pathlib import Path
+    import hashlib
+    from tests.java.test_source_raw_reference import JVM_LIMITS, record_process, tool_identity
+    java = Path(os.environ["PCC_JAVA_RAW_REFERENCE"]).resolve(strict=True)
+    before = tool_identity(java)
+    source = tmp_path / "ConstructorWitness.java"
+    source.write_bytes(EMPTY_CONSTRUCTOR.encode())
+    observer = tmp_path / "PccConstructorObserve.java"
+    observer.write_bytes(b"public class PccConstructorObserve{public static void main(String[] args){System.out.println(ConstructorWitness.run());}}")
+    compiler = record_process((str(java), *JVM_LIMITS, "--module", "jdk.compiler/com.sun.tools.javac.Main",
+                               "-proc:none", "-encoding", "UTF-8", "-source", "21", "-target", "21",
+                               "-classpath", str(tmp_path), "-d", str(tmp_path), str(source), str(observer)),
+                              tmp_path, "compile", 20)
+    assert compiler[0] == 0, compiler
+    actual = record_process((str(java), *JVM_LIMITS, "-cp", str(tmp_path), "PccConstructorObserve"),
+                            tmp_path, "execute", 20)
+    assert actual == (0, b"31\n", b"")
+    assert hashlib.sha256(source.read_bytes()).hexdigest() == "cf83cf79b3a62b55148256cbd5070051724ed1a8541a393a36b8b5007296b5a1"
+    assert tool_identity(java) == before
+
+
+
+@pytest.mark.parametrize("mutation", ("binding", "type", "argument", "name"))
+def test_checked_empty_constructor_site_revalidates_actual_binding(mutation):
+    from pcc.frontends.java.source_lowering import SourceLowerer
+    from pcc.frontends.java.source_project import SourceProject
+    from pcc.frontends.java.source_syntax import Node, SourceParser
+    from pcc.frontends.java.source_types import ClassType, NamedType
+    program = SourceParser(EMPTY_CONSTRUCTOR, "ConstructorWitness.java").parse()
+    project = SourceProject([program]).analyze()
+    node = project.classes["ConstructorWitness"].fields[0].initializer
+    assert node.kind == "class_new"
+    if mutation == "binding":
+        node.symbol = None
+    elif mutation == "type":
+        node.dtype = ClassType("Another")
+    elif mutation == "argument":
+        node.children.append(Node("null", node.token))
+    else:
+        node.value = NamedType((node.token,), (), False)
+    with pytest.raises(UnsupportedJava, match="unproven empty constructor binding"):
+        SourceLowerer(program, "x86_64-unknown-linux-gnu", project.programs).lower(("run", "()I"))

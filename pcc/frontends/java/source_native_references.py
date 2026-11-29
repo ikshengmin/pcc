@@ -4,8 +4,8 @@ A reference is an opaque managed handle, not a payload or an identity address.
 A call borrows its reference arguments until it returns. A reference result is
 one owning handle (possibly null); the recipient must adopt or drop it. A
 return of a local/parameter clones that root *before* retiring frame locals.
-A call returned directly transfers its result without another clone. No
-source constructor, class initializer, virtual dispatch or erasure is inferred.
+A call returned directly transfers its result without another clone. Only explicitly checked empty same-class source construction is admitted; no
+virtual dispatch or erasure is inferred.
 """
 from pcc.ir.compat import ir
 
@@ -42,6 +42,8 @@ class NativeReferenceLowering:
         self.lowerer = lowerer
         self.pointer = ir.IntType(8).as_pointer()
         self.message = None
+        self.allocation_message = None
+        self.object_descriptors = {}
 
     def select(self, token):
         self.lowerer.arrays.require_target(token)
@@ -52,6 +54,7 @@ class NativeReferenceLowering:
 
     def begin_frame(self):
         self.copy_output = None
+        self.allocation_output = None
 
     def borrowed_copy(self, value):
         """Use one entry alloca per method, never allocate stack slots in a loop.
@@ -90,6 +93,69 @@ class NativeReferenceLowering:
         builder.position_at_end(ok)
         return builder.load(self.copy_output)
 
+    def construct_empty(self, node):
+        """Allocate a fresh root for the exact checked empty constructor.
+
+        java.lang.Object has no superclass, instance fields or constructor
+        actions in this domain. The explicitly empty source constructor
+        likewise has no actions after allocation. The envelope, not a raw
+        address or the descriptor, supplies Java object identity.
+        """
+        lower = self.lowerer
+        builder = lower.builder
+        owner = lower.statics.initializing
+        if owner is None:
+            owner = lower.method.owner
+        program = next(p for p in lower.programs if p.name == owner)
+        from .source_static_constructors import check_static_constructor_declarations
+        check_static_constructor_declarations(program)
+        if (program.enclosing_name is not None or program.superclass is not None
+                or program.interfaces or node.children or len(program.constructors) != 1
+                or node.symbol is not program.constructors[0]
+                or node.dtype != ClassType(owner) or not isinstance(node.value, NamedType)
+                or len(node.value.tokens) != 1 or node.value.tokens[0].text != program.simple_name
+                or node.value.arguments or node.value.diamond):
+            node.token.error("unproven empty constructor binding",
+                             code="java.unsupported.constructor-execution")
+        lower.statics.trigger(owner)
+        if owner not in self.object_descriptors:
+            word = ir.IntType(64)
+            descriptor = ir.GlobalVariable(lower.module, ir.ArrayType(word, 6),
+                                           "__pcc_java_object_descriptor_" + owner.encode().hex())
+            descriptor.linkage = "private"
+            descriptor.global_constant = True
+            descriptor.initializer = ir.Constant(descriptor.value_type, [
+                ir.Constant(word, n) for n in (1, 0, 0, 1, 0, 0)])
+            self.object_descriptors[owner] = descriptor
+        if self.allocation_output is None:
+            entry = ir.IRBuilder(lower.function.entry_basic_block)
+            entry.position_at_start(lower.function.entry_basic_block)
+            self.allocation_output = entry.alloca(self.pointer, name="java_object_root_out")
+            builder.position_at_end(builder.block)
+        allocate = self.external("pcc_rt_managed_alloc", lower.i32,
+                                 [self.pointer, ir.IntType(64), self.pointer.as_pointer()])
+        status = builder.call(allocate, [builder.bitcast(self.object_descriptors[owner], self.pointer),
+                                         ir.Constant(ir.IntType(64), 0), self.allocation_output])
+        ready = lower.function.append_basic_block("java_object_allocated")
+        failed = lower.function.append_basic_block("java_object_allocation_failed")
+        builder.cbranch(builder.icmp_unsigned("==", status, ir.Constant(lower.i32, 0)), ready, failed)
+        builder.position_at_end(failed)
+        if lower.statics.initializing is not None:
+            lower.statics.publish(False)
+        if self.allocation_message is None:
+            text = b"pcc: Java object allocation failed (shared Java exceptions unavailable)\n\0"
+            self.allocation_message = ir.GlobalVariable(lower.module, ir.ArrayType(ir.IntType(8), len(text)),
+                                                       "__pcc_java_object_allocation_failure")
+            self.allocation_message.linkage = "private"
+            self.allocation_message.global_constant = True
+            self.allocation_message.initializer = ir.Constant(self.allocation_message.value_type, bytearray(text))
+        fatal = self.external("pcc_debug_fatal_py", ir.VoidType(), [self.pointer])
+        zero = ir.Constant(lower.i32, 0)
+        builder.call(fatal, [builder.gep(self.allocation_message, [zero, zero])])
+        builder.unreachable()
+        builder.position_at_end(ready)
+        return builder.load(self.allocation_output)
+
     def drop(self, value):
         drop = self.external("pcc_rt_managed_drop", ir.VoidType(), [self.pointer])
         self.lowerer.builder.call(drop, [value])
@@ -125,6 +191,8 @@ class NativeReferenceLowering:
             return lower.builder.load(lower.statics.slot(node.symbol)), False
         if node.kind == "call":
             return self.call(node), True
+        if node.kind == "class_new":
+            return self.construct_empty(node), True
         if node.kind == "conditional":
             condition, yes, no = node.children
             builder = lower.builder

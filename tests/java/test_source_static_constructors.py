@@ -320,11 +320,18 @@ def test_original_private_constructor_with_static_block_uses_native_class_guard(
 
 @pytest.mark.parametrize("name,sources,entry,code", CAPABILITIES, ids=[case[0] for case in CAPABILITIES])
 def test_valid_java_outside_constructor_declaration_capability_is_not_discarded(name, sources, entry, code, monkeypatch):
-    forbid_lowering(monkeypatch)
     before = dict(sources)
-    with pytest.raises(UnsupportedJava) as caught:
-        compile_sources(sources, entry_class=entry)
-    assert caught.value.code == code
+    if name in {"new-in-entry", "new-in-uncalled-method", "new-in-dead-branch"}:
+        forbid_bytecode_or_external_owner(monkeypatch)
+        compiled = compile_sources(sources, entry_class=entry)
+        text = str(compiled.module)
+        assert compiled.managed_runtime and compiled.emit_object().startswith(b"\x7fELF")
+        assert "pcc_rt_managed_alloc" in text and "pcc_rt_managed_drop" in text
+    else:
+        forbid_lowering(monkeypatch)
+        with pytest.raises(UnsupportedJava) as caught:
+            compile_sources(sources, entry_class=entry)
+        assert caught.value.code == code
     assert sources == before
 
 

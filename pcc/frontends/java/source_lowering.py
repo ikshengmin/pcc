@@ -98,9 +98,9 @@ class SourceLowerer:
         return self.builder.sext(value, target)
 
     def lower(self, entry):
-        # Constructors remain declarations, never functions with a fabricated
-        # receiver ABI. Recheck every owner before creating any IR function,
-        # so mutation after sema cannot silently discard a constructor body.
+        # Empty constructors have no executable body/receiver ABI. Recheck
+        # every owner before IR, so mutation cannot silently discard a body.
+        # Exact eligible allocation sites are rechecked in references.
         for program in self.programs:
             check_static_constructor_declarations(program)
         methods = [method for program in self.programs for method in program.methods]

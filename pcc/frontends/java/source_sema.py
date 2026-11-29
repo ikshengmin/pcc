@@ -482,8 +482,21 @@ class SourceAnalyzer(NativeArrayAnalyzer, LocalInferenceAnalyzer):
             return
         kind, op = node.kind, node.value
         if kind == "class_new":
-            # JLS 15.9: allocation, constructor invocation and publication need
-            # the shared managed object model (the class model types them).
+            # Only the already checked explicit empty constructor of the
+            # current ordinary class is eligible. The shared envelope owns
+            # the fresh identity; no default/inherited constructor is inferred.
+            program = self.program
+            if (self.native_array_domain and self.project is not None
+                    and program.enclosing_name is None and program.superclass is None
+                    and not program.interfaces and not node.children
+                    and isinstance(op, NamedType) and len(op.tokens) == 1
+                    and not op.arguments and not op.diamond
+                    and self.project.visible_simple_type(program, op.tokens[0].text, op.tokens[0]) is program
+                    and len(program.constructors) == 1):
+                check_static_constructor_declarations(program)
+                node.symbol = program.constructors[0]
+                node.dtype = ClassType(program.name)
+                return
             node.token.error("class instance creation requires the shared managed object model",
                              code="java.unsupported.object-expressions")
         if kind == "null":

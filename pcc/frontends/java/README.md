@@ -102,8 +102,9 @@ Rules: [member classes](https://docs.oracle.com/javase/specs/jls/se21/html/jls-8
 [imports](https://docs.oracle.com/javase/specs/jls/se21/html/jls-7.html#jls-7.5),
 and [binary names](https://docs.oracle.com/javase/specs/jls/se21/html/jls-13.html#jls-13.1).
 
-Native static utility source may retain explicit `private C() {}` declarations
-without acquiring managed constructor execution. These declarations must be
+Native static utility source retains explicit `private C() {}` declarations.
+The bounded Linux x86-64 managed lane also executes same-class, top-level
+creation of this exact constructor shape. These declarations must be
 private, no-argument and syntactically empty: even an empty statement, a return
 or an empty nested block is outside this initial domain. The original constructor
 AST, owner, modifiers and tokens remain separate from ordinary methods, preserving
@@ -115,11 +116,16 @@ any functions, so a later mutation cannot silently discard an executable body.
 All ordinary static methods still enter primitive native lowering, including
 uncalled methods. The constructors do not enter overload tables, static imports,
 native exports or emitted method lists. Private access is not a reachability
-proof: same-nest `new C()` is still rejected, including in uncalled methods or
-`if (false)` branches. Explicit `this`/`super` invocation, instance state and
-nonconstant class initialization retain their existing boundaries. An empty
-constructor would still invoke `Object` construction if called; no such target,
-receiver ABI, allocation, initialization or publication is implemented here.
+proof: cross-class and same-nest creation stay unsupported. Same-class `new C()`
+requires the explicit empty declaration even in uncalled methods or dead branches.
+The fresh identity is an owning handle from the shared managed envelope, with
+immutable class descriptor, zero payload and no reference fields; its checked
+empty constructor and implicit Object constructor perform no further actions.
+Class initialization is triggered before allocation, a same-class initializer
+retains its existing guard ownership, and only successful allocation publishes
+a static owner. The ordinary root drop/clone and terminal failure rules apply.
+Explicit `this`/`super` invocation, instance state, inheritance, default and
+nonempty constructors remain unsupported.
 The richer separate class model keeps its existing constructor-body checks.
 
 Complete unchanged source maps exercise this static native path and independent
@@ -265,9 +271,9 @@ does not add native object dispatch or authorize aliases or call-result receiver
 It retains every body and initializer and rejects invalid receiver contexts,
 constructor cycles and unassigned locals. Primitive payload slots have a
 header-free layout plan; no object, tracing descriptor or vtable is registered.
-Native `compile_source(s)` still rejects instance execution features before IR;
-retaining private empty constructor declarations does not implement managed
-allocation, roots, construction/publication or dispatch.
+Native `compile_source(s)` implements only the explicitly empty same-class
+construction and managed reference domain described above. Other instance
+execution features and dispatch are still rejected before IR.
 Blank-final-instance-field DU, inherited Object overrides,
 general references and inheritance remain explicit model boundaries. This API is not a
 separate runtime or evidence that a Java application can allocate objects.

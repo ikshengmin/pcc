@@ -140,7 +140,7 @@ def analyze_array_field(analyzer, field, maximum, assigned):
 
 
 def analyze_nominal_field(analyzer, field, assigned):
-    """Only null and earlier same-class rooted aliases; no user callbacks."""
+    """Null, empty same-class construction and earlier rooted aliases."""
     initializer = field.initializer
     analyzer.expression(initializer, assigned)
     analyzer.assignment_value(initializer, field.dtype)
@@ -148,13 +148,16 @@ def analyze_nominal_field(analyzer, field, assigned):
     if term.kind == "null":
         field.native_storage = StaticBinding(field, "nominal-null")
         return
+    if term.kind == "class_new" and term.dtype == field.dtype:
+        field.native_storage = StaticBinding(field, "nominal-construction")
+        return
     if (term.kind == "name" and isinstance(term.symbol, StaticBinding)
-            and term.symbol.mode in {"nominal-null", "nominal-alias"}
+            and term.symbol.mode in {"nominal-null", "nominal-alias", "nominal-construction"}
             and term.symbol.field.owner == field.owner
             and term.symbol.field.ordinal < field.ordinal):
         field.native_storage = StaticBinding(field, "nominal-alias")
         return
-    gap(term.token, "nominal static initialization requires null or an earlier same-class reference")
+    gap(term.token, "nominal static initialization requires null, empty same-class construction or an earlier same-class reference")
 
 
 def analyze_blank_array_store(analyzer, node, assigned, maximum):
