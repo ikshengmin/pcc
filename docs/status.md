@@ -4054,6 +4054,29 @@ in the relevant section or issue and removes the entry.
        local binding has a ceiling below 3%; the tuple-record variant was
        already rejected (isinstance(tuple) users). No code change this
        round: the remaining gain is the structural work above.
+       Cold Stage1 on b19065318 (Claude, local Mac, 2026-11-29, the user
+       approved the run; object and frontend IR caches off, source
+       snapshot, process-tree guard): 2188.5 s wall, 8773 s CPU (user
+       8647 + sys 126), peak tree RSS 5.31 GB, `__text` 314.5 MiB, pcc1
+       smoke 42. IR optimizer passes were 329 s of it (inline-defined-wide
+       172 s); the rest is the codegen workers' backend and the link.
+       Real Stage1 IR profile (the worker IR of
+       `pcc.backend.self_backend_kernel`, 253,614 lines, through
+       `emit_owned_object` under cProfile, 102.5 s): the top owner is
+       `CompilerIntArena.get4_unchecked`, 19.3M calls (76 per IR line),
+       14.0 s cumulative (13.6%); its callers re-read the same records
+       (`instruction_metadata_by_id` 2.7M for 132,564 instructions, about
+       20 reads each; typed pass `record` 2.2M; semantics
+       `require_complete` 2.0M and `require_header` 1.2M), each caller
+       under 2%. On CPython 3.15 the host branch builds a frozen
+       dataclass per read (306 ns in a microbenchmark); `object.__new__`
+       plus one `__dict__` store is 220 ns (about 4.7% of a worker,
+       unmeasured end to end, and it must still compile natively), a
+       per-record cache 43 ns but needs invalidation on every arena
+       write. The structural gain is fewer repeated record reads per
+       instruction. Next: the `object.__new__` construction as one
+       candidate with a Stage1 native compile check and a five-pair
+       worker A/B, or the read-count reduction as a design unit.
        The typed CFG pass input is an immutable producer-owned record stream
        with one aligned opcode header per event. Stage1 host replay
        (Codex, Linux, 2026-11-26, ab8696fc): retain exact event indices and
@@ -6022,7 +6045,6 @@ in the relevant section or issue and removes the entry.
 
    - 2026-11-28 rejected opt-in x64 MIR shared packed call/fixed scalar numeric operand adapter. Actual current2e0c6ab6 frozen class_gen/c_codegen exact PCO and admission diagnostic projection+intern+value lookup ~34% sampled block loop, gross theoretical3.1–3.6s not savings. Canonical actual class183,327 local call args/62,396 distinct (65.96% repeats), C173,741/63,701 (63.34%), zero observed aliases/misses/collisions; constants repeats87.46/86.07%, no universal identity inference. Two-file private exact guarded common packed scalar/call adapter lazy byte status proof, full raw admission before physical selector, shared ABI/retire tail, original constants/custom/malformed fallback, no second instruction retry after state mutation. Initial exact4 RED→32 PASS, three additional defect controls RED→35 PASS, final unmerged emitter2e2f79ed/test92e47cf2. Exact current aa410d56 class same frozen PIDX cf4113cc, uninstrumented A/B/control all3 COMPLETE exact PCO42ddb519/12,634,496B and all727 admitted, candidate enabled727/727. CPU46.446→46.534→45.704s control-normalized +.999% (max control1.597%), wall+1.040%, emit28.933→29.259→29.026s; HWM442176→434320→442040KiB norm−1.762%, guard norm−1.072%, no justified speed. Fails predeclared >=3% improvement and both-control wins; stop before C/strict/formal. Preserve all exact source/test and raw smoke receipts, reject without merge or default/legacy change. Next only larger measured MIR construction/parallel owner or structurally different actual default source owner; no new CI. Release claim. [skip ci]
    Claims:
-   - J2s cold Stage1 round (the user, 2026-11-29: "你可以优化一轮吗 批准 run"): a cold Stage1 baseline, then one candidate from its real worker profile: Claude, macOS, 2026-11-29T14:04Z, area stage1-compile-time
    - Runtime QPS through the self AArch64 backend toward LLVM parity: locate the LLVM step the self passes lack (pcc_perf reference ablations, scripts/pcc_perf.py), then implement it in pcc's own AArch64 passes (shrink-wrapping, allocation or selection, whichever the ablation ranks first); IR-pass changes are target-neutral and reach x64; avoids the typed x64 MIR files: Claude, macOS, 2026-11-27T15:16Z, area backend
 
 
