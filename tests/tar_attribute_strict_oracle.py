@@ -1417,6 +1417,269 @@ def _require_windows_signature_subscript(source, section, body):
                for _r,c,a,_ in flow.calls)
 
 
+def _require_type_infer_owned_dict_get(source, section, body):
+    """Prove the exact type-inference dict.get guarded native and generic arms."""
+    owner = TAR_COMPILER_MODULES[5]
+    function = [n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef)
+                and n.name == '_unsafe_intrinsic_return_type']
+    assert len(function) == 1
+    function = function[0]
+    assert [a.arg for a in function.args.args] == ['ctx', 'name']
+    statements = function.body[1:] if ast.get_docstring(function) else function.body
+    assert ast.dump(statements[0]) == ast.dump(ast.parse(
+        'ret_ty = _UNSAFE_INTRINSIC_RETURN_TYPES.get(name)').body[0])
+    assert ast.dump(statements[1].test) == ast.dump(ast.parse('ret_ty is None', mode='eval').body)
+    lines = [row.strip() for row in body.splitlines()]
+    blocks, assignments = {}, {}
+    block = None
+    for row in lines:
+        if re.fullmatch(r'[\w.$]+:', row):
+            block = '%' + row[:-1]
+            assert block not in blocks
+            blocks[block] = []
+        elif block is not None:
+            if row:
+                blocks[block].append(row)
+        if match := re.fullmatch(r'(%[\w.$]+) = (.*)', row):
+            assert match[1] not in assignments
+            assignments[match[1]] = match[2]
+    flow = _Flow(body, exact_addresses=True)
+
+    def one(items):
+        assert len(items) == 1, 'missing or ambiguous type-inference dict.get operation'
+        return items[0]
+
+    def call(name, predicate=lambda r, a: True):
+        r, a, row = one([(r, a, row) for r, c, a, row in flow.calls
+                         if c == name and predicate(r, a)])
+        return r, a, row
+
+    def where(row):
+        return one([b for b, rows in blocks.items() if row in rows])
+
+    def assigned(rhs):
+        return one([r for r, value in assignments.items() if value == rhs])
+
+    # Restrict these witnesses to the actual reachable CFG, not dead calls.
+    successors = {b: set(re.findall(r'label (%[\w.$]+)', rows[-1]))
+                  for b, rows in blocks.items() if rows}
+    entry = next(iter(blocks))
+
+    def reachable(start, blocked=()):
+        seen, todo = set(), [start]
+        while todo:
+            block = todo.pop()
+            if block in seen or block in blocked:
+                continue
+            assert block in successors
+            seen.add(block)
+            todo.extend(successors[block] - seen)
+        return seen
+
+    def dominates(a, b):
+        assert b in reachable(entry) and b not in reachable(entry, (a,))
+
+    def branch(condition, block):
+        return one([m.groups() for row in blocks[block]
+                    if (m := re.fullmatch(r'br i1 ' + re.escape(condition) +
+                                          r', label (%[\w.$]+), label (%[\w.$]+)', row))])
+
+    def edge(block):
+        return one([m[1] for row in blocks[block]
+                    if (m := re.fullmatch(r'br label (%[\w.$]+)', row))])
+
+    def status(r, row):
+        block = where(r + ' = ' + row)
+        fail, ok = branch(assigned('icmp slt i64 ' + r + ', 0'), block)
+        assert fail != ok and ok not in reachable(fail)
+        return block, fail, ok
+
+    def cleanup(block, slots):
+        # Follow actual unconditional error edges, requiring every listed
+        # root to be cleaned and left before the error return.
+        seen, cleaned, left = set(), set(), set()
+        while block not in seen:
+            seen.add(block)
+            for row in blocks[block]:
+                if re.search(r'@py_cleanup_\w+_roots?_preserving_exception\(', row):
+                    cleaned.update(_tokens(row))
+                if '@pcc_gc_frame_leave_lifo_local(' in row:
+                    left.update(_tokens(row))
+            if block == '%err.exit':
+                break
+            block = edge(block)
+        assert block == '%err.exit' and set(slots) <= cleaned and set(slots) <= left
+
+    def slot(arg):
+        assert re.fullmatch(r'ptr %[\w.$]+', arg)
+        s = arg[4:]
+        assert assignments.get(s) == 'alloca ptr'
+        assert lines.count('store ptr null, ptr ' + s) == 1
+        return s
+
+    def enters(s, b):
+        row = one([row for row in lines if '@pcc_gc_frame_enter_lifo_local(' in row
+                   and row.endswith('ptr ' + s + ')')])
+        assert row in blocks[b]
+
+    def clear(s, b):
+        rows = blocks[b]
+        a = one([i for i,row in enumerate(rows) if '@pcc_gc_store_root(ptr ' + s + ', ptr null)' in row])
+        z = one([i for i,row in enumerate(rows) if '@pcc_gc_frame_leave_lifo_local(ptr ' + s + ')' in row])
+        assert a < z
+
+    def loaded(arg, s):
+        assert arg.startswith('ptr ') and assignments.get(arg[4:]) == 'load ptr, ptr ' + s
+
+    def pending_success(b):
+        err, _, row = call('py_err_occurred', lambda r,a: r is not None and
+            r + ' = ' + assignments[r] in blocks[b])
+        fail, ok = branch(assigned('icmp ne i64 ' + err + ', 0'), b)
+        assert fail != ok
+        return fail, ok
+
+    def no_other_stores(s, values):
+        stores = [row for row in lines if re.fullmatch(r'store ptr .+, ptr ' + re.escape(s), row)]
+        assert Counter(stores) == Counter('store ptr ' + v + ', ptr ' + s for v in values)
+
+    global_name = '.modvar.' + owner.replace('.', '_') + '._UNSAFE_INTRINSIC_RETURN_TYPES'
+    definitions = [m['value'] for m in _GLOBAL.finditer(section)
+                   if m['symbol'].strip('"') == global_name]
+    assert len(definitions) == 1 and re.fullmatch(r'(?:internal )?global ptr null', definitions[0])
+    r,a,row = call('pcc_gc_root_copy', lambda r,a: len(a)==2 and a[1]=='ptr @'+global_name)
+    receiver = slot(a[0])
+    b, fail, ready = status(r,row)
+    enters(receiver,b)
+    copy_block=b
+    copy_status=r
+    no_other_stores(receiver,['null'])
+    cleanup(fail,[receiver])
+    tag, a, row = call('py_obj_type_tag', lambda r,a: r is not None and len(a)==1
+        and assignments.get(a[0][4:]) == 'load ptr, ptr '+receiver)
+    assert where(tag+' = '+row)==ready
+    fail, tagcheck = pending_success(ready)
+    cleanup(fail,[receiver])
+    fail, tagcheck = pending_success(tagcheck)
+    cleanup(fail,[receiver])
+    native, generic = branch(assigned('icmp eq i64 '+tag+', 6'),tagcheck)
+    assert native != generic
+
+    name_root = one([m[1] for row in lines if (m:=re.fullmatch(r'store ptr %name, ptr (%[\w.$]+)',row))])
+    no_other_stores(name_root,['%name'])
+
+    def key_copy(b):
+        r,a,row = call('pcc_gc_root_copy_local',lambda r,a: r is not None
+            and r+' = '+assignments[r] in blocks[b] and len(a)==3)
+        assert a[1:]==['ptr '+name_root,'i64 1']
+        s=slot(a[0]); enters(s,b); no_other_stores(s,['null'])
+        _,fail,ok=status(r,row)
+        cleanup(fail,[s,receiver])
+        return s,ok,r
+
+    key,lookup,key_status=key_copy(native)
+    r,a,row=call('py_dict_get_default_slots')
+    assert len(a)==4 and a[:2]==['ptr '+receiver,'ptr '+key]
+    default,result=slot(a[2]),slot(a[3])
+    join_result_registration = copy_block
+    assert len({receiver,key,default,result})==4
+    b,fail,ok=status(r,row); assert b==lookup
+    enters(default,b); enters(result,join_result_registration)
+    dominates(native,b); dominates(ready,b)
+    none=one([m[1] for row in blocks[b] if (m:=re.fullmatch(r'store ptr (%[\w.$]+), ptr '+re.escape(default),row))])
+    assert assignments[none]=='load ptr, ptr @py_None'
+    no_other_stores(default,['null',none]); no_other_stores(result,['null'])
+    cleanup(fail,[receiver,key,default,result])
+    fail,ok=pending_success(ok); cleanup(fail,[receiver,key,default,result])
+    for s in (default,key): clear(s,ok)
+    native_success=ok
+    join=edge(ok)
+
+    attr,a,row=call('py_obj_getattr',lambda r,a: r is not None and len(a)==2
+        and assignments.get(a[0][4:])=='load ptr, ptr '+receiver)
+    assert where(attr+' = '+row)==generic
+    assert _exact_address(a[1], assignments, _binding_cstrings(section,'get'), '[4 x i8]')
+    callable_slot=one([m[1] for row in blocks[generic] if
+        (m:=re.fullmatch(r'store ptr '+re.escape(attr)+r', ptr (%[\w.$]+)',row))])
+    slot('ptr '+callable_slot); enters(callable_slot,generic)
+    no_other_stores(callable_slot,['null',attr])
+    fail,attrcheck=pending_success(generic); cleanup(fail,[receiver,result,callable_slot])
+    current=one([r for r,rhs in assignments.items() if rhs=='load ptr, ptr '+callable_slot
+                 and r+' = '+rhs in blocks[attrcheck]])
+    bad,good=branch(assigned('icmp eq ptr '+current+', null'),attrcheck)
+    assert good not in reachable(bad)
+    dominates(generic,good)
+    item,pack,item_status=key_copy(good)
+    r,a,row=call('py_tuple_from_owned_roots',lambda r,a: r is not None and
+        r+' = '+assignments[r] in blocks[pack])
+    assert len(a)==3 and a[1]=='i64 1'; array=a[0][4:]; args_slot=slot(a[2])
+    assert assignments[array]=='alloca [1 x ptr]'
+    gep=assigned('getelementptr [1 x ptr], ptr '+array+', i32 0, i32 0')
+    assert 'store ptr '+item+', ptr '+gep in blocks[pack]
+    assert sum(row=='store ptr '+item+', ptr '+gep for row in lines)==1
+    assert not any(row.startswith('store ptr ') and row.endswith(', ptr '+gep) and row!='store ptr '+item+', ptr '+gep for row in lines)
+    enters(args_slot,good)
+    no_other_stores(args_slot,['null'])
+    _,fail,ok=status(r,row); cleanup(fail,[item,args_slot,callable_slot,receiver,result])
+    fail,ok=pending_success(ok); cleanup(fail,[item,args_slot,callable_slot,receiver,result])
+    r,a,row=call('py_obj_call_slots',lambda r,a: len(a)==4 and a[0]=='ptr '+callable_slot)
+    assert a[1]=='ptr '+args_slot and a[3]=='ptr '+result
+    kwargs=slot(a[2]); enters(kwargs,ok)
+    none=one([m[1] for row in blocks[ok] if (m:=re.fullmatch(r'store ptr (%[\w.$]+), ptr '+re.escape(kwargs),row))])
+    assert assignments[none]=='load ptr, ptr @py_None'; no_other_stores(kwargs,['null',none])
+    invoke_block,fail,ok=status(r,row)
+    assert invoke_block in reachable(good) and invoke_block not in reachable(native, (join,))
+    dominates(good,invoke_block)
+    cleanup(fail,[receiver,result,callable_slot,args_slot,kwargs])
+    fail,ok=pending_success(ok); cleanup(fail,[receiver,result,callable_slot,args_slot,kwargs])
+    for s in (kwargs,args_slot,callable_slot): clear(s,ok)
+    assert edge(ok)==join
+    assert {b for b, targets in successors.items() if join in targets} == {ok, native_success}
+    dominates(copy_block,join)
+    owned = {receiver,key,default,result,callable_slot,item,args_slot,kwargs}
+    assert len(owned) == 8
+    # Each slot may participate only in the exact local protocol operations
+    # witnessed above, and may never be overwritten by another call.
+    allowed = {'pcc_gc_frame_enter_lifo_local', 'pcc_gc_frame_leave_lifo_local',
+               'pcc_gc_root_copy', 'pcc_gc_root_copy_local',
+               'py_dict_get_default_slots', 'py_obj_call_slots',
+               'py_tuple_from_owned_roots', 'pcc_gc_take_slot', 'pcc_gc_store_root'}
+    for _r, callee, args, row in flow.calls:
+        involved = set().union(*(_tokens(arg) for arg in args)) & owned
+        if involved:
+            assert callee in allowed or re.fullmatch(
+                r'py_cleanup_(?:one|two|three|four|five)_roots?_preserving_exception', callee)
+            if callee == 'pcc_gc_store_root':
+                assert len(args) == 2 and args[1] == 'ptr null'
+            if callee in ('pcc_gc_root_copy','pcc_gc_root_copy_local'):
+                assert _r in (copy_status,key_status,item_status)
+            if callee == 'pcc_gc_take_slot':
+                assert args == ['ptr '+result]
+    clear(receiver,join)
+    taken,a,row=call('pcc_gc_take_slot',lambda r,a: a==['ptr '+result])
+    assert where(taken+' = '+row)==join
+    assert blocks[join].index(taken+' = '+row) > one([i for i,row in enumerate(blocks[join]) if '@pcc_gc_frame_leave_lifo_local(ptr '+result+')' in row])
+    assert any('@pcc_gc_frame_leave_lifo_local(ptr '+result+')' in row for row in blocks[join])
+    # Sole joined result becomes ret_ty, tested against None. Accept only
+    # the exact fused identity and null-safe read shape as an alternative.
+    resolved=one([r for r,rhs in assignments.items() if rhs in (
+        'call ptr (ptr) @pcc_gc_resolve_owned_ptr(ptr '+taken+')',
+        'select i1 1, ptr '+taken+', ptr '+taken)])
+    ret=one([m[1] for row in lines if (m:=re.fullmatch(r'store ptr '+re.escape(resolved)+r', ptr (%[\w.$]+)',row))])
+    slot('ptr '+ret); no_other_stores(ret,['null',resolved])
+    assert ret not in owned
+    assert where('store ptr '+resolved+', ptr '+ret) in reachable(join)
+    fused=_fused_local_root_reads(section,body)
+    value=one([r for r,rhs in assignments.items() if rhs==
+        'call ptr (ptr, ptr) @pcc_gc_load_ptr(ptr null, ptr '+ret+')'
+        and where(r+' = '+rhs)==where('store ptr '+resolved+', ptr '+ret)
+        or fused.get(r)==ret and where(r+' = '+rhs)==where('store ptr '+resolved+', ptr '+ret)])
+    compare=one([r for r,rhs in assignments.items() if rhs.startswith('icmp eq ptr '+value+', ')
+        and assignments.get(rhs.split(', ')[1])=='load ptr, ptr @py_None'])
+    compare_block=where(compare+' = '+assignments[compare])
+    dominates(join,compare_block)
+    branch(compare,compare_block)
+
+
 def require_tar_attribute_module(name, source, section, remaining_sections, require_definition, *, bodies=None):
     """Return extra real code symbols for the unchanged PIDX/object checks."""
     if name not in TAR_COMPILER_MODULES:
@@ -1452,6 +1715,11 @@ def require_tar_attribute_module(name, source, section, remaining_sections, requ
                 _table_use(body, _global_root(body, name, table))
             except AssertionError:
                 _require_windows_signature_subscript(source, section, body)
+        elif name == TAR_COMPILER_MODULES[5] and function == '_unsafe_intrinsic_return_type':
+            try:
+                _table_use(body, _global_root(body, name, table))
+            except AssertionError:
+                _require_type_infer_owned_dict_get(source, section, body)
         else:
             _table_use(body, _global_root(body, name, table))
     if name == CONSTANT_ONLY_MODULE:
