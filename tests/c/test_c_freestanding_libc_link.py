@@ -243,6 +243,7 @@ def test_c_freestanding_libc_link_view_lists_only_pcc_python_sources():
         "freestanding_errno",
         "freestanding_gc_state",
         "freestanding_runtime_traps",
+        "freestanding_process_main",
     )
     for module_name in FREESTANDING_C_LIBC_PY_MODULES:
         source = runtime_py / (module_name + ".py")
@@ -281,6 +282,7 @@ def test_linux_freestanding_c_archive_closes_explicit_symbol_dependencies():
     assert externs - exports.keys() == {"main"}
     assert exports["lseek"] == "freestanding_linux_libc"
     assert exports["pcc_errno_set"] == "freestanding_errno"
+    assert exports["pcc_process_call_main"] == exports["pcc_process_main_boundary"] == "freestanding_process_main"
     assert exports.keys().isdisjoint(globals_)
     # GNU ld supplies these bounds. All other global references must resolve
     # inside this standalone archive, not through the separate full runtime.
@@ -289,6 +291,7 @@ def test_linux_freestanding_c_archive_closes_explicit_symbol_dependencies():
         "__fini_array_start", "__fini_array_end",
     }
     assert globals_["pcc_errno_storage"] == "freestanding_errno"
+    assert globals_["pcc_process_main_anchor"] == "freestanding_process_main"
     assert globals_["pcc_gc_refcount_provenance_probe"] == "freestanding_gc_state"
 
 
@@ -327,7 +330,7 @@ def _assert_linux_standalone_archive_closure(archive_path, required_symbols):
     selected = []
     _objects, unresolved = select_archive_members(
         members,
-        required_symbols | {"pcc_platform_env_init", "exit"},
+        required_symbols | {"pcc_platform_env_init", "exit", "pcc_process_call_main"},
         already_defined={
             "_GLOBAL_OFFSET_TABLE_", "__init_array_start", "__init_array_end",
             "__fini_array_start", "__fini_array_end",
@@ -338,6 +341,7 @@ def _assert_linux_standalone_archive_closure(archive_path, required_symbols):
     # symbol (for example the null-callee trap) absent from source externs.
     assert not unresolved, sorted(unresolved)
     assert "freestanding_runtime_traps.o" in selected
+    assert "freestanding_process_main.o" in selected
 
 
 def _check_linux_standalone_link_inputs(monkeypatch, evaluator, required_symbols):
@@ -351,6 +355,59 @@ def _check_linux_standalone_link_inputs(monkeypatch, evaluator, required_symbols
         return result
 
     monkeypatch.setattr(evaluator, "_freestanding_link_inputs", checked)
+
+
+@pytest.mark.pcc_gate(
+    unavailable=None
+    if sys.platform.startswith("linux")
+    and platform.machine().lower() in {"x86_64", "amd64"}
+    else "the standalone system-cc freestanding archive requires Linux x86_64"
+)
+def test_linux_freestanding_system_link_calls_main_through_owned_provider(tmp_path, monkeypatch):
+    from pcc.backend.elf_x86_64 import EM_X86_64
+    from tests.freestanding_archive_provider import require_elf_archive_function
+
+    source = tmp_path / "main_provider.c"
+    source.write_text(
+        "int main(int argc, char **argv) { return argc == 2 && argv[1][0] == 65 ? 0 : 76; }\n",
+        encoding="utf-8",
+    )
+    units, base_dir = collect_translation_units(str(source))
+    evaluator = CEvaluator(backend="self", target_triple="x86_64-unknown-linux-gnu")
+    compiled = evaluator.compile_translation_units(units, base_dir=base_dir)
+    original = evaluator._freestanding_link_inputs
+    witnesses = []
+
+    def observe(tmpdir, *, enabled, timeout):
+        result = original(tmpdir, enabled=enabled, timeout=timeout)
+        assert enabled and len(result[2]) == 1
+        archive = result[2][0]
+        assert Path(archive).name == "libpcc_freestanding_c.a"
+        for symbol in ("pcc_process_call_main", "pcc_process_main_boundary"):
+            witnesses.append(require_elf_archive_function(
+                archive, member_name="freestanding_process_main.o",
+                symbol_name=symbol, machine=EM_X86_64,
+            ))
+        # The trap remains available even when this small C program never
+        # references it. Its separate fatal-contract test requires execution.
+        require_elf_archive_function(
+            archive, member_name="freestanding_runtime_traps.o",
+            symbol_name="pcc_null_callee_trap", machine=EM_X86_64,
+        )
+        return result
+
+    monkeypatch.setattr(evaluator, "_freestanding_link_inputs", observe)
+    link_map = tmp_path / "main_provider.map"
+    result = evaluator.run_compiled_translation_units_with_system_cc(
+        compiled, base_dir=base_dir, prog_args=["A"],
+        link_args=["-Wl,-Map," + str(link_map)], freestanding_libc=True,
+    )
+    assert (result.returncode, result.stdout, result.stderr) == (0, "", "")
+    assert len(witnesses) == 2
+    assert witnesses[0]["member_sha256"] == witnesses[1]["member_sha256"]
+    ownership = link_map.read_text(encoding="utf-8")
+    assert re.search(r"libpcc_freestanding_c\.a\(freestanding_process_main\.o\)\s+\S+ \(pcc_process_call_main\)", ownership)
+    assert "libpy_runtime_pcc_py.a" not in ownership and "libc.a" not in ownership
 
 
 @pytest.mark.pcc_gate(
@@ -410,7 +467,7 @@ int main(int argc, char **argv) {
     ownership = link_map.read_text(encoding="utf-8")
     for module_name in (
         "freestanding_linux_libc", "freestanding_errno", "freestanding_gc_state",
-        "freestanding_runtime_traps",
+        "freestanding_runtime_traps", "freestanding_process_main",
     ):
         assert "libpcc_freestanding_c.a(" + module_name + ".o)" in ownership
     assert "libpy_runtime_pcc_py.a" not in ownership

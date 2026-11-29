@@ -123,6 +123,7 @@ FREESTANDING_C_LIBC_PY_MODULES = (
     "freestanding_errno",
     "freestanding_gc_state",
     "freestanding_runtime_traps",
+    "freestanding_process_main",
 )
 def _optional_find_library(name):
     """``ctypes.util.find_library`` when the host has it, else ``None``.
