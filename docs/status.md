@@ -6348,7 +6348,7 @@ in the relevant section or issue and removes the entry.
    neither an external token nor a caller-provided crate named core waives it.
 
    Claims:
-   - none
+   - Java explicit same-class private empty noarg constructor: actual JDK21 Object.class contract, shared managed allocation/identity/root/class-init status; exact source_sema/source_native_references/source_native_statics/source_lowering (only needed bound node proof), Java README and three specified managed-reference/static-constructor/runtime-shared tests: Codex, Linux, 2026-11-29T18:56Z, area frontend-java; no inherited/fields/generic/project qualification.
 5. **NumPy extension chain (Linux first) and the value model.** NumPy: the
    "numpy through uv locks" section below and allstoalls#153, #155. Value
    model (project-intent pillar 3): allstoalls#172, #178, #182. Platform:
