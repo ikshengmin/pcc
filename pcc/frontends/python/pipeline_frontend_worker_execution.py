@@ -936,6 +936,13 @@ def run_codegen_worker(
                         from pcc.frontends.python.pipeline_worker_cpu_sampler import generate_sampled
 
                         generated_module = generate_sampled(codegen, worker_cpu_pc_request)
+                    elif (worker_cpu_pc_request is not None and worker_cpu_pc_request['asm']
+                            and scoped_owner and emit_direct and not native_object_output
+                            and not indexed_sidecar_output and not validate_direct
+                            and not emit_text_control and not direct_passes):
+                        from pcc.frontends.python.pipeline_worker_cpu_sampler import generate_asm_sampled
+
+                        generated_module = generate_asm_sampled(codegen, worker_cpu_pc_request)
                     else:
                         generated_module = codegen._generate_initial_module()
                 finally:
@@ -1038,6 +1045,12 @@ def run_codegen_worker(
                                     codegen.module._direct_indexed_fallback_records
                                 )
                             )
+                        if (worker_cpu_pc_request is not None and worker_cpu_pc_request['asm']
+                                and not native_object_output
+                                and codegen.module._direct_indexed_fallback_records == 0):
+                            from pcc.frontends.python.pipeline_worker_cpu_sampler import mark_asm_zero
+
+                            mark_asm_zero(worker_cpu_pc_request)
                         if indexed_sidecar_output:
                             if validate_direct or emit_text_control:
                                 raise _worker_failure(

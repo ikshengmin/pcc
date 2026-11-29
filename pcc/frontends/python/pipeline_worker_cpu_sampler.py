@@ -59,6 +59,12 @@ def prepare_request(manifest_path, manifest, *, native, ordinary, timing, handof
             or manifest_path != os.environ.get(_PREFIX + '_MANIFEST', '')
             or not _canonical_path(manifest_path)):
         return None
+    kind = os.environ.get(_PREFIX + '_OUTPUT_KIND', 'PCO')
+    if kind not in ('PCO', 'ASM'):
+        return None
+    if kind == 'ASM' and (module != 'pcc.frontends.python.codegen.class_gen'
+                          or os.environ.get('PCC_DIRECT_INDEXED_NATIVE_OBJECT', '') != '0'):
+        return None
     ir_dir = manifest['ir_dir']
     if not _canonical_path(ir_dir) or not os.path.isdir(ir_dir):
         return None
@@ -83,7 +89,7 @@ def prepare_request(manifest_path, manifest, *, native, ordinary, timing, handof
             'capacity': _CAPACITY, 'count': 0, 'dropped': 0,
             'compiler_image_sha256': image, 'source_commit': commit,
             'source_sha256': source, 'manifest_sha256': manifest_digest,
-            'status': 'ok', 'phase_complete': True, 'ir_dir': ir_dir}
+            'status': 'ok', 'phase_complete': True, 'ir_dir': ir_dir, 'asm': kind == 'ASM'}
 
 
 def _fatal(status):
@@ -114,6 +120,7 @@ def _publish(request, buffer, count, dropped):
         index = index + 1
     header = dict(request)
     header.pop('ir_dir')
+    header.pop('asm')
     header['count'] = count
     header['dropped'] = dropped
     try:
@@ -156,3 +163,21 @@ def generate_sampled(codegen, request):
             # output failure must not turn a successful generation into ERR.
             pass
     return generated
+
+
+def generate_asm_sampled(codegen, request):
+    return generate_sampled(codegen, request)
+
+
+def mark_asm_zero(request):
+    """Only the original direct capture's exact zero-fallback result qualifies."""
+    try:
+        basename = ('worker-cpu-pc-' + str(request['index']) + '-'
+                    + str(request['pid']) + '.samples')
+        sample = os.path.join(request['ir_dir'], basename)
+        if not os.path.isfile(sample):
+            return
+        with open(sample + '.asm-zero', 'x', encoding='utf-8') as stream:
+            stream.write('0\n')
+    except Exception:
+        pass

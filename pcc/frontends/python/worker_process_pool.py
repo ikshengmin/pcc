@@ -325,6 +325,14 @@ def run_resource_worker_processes(commands, tasks, width, tree_budget,
                   if not entry.startswith(RESOURCE_REPORT_ENV + "=")]
         vector.append(RESOURCE_REPORT_ENV + "=" + report)
         specs.append((argv, vector))
+    # Optional evidence only: no scheduler/admission change or image hashing.
+    worker_asm_capture = None
+    worker_asm_enabled = (sys.implementation.name == "pcc"
+                          and bool(os.environ.get("PCC_STAGE2_WORKER_CPU_ASM_DIR", "")))
+    if worker_asm_enabled:
+        from pcc.frontends.python import pipeline_worker_cpu_asm_capture
+
+        worker_asm_capture = pipeline_worker_cpu_asm_capture.prepare(tasks, specs, native=True)
     # The inventory owns these until verified completion or a bounded retry.
     argv, vector = [], []
     tree_path = str(os.environ.get(TREE_STATE_ENV, "") or "")
@@ -447,6 +455,8 @@ def run_resource_worker_processes(commands, tasks, width, tree_budget,
                         diagnostics, "observation",
                         (index, pid, attempt_tokens[pid], observations[-1]),
                     )
+                if worker_asm_capture is not None:
+                    pipeline_worker_cpu_asm_capture.retire(worker_asm_capture, index, pid, attempt_tokens[pid])
                 completed_tokens[index] = attempt_tokens[pid]
                 if tasks[index].get("retry_calibration", False):
                     tasks[index]["retry_calibration"] = False
@@ -709,12 +719,17 @@ def run_resource_worker_processes(commands, tasks, width, tree_budget,
                     reset_handoff_output(tasks[index])
                     vector = [entry for entry in vector if not entry.startswith(ENV_SEAL + "=")]
                     vector.append(ENV_SEAL + "=" + tasks[index]["handoff_seal_sha256"])
+                if worker_asm_enabled:
+                    vector = pipeline_worker_cpu_asm_capture.bind_start(
+                        worker_asm_capture, index, argv, vector, token, retries[index])
                 specs[index] = (argv, vector)
                 pid = _start_resource_worker(specs, index)
                 # Spawn has consumed its borrowed arguments synchronously.
                 argv, vector = [], []
                 if pid <= 0:
                     raise subprocess.CalledProcessError(127, commands[index])
+                if worker_asm_capture is not None:
+                    pipeline_worker_cpu_asm_capture.note_started(worker_asm_capture, index, pid, token)
                 if tasks[index].get("handoff_slot", -1) == index:
                     handoff_slots.add(index)
                 pending.remove(index)
