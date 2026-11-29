@@ -6,6 +6,7 @@ controls, which require an explicit system oracle or an admitted owned runtime.
 from __future__ import annotations
 
 import ast
+import json
 from functools import partial
 import os
 import inspect
@@ -530,6 +531,91 @@ def test_errno_reads_system_libc_failure_through_system_link():
     assert (result.returncode, result.stdout, result.stderr) == (0, "", "")
 
 
+def _forbid_owned_errno_external_processes(monkeypatch):
+    def forbidden(*args, **kwargs):
+        raise AssertionError("owned errno control attempted an external build")
+    monkeypatch.setattr(subprocess, "Popen", forbidden)
+    monkeypatch.setattr(subprocess, "run", forbidden)
+    for name in ("system", "fork", "posix_spawn", "posix_spawnp"):
+        if hasattr(os, name):
+            monkeypatch.setattr(os, name, forbidden)
+
+
+def _compile_owned_errno_units(monkeypatch):
+    from pcc.frontends.c.evaluator.native_artifact import validate_request
+    from tests import pcc1_route
+
+    owner = _errno_native_route_owner()
+    with monkeypatch.context() as scope:
+        if owner is None:
+            _forbid_owned_errno_external_processes(scope)
+            return _errno_units(owned=True)
+
+        compiler, runtime = owner
+        popen = subprocess.Popen
+        posix_spawn = getattr(os, "posix_spawn", None)
+        launches = 0
+        active_launch = None
+        spawned = False
+
+        def forbidden(*args, **kwargs):
+            raise AssertionError("owned errno control attempted an unadmitted external process")
+
+        def native_only(argv, *args, **kwargs):
+            nonlocal launches, active_launch
+            assert isinstance(argv, (list, tuple)) and len(argv) == 4
+            assert tuple(argv[:2]) == (compiler, "--pcc-c-unit-artifact-worker")
+            assert not args and not kwargs.get("shell") and kwargs.get("executable") is None
+            request_path, output_path = map(Path, argv[2:])
+            assert request_path.is_absolute() and request_path.name == "request.json"
+            assert output_path == request_path.with_name("artifact.json")
+            assert request_path.parent.name.startswith("pcc_native_c_unit_")
+            assert request_path.is_file() and not request_path.is_symlink()
+            assert not os.path.lexists(output_path)
+            data = validate_request(json.loads(request_path.read_bytes()))
+            assert data["unit"] == {"name": FIXTURE.name, "path": str(FIXTURE),
+                                    "source": FIXTURE.read_text()}
+            assert data["target_triple"] == LINUX_TARGETS[0]
+            assert data["use_system_cpp"] is data["use_compile_cache"] is False
+            assert data["include_dirs"] == [str(HEADERS)]
+            assert data["cpp_args"] == ["-DPCC_OWNED_ERRNO=1"]
+            assert all(data[k] is None for k in ("base_dir", "cache_dir", "frontend_opt_level",
+                                                 "fsanitize", "evaluation_entry"))
+            assert data["backend_sig"] == CEvaluator(
+                backend="self", target_triple=LINUX_TARGETS[0]).backend_sig
+            env = kwargs["env"]
+            assert env["PCC_TEST_COMPILER"] == compiler and env["PCC_RUNTIME_ARCHIVE"] == runtime
+            assert env[pcc1_route.STRICT_ENV] == "1"
+            assert env["PCC_HOST_PYTHON"] == env["PCC_RUNTIME_CC"] == "/usr/bin/false"
+            assert env["PCC_NO_AUTO_PCC1"] == env["PCC_TEST_COMPILER_ROUTED"] == "1"
+            launches += 1
+            assert launches == 1, "owned errno must launch exactly one native worker"
+            active_launch = (compiler, tuple(argv), dict(env))
+            try:
+                return popen(argv, **kwargs)
+            finally:
+                active_launch = None
+
+        def internal_spawn(path, argv, env, **kwargs):
+            nonlocal spawned
+            caller = sys._getframe(1)
+            if (active_launch is None or spawned or popen is not _STDLIB_POPEN
+                    or _STDLIB_SPAWN_CODE is None or caller.f_code is not _STDLIB_SPAWN_CODE
+                    or not isinstance(caller.f_locals.get("self"), _STDLIB_POPEN)
+                    or (path, tuple(argv), env) != active_launch):
+                return forbidden()
+            spawned = True
+            return posix_spawn(path, argv, env, **kwargs)
+
+        scope.setattr(subprocess, "Popen", native_only)
+        for name in ("system", "fork", "posix_spawn", "posix_spawnp"):
+            if hasattr(os, name):
+                scope.setattr(os, name, internal_spawn if name == "posix_spawn" else forbidden)
+        result = _errno_units(owned=True)
+        assert launches == 1, "owned errno must launch exactly one native worker"
+        return result
+
+
 @pytest.mark.pcc_gate(probe=lambda: sys.platform.startswith("linux") and platform.machine() in ("x86_64", "amd64"))
 def test_errno_reads_owned_failure_and_shares_runtime_tls(tmp_path, monkeypatch):
     from tests.owned_runtime_c_fixture import admitted_runtime
@@ -537,11 +623,144 @@ def test_errno_reads_owned_failure_and_shares_runtime_tls(tmp_path, monkeypatch)
     archive = admitted_runtime()
     monkeypatch.setenv("PCC_RUNTIME_ARCHIVE", str(archive))
     binary = tmp_path / "errno_owned"
-    def forbidden(*args, **kwargs):
-        raise AssertionError("owned errno control attempted an external build")
+    evaluator, units = _compile_owned_errno_units(monkeypatch)
     with monkeypatch.context() as owned:
-        owned.setattr(subprocess, "Popen", forbidden)
-        evaluator, units = _errno_units(owned=True)
+        _forbid_owned_errno_external_processes(owned)
         evaluator.emit_executable(units, str(binary), optimize=False)
     result = subprocess.run([str(binary)], capture_output=True, timeout=10)
     assert (result.returncode, result.stdout, result.stderr) == (0, b"", b"")
+
+
+@pytest.mark.parametrize("mutation", (
+    "none", "wrong-compiler", "wrong-source", "wrong-target", "wrong-macro",
+    "wrong-runtime", "wrong-output", "host-cc", "direct-spawn", "os-system",
+    "two-launches", "no-launch", "external-emit",
+    "real-popen", "spawn-wrong-path", "spawn-wrong-argv", "spawn-wrong-env",
+))
+def test_owned_errno_exact_native_worker_route_model(tmp_path, monkeypatch, mutation):
+    """Exercise the real installed route; an intercepted launch is not native proof."""
+    from tests import pcc1_route, owned_runtime_c_fixture
+    from pcc.frontends.c.evaluator import c_evaluator
+
+    real_popen = mutation == "real-popen" or mutation.startswith("spawn-wrong-")
+    if real_popen and not (sys.platform.startswith("linux") and Path("/usr/bin/true").is_file()
+                           and getattr(subprocess, "_USE_POSIX_SPAWN", False)):
+        pytest.skip("real posix_spawn path unavailable")
+    compiler = "/usr/bin/true" if real_popen else sys.executable
+    runtime = tmp_path / "modeled-runtime.a"
+    runtime.touch()
+    monkeypatch.setattr(owned_runtime_c_fixture, "admitted_runtime", lambda: runtime)
+    for name in ("compile_python", "compile_python_multi"):
+        monkeypatch.setattr(pipeline, name, getattr(pipeline, name))
+    monkeypatch.setattr(c_evaluator, "_compile_translation_unit_artifact_job",
+                        c_evaluator._compile_translation_unit_artifact_job)
+    monkeypatch.setattr(pcc1_route, "_HOST_C_ARTIFACT", pcc1_route._HOST_C_ARTIFACT)
+    monkeypatch.setenv("PCC_TEST_COMPILER", compiler)
+    monkeypatch.setenv("PCC_RUNTIME_ARCHIVE", str(runtime))
+    monkeypatch.setenv(pcc1_route.LOG_ENV, str(tmp_path / "modeled-routing.jsonl"))
+    monkeypatch.setenv(pcc1_route.STRICT_ENV, "1")
+    monkeypatch.delenv("PCC_TEST_COMPILER_HASH_INPUTS", raising=False)
+    pcc1_route.install()
+
+    class AdmittedLaunch(Exception):
+        pass
+
+    launches = []
+
+    class InterceptedProcess:
+        def __init__(self, argv, *args, **kwargs):
+            assert argv[:2] == [compiler, "--pcc-c-unit-artifact-worker"]
+            launches.append(tuple(argv))
+            if mutation != "two-launches":
+                raise AdmittedLaunch
+            self.args = argv
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def communicate(self, input=None, timeout=None):
+            return "", ""
+
+        def poll(self):
+            return 0
+
+    if not real_popen:
+        monkeypatch.setattr(subprocess, "Popen", InterceptedProcess)
+    elif mutation.startswith("spawn-wrong-"):
+        execute_child = subprocess.Popen._execute_child
+        signature = inspect.signature(execute_child)
+
+        def mutate_child(*args, **kwargs):
+            bound = signature.bind(*args, **kwargs)
+            if mutation == "spawn-wrong-path":
+                bound.arguments["executable"] = "/usr/bin/false"
+            elif mutation == "spawn-wrong-argv":
+                bound.arguments["args"] = list(bound.arguments["args"]) + ["unexpected"]
+            else:
+                bound.arguments["env"] = dict(bound.arguments["env"], PCC_RUNTIME_CC="/wrong")
+            return execute_child(*bound.args, **bound.kwargs)
+
+        monkeypatch.setattr(subprocess.Popen, "_execute_child", mutate_child)
+    run = subprocess.run
+
+    def mutated_run(argv, **kwargs):
+        args = list(argv)
+        if mutation == "wrong-compiler":
+            args[0] = str(tmp_path / "different-compiler")
+        elif mutation in ("wrong-source", "wrong-target", "wrong-macro"):
+            request_path = Path(args[2])
+            data = json.loads(request_path.read_bytes())
+            if mutation == "wrong-source":
+                data["unit"]["source"] += " "
+            elif mutation == "wrong-target":
+                data["target_triple"] = LINUX_TARGETS[1]
+            else:
+                data["cpp_args"] = []
+            request_path.write_text(json.dumps(data))
+        elif mutation == "wrong-output":
+            args[3] = str(tmp_path / "other-artifact.json")
+        elif mutation in ("wrong-runtime", "host-cc"):
+            key = "PCC_RUNTIME_ARCHIVE" if mutation == "wrong-runtime" else "PCC_RUNTIME_CC"
+            kwargs["env"] = dict(kwargs["env"], **{key: "different"})
+        elif mutation == "direct-spawn":
+            return os.posix_spawn(compiler, args, kwargs["env"])
+        elif mutation == "os-system":
+            return os.system("exit 0")
+        if real_popen:
+            kwargs["close_fds"] = False  # Exercise actual CPython spawn mechanics only.
+        result = run(args, **kwargs)
+        if mutation == "real-popen":
+            assert result.returncode == 0
+            launches.append(tuple(args))
+            raise AdmittedLaunch
+        if mutation == "two-launches":
+            run(args, **kwargs)
+        return result
+
+    monkeypatch.setattr(subprocess, "run", mutated_run)
+    if mutation == "no-launch":
+        monkeypatch.setattr(sys.modules[__name__], "_errno_units",
+                            lambda **kwargs: (None, []))
+    if mutation == "external-emit":
+        # The compile helper alone owns the native exception. Emission
+        # remains host-process-free even under a valid installed partial.
+        with monkeypatch.context() as owned:
+            _forbid_owned_errno_external_processes(owned)
+            for api in (subprocess.Popen, subprocess.run, os.system):
+                with pytest.raises(AssertionError, match="attempted an external build"):
+                    api([compiler])
+        assert launches == []
+        return
+    if mutation in ("none", "real-popen"):
+        with pytest.raises(AdmittedLaunch):
+            test_errno_reads_owned_failure_and_shares_runtime_tls(tmp_path, monkeypatch)
+        assert len(launches) == 1
+    else:
+        if mutation == "direct-spawn" and not hasattr(os, "posix_spawn"):
+            pytest.skip("posix_spawn unavailable")
+        with pytest.raises(AssertionError):
+            test_errno_reads_owned_failure_and_shares_runtime_tls(tmp_path, monkeypatch)
+        assert len(launches) == (1 if mutation == "two-launches" else 0)
