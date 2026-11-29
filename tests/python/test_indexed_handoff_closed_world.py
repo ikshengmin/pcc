@@ -75,7 +75,7 @@ def test_handoff_owned_import_census_source_policy():
     expected_imports = {
         PROVIDER: {"hashlib", "json", "os"},
         "hashlib": {"__future__", "pcc.extern", "pcc.unsafe"},
-        "json": {"__future__"},
+        "json": {"__future__", "sys", "pcc.extern"},
         "os": {"__future__", "os", "sys", "pcc.extern", "pcc.unsafe", "warnings"},
         "warnings": {"__future__", "re", "sys"},
     }
@@ -106,6 +106,7 @@ def test_handoff_owned_import_census_source_policy():
             target = node.targets[0]
             if isinstance(target, ast.Name) and target.id in {
                 "NATIVE_BUILTIN_IMPORTS", "REQUIRED_COMPILED_STDLIB_PROVIDERS",
+                "SCAFFOLD_IMPORT_MODULES",
             }:
                 value = node.value
                 assert isinstance(value, ast.Call) and isinstance(value.func, ast.Name)
@@ -113,9 +114,13 @@ def test_handoff_owned_import_census_source_policy():
                 tables[target.id] = ast.literal_eval(value.args[0])
     native = tables["NATIVE_BUILTIN_IMPORTS"]
     required = tables["REQUIRED_COMPILED_STDLIB_PROVIDERS"]
+    scaffold = tables["SCAFFOLD_IMPORT_MODULES"]
     assert {"os", "json"} <= required
     assert {"hashlib", "warnings"}.isdisjoint(native)
     assert {"re", "sys"} <= native and {"re", "sys"}.isdisjoint(required)
+    # The JSON native fast path adds an extern declaration, not a provider.
+    assert "pcc.extern" in scaffold and "pcc.extern" not in required
+    assert "pcc.extern" not in EXPECTED_CLOSURE_MODULES
 
 
 @pytest.mark.pcc_gate(platforms=("darwin",), machines=("arm64",))
