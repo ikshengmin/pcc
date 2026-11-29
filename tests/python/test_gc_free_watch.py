@@ -192,7 +192,7 @@ def _terminal_caller(rt, caller, deallocate):
         "pcc_gc_free_object_memory": deallocate,
     })
     if caller == "decref":
-        _load("py_obj.py", ["_py_decref_finish"], ns)
+        _load("py_obj.py", ["_py_decref_finish", "_py_decref_finish_values"], ns)
         prepared = {0: obj, 8: PY_TYPE_INT, 16: 0, 24: 0, 32: 0, 40: 1, 48: 0}
         return obj, lambda: ns["_py_decref_finish"](prepared)
 
