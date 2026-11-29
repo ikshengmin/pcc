@@ -109,16 +109,19 @@ def test_original_static_reference_declarations_have_native_owning_abi(text, sig
         assert compilation.managed_runtime and compilation.emit_object().startswith(b"\x7fELF")
 
 
-def test_static_reference_field_still_rejects_before_lowering(monkeypatch):
-    from pcc.frontends.java.source_lowering import SourceLowerer
+def test_former_static_reference_field_emits_owned_null_slot(monkeypatch):
+    # Preserve the former rejection original; the qualified native null-slot
+    # domain now admits it, without claiming general reference construction.
     text = "class A{static final A value=null;static int run(){return 42;}}"
     forbid_bytecode_or_external_owner(monkeypatch)
-    monkeypatch.setattr(SourceLowerer, "__init__", lambda *args: pytest.fail("reference field reached lowering"))
-    for invoke in (lambda: compile_source(text, filename="A.java"),
-                   lambda: compile_sources({"A.java": text}, entry_class="A")):
-        with pytest.raises(UnsupportedJava) as caught:
-            invoke()
-        assert caught.value.code == "java.unsupported.declared-result-type"
+    for compilation in (compile_source(text, filename="A.java"),
+                        compile_sources({"A.java": text}, entry_class="A")):
+        ir = str(compilation.module)
+        assert compilation.managed_runtime and compilation.emit_object().startswith(b"\x7fELF")
+        assert "@__pcc_java_static_41_field_76616c7565 = private global ptr null" in ir
+        assert "store ptr null, ptr @__pcc_java_static_41_field_76616c7565" in ir
+        assert "pcc_rt_java_class_enter" in ir and "pcc_rt_java_class_publish" in ir
+        assert "pcc_rt_managed_alloc" not in ir
 
 
 def test_unbraced_named_local_declarations_remain_invalid_java_not_a_capability_gap():
@@ -204,7 +207,7 @@ def test_even_unused_reference_signatures_require_a_supplied_source_dependency()
     ("class ArrayExample{Missing value;}", "source-dependency"),
     ("class ArrayExample{ArrayExample[] value;}", "array-model-shape"),
     ("class ArrayExample{final ArrayExample value=this;}", "final-instance-fields"),
-    ("class ArrayExample{static final ArrayExample value=null;}", "static-initialization"),
+    # The static final null reference original moved to a positive checked model below.
     ("class ArrayExample{ArrayExample value;int read(){return value.hashCode();}}", "object-expressions"),
     ("class ArrayExample{ArrayExample value(){return (ArrayExample)null;}}", "object-expressions"),
     ("class ArrayExample{p.Other value;}", "implicit-type-metadata"),
@@ -216,6 +219,19 @@ def test_missing_managed_and_wider_reference_contracts_remain_explicit(text, cod
     with pytest.raises(UnsupportedJava) as caught:
         analyze_class_sources({"Original.java": text})
     assert caught.value.code == "java.unsupported." + code
+
+
+def test_former_static_null_reference_retains_initialization_obligation():
+    text = "class ArrayExample{static final ArrayExample value=null;}"
+    project = analyze_class_sources({"Original.java": text})
+    result = project.models["ArrayExample"]
+    field, = result.class_initialization_steps
+    slot, = result.static_fields
+    assert field.dtype == ClassType("ArrayExample") and field.constant is None
+    assert field.initializer.kind == "null"
+    assert slot.field is field and slot.reference and slot.offset is None
+    assert "static-reference-root" in result.managed_requirements
+    assert not project.class_initialization_context_complete and not result.runtime_registered
 
 
 @pytest.mark.parametrize("text", [
