@@ -11,7 +11,7 @@ from .diagnostics import UnsupportedJava
 from .source_sema import SourceAnalyzer
 from .source_native_references import reference, resolve_named
 from .source_native_statics import analyze_static_blocks
-from .source_types import DECLARED, select_method
+from .source_types import DECLARED, NamedType, select_method
 from .source_member_types import StaticMemberTypes
 
 
@@ -193,6 +193,11 @@ class SourceProject(StaticMemberTypes):
         return imported
 
     def resolve_declaration_types(self, program):
+        for field in program.fields:
+            # The separate String constant-variable route retains its original
+            # spelling and shadowing checks; do not materialize String objects.
+            if isinstance(field.dtype, NamedType) and field.dtype.tokens[0].text != "String":
+                field.dtype = resolve_named(self, program, field.dtype)
         for method in program.methods:
             method.result = resolve_named(self, program, method.result)
             method.parameter_types = tuple(resolve_named(self, program, dtype) for dtype in method.parameter_types)

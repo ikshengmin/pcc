@@ -656,6 +656,14 @@ their components remain mutable. A later `LAST = A[A.length - 1]` reads the
 component once, not after every future write. Supported bounded indices use a
 proof for bounds, not for dropping the active use or the access evaluation.
 
+The same native class state and publication guard now own declaration-initialized
+`static final` nominal fields of a resolved supplied source class when their
+initializer is null or an earlier same-class nominal field. Null is represented
+by the managed null handle, and alias and return paths use the ordinary owning
+clone/drop ABI, never invent an object or address. These fields are not constant
+variables. General nominal construction, callback initializers, blank or mutable
+nominal fields and generic or unresolved types remain outside the native domain.
+
 This is not a general JVM class loader. The supported initializers are closed
 over primitive constants and earlier non-null fields of the same class, without
 arbitrary Java callbacks or potentially throwing array accesses. Classes with

@@ -17,7 +17,7 @@ from .source_blank_final import BlankFinalFlow
 from .source_class_initialization import ordered_static_steps
 from .source_native_references import reference
 from .source_syntax import Node, SourceMethod
-from .source_types import ArrayType
+from .source_types import ArrayType, ClassType
 
 
 @dataclass(eq=False)
@@ -137,6 +137,24 @@ def analyze_array_field(analyzer, field, maximum, assigned):
     mode, length = analyze_static_array_value(analyzer, field.dtype, field.initializer,
                                              assigned, maximum, declaration=True)
     field.native_storage = StaticBinding(field, mode, length)
+
+
+def analyze_nominal_field(analyzer, field, assigned):
+    """Only null and earlier same-class rooted aliases; no user callbacks."""
+    initializer = field.initializer
+    analyzer.expression(initializer, assigned)
+    analyzer.assignment_value(initializer, field.dtype)
+    term = ungroup(initializer)
+    if term.kind == "null":
+        field.native_storage = StaticBinding(field, "nominal-null")
+        return
+    if (term.kind == "name" and isinstance(term.symbol, StaticBinding)
+            and term.symbol.mode in {"nominal-null", "nominal-alias"}
+            and term.symbol.field.owner == field.owner
+            and term.symbol.field.ordinal < field.ordinal):
+        field.native_storage = StaticBinding(field, "nominal-alias")
+        return
+    gap(term.token, "nominal static initialization requires null or an earlier same-class reference")
 
 
 def analyze_blank_array_store(analyzer, node, assigned, maximum):
@@ -263,7 +281,7 @@ class NativeStatics:
             fn.linkage = "internal"
             self.guards[owner], self.states[owner] = fn, state
             for f in fields:
-                dtype = lower.references.pointer if isinstance(f.dtype, ArrayType) else lower.scalar_type(f.dtype)
+                dtype = lower.references.pointer if reference(f.dtype) else lower.scalar_type(f.dtype)
                 slot = ir.GlobalVariable(lower.module, dtype, name + "_field_" + f.token.text.encode().hex())
                 slot.linkage = "private"
                 slot.initializer = ir.Constant(dtype, None)
@@ -345,7 +363,7 @@ class NativeStatics:
             binding = step.native_storage
             if binding is None:
                 continue
-            if isinstance(binding.dtype, ArrayType):
+            if reference(binding.dtype):
                 self.store_reference(binding, step.initializer)
             else:
                 b.store(lower.coerce(lower.expression(step.initializer), step.dtype), self.slots[binding])

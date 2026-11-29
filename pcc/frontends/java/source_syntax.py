@@ -766,8 +766,9 @@ class SourceParser:
                     result.error("array fields require shared Java storage and class initialization",
                                  code="java.unsupported.array-storage")
                 if (not self.class_model and isinstance(result_type, NamedType) and
-                        not (len(result_type.tokens) == 1 and result_type.tokens[0].text == "String"
-                             and not result_type.arguments and {"static", "final"} <= mods)):
+                        not (len(result_type.tokens) == 1
+                             and not result_type.arguments and not result_type.diamond
+                             and {"static", "final"} <= mods)):
                     result.error("reference fields require shared Java storage and class initialization",
                                  code="java.unsupported.declared-result-type")
                 common_type = result_type

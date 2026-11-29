@@ -15,6 +15,7 @@ from .source_local_inference import LocalInferenceAnalyzer
 from .source_native_arrays import MAX_INITIALIZER_COMPONENTS, NativeArrayAnalyzer
 from .source_native_statics import (
     StaticBinding, analyze_array_field, analyze_blank_array_store, analyze_static_blocks,
+    analyze_nominal_field,
     before_runtime_field, read_only_initializer,
 )
 from .source_native_references import reference, resolve_named
@@ -24,7 +25,7 @@ from .source_static_constructors import check_static_constructor_declarations
 
 from .source_string_model import MAX_STRING_UNITS, StringSourceConstant
 from .source_types import (
-    FLOATING, INTEGRAL, NUMERIC, ArrayType, NamedType, conditional_type, promoted, select_method, widening,
+    FLOATING, INTEGRAL, NUMERIC, ArrayType, ClassType, NamedType, conditional_type, promoted, select_method, widening,
 )
 
 
@@ -145,6 +146,10 @@ class SourceAnalyzer(NativeArrayAnalyzer, LocalInferenceAnalyzer):
         try:
             if self.native_array_domain and isinstance(field.dtype, ArrayType):
                 analyze_array_field(self, field, MAX_INITIALIZER_COMPONENTS, assigned)
+                self.field_states[field.token.text] = "complete"
+                return None
+            if self.native_array_domain and isinstance(field.dtype, ClassType):
+                analyze_nominal_field(self, field, assigned)
                 self.field_states[field.token.text] = "complete"
                 return None
             self.expression(field.initializer, assigned)

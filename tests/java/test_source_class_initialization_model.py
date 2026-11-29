@@ -234,7 +234,7 @@ def test_zxing_source_reference_initialization_obligations(monkeypatch):
     assert set(obligation.requirements) <= set(result.managed_requirements)
     assert not project.class_initialization_context_complete and not project.class_creation_context_complete
     assert not result.runtime_registered
-    with pytest.raises(UnsupportedJava, match="reference fields require shared Java storage"):
+    with pytest.raises(UnsupportedJava, match="constructor execution requires the shared managed runtime"):
         compile_source(source, filename="GenericGF.java")
 
 

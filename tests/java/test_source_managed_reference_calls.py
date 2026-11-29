@@ -3,6 +3,7 @@
 JLS 14.17, 15.7.4, 15.12.4.2, 15.21.3, 15.25: return values,
 argument/operand order, object identity and conditional selection.
 """
+import os
 import pytest
 
 from pcc.frontends.java import JavaError, UnsupportedJava, compile_source, compile_sources
@@ -140,3 +141,69 @@ def test_real_generic_declaration_and_expression_selected_static_call_remain_clo
     with pytest.raises(UnsupportedJava,match="may select a static or instance member") as static:
         compile_source(STATIC_QUALIFIED,filename="A.java")
     assert static.value.code=="java.unsupported.instance-methods"
+
+
+# Native nominal static slots do not imply constructor or object layout support.
+STATIC_NOMINAL = """class Token {}
+class Slots {
+    static final Token NIL=null, ALIAS=NIL;
+    static Token get(){return ALIAS;}
+    static int run(){return get()==null && NIL==ALIAS ? 42 : 0;}
+}"""
+
+
+def test_nominal_static_slots_use_real_class_guard_and_reference_ownership(monkeypatch):
+    forbid_bytecode_or_external_owner(monkeypatch)
+    program = compile_sources({"Slots.java": STATIC_NOMINAL}, entry_class="Slots")
+    text = str(program.module)
+    assert program.managed_runtime
+    assert "@__pcc_java_static_536c6f7473_field_4e494c = private global ptr null" in text
+    assert "@__pcc_java_static_536c6f7473_field_414c494153 = private global ptr null" in text
+    assert text.count("define internal void") == 1
+    for symbol in ("pcc_rt_java_class_enter", "pcc_rt_java_class_publish",
+                   "pcc_rt_managed_clone", "pcc_rt_managed_drop", "pcc_rt_managed_identity_equal"):
+        assert symbol in text
+    assert "pcc_rt_managed_alloc" not in text
+    initialize = text.split("define internal void @__pcc_java_static_536c6f7473_initialize()", 1)[1]
+    assert initialize.index("store ptr null, ptr @__pcc_java_static_536c6f7473_field_4e494c") < initialize.index(
+        "@pcc_rt_managed_clone") < initialize.index("ptr @__pcc_java_static_536c6f7473_field_414c494153")
+    assert "i32 1)" in initialize and "i32 0)" in initialize
+    assert program.emit_object().startswith(b"\x7fELF")
+
+
+def test_nominal_static_scope_and_type_controls(monkeypatch):
+    from pcc.frontends.java.source_lowering import SourceLowerer
+    monkeypatch.setattr(SourceLowerer, "lower", lambda *_: pytest.fail("excluded static shape reached native IR"))
+    for text in (
+        "class A{static final A NIL=new A();static int run(){return 42;}}",
+        "class A{static final A NIL=f();static A f(){return null;}static int run(){return 42;}}",
+        "class A{static A NIL=null;static int run(){return 42;}}",
+        "class A{static final A NIL;static{NIL=null;}static int run(){return 42;}}",
+        "class A{static final A NIL=A.B;static final A B=null;static int run(){return 42;}}",
+    ):
+        with pytest.raises(UnsupportedJava):
+            compile_source(text)
+    for text in (
+        "class A{static final A X=1;static int run(){return 42;}}",
+        "class A{static final A X=Y;static final A Y=null;static int run(){return 42;}}",
+        "class A{static final A X=null;static int run(){X=null;return 42;}}",
+        "class B{} class A{static final B X=null;static final A Y=X;static int run(){return 42;}}",
+    ):
+        with pytest.raises(JavaError) as caught:
+            compile_source(text)
+        assert not isinstance(caught.value, UnsupportedJava)
+    monkeypatch.undo()
+    with pytest.raises(UnsupportedJava, match="admitted only for"):
+        compile_sources({"Slots.java": STATIC_NOMINAL}, entry_class="Slots",
+                        target="aarch64-unknown-linux-gnu")
+
+
+@pytest.mark.integration
+@pytest.mark.xdist_group(name="java-raw-reference")
+@pytest.mark.pcc_gate(unavailable=None if os.environ.get("PCC_JAVA_RAW_REFERENCE") else
+                      "select an existing development JDK with PCC_JAVA_RAW_REFERENCE")
+def test_nominal_static_slots_against_selected_jdk_only(tmp_path, request):
+    from pathlib import Path
+    from tests.java.test_source_array_model import check_originals_reference
+    check_originals_reference(tmp_path, request, [("nominal-static-slots", STATIC_NOMINAL)], [], [],
+                              invocation="Slots.run()", source_input=Path(__file__))

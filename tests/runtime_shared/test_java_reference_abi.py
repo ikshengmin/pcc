@@ -1,4 +1,5 @@
 """Native ownership independently exercised by a PCC-built client; JDK only as an oracle."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -128,3 +129,51 @@ def test_managed_reference_native_abi_restores_real_roots(tmp_path,monkeypatch):
         result=subprocess.run([str(executable)],capture_output=True,timeout=8,preexec_fn=limit,
                               env={**os.environ,"PCC_GC_BACKEND":"0"})
         assert (result.returncode,result.stdout,result.stderr)==(0,b"",b""), (executable.name,result)
+
+
+@pytest.mark.integration
+@pytest.mark.xdist_group(name="java-managed-reference")
+@pytest.mark.pcc_gate(probe=lambda: bool(os.environ.get("PCC_RUNTIME_ARCHIVE")) and
+                      (os.environ.get("PCC_CI_REQUIRE_JAVA_MANAGED_INPUT")=="1" or bool(os.environ.get("PCC_JAVA_MANAGED_OBJECT"))) and sys.platform=="linux"
+                      and platform.machine()=="x86_64")
+def test_nominal_static_native_slots_survive_repeated_active_use_and_collection(tmp_path, monkeypatch):
+    from pcc.driver.project import TranslationUnit
+    from pcc.frontends.c.evaluator.c_evaluator import CEvaluator
+    from scripts.ci_validation_java_managed import object_identity
+    from tests.owned_runtime_c_fixture import admitted_runtime
+    from tests.java.test_source_frontend import forbid_bytecode_or_external_owner
+    from tests.java.test_source_managed_reference_calls import STATIC_NOMINAL
+
+    archive = admitted_runtime()
+    selected = Path(os.environ["PCC_JAVA_MANAGED_OBJECT"]).resolve(strict=True)
+    assert selected.name == "py_shared_managed.o"
+    identity = object_identity(ROOT, selected.parent)
+    local = tmp_path / selected.name
+    payload = selected.read_bytes()
+    assert hashlib.sha256(payload).hexdigest() == identity["sha256"]
+    local.write_bytes(payload)
+    with monkeypatch.context() as patch:
+        forbid_bytecode_or_external_owner(patch)
+        program = compile_sources({"Slots.java": STATIC_NOMINAL}, entry_class="Slots")
+        assert program.managed_runtime
+        obj = tmp_path / "nominal-static.o"
+        obj.write_bytes(program.emit_object())
+        get = method_symbol("Slots", "get", "()LToken;")
+        observer = (
+            "extern int " + program.entry_symbol + "(void);"
+            "extern void *" + get + "(void);"
+            "extern long pcc_gc_scheduler_root_count(void);"
+            "extern long pcc_rt_managed_collect(void);"
+            "int main(void){long before=pcc_gc_scheduler_root_count();int i=0;"
+            "for(;i<8;i++){if(" + program.entry_symbol + "()!=42||" + get + "()!=0)return 66;"
+            "pcc_rt_managed_collect();if(pcc_gc_scheduler_root_count()!=before)return 67;}"
+            "return 0;}"
+        )
+        evaluator = CEvaluator(backend="self", target_triple=TARGET)
+        units = evaluator.compile_translation_units([TranslationUnit("observe.c", "observe.c", observer)],
+                                                    use_system_cpp=False, use_compile_cache=False)
+        executable = tmp_path / "observe-nominal"
+        evaluator.emit_executable(units, str(executable), link_args=[str(obj), str(local), str(archive)])
+    result = subprocess.run([str(executable)], capture_output=True, timeout=8)
+    assert (result.returncode, result.stdout, result.stderr) == (0, b"", b"")
+    assert object_identity(ROOT, selected.parent) == identity

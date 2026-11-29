@@ -201,7 +201,7 @@ def test_former_static_created_reference_is_a_checked_initialization_step(monkey
     assert 'static-reference-root' in result.managed_requirements
     assert not result.runtime_registered
     forbid_bytecode_or_external_owner(monkeypatch)
-    with pytest.raises(UnsupportedJava, match='reference fields require shared Java storage'):
+    with pytest.raises(UnsupportedJava, match='class instance creation requires the shared managed object model'):
         compile_source(text, filename='A.java')
 
 
