@@ -458,10 +458,6 @@ class _NativeAArch64Emission:
                 raise BackendUnavailable("optimized instruction provenance is missing")
             if self._capture_direct_host(line):
                 return
-            import sys
-            if sys.implementation.name == "cpython":
-                from .self_backend_aarch64_host_ordered_capture import _seal_ordered_ids
-                _seal_ordered_ids(self, revoke=True)
             if self.direct_index * 4 >= len(self.direct_records):
                 raise BackendUnavailable("direct instruction transport is truncated")
             record: CompilerInt4 = self.direct_records.get4_unchecked(self.direct_index)
@@ -523,10 +519,6 @@ class _NativeAArch64Emission:
             if self._span_owner_transfer is not None and not _owned_timer_is_canonical(phase_timing):
                 self._span_owner_transfer.revoke()
             require_closed_aarch64_memory_pair_barrier(self.barrier_depth)
-            import sys
-            if sys.implementation.name == "cpython":
-                from .self_backend_aarch64_host_ordered_capture import _seal_ordered_ids
-                _seal_ordered_ids(self, revoke=True)
             self.fragments.semantics.require_complete(self.fragments.records, len(self.fragments.symbol_names))
             if self._span_owner_transfer is not None and not _owned_timer_is_canonical(phase_timing):
                 self._span_owner_transfer.revoke()
@@ -621,11 +613,6 @@ class _NativeAArch64Emission:
 
     def publish_fragment(self, fragment: CompilerInt2) -> None:
         if self.collecting_optimized:
-            import sys
-            if sys.implementation.name == "cpython":
-                from .self_backend_aarch64_host_ordered_capture import _try_ordered_child
-                if _try_ordered_child(self, fragment):
-                    return
             self.fragments.start_cursor(fragment)
             record_id = self.fragments.next_record_id()
             while record_id >= 0:
@@ -737,10 +724,6 @@ class _NativeAArch64Emission:
         require_closed_aarch64_memory_pair_barrier(self.barrier_depth)
         if self.direct_index * 4 != len(self.direct_records):
             raise BackendUnavailable("direct instruction transport has trailing records")
-        import sys
-        if sys.implementation.name == "cpython":
-            from .self_backend_aarch64_host_ordered_capture import _seal_ordered_ids
-            _seal_ordered_ids(self)
         self.direct_records.clear()
         self.direct_index = 0
         if self.collecting_optimized:
@@ -1142,11 +1125,6 @@ def _emit_prepared_aarch64_darwin_lines(
                         and native_sink.fragments.spans.spans._address == 0):
                     native_sink._span_owner_transfer = _SpanOwnerTransfer(native_sink.fragments.spans)
                     native_sink._peephole_boundary_retirement = _PeepholeBoundaryRetirement(native_sink.fragments)
-                    import sys
-                    if sys.implementation.name == "cpython":
-                        from .self_backend_aarch64_host_ordered_capture import _ordered_factory_is_canonical, _attach_ordered_ids
-                        if _ordered_factory_is_canonical():
-                            _attach_ordered_ids(native_sink, phase_timing)
             return _emit_prepared_aarch64_darwin_lines_active(
                 prepared,
                 optimize,
@@ -1163,10 +1141,6 @@ def _emit_prepared_aarch64_darwin_lines(
             )
         finally:
             if native_sink is not None:
-                import sys
-                if sys.implementation.name == "cpython":
-                    from .self_backend_aarch64_host_ordered_capture import _detach_ordered_ids
-                    _detach_ordered_ids(native_sink)
                 native_sink.close()
             if direct_instruction_capture:
                 end_direct_instruction_capture()
@@ -3911,9 +3885,3 @@ def _emit_dense_indexed_function_blocks(
                 edge_offset += 1
             block_position += 1
     return lines
-
-
-import sys
-if sys.implementation.name == "cpython":
-    from .self_backend_aarch64_host_ordered_capture import _bind_ordered_contract
-    _bind_ordered_contract(sys.modules[__name__])
