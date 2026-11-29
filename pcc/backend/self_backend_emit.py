@@ -74,6 +74,38 @@ def _record_call_safepoint_at_return(
     lines.extend(reloads)
 
 
+def _append_x86_instruction_suffix(
+    lines: list[str], instruction: list[str], suffix: list[str],
+) -> None:
+    """Publish one canonical instruction and its suffix in return-PC order.
+
+    The old helper moved labels by deleting the tail of the whole growing
+    function list. Native list slice deletion scans that entire list, even
+    when only a few instruction/result/reload lines are retired. Partition
+    the already-owned small fragments before publishing any of their lines.
+    Keep the compatibility helper for arbitrary callbacks and other targets.
+    """
+    call_line = len(instruction) - 1
+    while call_line >= 0:
+        if instruction[call_line].lstrip().startswith(_CALL_INSTRUCTION_PREFIXES):
+            break
+        call_line -= 1
+    if call_line < 0 or call_line == len(instruction) - 1:
+        lines.extend(instruction)
+        lines.extend(suffix)
+        return
+    labels = [line for line in suffix if line.endswith(":")]
+    if not labels:
+        lines.extend(instruction)
+        lines.extend(suffix)
+        return
+    reloads = [line for line in suffix if not line.endswith(":")]
+    lines.extend(instruction[:call_line + 1])
+    lines.extend(labels)
+    lines.extend(instruction[call_line + 1:])
+    lines.extend(reloads)
+
+
 def _block_line_index_get(index: dict, block_name: str):
     for existing_name, value in index.get(
         _stable_text_bucket_key(block_name), []
@@ -328,7 +360,7 @@ def emit_function_blocks(
                     is_volatile = indexed_kernel.instruction_is_volatile(
                         block_id, instruction_index,
                     )
-                lines.extend(emit_indexed_instruction(
+                instruction_lines = emit_indexed_instruction(
                     func,
                     block,
                     indexed_kernel,
@@ -338,27 +370,42 @@ def emit_function_blocks(
                     kind_id,
                     instruction_data,
                     is_volatile,
-                ))
+                )
             else:
                 instr = block.instructions[instruction_index]
-                lines.extend(emit_instruction(func, block, instr))
-            suffix_start = len(lines)
-            if emit_instruction_suffix is not None:
-                if instr is None:
-                    instr = indexed_kernel.diagnostic_instruction(
-                        block_id, instruction_index
-                    )
-                lines.extend(
-                    emit_instruction_suffix(
-                        func, block, instruction_index, instr
-                    )
-                )
-            elif (
-                block_suffix_index is not None
+                instruction_lines = emit_instruction(func, block, instr)
+            if (
+                integer_routes
+                and block_suffix_index is not None
                 and instruction_index in block_suffix_index
+                and type(instruction_lines) is list
             ):
-                lines.extend(block_suffix_index[instruction_index])
-            _record_call_safepoint_at_return(lines, instruction_start, suffix_start)
+                _append_x86_instruction_suffix(
+                    lines, instruction_lines, block_suffix_index[instruction_index],
+                )
+                del instruction_lines
+            else:
+                lines.extend(instruction_lines)
+                # The old expression released the returned owner before any
+                # suffix callback. Keep that lifetime for custom emitters too.
+                del instruction_lines
+                suffix_start = len(lines)
+                if emit_instruction_suffix is not None:
+                    if instr is None:
+                        instr = indexed_kernel.diagnostic_instruction(
+                            block_id, instruction_index
+                        )
+                    lines.extend(
+                        emit_instruction_suffix(
+                            func, block, instruction_index, instr
+                        )
+                    )
+                elif (
+                    block_suffix_index is not None
+                    and instruction_index in block_suffix_index
+                ):
+                    lines.extend(block_suffix_index[instruction_index])
+                _record_call_safepoint_at_return(lines, instruction_start, suffix_start)
             while error_edge_offset < error_edge_count:
                 edge_id = error_edge_first + error_edge_offset
                 trigger = indexed_kernel.inline_error_edge_trigger(edge_id)
