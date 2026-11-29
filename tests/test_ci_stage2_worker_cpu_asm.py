@@ -108,15 +108,33 @@ def test_workflow_marker_and_ordinary_owner_unchanged():
     assert "PCC_BOOTSTRAP_STAGE2_WORKER_CPU_PC:" in block
     assert "[stage2-x64-worker-pc]" in block and "steps.stage1_function_map.outcome == 'success'" in block
     assert 'matrix.platform == \'linux-x86_64\'' in block and 'github.event_name == \'push\'' in block
-    assert 'continue-on-error: true' in block
-    assert 'build/stage2-worker-pc-export' in block
+    assert 'continue-on-error:' not in block
+    validate=block.split('id: stage2_worker_cpu_pc',1)[1].split('      - name:',1)[0]
+    upload=block.split('      - name: Preserve optional original Stage2 ASM worker CPU PCs',1)[1]
+    assert "needs.validation-plan.outputs.legacy == 'true'" in validate and "needs.validation-plan.outputs.legacy == 'true'" in upload
+    assert '--optional-ci' in validate
+    assert "steps.stage2_worker_cpu_pc.outcome == 'success'" in upload
+    assert "steps.stage2_worker_cpu_pc.outputs.ready == 'true'" in upload
+    assert 'if-no-files-found: error' in upload and 'build/stage2-worker-pc-export' in upload
 
 def test_transport_relocates_exact_selected_files_without_reclassification(tmp_path,monkeypatch):
     m,files,p,l,t,log,resources,outer,outer_owner=model(tmp_path,monkeypatch)
     args={k:v for k,v in files.items() if k not in ('capture_path','runtime_path')}
     result=m.build_report(**args,owner_path=p,launch_path=l,terminal_path=t,log_path=log,resources_path=resources,outer_guard_path=outer,outer_owner_path=outer_owner)
     destination=tmp_path/'qualified'; work=tmp_path/'work';work.mkdir()
-    m._publish_transport(work,destination,LEASE,result,json.loads(t.read_text()),p,l,t,log,resources,outer,outer_owner)
+    # Exercise the ready=true wrapper on the fully validated modeled transport;
+    # main's source-bound worker inputs are modeled here, never a hosted result.
+    (work/'selected').mkdir()
+    (work/'selected/terminal.json').write_bytes(t.read_bytes())
+    output=tmp_path/'github-output'; output.touch()
+    monkeypatch.setattr(m,'WORK',work)
+    monkeypatch.setattr(m,'EXPORT',destination)
+    monkeypatch.setenv('GITHUB_OUTPUT',str(output))
+    def validated_transport():
+        m._publish_transport(work,destination,LEASE,result,json.loads(t.read_text()),p,l,t,log,resources,outer,outer_owner)
+        return 0
+    monkeypatch.setattr(m,'main',validated_transport)
+    assert m.optional_ci()==0 and output.read_text()=='ready=true\n'
     manifest=json.loads((destination/'manifest.json').read_text())
     assert manifest['status']=='ok' and manifest['outer_guard_status']=='TIMEOUT'
     for row in manifest['files']:
@@ -201,3 +219,34 @@ def test_asm_gc_detail_without_gc_refuses(tmp_path,monkeypatch):
     with pytest.raises(ValueError):
         m.build_report(**args,owner_path=p,launch_path=l,terminal_path=t,log_path=log,
                        resources_path=resources,outer_guard_path=outer,outer_owner_path=outer_owner)
+
+
+def test_optional_ci_only_absent_terminal_is_unavailable(tmp_path, monkeypatch):
+    m=owner()
+    work=tmp_path/'work'; work.mkdir()
+    export=tmp_path/'export'
+    output=tmp_path/'github-output'; output.touch()
+    monkeypatch.setattr(m,'WORK',work)
+    monkeypatch.setattr(m,'EXPORT',export)
+    monkeypatch.setenv('GITHUB_OUTPUT',str(output))
+    monkeypatch.setattr(m,'main',lambda:pytest.fail('missing terminal reached strict admission'))
+    assert m.optional_ci()==0 and output.read_text()=='ready=false\n'
+    assert not export.exists()
+    (work/'selected').mkdir()
+    (work/'selected/terminal.json').write_text('{}')
+    output.write_text('')
+    for error in (ValueError('invalid evidence'), RuntimeError('unexpected failure'), FileNotFoundError('required bound input missing')):
+        def reject():
+            raise error
+        monkeypatch.setattr(m,'main',reject)
+        with pytest.raises(type(error),match=str(error)):
+            m.optional_ci()
+        assert output.read_text()=='' and not export.exists()
+    monkeypatch.setattr(m,'main',lambda:0)
+    with pytest.raises(ValueError,match='export is missing'):
+        m.optional_ci()
+    assert output.read_text()==''
+    export.mkdir()
+    with pytest.raises(ValueError,match='prior ASM diagnostic export'):
+        m.optional_ci()
+    assert output.read_text()==''

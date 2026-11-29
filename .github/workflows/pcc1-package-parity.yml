@@ -1643,14 +1643,12 @@ jobs:
 
       - name: Validate optional original Stage2 ASM worker CPU PCs
         id: stage2_worker_cpu_pc
-        if: ${{ !cancelled() && github.event_name == 'push' && matrix.platform == 'linux-x86_64' && steps.stage1_function_map.outcome == 'success' && contains(github.event.head_commit.message, '[stage2-x64-worker-pc]') && (steps.bootstrap_owner.outcome == 'success' || steps.bootstrap_owner.outcome == 'failure') }}
-        continue-on-error: true
+        if: ${{ !cancelled() && needs.validation-plan.outputs.legacy == 'true' && github.event_name == 'push' && matrix.platform == 'linux-x86_64' && steps.stage1_function_map.outcome == 'success' && contains(github.event.head_commit.message, '[stage2-x64-worker-pc]') && (steps.bootstrap_owner.outcome == 'success' || steps.bootstrap_owner.outcome == 'failure') }}
         timeout-minutes: 2
-        run: uv run --frozen --no-sync python scripts/ci_stage2_worker_cpu_asm.py
+        run: uv run --frozen --no-sync python scripts/ci_stage2_worker_cpu_asm.py --optional-ci
 
       - name: Preserve optional original Stage2 ASM worker CPU PCs
-        if: ${{ !cancelled() && steps.stage2_worker_cpu_pc.outcome == 'success' }}
-        continue-on-error: true
+        if: ${{ !cancelled() && needs.validation-plan.outputs.legacy == 'true' && steps.stage2_worker_cpu_pc.outcome == 'success' && steps.stage2_worker_cpu_pc.outputs.ready == 'true' }}
         uses: actions/upload-artifact@v6
         with:
           name: stage2-worker-pc-linux-x86_64-${{ github.sha }}-${{ github.run_attempt }}

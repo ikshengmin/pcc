@@ -109,8 +109,17 @@ def test_ci_detail_marker_is_only_x64_existing_bootstrap_owner():
     end = text.index("      - name:", begin + 10)
     step = text[begin:end]
     assert "PCC_PROFILE_WORKER_GC_DETAIL:" in step and "PCC_PROFILE_WORKER_GC:" in step
-    assert step.count("matrix.platform == 'linux-x86_64'") == 2
-    assert step.count("github.event_name == 'push'") == 2
+    gc_flags = [line for line in step.splitlines()
+                if line.strip().startswith(("PCC_PROFILE_WORKER_GC:", "PCC_PROFILE_WORKER_GC_DETAIL:"))]
+    assert len(gc_flags) == 2
+    for line in gc_flags:
+        assert line.count("matrix.platform == 'linux-x86_64'") == 1
+        assert line.count("github.event_name == 'push'") == 1
+        assert line.count("[stage2-gc-detail]") == 1
+    sampler, = [line for line in step.splitlines()
+                if line.strip().startswith("PCC_BOOTSTRAP_STAGE2_WORKER_CPU_PC:")]
+    assert "matrix.platform == 'linux-x86_64'" in sampler and "github.event_name == 'push'" in sampler
+    assert "[stage2-x64-worker-pc]" in sampler and "steps.stage1_function_map.outcome == 'success'" in sampler
 
 
 @pytest.mark.parametrize("stage", (1, 2, 3))

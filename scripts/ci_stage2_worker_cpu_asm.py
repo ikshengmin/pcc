@@ -296,5 +296,32 @@ def main():
     print('Original Stage2 ASM capture:',result['module'],result['counts'],'outer',result['outer_guard_status'])
     return 0
 
+def optional_ci():
+    """Report only absent selected-terminal evidence as an optional unavailable.
+
+    A present terminal is a claim requiring the unchanged strict validator;
+    malformed or incomplete evidence and unexpected failures fail the step.
+    The enclosing bootstrap owner outcome is never changed by this wrapper.
+    """
+    output = Path(os.environ["GITHUB_OUTPUT"])
+    _require(not os.path.lexists(EXPORT), "refuse a prior ASM diagnostic export")
+    terminal = WORK / "selected/terminal.json"
+    try:
+        terminal.lstat()
+    except FileNotFoundError:
+        print("Original Stage2 ASM capture unavailable: no selected terminal receipt")
+        ready = False
+    else:
+        _require(main() == 0, "ASM diagnostic validation failed")
+        _require((EXPORT / "manifest.json").is_file(), "ASM diagnostic export is missing")
+        ready = True
+    with output.open("a", encoding="utf-8", newline="\n") as stream:
+        stream.write("ready=" + ("true" if ready else "false") + "\n")
+    return 0
+
+
 if __name__=='__main__':
+    if sys.argv[1:] == ["--optional-ci"]:
+        raise SystemExit(optional_ci())
+    _require(not sys.argv[1:], "unexpected ASM diagnostic arguments")
     raise SystemExit(main())
