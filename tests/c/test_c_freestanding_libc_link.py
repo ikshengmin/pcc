@@ -230,6 +230,7 @@ def test_c_freestanding_libc_link_view_lists_only_pcc_python_sources():
     runtime_py = Path(__file__).resolve().parents[2] / "pcc" / "runtime" / "py"
     assert FREESTANDING_C_LIBC_PY_MODULES == (
         "freestanding_mem_str",
+        "freestanding_strtoint",
         "freestanding_allocator",
         "freestanding_platform_io",
         "freestanding_platform_fs",
@@ -282,6 +283,8 @@ def test_linux_freestanding_c_archive_closes_explicit_symbol_dependencies():
     assert externs - exports.keys() == {"main"}
     assert exports["lseek"] == "freestanding_linux_libc"
     assert exports["pcc_errno_set"] == "freestanding_errno"
+    for symbol in ("strtol", "strtoul", "strtoll", "strtoull"):
+        assert exports[symbol] == "freestanding_strtoint"
     assert exports["pcc_process_call_main"] == exports["pcc_process_main_boundary"] == "freestanding_process_main"
     assert exports.keys().isdisjoint(globals_)
     # GNU ld supplies these bounds. All other global references must resolve
@@ -758,4 +761,135 @@ def test_linux_aarch64_freestanding_system_link_executes_main_and_errno(tmp_path
     assert "libpcc_freestanding_c.a(freestanding_process_main.o)" in ownership
     assert "libpcc_freestanding_c.a(freestanding_errno.o)" in ownership
     assert "freestanding_thread_pointer.o" in ownership
+    assert "libpy_runtime_pcc_py.a" not in ownership and "libc.a" not in ownership
+
+@pytest.mark.pcc_gate(
+    unavailable=None
+    if sys.platform.startswith("linux")
+    and platform.machine().lower() in {"x86_64", "amd64"}
+    else "the standalone system-cc freestanding archive requires Linux x86_64"
+)
+def test_linux_freestanding_system_link_runs_strtoll_and_strtoull(tmp_path, monkeypatch):
+    from pcc.backend.elf_x86_64 import EM_X86_64, parse_relocatable
+    from tests.freestanding_archive_provider import require_elf_archive_function
+
+    # NumPy's stock Meson checks these two mandatory functions by taking
+    # their addresses using the actual owned stdlib.h, then linking. Extract
+    # the literal probe template from the pinned vendored Meson source, not
+    # a guessed config header or a test-supplied function declaration.
+    repo = Path(__file__).resolve().parents[2]
+    numpy = repo / "projects/numpy-2.4.4"
+    assert "foreach func: ['strtoll', 'strtoull']" in (numpy / "numpy/_core/meson.build").read_text()
+    clike = numpy / "vendored-meson/meson/mesonbuild/compilers/mixins/clike.py"
+    tree = ast.parse(clike.read_bytes(), filename=str(clike))
+    cls = next(node for node in tree.body if isinstance(node, ast.ClassDef)
+               and node.name == "CLikeCompiler")
+    methods = {node.name: node for node in cls.body if isinstance(node, ast.FunctionDef)}
+    def literal(method, name):
+        assignments = [node.value for node in methods[method].body
+                       if isinstance(node, ast.Assign) and len(node.targets) == 1
+                       and isinstance(node.targets[0], ast.Name) and node.targets[0].id == name]
+        assert len(assignments) == 1
+        return ast.literal_eval(assignments[0])
+    template = (literal("_have_prototype_templ", "head")
+                + literal("has_function", "stubs_fail")
+                + literal("_have_prototype_templ", "main"))
+    evaluator = CEvaluator(backend="self", target_triple="x86_64-unknown-linux-gnu")
+    monkeypatch.setenv("PCC_SELF_OBJ", "pcc")
+    probes = []
+    for symbol in ("strtoll", "strtoull"):
+        source = tmp_path / (symbol + "-meson.c")
+        source.write_text(template.format(prefix="#include <stdlib.h>", func=symbol), encoding="utf-8")
+        units, directory = collect_translation_units(str(source))
+        compiled = evaluator.compile_translation_units(
+            units, base_dir=directory, use_compile_cache=False, use_system_cpp=False)
+        obj_path = tmp_path / (symbol + "-meson.o")
+        evaluator.emit_compiled_units(compiled, emit_obj=str(obj_path), optimize=False)
+        obj = parse_relocatable(obj_path.read_bytes())
+        assert obj.machine == EM_X86_64
+        assert any(s.name == symbol and s.section_index == 0 for s in obj.symbols), symbol
+        probes.append((symbol, obj_path))
+
+    source = tmp_path / "long_long_consumer.c"
+    source.write_text(r"""
+#include <stdlib.h>
+#include <errno.h>
+long strtol(const char *, char **, int);
+unsigned long strtoul(const char *, char **, int);
+
+int main(void) {
+    char *end;
+    const char *signed_hex = " \t-0x2a!";
+    const char *prefix = "0x";
+    const char *no_digits = " +";
+    const char *positive_overflow = "9223372036854775808x";
+    const char *negative_overflow = "-9223372036854775809!";
+    const char *signed_min = "-9223372036854775808";
+    const char *unsigned_max = "18446744073709551615";
+    const char *unsigned_overflow = "18446744073709551616x";
+    int *error = __errno_location();
+    if (sizeof(long long) != 8 || sizeof(unsigned long long) != 8) return 1;
+    *error = 123;
+    if (strtoll(signed_hex, &end, 0) != -42 || *end != '!' || *error != 123) return 2;
+    if (strtoll("z", &end, 36) != 35 || *end != 0) return 3;
+    if (strtoll(prefix, &end, 0) != 0 || end != prefix + 1) return 4;
+    if (strtoll(no_digits, &end, 10) != 0 || end != no_digits) return 5;
+    if (strtoll(signed_min, &end, 10) != (-9223372036854775807LL - 1) || *end != 0 || *error != 123) return 6;
+    if (strtoll(positive_overflow, &end, 10) != 9223372036854775807LL || *end != 'x' || *error != ERANGE) return 7;
+    *error = 0;
+    if (strtoll(negative_overflow, &end, 10) != (-9223372036854775807LL - 1) || *end != '!' || *error != ERANGE) return 8;
+    *error = 123;
+    if (strtoull(unsigned_max, &end, 10) != 18446744073709551615ULL || *end != 0 || *error != 123) return 9;
+    if (strtoull(unsigned_overflow, &end, 10) != 18446744073709551615ULL || *end != 'x' || *error != ERANGE) return 10;
+    *error = 123;
+    if (strtoull("-2", &end, 10) != 18446744073709551614ULL || *end != 0 || *error != 123) return 11;
+    if (strtoull("0xff", 0, 16) != 255 || *error != 123) return 12;
+    if (strtoll("10", &end, 1) != 0 || end[0] != '1' || *error != EINVAL) return 13;
+    *error = 0;
+    if (strtoull("10", &end, 37) != 0 || end[0] != '1' || *error != EINVAL) return 14;
+    *error = 123;
+    if (strtol(signed_hex, &end, 0) != -42 || *end != '!' || *error != 123) return 15;
+    if (strtoul(unsigned_max, &end, 10) != 18446744073709551615ULL || *end != 0 || *error != 123) return 16;
+    return 0;
+}
+""", encoding="utf-8")
+    units, directory = collect_translation_units(str(source))
+    compiled = evaluator.compile_translation_units(
+        units, base_dir=directory, use_compile_cache=False, use_system_cpp=False)
+    original = evaluator._freestanding_link_inputs
+    witnesses = []
+    def observe(tmpdir, *, enabled, timeout):
+        startup, flags, archives = original(tmpdir, enabled=enabled, timeout=timeout)
+        assert enabled and len(archives) == 1
+        assert Path(archives[0]).name == "libpcc_freestanding_c.a"
+        for symbol in ("strtol", "strtoul", "strtoll", "strtoull"):
+            witnesses.append(require_elf_archive_function(
+                archives[0], member_name="freestanding_strtoint.o",
+                symbol_name=symbol, machine=EM_X86_64))
+        # The actual Meson probes are link-only; their address-derived
+        # return value is intentionally not executed or judged.
+        for symbol, obj_path in probes:
+            product = tmp_path / (symbol + "-meson")
+            map_path = tmp_path / (symbol + "-meson.map")
+            link = subprocess.run([evaluator._system_cc(), str(obj_path), *startup,
+                                   "-o", str(product), *flags,
+                                   "-Wl,-Map," + str(map_path), *archives],
+                                  capture_output=True, text=True, timeout=timeout)
+            assert link.returncode == 0, (link.stdout, link.stderr)
+            assert product.read_bytes()[:4] == b"\x7fELF"
+            ownership = map_path.read_text(encoding="utf-8")
+            assert re.search(r"libpcc_freestanding_c\.a\(freestanding_strtoint\.o\)\s+\S+ \(" + symbol + r"\)", ownership)
+            assert "libpy_runtime_pcc_py.a" not in ownership and "libc.a" not in ownership
+        return startup, flags, archives
+    monkeypatch.setattr(evaluator, "_freestanding_link_inputs", observe)
+    map_path = tmp_path / "long-long-consumer.map"
+    result = evaluator.run_compiled_translation_units_with_system_cc(
+        compiled, base_dir=directory, optimize=False, freestanding_libc=True,
+        link_args=["-Wl,-Map," + str(map_path)],
+    )
+    assert (result.returncode, result.stdout, result.stderr) == (0, "", "")
+    assert len(witnesses) == 4
+    assert len({witness["member_sha256"] for witness in witnesses}) == 1
+    ownership = map_path.read_text(encoding="utf-8")
+    assert "libpcc_freestanding_c.a(freestanding_strtoint.o)" in ownership
     assert "libpy_runtime_pcc_py.a" not in ownership and "libc.a" not in ownership

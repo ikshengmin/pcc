@@ -352,6 +352,7 @@ _LEGACY_LIBC_FUNCTIONS = {
     "realpath": (cstring, [cstring, cstring], False),
     "getline": (int64_t, [voidptr_t, voidptr_t, voidptr_t], False),
     "strtoll": (int64_t, [cstring, voidptr_t, int32_t], False),
+    "strtoull": (int64_t, [cstring, voidptr_t, int32_t], False),
     "copysign": (_double, [_double, _double], False),
     "rint": (_double, [_double], False),
     "inet_ntop": (cstring, [int32_t, voidptr_t, cstring, int32_t], False),
