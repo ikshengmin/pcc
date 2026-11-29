@@ -110,6 +110,9 @@ DATA_PLANE_CLASS_CONTRACT = {
     # One-shot private boundary permission borrows the fragment scope;
     # revocation drops the reference. It is not an arena or per-record value.
     "self_backend_aarch64_typed_peepholes.py:_PeepholeBoundaryRetirement": "phase_shell",
+    # One module-finalization summary owns transient dirty coordinates and
+    # conservative history bits; no per-event object or packed record arena.
+    "self_backend_aarch64_window_mask.py:NecessaryWindowMask": "phase_shell",
     # Function-lifetime register-allocation liveness helper: borrows the
     # kernel/block positions and owns lazily constructed transient facts.
     "self_backend_aarch64_darwin_regalloc.py:_PreciseCallCrossing": "phase_shell",

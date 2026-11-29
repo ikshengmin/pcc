@@ -4368,7 +4368,9 @@ class _ClassificationProof:
         else:
             slots = one(node for node in class_node.body if assigned(node, "__slots__"))
             assert ast.literal_eval(slots.value)
-    for missing_key in (key, frame_key, *typed_classifications, *mir_classifications):
+    window_mask_key = "self_backend_aarch64_window_mask.py:NecessaryWindowMask"
+    assert contract[window_mask_key] == "phase_shell"
+    for missing_key in (key, frame_key, *typed_classifications, *mir_classifications, window_mask_key):
         missing = dict(contract)
         del missing[missing_key]
         namespace["DATA_PLANE_CLASS_CONTRACT"] = missing
