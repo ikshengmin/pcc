@@ -371,8 +371,9 @@ def test_class_defaults_ir_captures_factories_only_in_definition_order(tmp_path,
             r"%(?:ctor\.unpack\.result|Private\.method\.bound\.callable\.receiver)\.operand\.",
             original(operands[3]),
         ), operands[3]
-    # Only NewOnly(value=...) still binds keywords at run time.
-    assert len(re.findall(r"call ptr[^\n]*@py_call_merge_kwargs_for_call\(", probe)) == 1
+    # NewOnly(value=...) binds its keyword at run time through the rooted
+    # slots ABI above; no separate kwargs merge call remains.
+    assert not re.findall(r"call ptr[^\n]*@py_call_merge_kwargs_for_call\(", probe)
     assert "@pcc_gc_root_copy(" in probe
     assert "@py_obj_call_method(" in probe
 
@@ -528,7 +529,8 @@ def test_inherited_signature_null_guard_retires_nested_roots(tmp_path, monkeypat
             seen.add(name)
             body = blocks.get(name, "")
             leaves += re.findall(
-                r"@pcc_gc_frame_leave_lifo\(ptr %(dataclass\.base(?:\.declaration)?)\.operand", body,
+                r"@pcc_gc_frame_leave_lifo(?:_local)?(?:_mapped)?\(ptr %(dataclass\.base(?:\.declaration)?)\.operand",
+                body,
             )
             successors = re.findall(r"br label %([\w.$]+)", body)
             name = successors[-1] if successors else None

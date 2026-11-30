@@ -22,7 +22,9 @@ def test_positional_io_binding_stays_owned(name, args, binding, tmp_path):
 def test_shadowed_positional_receiver_remains_dynamic(name):
     body = _function(_emit('def probe(os, *args):\n    return os.'+name+'(*args)\n'))
     assert '@py_os_'+name+'_function(' not in body
-    assert '@py_obj_load_method(' in body
+    # A runtime-bound method call: the live attribute, then the rooted call.
+    assert re.search(r'@py_obj_(?:load_method|getattr)\(', body)
+    assert '@py_obj_call_slots(' in body
 
 
 @pytest.mark.parametrize('target', [

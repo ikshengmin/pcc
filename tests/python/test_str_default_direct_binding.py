@@ -111,11 +111,13 @@ def test_omitted_str_defaults_call_directly(tmp_path, monkeypatch):
     monkeypatch.setenv("PCC_PYTHON_IR_PASSES", "off")
     text = _main_ir(tmp_path)
     lowered = _body(text, "user_pkg_main_cross_method")
-    assert re.search(r"call [^\n]*@user_pkg_lib_Box_get_prefix\(", lowered)
-    assert "@py_obj_call_slots" not in lowered
-    assert "@py_obj_load_method" not in lowered
-    # The callee module's own default object, not a caller-side copy.
-    assert re.search(r"load ptr, ptr @pcc_strdefault_pkg_lib_[0-9a-f]{32}\b", lowered)
+    # `box: Box` names a class of another module. An annotation is no proof
+    # of the runtime receiver (a91caaafa): the boxed-result method binds
+    # live, and the callee supplies its own default; the caller copies none.
+    assert not re.search(r"call [^\n]*@user_pkg_lib_Box_get_prefix\(", lowered)
+    assert re.search(r"@py_obj_(?:load_method|getattr)\(", lowered)
+    assert "@py_obj_call_slots" in lowered
+    assert "pcc_strdefault" not in lowered
     assert not re.search(r"@pcc_gc_(?:pin|unpin|release)\(ptr %str\.default\.", lowered)
     lowered = _body(text, "user_pkg_main_main")
     assert re.search(r"call [^\n]*@user_pkg_main_local\(", lowered)

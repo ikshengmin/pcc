@@ -45,7 +45,9 @@ def test_prior_method_foreign_local_does_not_taint_native_parameter(decorator):
     foreign = _body(text, "read_foreign")
     assert "@py_cpy_call" in foreign
     assert "@py_cpy_" not in native
-    assert "@pcc_gc_root_copy_borrowed(" in native
+    # One collector: a borrowed parameter is copied by the status-only
+    # local root copy (24ae31a11).
+    assert "@pcc_gc_root_copy_local(" in native
     verify_ir_text(text)
 
 
@@ -70,7 +72,7 @@ def test_method_foreign_capture_keeps_bridge_and_native_cell_owner():
     # that managed cell through its own authoritative slot.
     assert re.search(r"@py_cpy_decref\(ptr " + re.escape(source) + r"\)", body)
     assert "lambda.native.capture.operand" in body
-    assert "@pcc_gc_root_copy(" in body
+    assert "@pcc_gc_root_copy_local(" in body
     verify_ir_text(text)
 
 

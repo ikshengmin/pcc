@@ -19,7 +19,7 @@ def test_dynamic_append_joins_through_the_consumer_output_root():
         "def probe(receiver, value):\n"
         "    return slot_operand_probe(receiver.append(value))\n"
     ))
-    assert "@py_list_append(" in text
+    assert "@py_list_append_from_slots(" in text
     assert "dyn.list.result" not in text
     assert re.search(
         r"(%[^ ]+) = load ptr, ptr @py_None\n\s+store ptr \1, ptr %probe\.operand",
@@ -30,9 +30,9 @@ def test_dynamic_append_joins_through_the_consumer_output_root():
     generic = _with_slot_origins(text, calls[0])
     assert re.search(r", ptr %probe\.operand[^ )]*\)", generic)
     assert "list.append.method" in text
-    receiver_leases = _calls(text, "pcc_gc_borrowed_lease_acquire")
-    assert any("receiver.addr" in _with_slot_origins(text, call) for call in receiver_leases)
-    assert _calls(text, "pcc_gc_foreign_lease_release")
+    # One collector: the receiver needs no address lease (item 2 (d)).
+    assert not _calls(text, "pcc_gc_borrowed_lease_acquire")
+    assert not _calls(text, "pcc_gc_foreign_lease_release")
 
 
 def test_dynamic_append_binds_the_generic_method_before_arguments():

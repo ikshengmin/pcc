@@ -513,7 +513,14 @@ def test_live_import_reads_namespace_before_consuming_value(tmp_path, monkeypatc
     if 'values.' in statement:
         _assert_immediate_publication(probe, 'py_obj_getattr')
         assert probe.index('@py_module_attr_get') < probe.index('@py_obj_getattr')
-    assert not re.search(r'call [^\n]*@user_provider_fetch\(', probe)
+    direct = re.search(r'call [^\n]*@user_provider_fetch\(', probe)
+    if direct is not None:
+        # The guarded direct ABI: the live attribute is compared with the
+        # published function object first; any other value takes the
+        # dynamic call.
+        guard = probe.index('@user_provider_fetch_native_adapter')
+        assert probe.index('@py_obj_getattr') < guard < direct.start()
+        assert 'provider.fetch.import.dynamic' in probe
 
 
 def test_globals_does_not_republish_import_slot(tmp_path, monkeypatch):
@@ -545,7 +552,7 @@ def test_import_scope_keeps_local_slots_distinct_from_live_globals(tmp_path, mon
     else:
         assert 'name.dynamic.values' not in probe
         assert '@pcc_gc_root_move' in probe
-        assert re.search(r'call [^\n]*@pcc_gc_root_copy\(', probe)
+        assert re.search(r'call [^\n]*@pcc_gc_root_copy(?:_local)?\(', probe)
 
 
 def test_owned_namespace_return_transfers_its_result(tmp_path, monkeypatch):
@@ -627,7 +634,9 @@ def probe():
     assert rhs_call is not None, 'missing RHS callback'
     assert probe.index('name.dynamic.operand') < rhs_call.start()
     assert rhs_call.start() < probe.index('@py_obj_inplace_op(')
-    assert 'import.augassign.input' in probe
+    # The live LHS value is rooted before the RHS callback can rebind it.
+    rooted = re.search(r'store ptr %name\.dynamic\.operand[\w.]*, ptr %augassign\.input[\w.]*', probe)
+    assert rooted is not None and rooted.start() < rhs_call.start()
     # One collector: no address lease is taken (item 2 (d)).
     assert '@pcc_gc_foreign_lease_acquire(' not in probe
 
@@ -643,7 +652,8 @@ def test_imported_set_augassign_preserves_inplace_dispatch(tmp_path, monkeypatch
                      'from provider import value as members\ndef probe():\n    global members\n    members ' +
                      operator + ' {2, 3}\n'), 'user_consumer_probe')
     assert '@' + helper + '(' in probe
-    assert '@pcc_gc_root_copy(' in probe, 'in-place result must retain the original set identity'
+    assert re.search(r'@pcc_gc_root_copy(?:_local)?\(', probe), (
+        'in-place result must retain the original set identity')
 
 
 def test_definition_rebinding_retires_import_staging_owner(tmp_path, monkeypatch):

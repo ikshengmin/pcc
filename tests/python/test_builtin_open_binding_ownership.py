@@ -125,7 +125,11 @@ def test_open_publishes_before_leases_tls_or_operand_disposal():
     assert path < mode < call.start()
     assert output not in roots
     assert "@pcc_gc_foreign_lease_acquire(" not in body
-    assert "@py_tls_exc_swap_slot(" in body
+    # The error edge preserves the pending exception across operand
+    # disposal: inline TLS swaps, or the runtime cleanup helpers that swap
+    # it themselves (one or two roots).
+    assert ("@py_tls_exc_swap_slot(" in body
+            or re.search(r"@py_cleanup_\w+_preserving_exception\(", body))
 
 
 @pytest.mark.parametrize("exit_stmt", ("return source.read()", "raise ValueError('bad')", "source = None\n        return b'ok'"))
