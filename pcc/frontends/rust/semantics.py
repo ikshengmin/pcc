@@ -923,6 +923,13 @@ class Checker:
             const = self.evaluate_const(self.constant_path(expr.value[0], expr.value[1], expr.token), expr.token)
             expr.kind, expr.binding, expr.value = self.item_value_kind(const, expr.token), const, None
             ty = const.ty
+        elif kind == "trait_path":
+            if expr.type_arguments is not None:
+                raise expr.token.error("generic arguments on associated constants are not implemented")
+            owner, trait, member = expr.value
+            const = self.traits.qualified_const(owner, trait, member, expr.token)
+            expr.kind, expr.binding, expr.value = "const", const, None
+            ty = const.ty
         elif kind in {"const", "static"}:
             ty = expr.binding.ty
         elif kind == "string":

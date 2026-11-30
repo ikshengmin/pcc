@@ -229,6 +229,7 @@ class Implementation:
     # In a resolved module crate: the ModuleId the impl is declared in, whose
     # scope its owner, signatures and bodies resolve in.
     module: object = None
+    associated_consts: tuple[AssociatedConst, ...] = ()
 
     @property
     def effective_parameter_bounds(self):
@@ -245,6 +246,15 @@ class Trait:
     type_parameters: tuple[Token, ...] = ()
     supertraits: tuple = ()
     associated_types: list[AssociatedType] = field(default_factory=list)
+    associated_consts: list[AssociatedConst] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class AssociatedConst:
+    token: Token
+    ty: str
+    literal: Token | None = None
+    documentation: tuple[Documentation, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -981,6 +991,22 @@ class Parser:
                 self.expect(',')
         return CallableSignature(tuple(inputs), self.type() if self.accept('->') else '()')
 
+    def associated_const(self, *, declaration, documentation=()):
+        self.expect("const")
+        name = self.name()
+        self.expect(":")
+        ty = self.type()
+        if ty != "usize":
+            raise name.error("only associated types and associated constants of exact usize type are implemented")
+        literal = None
+        if not declaration:
+            self.expect("=")
+            literal = self.take()
+            if literal.kind != "integer":
+                raise literal.error("associated constant requires an integer literal")
+        self.expect(";")
+        return AssociatedConst(name, ty, literal, documentation)
+
     def associated_type(self, *, declaration, documentation=()):
         self.expect('type')
         name = self.name()
@@ -1555,6 +1581,12 @@ class Parser:
                             trait.associated_types.append(self.associated_type(
                                 declaration=True, documentation=method_docs))
                             continue
+                        if self.token.text == "const":
+                            if language_item is not None:
+                                raise self.token.error("associated constants on inspected language-item traits are not implemented")
+                            trait.associated_consts.append(self.associated_const(
+                                declaration=True, documentation=method_docs))
+                            continue
                         if self.token.text != "fn":
                             raise self.token.error("only safe required or default trait methods and associated types are implemented; associated constants and unsafe methods are not implemented")
                         trait.methods.append(self.function("Rust", False, False, False,
@@ -1586,7 +1618,7 @@ class Parser:
                                                     parameter_bounds, where_predicates,
                                                     lifetime_parameters=lifetime_parameters)
                     self.implementations.append(implementation)
-                    associated_types = []
+                    associated_types, associated_consts = [], []
                     while not self.accept("}"):
                         from .inline_attributes import function_attributes
                         method_docs, method_inline = function_attributes(self)
@@ -1598,7 +1630,11 @@ class Parser:
                             if trait_name is not None:
                                 raise const_method.error('functions in trait impls cannot be declared const (rustc E0379)')
                         elif self.token.text == 'const':
-                            raise self.token.error('associated constants in impls are not implemented')
+                            if trait_name is None or visible:
+                                raise self.token.error('inherent or visible associated constants in impls are not implemented')
+                            associated_consts.append(self.associated_const(
+                                declaration=False, documentation=method_docs))
+                            continue
                         unsafe = self.accept("unsafe")
                         if trait_name is not None and (visible or unsafe):
                             raise self.token.error("trait impl methods must be safe and have no visibility qualifier in this slice")
@@ -1614,9 +1650,10 @@ class Parser:
                             implementation=implementation, documentation=method_docs,
                             inline_attributes=method_inline))
                         functions[-1].const_fn = const_method is not None
-                    if associated_types:
+                    if associated_types or associated_consts:
                         original = implementation
-                        implementation = replace(original, associated_types=tuple(associated_types))
+                        implementation = replace(original, associated_types=tuple(associated_types),
+                                                 associated_consts=tuple(associated_consts))
                         self.implementations[-1] = implementation
                         for function in functions:
                             if function.implementation is original:
@@ -2484,8 +2521,9 @@ class Parser:
                 raise operator.error("comparison operators cannot be chained")
             right = self.expression(level if level == 1 else level + 1, allow_struct=allow_struct)
             expr = Expr("assign" if level == 1 else "binary", operator, op, [expr, right])
-        if expr.kind == "trait_path":
-            raise expr.token.error("qualified trait items require a direct call; stored function values are not implemented")
+        # A bare qualified trait path is an associated constant only after
+        # concrete trait/owner/member resolution; semantic checking still
+        # rejects stored method values and other unsupported projections.
         return expr
 
     def enumeration(self, representation, documentation=(), public=False, helpers=False) -> None:

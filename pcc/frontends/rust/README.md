@@ -1630,3 +1630,24 @@ crosses an ambiguous intermediate glob, an ambiguous public wildcard under
 `deny(missing_docs)`, and primitive-shadowing nominal imports are conservative
 errors. The original source-side cfg, visibility, macro and resource checks
 still apply. No import supplies generated Cargo output or a linked library.
+
+
+### Concrete required `usize` trait associated constants
+
+The closed single-module local trait subset admits a required
+`const NAME: usize;` and a concrete non-generic nominal implementation
+`const NAME: usize = INTEGER;`, with an exact nonnegative integer literal
+(unsuffixed or `usize`) in the admitted 64-bit target range. An explicit
+`<Concrete as Trait>::NAME` read uses the checked trait/owner/item identity
+and folds to the existing typed const representation; it has no distinct
+runtime value slot or dispatch. Missing/extra/duplicate declarations,
+nonmatching type/suffix, out-of-range literals, generic/module/inherited
+projections, default/inherent constants and stored method values remain
+rejected. This does not admit arbitrary const expressions, unit structs,
+the upstream capacity macro, or any crate or project.
+
+The pinned orjson dependency `associative-cache 3.0.1` supplies the original
+`Capacity` required declaration and the exact fourteen powers-of-two
+capacity values. The associated-constant test authenticates those source
+bytes, then uses explicitly authored braced nominal types with an unused u8 marker and concrete
+impls to exercise those values; it is not an upstream macro expansion.

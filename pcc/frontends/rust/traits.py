@@ -27,6 +27,8 @@ class StaticTraits:
         self.call_bounds = {}
         # Trait methods declared with `where Self: Sized`, by (trait, name).
         self.sized_self_methods = set()
+        self.const_declarations = {}
+        self.const_values = {}
         from .associated_types import AssociatedTypes
         self.associated = AssociatedTypes(self)
         from .default_methods import DefaultMethods
@@ -77,6 +79,7 @@ class StaticTraits:
                 methods[function.token.text] = function
             self.traits[name] = methods
         self.associated.prepare()
+        self.prepare_consts()
         impl_tokens = {}
         for trait in self.declarations:
             name = trait.token.text
@@ -161,6 +164,7 @@ class StaticTraits:
             if key in self.impls:
                 raise implementation.token.error('conflicting concrete trait implementations (rustc E0119)')
             self.associated.register(implementation)
+            self.register_consts(implementation)
             members = {}
             for function in checker.functions:
                 if function.implementation is not implementation:
@@ -181,6 +185,78 @@ class StaticTraits:
             self.impls[key] = members
             impl_tokens[key] = implementation.token
         self.hierarchy.require_concrete_impls(self.impls, impl_tokens)
+
+    def prepare_consts(self):
+        for trait in self.declarations:
+            name = trait.token.text
+            items = {}
+            for item in trait.associated_consts:
+                if self.checker.module_resolution is not None:
+                    raise item.token.error("module-scoped associated constants are not implemented")
+                if (trait.supertraits or any(name in parents for parents in self.hierarchy.ancestors.values())
+                        or trait.type_parameters or trait.language_item is not None):
+                    raise item.token.error("supertrait or generic associated constants are not implemented")
+                if len(items) >= 128:
+                    raise item.token.error("associated constant count exceeds implementation limit (128)")
+                member = item.token.text
+                if (member in items or member in self.traits[name]
+                        or member in self.associated.declarations[name]):
+                    raise item.token.error("duplicate trait associated item")
+                if item.ty != "usize" or item.literal is not None:
+                    raise item.token.error("required usize associated constant expected")
+                items[member] = item
+            self.const_declarations[name] = items
+
+    def register_consts(self, implementation):
+        from .semantics import InferredInteger, bounds, integer_literal
+        from .syntax import ConstItem, integer_expression
+
+        trait, owner = implementation.trait, implementation.owner
+        required = self.const_declarations[trait]
+        if implementation.associated_consts or required:
+            if (not isinstance(owner, str) or implementation.lifetime_parameters
+                    or implementation.type_parameters or implementation.where_predicates
+                    or self.checker.module_resolution is not None):
+                raise implementation.token.error("associated constants require a concrete local non-generic owner")
+        values = {}
+        for item in implementation.associated_consts:
+            key = item.token.text
+            if key in values:
+                raise item.token.error("duplicate trait implementation associated constant")
+            if key not in required:
+                raise item.token.error("associated constant is not a member of the implemented trait")
+            if item.ty != required[key].ty or item.ty != "usize" or item.literal is None:
+                raise item.token.error("associated constant requires matching usize literal")
+            expression = integer_expression(item.literal)
+            value, ty = integer_literal(expression)
+            if not (ty == "usize" or isinstance(ty, InferredInteger)):
+                raise item.token.error("associated constant requires a usize literal")
+            low, high = bounds("usize", self.checker.pointer_bits)
+            if not low <= value <= high:
+                raise item.token.error("associated constant literal out of range for usize")
+            expression.value, expression.ty = value, "usize"
+            values[key] = ConstItem(item.token, "usize", expression, documentation=item.documentation,
+                                    value=value, evaluated=True)
+        missing = required.keys() - values.keys()
+        if missing:
+            raise implementation.token.error("missing required trait associated constants: " + ", ".join(sorted(missing)))
+        if values:
+            self.const_values[trait, owner] = values
+
+    def qualified_const(self, owner, trait, member, token):
+        # No implicit method-to-value conversion, generic or inherited lookup.
+        if trait in self.checker.type_scope or trait not in self.const_declarations:
+            raise token.error("qualified path requires a declared local trait")
+        if member not in self.const_declarations[trait]:
+            raise token.error("qualified trait items require a direct call; stored function values are not implemented")
+        owner = self.checker.generics.normalize(owner, token)
+        if not isinstance(owner, str) or self.checker.module_resolution is not None:
+            raise token.error("associated constants require a concrete local non-generic owner")
+        self.checker.valid_type(owner, token, require_sized=False)
+        values = self.const_values.get((trait, owner))
+        if values is None or member not in values:
+            raise token.error("no concrete implementation for qualified trait path (rustc E0277)")
+        return values[member]
 
     def validate_signatures(self):
         checker = self.checker
