@@ -495,3 +495,113 @@ def compile_scalar_append_loop_entry(units, *, function_name, target_triple, gc_
     builder.position_at_end(invalid)
     builder.ret(ir.Constant(i32, _BAD_LAYOUT))
     return module, symbol
+
+
+def compile_bounded_byte_string_entry(units, *, function_name, local, target_triple, gc_backend):
+    """Compile a checked bounded source producer to a foreign owning result.
+
+    The normal Go ABI is unchanged. The explicit return is status plus two
+    caller-owned out slots (fresh managed handle and byte length). No borrowed
+    frame address can be returned. Failure leaves both output slots unchanged.
+    """
+    from .diagnostics import UnsupportedGo
+    from .lowering import function_symbol
+    from .managed_objects import FixedByteExtent, byte_backing_plan
+    from .packages import parse_package
+    from .sema import Analyzer, validate_value_types
+    from .slice_lowering import allocate_fixed_byte_span, append_fixed_byte_words
+    from .slice_proof import BoundedByteCallerRequest, closed_bounded_byte_string_entry
+    from .types import SliceType
+
+    program = parse_package(units, require_main=False)
+    request = BoundedByteCallerRequest(function_name, local)
+    proof = closed_bounded_byte_string_entry(program, request)
+    def gap():
+        raise UnsupportedGo(program.token, "go.unsupported.slice-storage",
+                            "bounded byte string entry requires a closed scalar source producer")
+    if proof is None:
+        gap()
+    analyzer = Analyzer(program, require_main=False, source_only=True,
+                        bounded_byte_callers=(request,))
+    analyzer.analyze()
+    analyzer.generics.materialize()
+    validate_value_types(program, source_only=True)
+    analyzer.generics.validate_abstract([program], source_only=True)
+
+    fn, helper, span = proof.function, proof.helper, proof.span
+    typed = fn.bounded_byte_proof
+    if (analyzer.functions.get(function_name) is not fn
+            or analyzer.functions.get(helper.token.text) is not helper
+            or helper.byte_append_summary != proof.summary or typed is None
+            or typed.allocation is not span.allocation
+            or typed.capacity != span.capacity or typed.append_lengths != span.append_lengths
+            or typed.views or typed.string_copies != 1
+            or len(typed.append_calls) != len(span.append_calls)
+            or any(a is not b for a, b in zip(typed.append_calls, span.append_calls))
+            or len(typed.copy_returns) != 1 or typed.copy_returns[0] is not span.copy_returns[0]
+            or span.allocation.kind != "bounded_byte_make" or span.allocation.type != SliceType("uint8")
+            or len(fn.parameters) != len(fn.params)
+            or any(parameter.type != "uint32" for parameter in fn.parameters)):
+        gap()
+    owner_symbols = [symbol for symbol in fn.locals if symbol.token.text == local]
+    if len(owner_symbols) != 1 or owner_symbols[0].type != SliceType("uint8"):
+        gap()
+    owner = owner_symbols[0]
+    returned = span.copy_returns[0]
+    result = returned.bounded_string_result
+    if (returned.kind != "bounded_byte_string_copy" or returned.type != "string"
+            or len(returned.args) != 1 or returned.args[0].symbol is not owner
+            or result is None or result.maximum != span.capacity
+            or result.destination.backing != "managed" or result.destination.offset != 0):
+        gap()
+    for call, row in zip(span.append_calls, proof.argument_rows):
+        if (call.kind != "bounded_byte_append" or call.symbol is not helper
+                or call.type != SliceType("uint8") or call.args[0].symbol is not owner
+                or len(call.args) != len(row) + 1
+                or any(arg.type != "uint32" or arg.symbol is not fn.parameters[index]
+                       for arg, index in zip(call.args[1:], row))):
+            gap()
+
+    module = ir.Module(name="go_bounded_byte_string_entry")
+    module.triple = target_triple
+    runtime = ScalarSliceRuntime(module, gc_backend=gc_backend)
+    copy = runtime.copy_stack_bytes_function(span.capacity)
+    pointer = ir.IntType(8).as_pointer()
+    i32, i64 = ir.IntType(32), ir.IntType(64)
+    handle_out, length_out = pointer.as_pointer(), i64.as_pointer()
+    symbol = function_symbol(fn.token.text)
+    entry = ir.Function(module, ir.FunctionType(i32, [i32] * len(fn.params) + [handle_out, length_out]), symbol)
+    builder = ir.IRBuilder(entry.append_basic_block("entry"))
+    slots = allocate_fixed_byte_span(builder, FixedByteExtent(0, span.capacity, byte_backing_plan()))
+    scratch = builder.alloca(pointer)
+    owner_out, size_out = entry.args[-2:]
+    invalid = entry.append_basic_block("byte_string_invalid")
+    work = entry.append_basic_block("byte_string_work")
+    publish = entry.append_basic_block("byte_string_publish")
+    failed = entry.append_basic_block("byte_string_failed")
+    # Compare unsigned magnitudes rather than adding 8 to arbitrary addresses
+    # (which could wrap). Both machine-word output spans must be disjoint.
+    a, b = builder.ptrtoint(owner_out, i64), builder.ptrtoint(size_out, i64)
+    distance = builder.select(builder.icmp_unsigned("<", a, b), builder.sub(b, a), builder.sub(a, b))
+    overlap = builder.icmp_unsigned("<", distance, ir.Constant(i64, 8))
+    missing = builder.or_(builder.icmp_unsigned("==", owner_out, ir.Constant(handle_out, None)),
+                          builder.icmp_unsigned("==", size_out, ir.Constant(length_out, None)))
+    builder.cbranch(builder.or_(overlap, missing), invalid, work)
+    builder.position_at_end(invalid)
+    builder.ret(ir.Constant(i32, _BAD_LAYOUT))
+    builder.position_at_end(work)
+    for row, length in zip(proof.argument_rows, span.append_lengths):
+        slots = append_fixed_byte_words(builder, slots, proof.summary, [entry.args[index] for index in row])
+        if slots.extent.length != length:
+            gap()
+    count = ir.Constant(i64, slots.extent.length)
+    source = builder.bitcast(slots.storage, pointer)
+    status = builder.call(copy, [source, count, scratch])
+    builder.cbranch(builder.icmp_unsigned("==", status, ir.Constant(i32, 0)), publish, failed)
+    builder.position_at_end(failed)
+    builder.ret(status)
+    builder.position_at_end(publish)
+    builder.store(builder.load(scratch), owner_out)
+    builder.store(count, size_out)
+    builder.ret(status)
+    return module, symbol

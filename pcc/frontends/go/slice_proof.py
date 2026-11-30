@@ -763,3 +763,83 @@ def static_catalog_copied_fields(statement, slot, scalar_fields, feature):
         if not all(expression(expr) for expr in (*node.exprs, *node.targets)):
             return None
     return token, tuple(records)
+
+
+@dataclass(frozen=True)
+class BoundedByteStringEntryProof:
+    """A closed straight-line byte producer; never a general Go string ABI."""
+    function: object = field(repr=False, compare=False)
+    helper: object = field(repr=False, compare=False)
+    span: ByteSpanCallerProof
+    summary: ByteAppendSummary
+    argument_rows: tuple[tuple[int, ...], ...]
+
+
+def closed_bounded_byte_string_entry(program, request):
+    """Recognize the complete package and ordered bare scalar inputs.
+
+    Recompute the existing allocation/append/nonescape proof over the current
+    parsed nodes. Restrict this first foreign entry to no views, branches,
+    calls except its exact source helper, hidden aliases or other symbols.
+    """
+    if (program.token.text != "main" or program.imports or program.types
+            or program.constants or program.variables or program.linknames
+            or len(program.functions) != 2):
+        return None
+    functions = [fn for fn in program.functions if fn.token.text == request.function]
+    if len(functions) != 1:
+        return None
+    fn = functions[0]
+    helper = next(candidate for candidate in program.functions if candidate is not fn)
+    if (fn.receiver is not None or fn.declaration_only or fn.type_parameters or fn.variadic
+            or fn.result != "string" or any(name is not None for name in fn.result_names)
+            or not 1 <= len(fn.params) <= 64 or len(fn.body) < 3
+            or helper.receiver is not None or helper.declaration_only
+            or any(name is not None for name in helper.result_names)):
+        return None
+    protected = {"_", "main", "init", "append", "byte", "cap", "len", "make", "string", "uint32"}
+    if protected & {fn.token.text, helper.token.text, request.local}:
+        return None
+    if request.local in {fn.token.text, helper.token.text}:
+        return None
+    parameters = {}
+    for index, (token, dtype) in enumerate(fn.params):
+        if (token is None or dtype != "uint32" or token.text in protected
+                or token.text in parameters
+                or token.text in {fn.token.text, helper.token.text, request.local}):
+            return None
+        parameters[token.text] = index
+    span = bounded_byte_caller_from_source(program, request)
+    summary = byte_append_summary(program, helper.token.text)
+    if (span is None or summary is None or not 1 <= span.capacity <= MAX_BOUNDED_BYTE_OWNER
+            or span.views or span.string_copies != 1 or not span.append_calls
+            or len(fn.body) != len(span.append_calls) + 2
+            or _literal_dimension(span.allocation.args[1]) != 0):
+        return None
+    first, *updates, returned = fn.body
+    if (first.kind != ":=" or len(first.exprs) != 1 or first.exprs[0] is not span.allocation
+            or len(first.names) != 1 or first.names[0].text != request.local
+            or returned.kind != "return" or len(returned.exprs) != 1
+            or returned.exprs[0] is not span.copy_returns[0]):
+        return None
+    rows = []
+    extent = FixedByteExtent(0, span.capacity, byte_backing_plan())
+    for step, call, length in zip(updates, span.append_calls, span.append_lengths):
+        if (step.kind != "=" or len(step.targets) != 1 or not _name(step.targets[0], request.local)
+                or len(step.exprs) != 1 or step.exprs[0] is not call
+                or not _builtin_call(call, helper.token.text) or len(call.args) < 2
+                or not _name(call.args[0], request.local)):
+            return None
+        row = []
+        for operand in call.args[1:]:
+            if operand.kind != "name" or operand.value not in parameters:
+                return None
+            row.append(parameters[operand.value])
+        try:
+            extent = append_within_extent(extent, summary, len(row))
+        except ValueError:
+            return None
+        if extent.length != length:
+            return None
+        rows.append(tuple(row))
+    return BoundedByteStringEntryProof(fn, helper, span, summary, tuple(rows))

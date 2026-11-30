@@ -332,6 +332,34 @@ def test_go_copied_stack_bytes_survive_frame_and_match_raw_reference(tmp_path, m
     assert run(reference) == Execution(0, observed, b"")
 
 
+def _selected_managed_object(selected, destination):
+    from hashlib import sha256
+    from scripts.ci_validation_java_managed import OBJECT, object_identity
+
+    selected = Path(selected)
+    if selected.name != OBJECT or selected.is_symlink() or selected.parent.is_symlink():
+        raise ValueError("expected a regular selected managed companion")
+    selected = selected.resolve(strict=True)
+    identity = object_identity(ROOT, selected.parent)
+    payload = selected.read_bytes()
+    if sha256(payload).hexdigest() != identity["sha256"]:
+        raise ValueError("selected managed companion changed after verification")
+    destination.mkdir()
+    target = destination / OBJECT
+    with target.open("xb") as out:
+        out.write(payload)
+    if sha256(target.read_bytes()).hexdigest() != identity["sha256"]:
+        raise ValueError("managed companion copy differs from verified input")
+    return target, identity
+
+
+def test_managed_selected_companion_rejects_missing_input(tmp_path):
+    destination = tmp_path / "optional"
+    with pytest.raises(FileNotFoundError):
+        _selected_managed_object(tmp_path / "py_shared_managed.o", destination)
+    assert not destination.exists()
+
+
 def _run_managed_fixture(tmp_path, monkeypatch, fixture_name, *, extra_object=None, cpp_args=(),
                          expected_gc0_stdout=b""):
     from pcc.driver.project import TranslationUnit
@@ -346,7 +374,12 @@ def _run_managed_fixture(tmp_path, monkeypatch, fixture_name, *, extra_object=No
         def forbidden(*args, **kwargs):
             raise AssertionError("managed compile/link attempted external ownership")
         patch.setattr(subprocess, "Popen", forbidden)
-        objects = managed_runtime_objects(str(ROOT / "pcc/runtime"), str(tmp_path / "optional"), TARGET, enabled=True)
+        selected = os.environ.get("PCC_SHARED_MANAGED_OBJECT")
+        if selected is None:
+            objects = managed_runtime_objects(str(ROOT / "pcc/runtime"), str(tmp_path / "optional"), TARGET, enabled=True)
+        else:
+            companion, companion_identity = _selected_managed_object(selected, tmp_path / "optional")
+            objects = [str(companion)]
         evaluator = CEvaluator(backend="self", target_triple=TARGET)
         units = evaluator.compile_translation_units(
             [TranslationUnit(fixture.name, str(fixture), fixture.read_text())],
@@ -356,6 +389,11 @@ def _run_managed_fixture(tmp_path, monkeypatch, fixture_name, *, extra_object=No
         if extra_object is not None:
             objects.append(str(extra_object))
         evaluator.emit_executable(units, str(binary), link_args=[*objects, str(archive)])
+        if selected is not None:
+            from scripts.ci_validation_java_managed import object_identity
+            from hashlib import sha256
+            assert object_identity(ROOT, Path(selected).resolve(strict=True).parent) == companion_identity
+            assert sha256(companion.read_bytes()).hexdigest() == companion_identity["sha256"]
     def limit_native_address_space():
         import resource
         resource.setrlimit(resource.RLIMIT_AS, (64 * 1024 * 1024, 64 * 1024 * 1024))
@@ -369,3 +407,43 @@ def _run_managed_fixture(tmp_path, monkeypatch, fixture_name, *, extra_object=No
         expected_stdout = expected_gc0_stdout if collector == 0 else b""
         assert (result.returncode, result.stdout, result.stderr) == (0, expected_stdout, b""), collector
     return (tmp_path / "gc0.stdout").read_bytes()
+
+
+def _run_bounded_byte_source_native(tmp_path, monkeypatch):
+    from pcc.backend.owned_object_emit import emit_owned_object
+    from pcc.frontends.go.scalar_slice_runtime import compile_bounded_byte_string_entry
+    from tests.go.test_managed_contracts import _bounded_byte_source
+    source = _bounded_byte_source()
+    module, symbol = compile_bounded_byte_string_entry((source,), function_name="produce",
+        local="data", target_triple=TARGET, gc_backend=0)
+    adapter = tmp_path / "go-bounded-source.o"
+    adapter.write_bytes(emit_owned_object(str(module), TARGET))
+    observed = _run_managed_fixture(tmp_path, monkeypatch, "go_bounded_byte_source.c",
+        extra_object=adapter, expected_gc0_stdout=b"A\x00\xff\xc3\xa9ZXM",
+        cpp_args=["-Dbounded_byte_source=" + symbol])
+    return source, observed
+
+
+@pytest.mark.integration
+@pytest.mark.pcc_gate(probe=lambda: bool(os.environ.get("PCC_RUNTIME_ARCHIVE"))
+                      and sys.platform == "linux" and platform.machine() == "x86_64")
+def test_go_actual_bounded_byte_source_native_owns_escaped_string(tmp_path, monkeypatch):
+    _run_bounded_byte_source_native(tmp_path, monkeypatch)
+
+
+@pytest.mark.integration
+@pytest.mark.xdist_group(name="go-reference")
+@pytest.mark.pcc_gate(probe=lambda: bool(os.environ.get("PCC_RUNTIME_ARCHIVE"))
+                      and bool(os.environ.get("PCC_GO_REFERENCE"))
+                      and bool(os.environ.get("PCC_GO_REFERENCE_CACHE"))
+                      and sys.platform == "linux" and platform.machine() == "x86_64")
+def test_go_actual_bounded_byte_source_matches_independent_go(tmp_path, monkeypatch):
+    from tests.go.owned_execution import Execution, compile_reference, run
+    source, observed = _run_bounded_byte_source_native(tmp_path, monkeypatch)
+    observer = ("observer.go", 'package main; import ("os";"runtime");'
+                'func main(){s:=produce(0xc3ff0041,0x4d585aa9);runtime.GC();'
+                'if _,e:=os.Stdout.Write([]byte(s));e!=nil{panic(e)}}')
+    reference = compile_reference((source, observer), tmp_path / "reference",
+        compiler=os.environ["PCC_GO_REFERENCE"], cache=os.environ["PCC_GO_REFERENCE_CACHE"])
+    assert (reference.parent / source[0]).read_bytes() == source[1].encode()
+    assert run(reference) == Execution(0, observed, b"")

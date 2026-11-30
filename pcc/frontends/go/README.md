@@ -285,6 +285,19 @@ remain explicit gaps. The real standard-library `errors.Join` declaration
 is parsed untouched; that is not an executable implementation of its
 `joinError`, `unsafe.String`, or the whole go-enry project.
 
+An explicit Linux x86-64 foreign entry can compile a closed, straight-line
+bounded byte producer from actual Go source. A single local `make([]byte,0,N)`
+with literal capacity up to 4096, ordered calls to the existing proved scalar
+append helper with bare uint32 parameters, and a final `return string(data)`
+are checked again through the source-only Analyzer. The current exact source
+helper and parameter identities determine every byte write. The stack owner
+never escapes; a real managed copy yields a fresh owning handle and byte
+length through two nonoverlapping caller output slots only on success.
+Failure leaves both output slots untouched. The reduced producer includes
+the original pinned internal/cpu appendBytes declaration. This is not the
+ordinary Go string ABI, the complete CPU Name function or unsafe.String
+admission; ordinary compiler/package checks remain unchanged.
+
 The complete original Go 1.27.3 `bits_tables.go` is preserved with its pinned
 commit/blob/SHA and BSD license. An independently authored component reader and
 main exercise all four 256-entry tables without changing that file. Independent

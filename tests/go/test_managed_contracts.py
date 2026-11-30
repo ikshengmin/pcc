@@ -585,3 +585,75 @@ def test_opt_in_copied_stack_bytes_require_valid_span_and_publish_after_copy():
     for bad in (-1, 4097, False):
         with pytest.raises(ManagedContractError, match="bounded stack byte capacity"):
             runtime.copy_stack_bytes_function(bad)
+
+
+def _bounded_byte_source():
+    import hashlib
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[2]
+    original = (root / "tests/go/upstream/go1.27.3/src/internal/cpu/cpu_x86.go").read_bytes()
+    assert hashlib.sha256(original).hexdigest() == "395ce0d3004df63df376585519bc1b46303b206415c1915ab80b7bead155e26a"
+    path = root / "tests/go/fixtures/managed_bounded_byte_source.go"
+    raw = path.read_bytes()
+    start = original.index(b"func appendBytes(")
+    end = original.index(b"\n}", start) + 3
+    helper = original[start:end]
+    assert hashlib.sha256(helper).hexdigest() == "7781a871c301dc1bab063bbbceef348dcbb80da4540276f9129d4b844a0ef254"
+    assert raw.endswith(helper)
+    return path.name, raw.decode()
+
+
+def test_bounded_byte_string_real_source_entry_is_owned(monkeypatch):
+    from pcc.frontends.go.scalar_slice_runtime import compile_bounded_byte_string_entry
+    from pcc.backend.owned_object_emit import emit_owned_object
+    source = _bounded_byte_source()
+    with monkeypatch.context() as denied:
+        forbid_external_compiler(denied)
+        module, symbol = compile_bounded_byte_string_entry((source,), function_name="produce",
+            local="data", target_triple="x86_64-unknown-linux-gnu", gc_backend=0)
+        assert emit_owned_object(str(module), "x86_64-unknown-linux-gnu").startswith(b"\x7fELF")
+    text = str(module)
+    entry = text.split("define i32 @" + symbol, 1)[1]
+    assert "fixed_byte_backing" in entry and "@__pcc_go_copy_stack_bytes_8" in entry
+    assert "ptrtoint" in entry and "icmp ult i64" in entry
+    assert "store ptr" in entry.split("byte_string_publish:", 1)[1]
+    assert "store i64 8" in entry.split("byte_string_publish:", 1)[1]
+    assert "py_cpy_" not in text
+    with pytest.raises(GoDiagnostic):
+        compile_go(source[1] + "\nfunc main(){}")
+
+
+@pytest.mark.parametrize("change", (
+    ("0, 8", "0, 7"), ("0, 8", "1, 9"), ("0, 8", "0, 4097"),
+    ("appendBytes(data, a, b)", "appendBytes(data, a, b, a)"),
+    ("appendBytes(data, a, b)", "appendBytes(data, a+1, b)"),
+    ("appendBytes(data, a, b)", "appendBytes(data, a, uint32(1))"),
+    ("return string(data)", "alias := data; return string(alias)"),
+    ("return string(data)", "return string(data[:1])"),
+    ("return string(data)", "return unsafe.String(&data[0], len(data))"),
+    ("return string(data)", "return string(data); panic(\"after\")"),
+    ("a, b uint32", "a, b uint64"),
+    ("a, b uint32", "a, a uint32"),
+    ("func appendBytes(", "func hidden("),
+    ("return b\n}", "return nil\n}"),
+    ("byte((arg >> 24))", "byte((arg >> 32))"),
+    ("package main", "package main; var string int"),
+))
+def test_bounded_byte_string_entry_rejects_unproved_source(change):
+    from pcc.frontends.go.scalar_slice_runtime import compile_bounded_byte_string_entry
+    name, source = _bounded_byte_source()
+    assert change[0] in source
+    with pytest.raises(GoDiagnostic):
+        compile_bounded_byte_string_entry(((name, source.replace(*change, 1)),),
+            function_name="produce", local="data", target_triple="x86_64-unknown-linux-gnu", gc_backend=0)
+
+
+def test_bounded_byte_string_uses_actual_parameter_order_and_shifts():
+    from pcc.frontends.go.scalar_slice_runtime import compile_bounded_byte_string_entry
+    name, source = _bounded_byte_source()
+    original, _ = compile_bounded_byte_string_entry(((name, source),), function_name="produce",
+        local="data", target_triple="x86_64-unknown-linux-gnu", gc_backend=0)
+    changed, _ = compile_bounded_byte_string_entry(((name, source.replace("appendBytes(data, a, b)",
+        "appendBytes(data, b, a)").replace("byte((arg >> 24))", "byte((arg >> 16))")),),
+        function_name="produce", local="data", target_triple="x86_64-unknown-linux-gnu", gc_backend=0)
+    assert str(original) != str(changed)
