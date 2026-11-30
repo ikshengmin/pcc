@@ -717,3 +717,19 @@ Numbers input supplies the two declarations used by a separate native/JDK
 component probe. It does not make the full Commons module or ZXing pass.
 
 [JLS first active use and initialization procedure](https://docs.oracle.com/javase/specs/jls/se21/html/jls-12.html#jls-12.4).
+
+The fresh singleton array argument slice admits an explicit `new int[]{literal}`
+as the final argument of an unqualified ordinary same-class static call,
+whose preceding formal and actual arguments are scalar and whose final
+formal is exactly `int[]`. The literal's actual parsed spelling, signed
+32-bit value and typed owner are checked again at lowering. Prior scalar
+arguments evaluate left to right first; the fresh managed allocation is a
+temporary owner borrowed by the callee and retired after return. A returned
+borrowed array is independently rooted by the existing callee result ABI,
+not by retaining the caller's temporary. Allocation failure is the existing
+fatal boundary; no Java exception support is inferred. Static initializers,
+arbitrary array/new expressions, multiple array temporaries, other
+components, arbitrary constructor arguments and the original GenericGFPoly
+cycle remain explicit gaps. The source fixture authenticates the original
+`new int[]{0}` and `new int[]{1}` tokens from ZXing GenericGF, with authored
+ordinary static callers; it is not an original constructor or project pass.

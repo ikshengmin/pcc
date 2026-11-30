@@ -42,6 +42,44 @@ DESCRIPTOR_VERSION = 1
 ALLOCATION_FAILURE = b"pcc: Java array allocation failed (OutOfMemoryError requires shared Java exception support)\n\0"
 
 
+def checked_singleton_argument(node, *, bind=False):
+    """Prove the actual new int[]{literal} argument; no cached extent or value.
+
+    This helper owns only one explicit literal allocation. Formal binding,
+    argument position and temporary ownership belong to the actual call.
+    """
+    dtype = ArrayType("int")
+    def gap(token):
+        token.error("native fresh array argument requires one explicit int literal initializer",
+                    code="java.unsupported.array-storage")
+    if (node.kind != "native_singleton_array_argument" or node.token.text != "new"
+            or node.value != dtype or len(node.children) != 1
+            or node.symbol is not None or node.constant is not None
+            or node.current_receiver is not None or node.inference_token is not None):
+        gap(node.token)
+    initializer, = node.children
+    if (initializer.kind != "array_initializer" or initializer.token.text != "{"
+            or initializer.value != dtype or len(initializer.children) != 1
+            or initializer.symbol is not None or initializer.constant is not None
+            or initializer.current_receiver is not None or initializer.inference_token is not None):
+        gap(initializer.token)
+    literal, = initializer.children
+    if (literal.kind != "integer" or literal.value != literal.token.text or literal.children
+            or literal.symbol is not None or literal.current_receiver is not None):
+        gap(literal.token)
+    from .source_sema import integer_literal
+    actual_type, actual_value = integer_literal(literal)
+    if actual_type != "int" or type(actual_value) is not int:
+        gap(literal.token)
+    if bind:
+        literal.dtype, literal.constant = actual_type, actual_value
+        initializer.dtype = node.dtype = dtype
+    elif (literal.dtype != actual_type or literal.constant != actual_value
+            or type(literal.constant) is not int or initializer.dtype != dtype or node.dtype != dtype):
+        gap(literal.token)
+    return initializer
+
+
 def array_binding(binding):
     return binding is not None and isinstance(binding.dtype, ArrayType)
 

@@ -447,3 +447,67 @@ def test_zxing_paired_table_loops_native_values_and_gc(tmp_path, monkeypatch):
     result = subprocess.run([str(executable)], capture_output=True, timeout=8)
     assert (result.returncode, result.stdout, result.stderr) == (0, b"", b"")
     assert object_identity(ROOT, selected.parent) == identity
+
+
+@pytest.mark.integration
+@pytest.mark.xdist_group(name="java-managed-reference")
+@pytest.mark.pcc_gate(probe=lambda: bool(os.environ.get("PCC_RUNTIME_ARCHIVE")) and
+                      (os.environ.get("PCC_CI_REQUIRE_JAVA_MANAGED_INPUT")=="1" or bool(os.environ.get("PCC_JAVA_MANAGED_OBJECT"))) and sys.platform=="linux"
+                      and platform.machine()=="x86_64")
+def test_fresh_singleton_array_arguments_native_owner_and_gc(tmp_path, monkeypatch):
+    from pcc.driver.project import TranslationUnit
+    from pcc.frontends.c.evaluator.c_evaluator import CEvaluator
+    from scripts.ci_validation_java_managed import object_identity
+    from tests.owned_runtime_c_fixture import admitted_runtime
+    from tests.java.test_source_frontend import forbid_bytecode_or_external_owner
+    from tests.java.test_source_singleton_array_arguments import singleton_source
+
+    archive = admitted_runtime()
+    selected = Path(os.environ["PCC_JAVA_MANAGED_OBJECT"]).resolve(strict=True)
+    identity = object_identity(ROOT, selected.parent)
+    local = tmp_path / selected.name
+    payload = selected.read_bytes()
+    assert hashlib.sha256(payload).hexdigest() == identity["sha256"]
+    local.write_bytes(payload)
+    with monkeypatch.context() as patch:
+        forbid_bytecode_or_external_owner(patch)
+        program = compile_source(singleton_source(), filename="SingletonArrays.java")
+        assert program.managed_runtime
+        obj = tmp_path / "singleton.o"
+        obj.write_bytes(program.emit_object())
+        names = ("zero","one","minimum","maximum")
+        arrays = [method_symbol("SingletonArrays",name,"()[I") for name in names]
+        order = method_symbol("SingletonArrays","order","()I")
+        consume = method_symbol("SingletonArrays","consume","()I")
+        discard = method_symbol("SingletonArrays","discard","()V")
+        observer = (
+            "".join("extern void *"+name+"(void);" for name in arrays)
+            +"extern int "+order+"(void);extern int "+consume+"(void);extern void "+discard+"(void);"
+            +"extern int "+program.entry_symbol+"(void);"
+            "extern long pcc_gc_scheduler_root_count(void);extern long pcc_rt_managed_collect(void);"
+            "extern int pcc_rt_managed_identity_equal(void *,void *);extern void pcc_rt_managed_drop(void *);"
+            "extern void *pcc_rt_managed_data(void *);extern long pcc_rt_managed_payload_size(void *);"
+            "extern long pcc_rt_managed_element_count(void *);"
+            "int main(void){long before=pcc_gc_scheduler_root_count();"
+            "if("+program.entry_symbol+"()!=42)return 1;long roots=before+1;"
+            "if(pcc_gc_scheduler_root_count()!=roots)return 2;"
+            "int values[4]={0,1,-2147483647-1,2147483647};"
+            "for(int k=0;k<8;k++){void *a[4];"
+            +"".join("a["+str(i)+"]="+name+"();" for i,name in enumerate(arrays))
+            +"if("+order+"()!=12||pcc_gc_scheduler_root_count()!=roots+4)return 3;"
+            "pcc_rt_managed_collect();for(int i=0;i<4;i++){"
+            "if(!a[i]||pcc_rt_managed_element_count(a[i])!=1||pcc_rt_managed_payload_size(a[i])!=4)return 4;"
+            "if(*(int*)pcc_rt_managed_data(a[i])!=values[i])return 5;"
+            "for(int j=0;j<i;j++)if(pcc_rt_managed_identity_equal(a[i],a[j]))return 6;}"
+            "for(int i=3;i>=0;i--)pcc_rt_managed_drop(a[i]);"
+            +"if("+consume+"()!=7)return 7;"+discard+"();"
+            "pcc_rt_managed_collect();if(pcc_gc_scheduler_root_count()!=roots)return 8;}return 0;}"
+        )
+        evaluator=CEvaluator(backend="self",target_triple=TARGET)
+        units=evaluator.compile_translation_units([TranslationUnit("observe.c","observe.c",observer)],
+                                                  use_system_cpp=False,use_compile_cache=False)
+        executable=tmp_path/"observe-singletons"
+        evaluator.emit_executable(units,str(executable),link_args=[str(obj),str(local),str(archive)])
+    result=subprocess.run([str(executable)],capture_output=True,timeout=8)
+    assert (result.returncode,result.stdout,result.stderr)==(0,b"",b"")
+    assert object_identity(ROOT,selected.parent)==identity

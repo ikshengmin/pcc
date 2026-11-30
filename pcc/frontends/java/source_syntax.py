@@ -1280,7 +1280,18 @@ class SourceParser:
                 arguments = []
                 if self.peek().text != ")":
                     while True:
-                        arguments.append(self.expression())
+                        # Retain the explicit new token and initializer only
+                        # in this named-call argument position. Native sema
+                        # decides the exact last scalar-prefix call domain.
+                        if (not self.class_model and not self.static_initializer_depth
+                                and not self.native_constructor_depth and self.peek().text == "new"
+                                and tuple(self.peek(n).text for n in range(1, 5)) == ("int", "[", "]", "{")):
+                            creation = self.take()
+                            initializer = self.primitive_array_creation(creation)
+                            arguments.append(Node("native_singleton_array_argument", creation,
+                                                  ArrayType("int"), [initializer]))
+                        else:
+                            arguments.append(self.expression())
                         if not self.accept(","):
                             break
                 self.expect(")")

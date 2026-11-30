@@ -345,9 +345,44 @@ class NativeReferenceLowering:
         """Left-to-right evaluation, preserving each owning temporary through
         invocation. The callee cannot transfer any of these borrowed roots."""
         lower = self.lowerer
+        singleton = [i for i, expression in enumerate(node.children)
+                     if expression.kind == "native_singleton_array_argument"]
+        initializer = None
+        if singleton:
+            from .source_native_arrays import checked_singleton_argument
+            from .source_types import DECLARED, select_method, widening
+            method = node.symbol
+            current_method = getattr(lower, "method", None)
+            owner = current_method.owner if current_method is not None else None
+            program = next((p for p in lower.programs if p.name == owner), None)
+            if (singleton != [len(node.children) - 1] or lower.statics.initializing is not None
+                    or program is None or not any(candidate is method for candidate in program.methods)
+                    or method.owner != owner or "static" not in method.modifiers
+                    or node.value != method.token.text or node.token.text != method.token.text
+                    or node.dtype != method.result or len(method.parameter_types) != len(node.children)
+                    or method.parameter_types[-1] != ArrayType("int")
+                    or any(dtype not in DECLARED for dtype in method.parameter_types[:-1])
+                    or any(expression.dtype not in DECLARED or not widening(expression.dtype, dtype)
+                           for expression, dtype in zip(node.children[:-1], method.parameter_types[:-1]))):
+                node.token.error("unproven final native singleton array argument binding",
+                                 code="java.unsupported.array-storage")
+            initializer = checked_singleton_argument(node.children[-1])
+            methods = {(candidate.token.text, candidate.parameter_types):candidate for candidate in program.methods}
+            if len(methods) != len(program.methods) or select_method(methods, node) is not method:
+                node.token.error("unproven final native singleton array argument overload",
+                                 code="java.unsupported.array-storage")
         arguments, temporaries = [], []
         for expression, dtype in zip(node.children, node.symbol.parameter_types):
-            if reference(dtype):
+            if expression.kind == "native_singleton_array_argument":
+                # All earlier arguments are scalar and have been evaluated.
+                # Scratch is an out cell, not a root: load the independently
+                # owned handle only after successful allocation, keep it
+                # through the borrowed call, then retire it exactly once.
+                slot = self.child_scratch()
+                lower.arrays.allocate_initializer(expression.token, dtype, initializer, slot)
+                value = lower.builder.load(slot)
+                temporaries.append(value)
+            elif reference(dtype):
                 value, owner = self.value(expression)
                 if owner:
                     temporaries.append(value)

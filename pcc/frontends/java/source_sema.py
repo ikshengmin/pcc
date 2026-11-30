@@ -12,7 +12,7 @@ from .integer_semantics import evaluate_division, wrap_integer
 from .floating_semantics import converted_constant, floating_binary, floating_literal
 from .diagnostics import UnsupportedJava
 from .source_local_inference import LocalInferenceAnalyzer
-from .source_native_arrays import MAX_INITIALIZER_COMPONENTS, NativeArrayAnalyzer
+from .source_native_arrays import MAX_INITIALIZER_COMPONENTS, NativeArrayAnalyzer, checked_singleton_argument
 from .source_native_statics import (
     StaticBinding, analyze_array_field, analyze_blank_array_store, analyze_static_blocks,
     analyze_nominal_field,
@@ -25,7 +25,7 @@ from .source_static_constructors import check_static_constructor_declarations, n
 
 from .source_string_model import MAX_STRING_UNITS, StringSourceConstant
 from .source_types import (
-    FLOATING, INTEGRAL, NUMERIC, ArrayType, ClassType, NamedType, conditional_type, promoted, select_method, widening,
+    DECLARED, FLOATING, INTEGRAL, NUMERIC, ArrayType, ClassType, NamedType, conditional_type, promoted, select_method, widening,
 )
 
 
@@ -595,14 +595,33 @@ class SourceAnalyzer(NativeArrayAnalyzer, LocalInferenceAnalyzer):
                 node.symbol = field.native_storage
             return
         if kind == "call":
-            for argument in node.children:
-                self.expression(argument, assigned)
+            singleton = False
+            for index, argument in enumerate(node.children):
+                if argument.kind == "native_singleton_array_argument":
+                    if (not self.native_array_domain or self.method is None
+                            or self.current_field is not None or self.current_native_initializer is not None
+                            or index != len(node.children) - 1):
+                        argument.token.error("native fresh array argument requires the final ordinary static-call argument",
+                                             code="java.unsupported.array-storage")
+                    checked_singleton_argument(argument, bind=True)
+                    argument.flow_outcomes = (frozenset(assigned), frozenset(assigned))
+                    singleton = True
+                else:
+                    self.expression(argument, assigned)
                 if argument.dtype == "void":
                     argument.token.error("void value cannot be a method argument")
             method = (self.project.resolve_call(self, node) if self.project is not None
                       else select_method(self.methods, node))
             if method is None:
                 node.token.error("unresolved same-class static method " + str(op))
+            if singleton and (method.owner != self.program.name or node.value != method.token.text
+                    or node.token.text != method.token.text or "static" not in method.modifiers
+                    or len(method.parameter_types) != len(node.children)
+                    or method.parameter_types[-1] != ArrayType("int")
+                    or any(dtype not in DECLARED for dtype in method.parameter_types[:-1])
+                    or any(argument.dtype not in DECLARED for argument in node.children[:-1])):
+                node.token.error("native fresh array argument requires a same-class static call with a scalar prefix and final int[] formal",
+                                 code="java.unsupported.array-storage")
             if self.current_native_initializer is not None and self.current_field is None:
                 node.token.error("static initializer calls require managed exception and initialization propagation",
                                  code="java.unsupported.static-initialization")
