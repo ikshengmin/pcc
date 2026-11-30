@@ -1454,10 +1454,19 @@ def _emit_prepared_aarch64_darwin_lines_active(
                 if exceptional_block:
                     metadata_labels.add(_block_label(func.name, exceptional_block))
         lines = _thread_trampoline_branches(lines, metadata_labels)
-        lines = _fold_cond_branch_to_fallthrough(
-            lines,
-            cold_fallthrough_edges,
-        )
+        # This fresh proof list is owned by this ordinary emission. The
+        # public/direct helper and custom timers keep their ordered search.
+        from .indexed_phase_timing import worker_owned_finalize_timing_is_stable
+        if (_fold_cond_branch_to_fallthrough is _ORIGINAL_LEGACY_COND_FALLTHROUGH
+                and (phase_timing is None or worker_owned_finalize_timing_is_stable(phase_timing))):
+            lines = _fold_cond_branch_to_fallthrough_owned(
+                lines, cold_fallthrough_edges,
+            )
+        else:
+            lines = _fold_cond_branch_to_fallthrough(
+                lines,
+                cold_fallthrough_edges,
+            )
         lines = _drop_fallthrough_uncond_branches(lines)
         lines = _drop_unreferenced_empty_local_labels(lines, metadata_labels)
         # Last: liveness needs the final branches and labels of each function.
@@ -3005,9 +3014,25 @@ def _drop_loop_separator_nops(lines: list[str]) -> list[str]:
     return out
 
 
+def _first_cold_fallthrough_edge_ordinals(
+    eligible_edges: list[tuple[str, str, str]],
+) -> dict[str, int]:
+    """Index the private ordered producer list without copying its triples."""
+    first: dict[str, int] = {}
+    edge_index = 0
+    while edge_index < len(eligible_edges):
+        source_label, _error_target, _success_target = eligible_edges[edge_index]
+        if source_label not in first:
+            first[source_label] = edge_index
+        edge_index += 1
+    return first
+
+
 def _fold_cond_branch_to_fallthrough(
     lines: list[str],
     eligible_edges: list[tuple[str, str, str]],
+    *,
+    _owned_proof_index: dict[str, int] | None = None,
 ) -> list[str]:
     """Invert only IR-proven canonical error checks around a next block.
 
@@ -3034,11 +3059,16 @@ def _fold_cond_branch_to_fallthrough(
             if not local_label.startswith("L_pcc_smap"):
                 current_error_target = ""
                 current_success_target = ""
-                for source_label, error_target, success_target in eligible_edges:
-                    if local_label == source_label:
-                        current_error_target = error_target
-                        current_success_target = success_target
-                        break
+                if _owned_proof_index is None:
+                    for source_label, error_target, success_target in eligible_edges:
+                        if local_label == source_label:
+                            current_error_target = error_target
+                            current_success_target = success_target
+                            break
+                else:
+                    edge_index = _owned_proof_index.get(local_label, -1)
+                    if edge_index >= 0:
+                        _source_label, current_error_target, current_success_target = eligible_edges[edge_index]
         elif _is_function_label(lines[index]):
             current_error_target = ""
             current_success_target = ""
@@ -3101,6 +3131,19 @@ def _fold_cond_branch_to_fallthrough(
         out.append(lines[index])
         index += 1
     return out
+
+
+_ORIGINAL_LEGACY_COND_FALLTHROUGH = _fold_cond_branch_to_fallthrough
+
+
+def _fold_cond_branch_to_fallthrough_owned(
+    lines: list[str],
+    eligible_edges: list[tuple[str, str, str]],
+) -> list[str]:
+    return _fold_cond_branch_to_fallthrough(
+        lines, eligible_edges,
+        _owned_proof_index=_first_cold_fallthrough_edge_ordinals(eligible_edges),
+    )
 
 
 def _drop_unreferenced_empty_local_labels(
