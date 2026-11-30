@@ -153,6 +153,24 @@ def factorial(n: int) -> int:
     return out
 
 
+def isqrt(n):
+    """Floor square root of a nonnegative integer, exact at any size.
+
+    Integer Newton iteration from a power of two not below the root, as
+    CPython's result (never through a float, which loses bits above 2**53).
+    """
+    if n < 0:
+        raise ValueError("isqrt() argument must be nonnegative")
+    if n == 0:
+        return 0
+    x = 1 << ((n.bit_length() + 1) // 2)
+    y = (x + n // x) // 2
+    while y < x:
+        x = y
+        y = (x + n // x) // 2
+    return x
+
+
 def gcd(a: int, b: int = 0) -> int:
     if a < 0:
         a = -a

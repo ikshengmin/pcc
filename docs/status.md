@@ -3817,6 +3817,33 @@ in the relevant section or issue and removes the entry.
    Throughput h41-head -> h51-gep, five pairs, no control arm (a screen):
    w1 76232 -> 78463 (+2.9%, 5/5), w4 158290 -> 161421 (+2.0%, 5/5).
    Go/no-go uses `instr` (seconds); lldb `steps` only attributes classes.
+   (as) Metamorphic recovery check (Claude, 2026-11-30, local Mac):
+   `scripts/pcc_ir_metamorph.py` (model `pcc/diagnostics/ir_metamorph.py`,
+   tests `tests/python/test_ir_metamorph.py`) rewrites IR with seeded
+   meaning-preserving mutations (constant unfolding, operator
+   substitution, dead code, stack slot and block reordering, renaming) and
+   reports what the owned passes do not fold back. Execution: two unchanged
+   C programs, both owned pass lists, mutated before and after the passes,
+   300 seeds each, 2400 owned emit/link runs, all equal to the Python
+   model. Gaps on the runtime list, each folded by LLVM 20.1.8 instcombine
+   (labeled reference run): `(a|b)-(a^b)`, `(a|b)-(a&b)` and `(a^b)+(a&b)`
+   stay instead of `a&b`, `a^b`, `a|b`; `sub x, C` stays instead of the
+   canonical `add x, -C` (also in `py_int_mul.py` IR). Pass order: a second
+   runtime-list run still changes the C corpus, where instsimplify folds a
+   zero-offset GEP that appears after its last run (instcombine does not
+   apply that fold) and jump-thread removes an empty forwarding block (no
+   simplifycfg follows it); `py_int_mul.py` IR is stable. No ceiling is
+   measured, so none of these is a candidate yet. mem2reg orders new phis
+   by alloca name (`sorted(uses.keys())`): a rename changes IR text, not
+   meaning; the tool normalizes phi order and literal spelling. Repro:
+   `uv run python scripts/pcc_ir_metamorph.py recover FILE.ll` and
+   `... idempotence FILE.ll` (default `--passes runtime`). Met while
+   compiling the tool with pcc and fixed: `2 * math.factorial(n)` failed
+   PCC-PY-COMPILE-001 in `--python-library` compiles (native result not
+   recorded as owned) and each factorial step leaked the previous product
+   and the boxed factor; `pcc/stdlib/math.py` had no `isqrt`, so the four
+   `test_native_math_isqrt.py` nodes failed on HEAD. The python-library
+   lowering is checked in IR only; no program executes it.
    P0 exact ranking (Claude, 2026-11-26; supersedes the static-mix
    estimate): lldb single-stepped 200000 instructions of the handler's
    main thread (one worker) for the self runtime and for the clang -O2

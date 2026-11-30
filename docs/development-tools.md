@@ -47,6 +47,7 @@ Performance/build runs follow [validation-workflow.md](validation-workflow.md).
 | `scripts/pcc_explain_cache.py` | Why a cache entry missed. First stop for "it rebuilt everything again". |
 | `scripts/pcc_explain_fallback.py` | Why a module needed the libpython fallback. |
 | `scripts/pcc_ir_diff.py` | Structural IR diff — use instead of `diff` when asking "did my change alter codegen?" |
+| `scripts/pcc_ir_metamorph.py` | Seeded meaning-preserving IR mutations (`pcc/diagnostics/ir_metamorph.py`). `mutate` writes a variant to compile and run against the original (an optimizer or backend bug that depends on spelling, order or constant shape changes the result); `recover` lists what an owned pass list does not fold back after a mutation; `idempotence` lists functions a pass list still changes on its own output. Names, phi order and literal spelling are normalized before comparing. |
 | `scripts/pcc_passes_explain.py --telemetry PATH` | Read observed IR-pass JSONL in recorded order, preserving run/cache/skip/error status. Without a receipt reports UNKNOWN. Does not infer native ownership or useful IR changes from configuration or byte counts. |
 | `scripts/pcc_gc_viewer.py`, `scripts/pcc_trace_viewer.py` | GC state / runtime trace inspection. |
 | `scripts/probe_stage1_closure.py` | Is a module inside the no-libpython stage1 closure. |

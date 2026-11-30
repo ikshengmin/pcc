@@ -187,14 +187,24 @@ class NativeMathLoweringMixin:
                 [acc, i_box],
                 name=self._fresh("math.fact.mul"),
             )
+            # py_int_mul borrows both operands and returns a new reference:
+            # the previous product and the boxed factor die here, every step.
+            self._gc_release(i_box, "math.fact.ibox")
+            self._gc_release(acc, "math.fact.acc")
             self.builder.store(new_acc, acc_slot)
+            self._emit_post_call_err_check(
+                getattr(args[0], "span", None), error_value=new_acc,
+            )
             nxt = self.builder.add(
                 i_cur, ir.Constant(_I64, 1), name=self._fresh("math.fact.next")
             )
             self.builder.store(nxt, i_slot)
             self.builder.branch(cond_bb)
             self.builder.position_at_end(end_bb)
-            return self.builder.load(acc_slot, name=self._fresh("math.fact.result"))
+            result = self.builder.load(acc_slot, name=self._fresh("math.fact.result"))
+            # The product is a new reference; consumers take or release it.
+            self._note_owned_object_value(result)
+            return result
         if kind == "math.isqrt" and len(args) == 1 and not kwargs:
             # isqrt(n): bignum-correct integer square root (floor sqrt) via the
             # py_int_isqrt C helper (integer Newton iteration on boxed ints — it
@@ -207,8 +217,17 @@ class NativeMathLoweringMixin:
                 [arg_obj],
                 name=self._fresh("math.isqrt"),
             )
+            # Hold the new reference across the error edge and the operand's
+            # release, then hand it on as the block's last value, as the
+            # factorial product does: a consuming output slot accepts only a
+            # result its producer defined last.
+            res_slot = self._alloca_in_entry(res.type, name="math.isqrt.result.addr")
+            self.builder.store(res, res_slot)
             self._emit_post_call_err_check(getattr(args[0], "span", None))
-            return res
+            self._gc_release_if_owned(arg_obj, args[0])
+            result = self.builder.load(res_slot, name=self._fresh("math.isqrt.result"))
+            self._note_owned_object_value(result)
+            return result
         if kind == "math.floor" and len(args) == 1 and not kwargs:
             raw = self._emit_expr(args[0])
             value = self._to_double(raw, args[0].ty)
