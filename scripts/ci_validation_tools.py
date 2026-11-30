@@ -170,7 +170,12 @@ def main():
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=False)
     receipt, environment = {}, {}
-    tools = {"cpp": ("g++", "clang"), "java": ("java", "javac", "clang"), "go": ("go",),
+    # The C++17 reference is clang++, as in the cpp17 job: G++ rejects valid
+    # C++17 (accepted DRs such as CWG 482 and CWG 2394, contextual nullptr_t
+    # conversion), accepts invalid originals and leaves padding nonzero in
+    # value-initialization (the maintainer's decision, 2026-12-01). G++ stays
+    # an audited tool for diagnostic observations, not the oracle.
+    tools = {"cpp": ("clang++", "g++", "clang"), "java": ("java", "javac", "clang"), "go": ("go",),
              "rust": ("rustc", "cc"), "shared": ("cc", "as", "ld", "clang", "rustc"),
              "ci-contracts": ()}[args.domain]
     for name in tools:
@@ -195,8 +200,8 @@ def main():
                          "path_lookup": name == "clang"}
     if args.domain == "java":
         bind_java_darwin_clang(environment, receipt)
-    if "g++" in receipt and receipt["g++"]["status"] == "AVAILABLE":
-        environment["PCC_CPP_ORACLE"] = receipt["g++"]["invocation"]
+    if "clang++" in receipt and receipt["clang++"]["status"] == "AVAILABLE":
+        environment["PCC_CPP_ORACLE"] = receipt["clang++"]["invocation"]
     if "go" in receipt and receipt["go"]["status"] == "AVAILABLE":
         environment["PCC_GO_REFERENCE"] = receipt["go"]["invocation"]
         environment["PCC_GO_REFERENCE_CACHE"] = str(args.out / "go-cache")

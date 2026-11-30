@@ -162,7 +162,7 @@ def test_member_template_host_artifact_owned_and_deterministic(owned_only, name,
 
 
 def _reference_compiler():
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler, 'explicit C++17 reference compiler unavailable; set PCC_CPP_ORACLE'
     return compiler
 

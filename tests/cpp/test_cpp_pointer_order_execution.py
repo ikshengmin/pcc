@@ -30,7 +30,7 @@ def test_public_pointer_order_executes_at_both_optimization_levels(opt, tmp_path
 @pytest.mark.parametrize('name,parameters,left,right', INVALID_OPERANDS,
                          ids=[row[0] for row in INVALID_OPERANDS])
 def test_invalid_order_operands_are_rejected_by_real_cpp17(op, name, parameters, left, right, tmp_path):
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler, 'explicit C++17 reference is required'
     source = tmp_path / (name + '.cpp')
     source.write_text('bool f(' + parameters + '){return ' + left + op + right + ';}')

@@ -171,7 +171,7 @@ def test_namespace_diagnostics(source, code):
 @pytest.mark.parametrize("name,units,value", CASES, ids=[case[0] for case in CASES])
 def test_namespace_owned_execution_and_explicit_cpp17_reference(tmp_path, monkeypatch, name, units, value):
     assert sys.platform == "linux" and platform.machine() in ("x86_64", "AMD64")
-    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "g++"))
+    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "clang++"))
     assert compiler, "explicit development oracle unavailable"
     with monkeypatch.context() as guard:
         def forbidden(*args, **kwargs):

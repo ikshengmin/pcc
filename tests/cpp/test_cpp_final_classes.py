@@ -94,7 +94,7 @@ def test_pinned_half_head_and_contextual_final_actual_owned_and_cpp17_reference(
 @pytest.mark.integration
 @pytest.mark.pcc_gate(platforms=("linux",), machines=("x86_64", "amd64"))
 def test_exact_invalid_final_sources_are_also_rejected_by_cpp17_reference(tmp_path):
-    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "g++"))
+    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "clang++"))
     assert compiler, "explicit C++17 oracle unavailable"
     for name, source, _ in INVALID:
         path = tmp_path / (name + ".cpp")

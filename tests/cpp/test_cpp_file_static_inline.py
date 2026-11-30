@@ -35,7 +35,7 @@ def test_file_static_inline_executes_against_explicit_cpp17(tmp_path):
     artifact = compile_host_cpp(UNITS)
     owned = tmp_path / "owned"
     write_host_executable(artifact, owned)
-    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "g++"))
+    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "clang++"))
     assert compiler
     reference = compile_reference_cpp(UNITS, tmp_path / "reference", compiler=compiler)
     expected = Execution(42, struct.pack("<i", 42), b"")

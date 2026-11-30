@@ -253,7 +253,7 @@ def test_c_object_external_names_and_storage_have_an_independent_observer(tmp_pa
     helper = ('extern "C"{extern int marker;extern unsigned long long wide;extern int*selected;}'
               'extern "C" int inspect_objects(){if(marker!=-123456789)return 1;'
               'if(wide!=0xfedcba9876543210ULL||selected!=&marker)return 2;return 42;}')
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler
     oracle = compile_reference_cpp((('observer.cpp', source), ('helper.cpp', helper)),
                                    tmp_path / 'reference', compiler=compiler)

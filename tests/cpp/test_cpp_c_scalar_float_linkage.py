@@ -72,7 +72,7 @@ def test_c_float_double_native_registers_match_real_cpp17_reference(tmp_path):
     write_host_executable(artifact,binary)
     expected = Execution(42,struct.pack('<i',42),b'')
     record_execution(binary,expected)
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE','g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler
     reference = compile_reference_cpp((('caller.cpp',CALLER),('provider.cpp',PROVIDER)),tmp_path/'reference',compiler=compiler)
     record_execution(reference,expected)

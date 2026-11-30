@@ -173,7 +173,7 @@ def test_const_record_c_pointer_has_independent_owned_layout_observer(tmp_path, 
     record_execution(binary, expected)
     (tmp_path / 'observer.s').write_text(assembly)
     (tmp_path / 'owned.o').write_bytes(first.objects[0])
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler
     reference = (declaration + 'extern "C" unsigned long long inspect_record(const AbiRecord*r){'
                  'if(r->tag!=-123456789||r->signed_value!=-72623859790382856LL)return 0ULL;return r->wide;}')

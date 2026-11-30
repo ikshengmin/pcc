@@ -163,7 +163,7 @@ def test_cpp_control_owned_execution_matches_explicit_cpp17_reference(
     assert sys.platform == "linux" and platform.machine() in ("x86_64", "AMD64"), (
         "this execution adapter requires Linux x86_64; not a skipped qualification"
     )
-    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "g++"))
+    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "clang++"))
     assert compiler, "explicit C++17 oracle unavailable; set PCC_CPP_ORACLE"
     units = (("control.cpp", source),)
     with monkeypatch.context() as guard:

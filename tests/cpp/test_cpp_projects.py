@@ -597,7 +597,7 @@ def test_cpp_project_host_failure_preserves_evidence_and_never_runs_xmltest(
 
 @pytest.mark.integration
 def test_cpp_tinyxml2_explicit_cpp17_reference_oracle(tmp_path):
-    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "g++"))
+    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "clang++"))
     assert compiler, "explicit C++17 oracle unavailable; set PCC_CPP_ORACLE"
     fixture = load_project()
     binary = compile_project_oracle(fixture, tmp_path, compiler=compiler)
@@ -639,7 +639,7 @@ def test_cpp_tinyxml2_native_linux_windows_project_exact_outcome(
 
 @pytest.mark.integration
 def test_cpp_tinyxml2_upstream_tests_explicit_cpp17_reference_oracle(tmp_path):
-    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "g++"))
+    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "clang++"))
     assert compiler, "explicit C++17 oracle unavailable; set PCC_CPP_ORACLE"
     fixture = load_project(variant="upstream-tests")
     binary = compile_project_oracle(fixture, tmp_path, compiler=compiler)

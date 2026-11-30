@@ -145,14 +145,15 @@ def test_aggregate_is_required_even_for_failed_cancelled_or_missing_producer():
     assert "other-platform-native-wheel" not in text
 
 
-def test_cpp_tools_bind_direct_clang_path_and_preserve_gpp():
+def test_cpp_tools_bind_clang_reference_and_preserve_gpp():
     tree = ast.parse((ROOT / "scripts/ci_validation_tools.py").read_text())
     assignments = [node for node in ast.walk(tree) if isinstance(node, ast.Assign)
                    and any(isinstance(target, ast.Name) and target.id == "tools" for target in node.targets)]
     mapping = assignments[0].value.value
-    assert ast.literal_eval(mapping)["cpp"] == ("g++", "clang")
+    # clang++ is the C++17 reference; g++ and the PATH clang stay audited.
+    assert ast.literal_eval(mapping)["cpp"] == ("clang++", "g++", "clang")
     text = (ROOT / "scripts/ci_validation_tools.py").read_text()
-    assert 'environment["PCC_CPP_ORACLE"] = receipt["g++"]["invocation"]' in text
+    assert 'environment["PCC_CPP_ORACLE"] = receipt["clang++"]["invocation"]' in text
     assert '"path_lookup": name == "clang"' in text
     assert 'shutil.which(name) != row["invocation"]' in text
 

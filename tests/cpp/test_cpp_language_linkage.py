@@ -195,7 +195,7 @@ def test_c_eight_argument_entry_is_observed_by_independent_amd64_assembly(tmp_pa
     (tmp_path / 'observer.s').write_text(assembly)
     helper = ('extern "C" long long c_check(long long,long long,long long,long long,long long,long long,long long,long long);'
               'extern "C" long long observe(){return c_check(-5000000000000LL,81985529216486895LL,-3,4,-5,6,-7,8);}')
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler
     oracle = compile_reference_cpp((("entry.cpp", source), ("observer.cpp", helper)),
                                    tmp_path / 'reference', compiler=compiler)

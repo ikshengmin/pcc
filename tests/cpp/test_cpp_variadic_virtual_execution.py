@@ -69,7 +69,7 @@ def run_checked(command, log, timeout):
 
 @pytest.mark.parametrize('name', CASES)
 def test_variadic_virtual_originals_cold_twice_and_cpp17(name, tmp_path):
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler, 'real C++17 G++ reference compiler is required'
     source = FIXTURES / (name + '.cpp')
     original = source.read_bytes()

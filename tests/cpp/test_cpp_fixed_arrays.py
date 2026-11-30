@@ -193,7 +193,7 @@ def test_array_pointer_mangle_and_row_stride_have_an_independent_observer(tmp_pa
     (tmp_path/'observer.s').write_text(assembly)
     helper = ('int sum(const int a[][3]);extern "C" int inspect_array(){'
               'const int a[2][3]={{0,17,0},{0,0,25}};return sum(a);}')
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler
     oracle = compile_reference_cpp((('array-abi.cpp', source), ('observer.cpp', helper)),
                                    tmp_path/'reference', compiler=compiler)

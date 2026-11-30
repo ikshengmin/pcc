@@ -143,7 +143,7 @@ def test_grouped_cpp_names_owned_execution_matches_explicit_cpp17_oracle(
         "this host-owned execution adapter requires Linux x86_64; an unrun "
         "platform must not count as a qualification pass"
     )
-    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "g++"))
+    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "clang++"))
     assert compiler, "explicit development oracle unavailable; set PCC_CPP_ORACLE"
     with monkeypatch.context() as guard:
 

@@ -185,7 +185,7 @@ def test_cpp_void_effects_match_explicit_cpp17_reference(
         "x86_64",
         "AMD64",
     ), "this scalar ABI observer executes Linux x86_64; not a skipped qualification"
-    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "g++"))
+    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "clang++"))
     assert compiler, "explicit C++17 oracle unavailable; set PCC_CPP_ORACLE"
     units = (("void.cpp", source),)
     support = (OWNED_ASSEMBLY,) if observe else ()

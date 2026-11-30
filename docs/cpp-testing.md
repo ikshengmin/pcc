@@ -24,17 +24,21 @@ commands use the normal six workers. Every invocation includes `-x`.
 ```bash
 uv run pytest -x -vv --tb=short -m 'not integration' tests/cpp
 uv run pytest -x -vv --tb=short -m integration tests/cpp/test_cpp_owned_execution.py
-PCC_CPP_ORACLE=/path/to/g++ uv run pytest -x -vv --tb=short -m integration \
+PCC_CPP_ORACLE=/path/to/clang++ uv run pytest -x -vv --tb=short -m integration \
   tests/cpp/test_cpp_projects.py::test_cpp_tinyxml2_explicit_cpp17_reference_oracle
 PCC_PLATFORM_TEST_COMPILER=/path/to/pcc1 PCC_RUNTIME_ARCHIVE=/path/to/verified-runtime.a \
   uv run pytest -x -vv --tb=short -m integration \
   tests/cpp/test_cpp_projects.py::test_cpp_tinyxml2_native_linux_windows_project_exact_outcome
-PCC_CPP_ORACLE=/path/to/g++ uv run pytest -x -vv --tb=short -m integration \
+PCC_CPP_ORACLE=/path/to/clang++ uv run pytest -x -vv --tb=short -m integration \
   tests/cpp/test_cpp_projects.py::test_cpp_tinyxml2_upstream_tests_explicit_cpp17_reference_oracle
 PCC_PLATFORM_TEST_COMPILER=/path/to/pcc1 PCC_RUNTIME_ARCHIVE=/path/to/verified-runtime.a \
   uv run pytest -x -vv --tb=short -m integration \
   tests/cpp/test_cpp_projects.py::test_cpp_tinyxml2_upstream_tests_native_linux_windows_project
 ```
+
+The C++17 reference is clang++ (`PCC_CPP_ORACLE`, default `clang++`), in CI as in the
+cpp17 job: g++ rejects valid C++17 that accepted DRs allow, accepts some invalid originals and
+leaves padding nonzero in value-initialization.
 
 `PCC_PLATFORM_TEST_COMPILER` reuses the existing Linux/Windows platform C integration fixture;
 there is no second C++ compiler-selection convention. This native adapter admits

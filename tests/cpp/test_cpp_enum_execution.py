@@ -41,7 +41,7 @@ def compare_observer(tmp_path, monkeypatch, source, assembly, reference):
     record_execution(binary, expected)
     (tmp_path / "observer.s").write_text(assembly)
     (tmp_path / "entry.cpp").write_text(source)
-    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "g++"))
+    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "clang++"))
     assert compiler, "explicit C++17 reference unavailable"
     oracle = compile_reference_cpp((("entry.cpp", source), ("observer.cpp", reference)),
                                    tmp_path / "reference", compiler=compiler)
@@ -111,7 +111,7 @@ def test_enum_exports_preserve_nominal_substitutions_against_cpp17_reference(tmp
     artifact = owned_artifact((("enum-exports.cpp", source),), monkeypatch)
     unit, output = tmp_path / "enum-exports.cpp", tmp_path / "reference.s"
     unit.write_text(source)
-    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "g++"))
+    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "clang++"))
     assert compiler, "explicit C++17 ABI reference unavailable"
     result = subprocess.run([compiler, "-std=c++17", "-pedantic-errors", "-O0",
                              "-S", str(unit), "-o", str(output)], capture_output=True, timeout=20)

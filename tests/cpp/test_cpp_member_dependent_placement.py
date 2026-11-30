@@ -159,7 +159,7 @@ def test_cold_nondependent_placement_is_checked(name, definition, expression, co
 def test_cold_nondependent_reference_rejects(name, definition, expression, code, tmp_path):
     import os
     import shutil
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler, 'existing project C++ reference compiler required'
     path = tmp_path / (name + '.cpp')
     path.write_text(cold_source(definition, expression))
@@ -212,7 +212,7 @@ def test_concrete_placement_actual_odr_use_reference_rejects(
     import os
     import shutil
     import json
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler
     # Preserve the exact cold TU as a prefix. Only this NEW control requests
     # the member specialization. Neither original fixture nor PCC gate changes.

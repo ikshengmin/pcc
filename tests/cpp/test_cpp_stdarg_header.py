@@ -61,7 +61,7 @@ def test_stdarg_originals_execute_against_real_cpp17_reference(header, tmp_path,
         guard.setattr(subprocess, 'Popen', forbidden)
         artifact = compile_host_cpp((('stdarg.cpp', preprocess_cpp(source)),))
         write_host_executable(artifact, tmp_path / 'owned')
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler
     reference = compile_reference_cpp(units, tmp_path / 'reference', compiler=compiler)
     expected = Execution(42, struct.pack('<i', 42), b'')

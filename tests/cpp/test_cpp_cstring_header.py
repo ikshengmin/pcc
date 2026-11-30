@@ -239,7 +239,7 @@ def test_public_cstring_declarations_execute_against_explicit_reference(source, 
     unit = tmp_path / 'cstring.cpp'
     unit.write_text(source)
     oracle = tmp_path / 'oracle'
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler
     result = subprocess.run([compiler, '-std=c++17', '-pedantic-errors', '-O0', str(unit), '-o', str(oracle)],
                             capture_output=True, timeout=20)
@@ -283,7 +283,7 @@ def test_original_conditional_header_program_is_accepted_by_explicit_reference(t
     owned.write_bytes(executable)
     owned.chmod(0o700)
     record_execution(owned, Execution(42, b'', b''))
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler
     binary = tmp_path / 'reference'
     result = subprocess.run([compiler, '-std=c++17', '-pedantic-errors', '-O0', str(unit), '-o', str(binary)],

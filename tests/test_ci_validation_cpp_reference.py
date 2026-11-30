@@ -30,9 +30,11 @@ def test_cpp17_platform_uses_one_qualified_reference_for_the_unmodified_suite():
     assert 'continue-on-error' not in job and '|| true' not in job
     assert job.count('--timeout 90 --auto-tree-rss-ceiling-bytes 1073741824 --min-tree-rss-bytes 1073741824') == 4
     assert job.count('--performance-lock --process-rss-history') == 4
-    # This independent source-lane tool binding is not silently replaced.
+    # The source lanes bind the same normative reference compiler (the
+    # maintainer's decision, 2026-12-01); g++ stays an audited tool only.
     owner = (ROOT / 'scripts/ci_validation_tools.py').read_text()
-    assert 'environment["PCC_CPP_ORACLE"] = receipt["g++"]["invocation"]' in owner
+    assert 'environment["PCC_CPP_ORACLE"] = receipt["clang++"]["invocation"]' in owner
+    assert 'receipt["g++"]["invocation"]' not in owner
 
 
 def modeled_compiler(tmp_path, monkeypatch, *, positive_accepts, negative_rejects,

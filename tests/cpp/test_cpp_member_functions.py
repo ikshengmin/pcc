@@ -43,7 +43,7 @@ def test_method_exports_match_independent_cpp17_reference(tmp_path, monkeypatch)
     artifact = compile_host_cpp((('exports.cpp', source),))
     unit, output = tmp_path / 'exports.cpp', tmp_path / 'reference.s'
     unit.write_text(source)
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler
     result = subprocess.run([compiler, '-std=c++17', '-pedantic-errors', '-O0', '-S', str(unit), '-o', str(output)], capture_output=True, timeout=20)
     assert result.returncode == 0, result.stderr
@@ -195,7 +195,7 @@ def test_pointer_receiver_original_source_executes_with_foreign_object_fixture(c
     expected = Execution(42, struct.pack('<i',42), b'')
     record_execution(binary, expected)
     (tmp_path/'provider.s').write_text(assembly)
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE','g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler
     reference = compile_reference_cpp(((case[0]+'.cpp',source),('provider.cpp',provider)),tmp_path/'reference',compiler=compiler)
     record_execution(reference, expected)
@@ -226,7 +226,7 @@ def test_pointer_method_this_and_stack_slots_observed_by_independent_assembly(tm
     expected=Execution(42,struct.pack('<i',42),b'');record_execution(binary,expected)
     (tmp_path/'observer.s').write_text(observer);(tmp_path/'provider.s').write_text(assembly)
     body=header+'int S::check(int a,int b,int c,int d,int e,int f,int g,int h)const{return x+a+b+c+d+e+f+g+h;}'
-    compiler=shutil.which(os.environ.get('PCC_CPP_ORACLE','g++'));assert compiler
+    compiler=shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'));assert compiler
     reference=compile_reference_cpp((('caller.cpp',source),('body.cpp',body),('provider.cpp',provider)),tmp_path/'reference',compiler=compiler)
     record_execution(reference,expected)
 
@@ -242,6 +242,6 @@ def test_pointer_member_calls_between_independent_cpp_translation_units(tmp_path
     binary=tmp_path/'owned';write_host_executable(artifact,binary)
     expected=Execution(42,struct.pack('<i',42),b'');record_execution(binary,expected)
     (tmp_path/'provider.s').write_text(assembly)
-    compiler=shutil.which(os.environ.get('PCC_CPP_ORACLE','g++'));assert compiler
+    compiler=shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'));assert compiler
     reference=compile_reference_cpp(units+(('provider.cpp',provider),),tmp_path/'reference',compiler=compiler)
     record_execution(reference,expected)

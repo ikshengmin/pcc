@@ -150,7 +150,7 @@ def execute_and_compare(tmp_path, monkeypatch, units, value):
     assert sys.platform == "linux" and platform.machine() in ("x86_64", "AMD64"), (
         "this execution adapter requires Linux x86_64; not a skipped qualification"
     )
-    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "g++"))
+    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "clang++"))
     assert compiler, "explicit C++17 oracle unavailable; set PCC_CPP_ORACLE"
     with monkeypatch.context() as guard:
         def forbidden(*args, **kwargs):
@@ -222,7 +222,7 @@ def test_cpp_pointer_mangled_exports_match_explicit_gpp17_assembly(tmp_path, mon
         owned = compile_host_cpp((("pointer-abi.cpp", source),))
     unit, output = tmp_path / "pointer-abi.cpp", tmp_path / "reference.s"
     unit.write_text(source, encoding="utf-8")
-    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "g++"))
+    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "clang++"))
     assert compiler, "explicit G++17 ABI oracle unavailable"
     result = subprocess.run([compiler, "-std=c++17", "-pedantic-errors", "-O0",
                              "-S", str(unit), "-o", str(output)], capture_output=True, timeout=20)

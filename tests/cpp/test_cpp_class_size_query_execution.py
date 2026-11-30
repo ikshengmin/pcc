@@ -24,7 +24,7 @@ def test_class_size_originals_match_cpp17(name, units, tmp_path, monkeypatch):
 @pytest.mark.integration
 @pytest.mark.parametrize('name,source,code', INVALID, ids=[row[0] for row in INVALID])
 def test_invalid_class_size_originals_fail_reference(name, source, code, tmp_path):
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler, 'explicit C++17 negative reference is required'
     unit = tmp_path / (name+'.cpp')
     unit.write_text(source)

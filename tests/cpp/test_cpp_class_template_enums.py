@@ -98,7 +98,7 @@ def test_unmodeled_class_template_enums_keep_an_explicit_capability_code(name):
 
 
 def oracle():
-    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "g++"))
+    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "clang++"))
     assert compiler, "explicit C++17 oracle unavailable; set PCC_CPP_ORACLE"
     return compiler
 

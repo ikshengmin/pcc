@@ -78,7 +78,7 @@ def test_owned_arguments_physical_includes_logical_line_and_original_spelling(
 
 @pytest.mark.parametrize("lang,ext,std", LANGUAGES)
 def test_preprocessor_reference_same_source_and_switch(tmp_path, monkeypatch, capsys, lang, ext, std):
-    oracle = shutil.which(os.environ.get("PCC_CPP_ORACLE", "g++") if lang == "cpp" else "gcc")
+    oracle = shutil.which(os.environ.get("PCC_CPP_ORACLE", "clang++") if lang == "cpp" else "gcc")
     assert oracle, "a real C/C++ preprocessing reference is required"
     monkeypatch.chdir(tmp_path)
     Path("a").mkdir(); Path("b").mkdir()
@@ -135,7 +135,7 @@ def test_shared_directory_keeps_its_system_classification(tmp_path, monkeypatch,
     source = Path("probe." + ext)
     source.write_text("#include <priority.h>\nPRIORITY\n")
     args = ["-E", "-P", "-Ialias", "-Iuser", "-isystem", "system", "-nostdinc", source.name]
-    oracle = shutil.which(os.environ.get("PCC_CPP_ORACLE", "g++") if lang == "cpp" else "gcc")
+    oracle = shutil.which(os.environ.get("PCC_CPP_ORACLE", "clang++") if lang == "cpp" else "gcc")
     assert oracle
     reference = subprocess.run([oracle, *args], capture_output=True, text=True, timeout=8)
     assert reference.returncode == 0 and reference.stdout.strip() == "2", reference.stderr

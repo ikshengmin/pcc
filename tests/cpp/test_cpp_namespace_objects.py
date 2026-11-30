@@ -182,7 +182,7 @@ def test_namespace_data_names_and_full_width_storage_have_an_independent_observe
     helper = ('namespace n{extern int value;extern unsigned long long bits;}'
               'extern "C" int inspect_data(){if(n::value!=17)return 1;'
               'if(n::bits!=0xf123456789abc000ULL)return 1;return 42;}')
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler
     oracle = compile_reference_cpp((('data.cpp', source), ('observer.cpp', helper)),
                                    tmp_path / 'reference', compiler=compiler)
@@ -221,7 +221,7 @@ def test_public_namespace_object_artifact_executes_without_external_build_tools(
     source = tmp_path / 'public.cpp'
     source.write_text(PUBLIC_SOURCE)
     oracle = tmp_path / 'oracle'
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler
     result = subprocess.run([compiler, '-std=c++17', '-pedantic-errors', '-O0', str(source), '-o', str(oracle)],
                             capture_output=True, timeout=20)

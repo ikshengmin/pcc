@@ -112,7 +112,7 @@ def test_preserved_va_list_storage_original_executes_against_cpp17_reference(tmp
         guard.setattr(subprocess,'Popen',forbidden)
         artifact=compile_host_cpp(owned_units(VA_LIST_STORAGE_UNITS))
         write_host_executable(artifact,tmp_path/'owned')
-    compiler=shutil.which(os.environ.get('PCC_CPP_ORACLE','g++'))
+    compiler=shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler
     reference=compile_reference_cpp(VA_LIST_STORAGE_UNITS,tmp_path/'reference',compiler=compiler)
     expected=Execution(42,struct.pack('<i',42),b'')

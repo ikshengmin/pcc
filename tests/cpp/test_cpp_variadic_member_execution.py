@@ -45,7 +45,7 @@ def test_variadic_members_execute_against_real_cpp17(name, units, tmp_path, monk
     except Exception as error:
         owned_error = error
         (tmp_path/'owned-error.txt').write_text(traceback.format_exc())
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler, 'an actual C++17 reference compiler is required'
     try:
         reference = compile_reference_cpp(units, tmp_path/'reference', compiler=compiler)

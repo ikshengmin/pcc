@@ -132,7 +132,7 @@ def test_unmodeled_virtual_class_template_shapes_keep_an_explicit_capability_cod
 
 
 def oracle():
-    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "g++"))
+    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "clang++"))
     assert compiler, "explicit C++17 oracle unavailable; set PCC_CPP_ORACLE"
     return compiler
 

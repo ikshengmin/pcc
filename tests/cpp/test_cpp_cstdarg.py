@@ -63,7 +63,7 @@ def test_cstdarg_originals_execute_against_explicit_cpp17_reference(name,source,
         first=compile_host_cpp(owned_units(units))
         assert first==compile_host_cpp(owned_units(units))
         write_host_executable(first,tmp_path/'owned')
-    compiler=shutil.which(os.environ.get('PCC_CPP_ORACLE','g++'))
+    compiler=shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler
     reference=compile_reference_cpp(units,tmp_path/'reference',compiler=compiler)
     expected=Execution(42,struct.pack('<i',42),b'')
@@ -178,7 +178,7 @@ def test_variadic_independent_translation_units_match_real_cpp17_reference(tmp_p
         guard.setattr(subprocess,'Popen',forbidden)
         artifact=compile_host_cpp(owned_units(CROSS_TU))
         write_host_executable(artifact,tmp_path/'owned')
-    compiler=shutil.which(os.environ.get('PCC_CPP_ORACLE','g++'))
+    compiler=shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler
     reference=compile_reference_cpp(CROSS_TU,tmp_path/'reference',compiler=compiler)
     expected=Execution(42,struct.pack('<i',42),b'')

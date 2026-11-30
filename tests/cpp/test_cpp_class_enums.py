@@ -181,7 +181,7 @@ def test_member_enum_class_prefix_substitutions_match_independent_symbols(tmp_pa
     artifact = owned_artifact((("member-enum-symbols.cpp", source),), monkeypatch)
     unit, assembly = tmp_path / "member-enum-symbols.cpp", tmp_path / "reference.s"
     unit.write_text(source)
-    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "g++"))
+    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "clang++"))
     assert compiler, "explicit external C++17 reference unavailable"
     result = subprocess.run([compiler, "-std=c++17", "-pedantic-errors", "-O0", "-S", str(unit),
                              "-o", str(assembly)], capture_output=True, timeout=20)

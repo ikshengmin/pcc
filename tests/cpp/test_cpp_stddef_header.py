@@ -116,7 +116,7 @@ def test_stddef_originals_execute_against_real_system_header_reference(units, tm
         write_host_executable(artifact, tmp_path / 'owned')
     expected = Execution(42, struct.pack('<i', 42), b'')
     record_execution(tmp_path / 'owned', expected)
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler, 'C++17 system-header reference compiler is required'
     reference = compile_reference_cpp(units, tmp_path / 'reference', compiler=compiler)
     record_execution(reference, expected)

@@ -29,7 +29,7 @@ def test_member_template_explicit_binding_accepts_program(name, source):
 @pytest.mark.parametrize('name,source', CASES)
 def test_selected_viable_specialization_executes(name, source, tmp_path):
     units = ((name + '.cpp', source),)
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler, 'explicit G++ C++17 reference required'
     reference = compile_reference_cpp(units, tmp_path / 'reference', compiler=compiler)
     owned = tmp_path / 'owned'

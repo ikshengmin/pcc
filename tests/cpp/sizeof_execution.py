@@ -61,7 +61,7 @@ def execute_row_pair(tmp_path, monkeypatch, units, value=42):
         if owned_error is None:
             owned_error = error
         (tmp_path / 'owned-materialization-or-run-error.txt').write_text(traceback.format_exc())
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler, 'explicit C++17 reference is required'
     original_run = subprocess.run
     def observe_reference_build(*args, **kwargs):
@@ -154,7 +154,7 @@ def execute_public_row_pair(source_text, opt, tmp_path, monkeypatch):
     except Exception as error:
         owned_error = error
         (tmp_path / 'owned-build-or-run-error.txt').write_text(traceback.format_exc())
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler, 'explicit C++17 reference is required'
     reference = tmp_path / 'reference'
     result = subprocess.run([compiler, '-std=c++17', '-pedantic-errors', '-O' + str(opt),

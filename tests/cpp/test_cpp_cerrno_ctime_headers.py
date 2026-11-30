@@ -267,7 +267,7 @@ def test_header_originals_execute_against_explicit_cpp17_reference(name, tmp_pat
     unit = tmp_path / 'original.cpp'
     unit.write_text(source)
     oracle = tmp_path / 'oracle'
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler, 'explicit C++17 oracle unavailable; set PCC_CPP_ORACLE'
     result = subprocess.run([compiler, '-std=c++17', '-pedantic-errors', '-O0', str(unit), '-o', str(oracle)],
                             capture_output=True, timeout=20)
@@ -292,7 +292,7 @@ def reference_error_numbers(command, source, tmp_path):
 @pytest.mark.integration
 def test_linux_error_numbers_equal_the_actual_cpp17_library_header(tmp_path):
     assert sys.platform.startswith('linux'), 'the Linux C library reference requires a Linux host'
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler, 'explicit C++17 oracle unavailable; set PCC_CPP_ORACLE'
     values = reference_error_numbers(
         (compiler, '-std=c++17', '-pedantic-errors'),

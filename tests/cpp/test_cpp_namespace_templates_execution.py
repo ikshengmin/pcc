@@ -30,7 +30,7 @@ def test_namespace_template_originals_match_cpp17(name, units, tmp_path, monkeyp
 @pytest.mark.integration
 @pytest.mark.parametrize("name,source,code", INVALID, ids=[row[0] for row in INVALID])
 def test_invalid_namespace_template_original_is_rejected_by_reference(name, source, code, tmp_path):
-    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "g++"))
+    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "clang++"))
     assert compiler, "explicit C++17 negative reference is required"
     unit = tmp_path / (name + ".cpp")
     unit.write_text(source)
@@ -44,7 +44,7 @@ def test_invalid_namespace_template_original_is_rejected_by_reference(name, sour
 @pytest.mark.integration
 @pytest.mark.parametrize("name,source,code", DEFERRED, ids=[row[0] for row in DEFERRED])
 def test_deferred_namespace_template_original_is_valid_reference_only(name, source, code, tmp_path):
-    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "g++"))
+    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "clang++"))
     assert compiler, "explicit C++17 positive reference is required"
     reference = compile_reference_cpp(((name + ".cpp", source),), tmp_path / "reference", compiler=compiler)
     assert_exact(run_executable(reference), Execution(42, struct.pack("<i", 42), b""))
@@ -52,7 +52,7 @@ def test_deferred_namespace_template_original_is_valid_reference_only(name, sour
 
 @pytest.mark.integration
 def test_named_namespace_template_multi_tu_is_valid_reference_only(tmp_path):
-    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "g++"))
+    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "clang++"))
     assert compiler, "explicit C++17 multi-TU reference is required"
     reference = compile_reference_cpp(MULTI_TU_NAMED_TEMPLATE, tmp_path / "reference", compiler=compiler)
     assert_exact(run_executable(reference), Execution(42, struct.pack("<i", 42), b""))
@@ -71,7 +71,7 @@ def test_namespace_template_exports_match_itanium_reference(tmp_path, monkeypatc
             raise AssertionError("owned namespace template compilation invoked an external process")
         guard.setattr(subprocess, "Popen", forbidden)
         artifact = compile_host_cpp((("namespace-template-abi.cpp", source),))
-    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "g++"))
+    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "clang++"))
     assert compiler, "explicit C++17 ABI reference is required"
     unit, output = tmp_path / "namespace-template-abi.cpp", tmp_path / "reference.s"
     unit.write_text(source)

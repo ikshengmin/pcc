@@ -213,7 +213,7 @@ def test_source_boundaries_with_explicit_external_reference(source, accepted):
     import os
     import shutil
     import subprocess
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler, 'explicit C++17 reference compiler unavailable'
     result = subprocess.run(
         [compiler, '-std=c++17', '-pedantic-errors', '-fsyntax-only', '-x', 'c++', '-'],

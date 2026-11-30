@@ -46,7 +46,7 @@ def compile_reference_with_new(units, directory, *, observer=True, force_header=
                           'unsigned char bytes[4];for(unsigned i=0;i<4;++i)bytes[i]=value>>(8*i);'
                           'if(std::fwrite(bytes,1,4,stdout)!=4)return 125;return result;}\n')
         paths.append(str(driver))
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler
     binary, dependencies = directory / 'oracle', directory / 'oracle.d'
     # -MD includes actual system headers: the provider identity is not guessed
@@ -297,7 +297,7 @@ def test_preserved_variadic_placement_original_is_ambiguous_in_cpp17(tmp_path):
     assert error.value.code=='cpp.ambiguous-overload'
     path=tmp_path/'original.cpp'
     path.write_text(source)
-    compiler=shutil.which(os.environ.get('PCC_CPP_ORACLE','g++'))
+    compiler=shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler
     command=[compiler,'-std=c++17','-pedantic-errors','-fsyntax-only',str(path)]
     result=subprocess.run(command,capture_output=True,timeout=30)

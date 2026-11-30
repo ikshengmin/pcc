@@ -25,7 +25,7 @@ CASES = (
 @pytest.mark.parametrize('name,source', CASES)
 def test_original_parameter_and_object_context_execute(name, source, tmp_path):
     units = ((name + '.cpp', source),)
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler
     reference = compile_reference_cpp(units, tmp_path / 'reference', compiler=compiler)
     expected = Execution(42, b'\x2a\x00\x00\x00', b'')

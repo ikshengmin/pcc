@@ -4154,8 +4154,11 @@ in the relevant section or issue and removes the entry.
          access controls), accepts two invalid originals, and leaves padding
          nonzero in value-initialization ([dcl.init]/6 zero-initializes
          padding). Apple clang++ (local Mac, -std=c++17 -pedantic-errors)
-         agrees with every test expectation, including padding zero. Which
-         reference compiler the C++17 lanes use is the maintainer's call.
+         agrees with every test expectation, including padding zero. The
+         maintainer chose clang++ (2026-12-01, "Switch to clang++"): the
+         source lanes bind PCC_CPP_ORACLE to the audited clang++, as the
+         cpp17 job already did, and the tests default to clang++; g++ stays
+         audited for diagnostic observations.
        - By design (project first blockers): TinyXML2 (3),
          fallible-streaming-iterator, go-enry, math/bits, commons-numbers,
          ZXing.

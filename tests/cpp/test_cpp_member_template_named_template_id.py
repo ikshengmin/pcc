@@ -63,7 +63,7 @@ def test_named_private_template_arguments_execute_from_the_declaring_context(nam
         run_executable, write_host_executable,
     )
     units = ((name + '.cpp', source),)
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler
     oracle = compile_reference_cpp(units, tmp_path / 'reference', compiler=compiler)
     owned = tmp_path / 'owned'

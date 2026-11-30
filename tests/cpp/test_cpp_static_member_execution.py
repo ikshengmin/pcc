@@ -69,7 +69,7 @@ def _execute_foreign_fixture(tmp_path, monkeypatch, units, reference_support, as
     expected = Execution(42, struct.pack('<i', 42), b'')
     record_execution(binary, expected)
     record_execution(binary, expected)
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler, 'explicit G++17 reference unavailable'
     reference = compile_reference_cpp(units + reference_support, tmp_path / 'reference', compiler=compiler)
     record_execution(reference, expected)
@@ -116,7 +116,7 @@ def test_static_mangled_exports_match_independent_reference(tmp_path, monkeypatc
         artifact = compile_host_cpp((('static-exports.cpp', source),))
     unit, output = tmp_path / 'static-exports.cpp', tmp_path / 'reference.s'
     unit.write_text(source)
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler, 'explicit G++17 ABI reference unavailable'
     result = subprocess.run([compiler, '-std=c++17', '-pedantic-errors', '-O0', '-S',
                              str(unit), '-o', str(output)], capture_output=True, timeout=20)

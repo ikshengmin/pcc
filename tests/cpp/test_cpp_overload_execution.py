@@ -127,7 +127,7 @@ def test_cpp_overload_host_owned_matches_explicit_cpp17_oracle(
         "x86_64",
         "AMD64",
     ), "the executed overload adapter is Linux x86_64/LP64; not a skipped qualification"
-    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "g++"))
+    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "clang++"))
     assert compiler, "explicit C++17 oracle unavailable; set PCC_CPP_ORACLE"
     units = (("overload.cpp", source),)
     with monkeypatch.context() as guard:

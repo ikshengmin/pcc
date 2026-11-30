@@ -82,7 +82,7 @@ def startup(entry):
 
 
 def compiler():
-    selected = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    selected = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert selected, 'explicit C++17 reference compiler is required'
     return selected
 

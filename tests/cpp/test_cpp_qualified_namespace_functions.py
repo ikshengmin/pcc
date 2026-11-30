@@ -217,7 +217,7 @@ def test_qualified_namespace_same_original_owned_and_reference(tmp_path, monkeyp
     except Exception as error:
         owned_error = error
         (tmp_path / 'owned-error.txt').write_text(traceback.format_exc())
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler, 'explicit C++17 reference required'
     reference = compile_reference_cpp(units, tmp_path / 'reference', compiler=compiler)
     oracle = _capture(reference)
@@ -233,7 +233,7 @@ def test_qualified_namespace_same_original_owned_and_reference(tmp_path, monkeyp
 @pytest.mark.integration
 @pytest.mark.parametrize('source,code', INVALID)
 def test_qualified_namespace_invalid_original_reference(source, code, tmp_path):
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler
     path = tmp_path / 'invalid.cpp'
     path.write_text(source)
@@ -248,7 +248,7 @@ def test_qualified_namespace_invalid_original_reference(source, code, tmp_path):
 @pytest.mark.integration
 @pytest.mark.parametrize('source', DEFERRED)
 def test_remaining_valid_namespace_gaps_reference_only(source, tmp_path):
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler
     path = tmp_path / 'valid-gap.cpp'
     path.write_text(source)

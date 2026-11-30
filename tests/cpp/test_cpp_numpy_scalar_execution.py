@@ -107,7 +107,7 @@ def test_numpy_scalar_all_half_patterns_owned_execution_and_cpp17_reference(
         "x86_64",
         "AMD64",
     ), "this fixture uses an explicit Linux x86_64/LP64 type profile"
-    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "g++"))
+    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "clang++"))
     assert compiler, "explicit C++17 oracle unavailable; set PCC_CPP_ORACLE"
     units = source_units()
     with monkeypatch.context() as guard:
@@ -138,7 +138,7 @@ def test_cpp_stream_observer_preserves_signed_and_full_width_bytes(
         "x86_64",
         "AMD64",
     ), "the raw scalar stream observer executes Linux x86_64 only"
-    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "g++"))
+    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "clang++"))
     assert compiler, "explicit C++17 oracle unavailable; set PCC_CPP_ORACLE"
     units = (
         (

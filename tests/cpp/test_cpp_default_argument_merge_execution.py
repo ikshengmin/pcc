@@ -75,7 +75,7 @@ def test_merge_originals_match_cpp17_with_exact_receipts(name, units, tmp_path, 
 
 
 def reference_syntax(tmp_path, name, source):
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler, 'explicit C++17 reference is required'
     unit = tmp_path / (name + '.cpp')
     unit.write_bytes(source.encode('utf-8'))

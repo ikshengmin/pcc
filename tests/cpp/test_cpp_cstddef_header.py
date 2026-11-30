@@ -165,7 +165,7 @@ def test_real_cstddef_original_executes_with_separate_system_header_reference(tm
     original=tmp_path/'cstddef.cpp'
     original.write_text(HEADER_ORIGINAL)
     oracle=tmp_path/'oracle'
-    compiler=shutil.which(os.environ.get('PCC_CPP_ORACLE','g++'))
+    compiler=shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler
     result=subprocess.run([compiler,'-std=c++17','-pedantic-errors','-O0',str(original),'-o',str(oracle)],capture_output=True,timeout=20)
     assert result.returncode==0,result.stderr

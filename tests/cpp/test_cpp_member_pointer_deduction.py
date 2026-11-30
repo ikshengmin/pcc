@@ -56,7 +56,7 @@ def test_same_source_gcc_object_and_executable_return_42(tmp_path):
     import subprocess
     path=tmp_path/'source.cpp';path.write_text(SOURCE,encoding='utf-8')
     obj=tmp_path/'source.o'; exe=tmp_path/'source'
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     nm = shutil.which('nm')
     assert compiler and nm
     result=subprocess.run([compiler,'-std=c++17','-pedantic-errors','-O0','-c',str(path),'-o',str(obj)],capture_output=True,text=True)
@@ -72,7 +72,7 @@ ORIGINAL_SOURCE = 'extern "C" int printf(const char*, ...);\n\nstruct Maker {int
 def test_original_bytes_object_inspection(tmp_path):
     # The original program keeps its main and variadic printf. Compare actual
     # relocations without replacing its runtime or claiming it was executed.
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     readelf = shutil.which('readelf')
     assert compiler and readelf, 'C++17 compiler and ELF metadata reader required'
     path = tmp_path / 'original.cpp'

@@ -17,7 +17,7 @@ def test_direct_list_constructor_originals_match_cpp17(name, units, tmp_path, mo
 
 
 def syntax_reference(tmp_path, name, source):
-    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "g++"))
+    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "clang++"))
     assert compiler, "explicit C++17 reference is required"
     unit = tmp_path / (name + ".cpp")
     unit.write_text(source)

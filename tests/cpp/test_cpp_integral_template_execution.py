@@ -60,7 +60,7 @@ def test_integral_nttp_itanium_exports_match_explicit_reference(tmp_path, monkey
             raise AssertionError("owned NTTP compilation invoked an external process")
         guard.setattr(subprocess, "Popen", forbidden)
         artifact = compile_host_cpp((("value-abi.cpp", source),))
-    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "g++"))
+    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "clang++"))
     assert compiler, "explicit C++17 ABI reference is required"
     unit, output = tmp_path / "value-abi.cpp", tmp_path / "reference.s"
     unit.write_text(source)

@@ -36,7 +36,7 @@ def test_invalid_reference_subscript_original_is_rejected_by_reference(name, sou
     ifndr = name in IFNDR
     if ifndr:
         assert (source, code) == IFNDR[name]
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler, 'explicit C++17 negative reference is required'
     unit = tmp_path / (name+'.cpp')
     unit.write_text(source)

@@ -302,7 +302,7 @@ def test_declarator_binding_matches_explicit_cpp17_type_oracle():
     import shutil
     import subprocess
 
-    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "g++"))
+    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "clang++"))
     assert compiler, "explicit development oracle unavailable; set PCC_CPP_ORACLE"
     source = r"""
         #include <type_traits>

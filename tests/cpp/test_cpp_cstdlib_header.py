@@ -106,7 +106,7 @@ def test_full_owned_header_public_no_call_program_against_actual_cpp17(tmp_path,
     unit=tmp_path/'cstdlib.cpp'
     unit.write_text(source)
     oracle=tmp_path/'oracle'
-    compiler=shutil.which(os.environ.get('PCC_CPP_ORACLE','g++'))
+    compiler=shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler
     result=subprocess.run([compiler,'-std=c++17','-pedantic-errors','-O0',str(unit),'-o',str(oracle)],
                           capture_output=True,timeout=20)

@@ -117,7 +117,7 @@ def test_supported_incomparable_templates_are_ambiguous(name, source):
 @pytest.mark.parametrize('name,source', CASES, ids=[x[0] for x in CASES])
 def test_same_source_ordering_has_owned_and_cpp17_execution(tmp_path, monkeypatch, name, source):
     assert sys.platform == 'linux' and platform.machine() in ('x86_64', 'AMD64')
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler
     units = ((name+'.cpp', source),)
     oracle = compile_reference_cpp(units, tmp_path/'reference', compiler=compiler)
@@ -140,7 +140,7 @@ def test_same_source_ordering_has_owned_and_cpp17_execution(tmp_path, monkeypatc
 @pytest.mark.integration
 @pytest.mark.parametrize('name,source', AMBIGUOUS, ids=[x[0] for x in AMBIGUOUS])
 def test_same_source_ambiguity_has_cpp17_diagnostic(tmp_path, name, source):
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler
     path = tmp_path/(name+'.cpp')
     path.write_bytes(source.encode())

@@ -35,7 +35,7 @@ def test_friend_originals_execute_against_explicit_cpp17_reference(name, units, 
 
 
 def reference_syntax(tmp_path, name, source):
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler, 'explicit C++17 reference is required'
     original = tmp_path / (name + '.cpp')
     original.write_bytes(source.encode('utf-8'))

@@ -35,7 +35,7 @@ def test_unnamed_enum_abi_symbols_match_genuine_cpp17_reference(tmp_path, monkey
     artifact = owned_artifact((('unnamed-enum-symbols.cpp', source),), monkeypatch)
     unit, assembly = tmp_path/'unnamed-enum-symbols.cpp', tmp_path/'reference.s'
     unit.write_text(source)
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler, 'explicit external C++17 reference unavailable'
     command = [compiler, '-std=c++17', '-pedantic-errors', '-O0', '-S', str(unit), '-o', str(assembly)]
     result = subprocess.run(command, capture_output=True, timeout=20)
@@ -61,7 +61,7 @@ def test_original_empty_enum_sources_are_rejected_by_owned_and_genuine_cpp17(nam
 
     from pcc.frontends.cpp import CppDiagnostic, CppParser
 
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler, 'explicit external C++17 reference unavailable'
     for filename, source in units:
         unit = tmp_path/filename

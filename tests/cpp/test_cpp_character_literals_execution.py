@@ -32,7 +32,7 @@ IFNDR_ROWS = tuple(row for row in INVALID if row[0] == IFNDR_NAME)
 @pytest.mark.parametrize("name,source,code", INVALID, ids=[row[0] for row in INVALID])
 def test_invalid_character_original_cpp17_diagnostic_contract(name, source, code, tmp_path):
     test_ifndr_reference_classification_is_exact()
-    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "g++"))
+    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "clang++"))
     assert compiler, "explicit C++17 negative reference is required"
     unit = tmp_path / (name + ".cpp")
     unit.write_text(source)
@@ -71,7 +71,7 @@ def test_ifndr_reference_classification_is_exact():
 @pytest.mark.parametrize("name,source,code", IFNDR_ROWS, ids=[row[0] for row in IFNDR_ROWS])
 def test_invalid_character_instantiated_template_requires_cpp17_diagnostic(name, source, code, tmp_path):
     test_ifndr_reference_classification_is_exact()
-    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "g++"))
+    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "clang++"))
     assert compiler, "explicit C++17 negative reference is required"
     # Separate negative control, not a replacement for the unchanged original.
     # Explicit instantiation makes the invalid call require a diagnostic.

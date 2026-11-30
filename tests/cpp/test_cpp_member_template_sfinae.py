@@ -32,7 +32,7 @@ def test_signature_sfinae_does_not_make_invalid_program_valid(source, code):
 @pytest.mark.integration
 @pytest.mark.parametrize('source,accepted', [(s, True) for s in POSITIVE] + [(s, False) for s,c in NEGATIVE])
 def test_same_sfinae_source_gcc_cpp17_oracle(source, accepted):
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler, 'explicit C++17 reference required'
     result = subprocess.run([compiler, '-std=c++17', '-pedantic-errors',
                              '-fsyntax-only', '-x', 'c++', '-'],
@@ -53,7 +53,7 @@ def test_nondependent_body_error_is_not_candidate_substitution_failure():
 
 @pytest.mark.integration
 def test_body_error_is_also_hard_in_gcc():
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler, 'explicit C++17 reference required'
     result = subprocess.run([compiler,'-std=c++17','-pedantic-errors',
                              '-fsyntax-only','-x','c++','-'], input=HARD_BODY_ERROR,

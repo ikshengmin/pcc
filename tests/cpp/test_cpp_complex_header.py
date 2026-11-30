@@ -155,7 +155,7 @@ def test_two_original_translation_units_coalesce_typed_definitions_and_execute(t
 
 @pytest.mark.integration
 def test_scalar_complex_originals_match_separate_system_cxx17(tmp_path):
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler, 'explicit C++17 test reference is required'
     executable = compile_reference_cpp(UNITS, tmp_path/'reference', compiler=compiler)
     assert run_executable(executable) == EXPECTED

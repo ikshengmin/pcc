@@ -115,7 +115,7 @@ def test_cpp_class_mangled_exports_match_explicit_cpp17_reference(tmp_path, monk
         artifact = compile_host_cpp((("class-abi.cpp", source),))
     unit, output = tmp_path / "class-abi.cpp", tmp_path / "reference.s"
     unit.write_text(source)
-    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "g++"))
+    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "clang++"))
     assert compiler, "explicit G++17 ABI oracle unavailable"
     result = subprocess.run([compiler, "-std=c++17", "-pedantic-errors", "-O0",
                              "-S", str(unit), "-o", str(output)], capture_output=True, timeout=20)
@@ -154,7 +154,7 @@ def test_cpp_class_layout_observed_by_independent_owned_assembly(tmp_path, monke
     expected = Execution(42, struct.pack("<i", 42), b"")
     record_execution(binary, expected)
     (tmp_path / "observer.s").write_text(assembly)
-    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "g++"))
+    compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "clang++"))
     assert compiler
     reference_source = (declaration + "int inspect(const Record*p){return p->tag+int(p->flag)+"
                         "p->value+int(p->tail>>32)+int(p->self==p)+p->end;}")

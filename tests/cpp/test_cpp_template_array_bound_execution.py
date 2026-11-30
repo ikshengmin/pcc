@@ -24,7 +24,7 @@ def test_template_array_bound_originals_match_cpp17(name, units, tmp_path, monke
 @pytest.mark.integration
 @pytest.mark.parametrize('name,source,code', INVALID, ids=[row[0] for row in INVALID])
 def test_invalid_template_array_bound_reference_rejection(name, source, code, tmp_path, record_property):
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler, 'explicit C++17 reference compiler is required'
     original = tmp_path / (name + '.cpp')
     original.write_text(source)

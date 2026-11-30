@@ -222,7 +222,7 @@ def test_sizeof_same_original_native_and_reference(name, source, tmp_path, monke
 @pytest.mark.integration
 @pytest.mark.parametrize('source,code', INVALID)
 def test_sizeof_invalid_original_reference_rejection(source, code, tmp_path):
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler, 'explicit C++17 reference is required'
     original = tmp_path / 'invalid.cpp'
     original.write_text(source)
@@ -283,7 +283,7 @@ def test_sizeof_public_full_width_raw_observer(name, source, value, opt, tmp_pat
     except Exception as error:
         owned_error = error
         (tmp_path / 'owned-error.txt').write_text(traceback.format_exc())
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler, 'explicit C++17 reference is required'
     oracle = tmp_path / 'reference'
     result = subprocess.run([compiler, '-std=c++17', '-pedantic-errors', '-O' + str(opt),
@@ -311,7 +311,7 @@ def test_sizeof_valid_member_gaps_original_reference_only(source, tmp_path):
     # Member pointers remain a gap. The exact original array-member program
     # also has new owned-native/reference obligations in the scalar-array corpus.
     # This observer remains reference acceptance only, not a PCC runtime record.
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler, 'explicit C++17 reference is required'
     original = tmp_path / 'member-pointer.cpp'
     original.write_text(source)

@@ -188,7 +188,7 @@ def test_public_header_inclusion_executes_but_does_not_claim_ctype_runtime(sourc
     unit = tmp_path / 'cctype.cpp'
     unit.write_text(source)
     oracle = tmp_path / 'oracle'
-    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'g++'))
+    compiler = shutil.which(os.environ.get('PCC_CPP_ORACLE', 'clang++'))
     assert compiler
     result = subprocess.run([compiler, '-std=c++17', '-pedantic-errors', '-O0', str(unit), '-o', str(oracle)],
                             capture_output=True, timeout=20)

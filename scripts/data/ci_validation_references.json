@@ -95,7 +95,7 @@
       "test_programs_execute_against_real_cpp17_reference_on_linux": {
         "activity": "external-reference",
         "reason": [
-          "Calls tests.cpp.sizeof_execution.execute_row_pair on unchanged protected-base-constructor units, retaining owned artifacts and executing an actual C++17 reference compiled by compile_reference_cpp with PCC_CPP_ORACLE or g++."
+          "Calls tests.cpp.sizeof_execution.execute_row_pair on unchanged protected-base-constructor units, retaining owned artifacts and executing an actual C++17 reference compiled by compile_reference_cpp with PCC_CPP_ORACLE."
         ]
       }
     },
@@ -2934,7 +2934,7 @@
       "test_explicit_inline_member_originals_match_cpp17": {
         "activity": "external-reference",
         "reason": [
-          "Uses execute_row_pair on unchanged full translation units, preserving owned artifacts and actual g++ process observations."
+          "Uses execute_row_pair on unchanged full translation units, preserving owned artifacts and actual C++17 reference (PCC_CPP_ORACLE) process observations."
         ]
       },
       "test_invalid_explicit_inline_members_are_rejected_by_reference": {
@@ -2952,7 +2952,7 @@
       "test_public_explicit_inline_preserves_receiver_order": {
         "activity": "external-reference",
         "reason": [
-          "Uses execute_public_row_pair for actual owned public O0/O2 and separate g++ receiver-before-argument observations."
+          "Uses execute_public_row_pair for actual owned public O0/O2 and separate C++17 reference (PCC_CPP_ORACLE) receiver-before-argument observations."
         ]
       }
     },
@@ -2960,7 +2960,7 @@
       "test_dependent_calls_match_cpp17": {
         "activity": "external-reference",
         "reason": [
-          "Uses execute_row_pair on unchanged full translation units, preserving owned artifacts and actual g++ process observations."
+          "Uses execute_row_pair on unchanged full translation units, preserving owned artifacts and actual C++17 reference (PCC_CPP_ORACLE) process observations."
         ]
       },
       "test_invalid_dependent_calls_fail_reference": {
@@ -2980,7 +2980,7 @@
       "test_virtual_functions_match_cpp17": {
         "activity": "external-reference",
         "reason": [
-          "Uses execute_row_pair on unchanged full translation units, preserving owned artifacts and actual g++ process observations."
+          "Uses execute_row_pair on unchanged full translation units, preserving owned artifacts and actual C++17 reference (PCC_CPP_ORACLE) process observations."
         ]
       },
       "test_invalid_virtual_functions_fail_reference": {
@@ -3000,7 +3000,7 @@
       "test_template_id_static_calls_match_cpp17": {
         "activity": "external-reference",
         "reason": [
-          "Uses execute_row_pair on unchanged full translation units, preserving owned artifacts and actual g++ process observations."
+          "Uses execute_row_pair on unchanged full translation units, preserving owned artifacts and actual C++17 reference (PCC_CPP_ORACLE) process observations."
         ]
       },
       "test_invalid_template_id_members_fail_reference": {
