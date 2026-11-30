@@ -111,6 +111,14 @@ recorded separately, and a ledger entry:
    `va_list` for those ABIs (AAPCS64; Darwin's char-pointer va_list), so a
    `printf` hello world compiles on the Mac; then the README's
    "Compile C++" example.
+   arm64 Darwin done (Claude, 2026-11-30, local Mac, host pcc0): Apple's
+   va_list is the platform's `char *` cursor (`__pcc_va_list.h`), checked
+   by `pcc/frontends/cpp/varargs.py` and lowered by the existing C va owner;
+   `tests/cpp/test_cpp_darwin_varargs.py` runs the 14 `<cstdarg>` originals
+   and a `<cstdio>` printf program through the CLI, each printing its
+   expected output. A clang++ reference is unrun on this Mac (its SDK has
+   no libc++ headers); pcc1 lowering waits for the next Stage1. Linux
+   aarch64 (AAPCS64's record va_list) remains.
 3. Go `package main`: process startup that runs package initialization and
    calls `main.main`, exit status 0, and the `print`/`println` builtins
    lowered to an owned write to stderr (Go's builtin destination) for

@@ -8,7 +8,7 @@ rewriting or a declaration of an external C helper. Other ABI owners and
 nontrivial argument/array lifetime semantics remain explicit capabilities.
 """
 from pcc.frontends.c.ast import c_ast
-from pcc.backend.self_backend_target_match import is_x86_64_linux_triple
+from pcc.backend.self_backend_target_match import is_aarch64_darwin_triple, is_x86_64_linux_triple
 from pcc.frontends.cpp.diagnostics import CppDiagnostic
 from pcc.frontends.cpp.types import (
     ConstType, PointerType, array_type, contains_function, is_enum_type,
@@ -20,9 +20,12 @@ BUILTINS = frozenset(('__builtin_va_start', '__builtin_va_arg',
 
 
 def require_sysv_target(parser, coord):
-    if not is_x86_64_linux_triple(parser.types.target_triple):
+    # The owned va_list ABIs: SysV x86_64 Linux's one-record array, and Apple
+    # arm64's char * cursor (every variadic argument is in the stack area).
+    triple = parser.types.target_triple
+    if not (is_x86_64_linux_triple(triple) or is_aarch64_darwin_triple(triple)):
         raise CppDiagnostic('cpp.unsupported.varargs-target',
-                            'owned C++ va_list execution currently requires SysV x86_64 Linux', coord)
+                            'owned C++ va_list execution currently requires SysV x86_64 Linux or arm64 Darwin', coord)
 
 
 def convert_ellipsis_arguments(parser, arguments, coord):
@@ -47,7 +50,23 @@ def convert_ellipsis_arguments(parser, arguments, coord):
     return converted
 
 
+def _apple_arm64_cursor(parser, expression, coord):
+    # Apple arm64's va_list is char *: the header's typedef, which any char *
+    # lvalue matches, as in the platform ABI. The C owner takes its address.
+    dtype = expression.dtype
+    if isinstance(dtype, ConstType):
+        raise CppDiagnostic('cpp.unsupported.const-va-list', 'const va_list builtin access is not implemented', coord)
+    if unqualified(dtype) != PointerType('char') or isinstance(unqualified(dtype).pointee, ConstType):
+        raise CppDiagnostic('cpp.invalid-va-list', 'operand does not denote the owned va_list cursor', coord)
+    if not getattr(expression, 'lvalue', False) or getattr(expression, 'assignment_result', False):
+        raise CppDiagnostic('cpp.invalid-va-list', 'va_list cursor must be an lvalue', coord)
+    parser._require_value(expression)
+    return expression.node
+
+
 def _cursor(parser, expression, coord):
+    if is_aarch64_darwin_triple(parser.types.target_triple):
+        return _apple_arm64_cursor(parser, expression, coord)
     # __pcc_sysv_va_list is the reserved implementation record defined by the
     # owned ABI header, not an arbitrary user's structurally similar record.
     record = parser.scope.global_scope().names.get('__pcc_sysv_va_list')

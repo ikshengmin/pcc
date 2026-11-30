@@ -72,8 +72,12 @@ def test_stdarg_originals_execute_against_real_cpp17_reference(header, tmp_path,
 @pytest.mark.parametrize('target', (
     'aarch64-unknown-linux-gnu',
     'x86_64-pc-windows-msvc',
-    'aarch64-apple-darwin',
 ))
 def test_stdarg_header_does_not_borrow_the_sysv_cursor_on_other_targets(target):
-    with pytest.raises(RuntimeError, match=r'owned C\+\+ va_list currently requires the Linux x86_64 ABI'):
+    with pytest.raises(RuntimeError, match=r'owned C\+\+ va_list currently requires the Linux x86_64 or arm64 Darwin ABI'):
         preprocess_cpp('#include <stdarg.h>\n', target_triple=target)
+
+
+def test_stdarg_header_gives_apple_arm64_its_char_pointer_cursor():
+    text = preprocess_cpp('#include <stdarg.h>\n', target_triple='aarch64-apple-darwin')
+    assert 'typedef char *va_list;' in text and '__pcc_sysv_va_list' not in text
