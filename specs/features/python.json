@@ -41,6 +41,21 @@
       "id": "compound.class-definitions",
       "title": "Class definitions",
       "url": "https://docs.python.org/3.15/reference/compound_stmts.html#class-definitions"
+    },
+    {
+      "id": "stdtypes.generic-alias",
+      "title": "Generic Alias Type",
+      "url": "https://docs.python.org/3.15/library/stdtypes.html#types-genericalias"
+    },
+    {
+      "id": "stdtypes.union",
+      "title": "Union Type",
+      "url": "https://docs.python.org/3.15/library/stdtypes.html#types-union"
+    },
+    {
+      "id": "library.dataclasses",
+      "title": "dataclasses: Data Classes",
+      "url": "https://docs.python.org/3.15/library/dataclasses.html#dataclasses.dataclass"
     }
   ],
   "features": [
@@ -155,11 +170,11 @@
     },
     {
       "id": "python.classes.builtin-container-bases",
-      "title": "Classes deriving from list, set, frozenset, bytes and bytearray",
+      "title": "Classes deriving from frozenset, bytes and bytearray",
       "chapter_ids": [
         "compound.class-definitions"
       ],
-      "scope": "A class whose base is the builtin list, set, frozenset, bytes or bytearray. Native class layouts carry no storage of those types (dict subclasses keep item storage; str and tuple subclasses keep payload views), so lowering rejects the class definition explicitly instead of dropping the base. A user class named like one of them is an ordinary base. No runtime support is claimed.",
+      "scope": "A class whose base is the builtin frozenset, bytes or bytearray. Native class layouts carry no storage of those types, so lowering rejects the class definition explicitly instead of dropping the base. list and set bases are python.classes.list-set-bases; dict subclasses keep item storage and str and tuple subclasses keep payload views. A user class named like one of them is an ordinary base. No runtime support is claimed.",
       "status": "explicitly_unimplemented",
       "tests": [
         "tests/python/test_builtin_container_bases.py::test_builtin_container_base_is_rejected_explicitly",
@@ -168,6 +183,105 @@
       "diagnostics": [
         "PCC-PY-BUILTIN-CONTAINER-BASE-UNIMPLEMENTED"
       ],
+      "evidence": []
+    },
+    {
+      "id": "python.classes.list-set-bases",
+      "title": "Classes deriving from list and set",
+      "chapter_ids": [
+        "compound.class-definitions"
+      ],
+      "scope": "A class whose base is the builtin list or set, compiled natively: instances hold their own container in a reserved hidden slot, inherit every method and operator from the builtin's native namespace, are unhashable, and inherited operations return plain list and set objects; user methods override and reach the builtin through super(). Source implementation and host-pcc0 native program differentials against CPython are present; full-feature and native-pcc1 acceptance are unrecorded.",
+      "implementation": {
+        "status": "supported",
+        "source_revision": "bbc0ef72bce288944319f5e60f2abb31d4a29de8",
+        "sources": [
+          {
+            "path": "pcc/frontends/python/codegen/class_gen.py",
+            "sha256": "4ad9e534285cfb3024ce489e8c61f7e559b9a87ed14335316db9a9b1d633c267"
+          },
+          {
+            "path": "pcc/runtime/py/py_class.py",
+            "sha256": "de9d130eb1720539873d89931ea6ef9f41c24dc141f3c93b448a9165f1f12dff"
+          },
+          {
+            "path": "pcc/runtime/py/py_obj_ops_dispatch.py",
+            "sha256": "76898515326917fa60cf6809f1562cf703b1b099c8a9d7fb5a3a055fbfc67352"
+          },
+          {
+            "path": "pcc/runtime/py/py_protocol_runtime.py",
+            "sha256": "b2197f59a78787dbde99da412eeb43e21b2cd867f1f53e506eec1123309b70a6"
+          }
+        ]
+      },
+      "acceptance": [],
+      "tests": [
+        "tests/python/test_native_list_set_subclasses.py::test_container_subclasses_lower_natively_and_mark_their_classes",
+        "tests/python/test_native_list_set_subclasses.py::test_list_and_set_subclass_program_matches_cpython"
+      ],
+      "diagnostics": [],
+      "evidence": []
+    },
+    {
+      "id": "python.dataclasses.eq-repr-hash-options",
+      "title": "dataclass eq, repr and unsafe_hash options",
+      "chapter_ids": [
+        "library.dataclasses"
+      ],
+      "scope": "Native dataclass synthesis honours eq=False (identity equality and hashing), repr=False, unsafe_hash=True, frozen with eq adding __hash__, eq without frozen setting __hash__ to None, and a class-body __hash__ kept as written. init=False fields are not covered by this row. Host-pcc0 native program differential against CPython is present; full-feature and native-pcc1 acceptance are unrecorded.",
+      "implementation": {
+        "status": "supported",
+        "source_revision": "bbc0ef72bce288944319f5e60f2abb31d4a29de8",
+        "sources": [
+          {
+            "path": "pcc/frontends/python/codegen/class_gen.py",
+            "sha256": "4ad9e534285cfb3024ce489e8c61f7e559b9a87ed14335316db9a9b1d633c267"
+          }
+        ]
+      },
+      "acceptance": [],
+      "tests": [
+        "tests/python/test_native_dataclass_options.py::test_dataclass_options_program_matches_cpython"
+      ],
+      "diagnostics": [],
+      "evidence": []
+    },
+    {
+      "id": "python.types.generic-alias-and-union",
+      "title": "Builtin generic aliases and X | Y unions of types",
+      "chapter_ids": [
+        "stdtypes.generic-alias",
+        "stdtypes.union"
+      ],
+      "scope": "Subscripting list, tuple, dict, set or type builds types.GenericAlias with __origin__ and __args__; X | Y over types and None builds the union type (typing.Union in 3.15) with order-insensitive equality, duplicate collapse and isinstance/issubclass support. pcc/stdlib/types.py implements both; the runtime imports it on first use and the dependency scan includes it for builtin generic subscripts. Host-pcc0 native program differential against CPython is present; full-feature and native-pcc1 acceptance are unrecorded.",
+      "implementation": {
+        "status": "supported",
+        "source_revision": "bbc0ef72bce288944319f5e60f2abb31d4a29de8",
+        "sources": [
+          {
+            "path": "pcc/stdlib/types.py",
+            "sha256": "a4255fc39a93effba986043bc89839ba621c98e0d491acf6f48f02bd0e927ed7"
+          },
+          {
+            "path": "pcc/runtime/py/py_obj_ops_dispatch.py",
+            "sha256": "76898515326917fa60cf6809f1562cf703b1b099c8a9d7fb5a3a055fbfc67352"
+          },
+          {
+            "path": "pcc/runtime/py/py_protocol_runtime.py",
+            "sha256": "b2197f59a78787dbde99da412eeb43e21b2cd867f1f53e506eec1123309b70a6"
+          },
+          {
+            "path": "pcc/frontends/python/pipeline_import_scan.py",
+            "sha256": "4956cc0dec3a4896aad3ba877a6ef43d067ea70912ba7bd5a8ed6d7393b3a15f"
+          }
+        ]
+      },
+      "acceptance": [],
+      "tests": [
+        "tests/python/test_native_generic_alias.py::test_generic_alias_program_matches_cpython",
+        "tests/python/test_native_generic_alias.py::test_builtin_generic_subscript_brings_in_the_types_module"
+      ],
+      "diagnostics": [],
       "evidence": []
     }
   ],
@@ -196,7 +310,7 @@
         "feature_id": "python.classes.builtin-container-bases",
         "source": {
           "path": "pcc/frontends/python/codegen/class_gen.py",
-          "sha256": "dd724f52347a8aeeb5e752f9cdcad7079e8ac9c7c7503309c892bd0f08f95d9b"
+          "sha256": "4ad9e534285cfb3024ce489e8c61f7e559b9a87ed14335316db9a9b1d633c267"
         }
       }
     ],
