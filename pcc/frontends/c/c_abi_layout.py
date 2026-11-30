@@ -175,6 +175,11 @@ def builtin_scalar_layout(names: list[str] | tuple[str, ...], target_triple=None
         "signed", "unsigned", "const", "volatile", "restrict", "register",
     )))
 
+    # A C complex object has two corresponding real components, not
+    # one scalar. Do not report a component's layout as the whole type
+    # before the complex storage and argument ABI are implemented.
+    if "_Complex" in normalized:
+        raise ValueError("C complex types are not implemented")
     if normalized == ("_Bool",):
         return integer_scalar_layout(8)
     if "char" in normalized:

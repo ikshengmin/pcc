@@ -181,10 +181,12 @@ _CHECKED_UNITS = weakref.WeakSet()
 
 
 def check_translation_unit(ast):
-    """Reject every attribute whose meaning is not modeled; return nothing.
+    """Reject unmodeled attributes and unsupported complex types before IR.
 
     The evaluator checks right after parsing and codegen checks again for
-    direct callers; an AST already checked is not walked twice.
+    direct callers; an AST already checked is not walked twice. Complex
+    syntax remains in the parser AST but may not be dropped by optimization
+    or projected as a real scalar, even in an unused declaration or query.
     """
     try:
         if ast in _CHECKED_UNITS:
@@ -209,6 +211,9 @@ def check_translation_unit(ast):
                    HONORED | set(DEFINITION_ATTRIBUTES) if id(node) in definition_declarations else HONORED)
         elif isinstance(node, c_ast.PtrDecl):
             _check(getattr(node, "attributes", ()), "a pointer declarator", frozenset())
+        elif isinstance(node, c_ast.IdentifierType) and "_Complex" in node.names:
+            location = f"{node.coord}: " if node.coord else ""
+            raise CodegenError(location + "C complex types are not implemented")
         pending.extend(child for _name, child in node.children())
     try:
         _CHECKED_UNITS.add(ast)

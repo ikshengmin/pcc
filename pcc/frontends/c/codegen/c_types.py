@@ -6,6 +6,7 @@ from pcc.frontends.c.ast import c_ast
 from pcc.frontends.c.c_abi_layout import builtin_scalar_layout, long_double_width
 from pcc.ir.compat import ir_c as ir
 
+from pcc.frontends.c.codegen.c_declaration_state import CodegenError
 from pcc.frontends.c.codegen.c_layout import ir_type_align, ir_type_size, is_floating_ir_type, is_struct_ir_type
 
 bool_t = ir.IntType(1)
@@ -71,6 +72,10 @@ def get_ir_type_from_names(names, target_triple=""):
             "static",
         )
     ]
+    # Do not let the compatibility tail map a complex type to its
+    # real component (or an unrecognized type to i64).
+    if "_Complex" in names:
+        raise CodegenError("C complex types are not implemented")
     canonical = " ".join(sorted(names))
     type_map = {
         "_Bool": bool_t,
