@@ -3545,7 +3545,13 @@ def _infer_stmt(ctx: _InferCtx, scope: _Scope, stmt: Stmt) -> Stmt:
         # Re-bind the target's type to the promoted result so subsequent
         # statements see the refined type.
         if isinstance(stmt.target, Name):
-            new_ty = _binop_result(stmt.op[:-1], target.ty, value.ty, stmt.span)
+            if (stmt.op == "+=" and isinstance(target.ty, ByteArrayType)
+                    and isinstance(value.ty, (BytesType, ByteArrayType))):
+                # bytearray.__iadd__ extends the receiver in place and keeps
+                # it a bytearray (Python Library Reference, bytearray).
+                new_ty = target.ty
+            else:
+                new_ty = _binop_result(stmt.op[:-1], target.ty, value.ty, stmt.span)
             target_ident = _name_ident(stmt.target)
             if target_ident is not None:
                 scope.update(target_ident, new_ty)

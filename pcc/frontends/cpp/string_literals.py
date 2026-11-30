@@ -29,7 +29,7 @@ def invalid(coord, message):
     raise CppDiagnostic('cpp.invalid-string-literal', message, coord)
 
 
-def decode(spelling, coord):
+def decode(spelling: str, coord):
     """The bytes of one ordinary string literal token (without the NUL)."""
     if not (len(spelling) >= 2 and spelling[0] == '"' and spelling[-1] == '"'):
         unsupported(coord, 'prefixed and raw string literals require encoding semantics')
