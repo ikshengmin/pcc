@@ -182,6 +182,8 @@ class _CallbackModel:
                     py_obj_call=self.call, py_obj_getattr=getattr_, _format_require_result=require,
                     _unicode_format_pin=lambda slot: 0,
                     pcc_gc_take_pinned_slot=take,
+                    # One collector: the owner moves out with no pin (item 2 (d)).
+                    pcc_gc_take_slot=lambda slot: take(slot, 0),
                     pcc_platform_abort=lambda: pytest.fail('owner protocol abort'))
 
 

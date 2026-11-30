@@ -296,6 +296,11 @@ class _GetterMemory:
             "load_ptr": self.read, "load_i64": self.read, "load_i32": self.read,
             "global_addr": self.global_cell,
             "atomic_load_i64": lambda value, offset, _order: _FieldWord(self.read(value, offset)),
+            # The dispatcher reads 32-bit header flags and diagnostic state
+            # atomically (relaxed); the model has one ordered memory.
+            # Model exceptions are plain strings and carry no header flags.
+            "atomic_load_i32": lambda value, offset, _order: (
+                0 if isinstance(value, str) else self.read(value, offset) or 0),
             "int_to_ptr": lambda word: word.value if isinstance(word, _FieldWord) else word,
             "store_ptr": self.write, "store_i64": self.write,
             "pcc_gc_load_ptr": self.root_read,
@@ -543,9 +548,11 @@ class _MissingFieldMemory(_FieldMemory):
         return value
 
     def semantic_getattr(self, inst, name):
-        assert inst.alive and inst.flags & abi.PY_FLAG_GC_PINNED
+        # One collector: the receiver and its class stay owned and alive;
+        # nothing pins them (item 2 (d) 4b).
+        assert inst.alive and inst.references > 0
         cls = self.read(inst, abi.PYINSTANCEOBJECT_CLS_OFFSET)
-        assert cls.alive and cls.flags & abi.PY_FLAG_GC_PINNED
+        assert cls.alive and cls.references > 0
         value = self.namespace['_instance_getattr_default'](inst, cls, name)
         if value is None and self.error is None:
             self.error = (6, 'missing value')

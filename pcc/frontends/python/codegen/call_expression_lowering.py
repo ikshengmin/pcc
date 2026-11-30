@@ -1147,6 +1147,12 @@ class CallExpressionLoweringMixin:
                 name=self._fresh("obj.call"),
             )
             self._note_owned_dynamic_call_value(result)
+            sink = self._slot_call_result_sink(expr)
+            if sink is not None:
+                # A waiting slot-call root takes the NEW result before the
+                # argument and callee releases (finalizers may run) and the
+                # error check. NULL on error is an empty root, as before.
+                self._publish_slot_call_owned(sink, result, label="dynamic call")
             self._gc_release(args_tuple)
             if expr.kwargs:
                 self._gc_release(kwargs_obj)

@@ -161,10 +161,15 @@ class _Memory:
             "null": lambda: None, "ptr_is_null": lambda value: value is None,
             "is_tagged_int": lambda value: isinstance(value, int),
             "load_ptr": self.read, "load_i32": self.read,
+            # Relaxed atomic header/diagnostic reads; the model has one memory.
+            "atomic_load_i32": lambda value, offset, _order: (
+                0 if isinstance(value, str) else self.read(value, offset) or 0),
             "store_ptr": self.write, "store_i32": self.write, "store_i64": self.write,
             "ptr_add": lambda value, offset: (value, offset),
             "stack_alloc": _Slots, "memset": zero, "strlen": len,
-            "global_addr": self.maps.__getitem__,
+            # The runtime diagnostics switch is a zeroed data word (logging off).
+            "global_addr": lambda name: ("diagnostics-off" if name == "pcc_diagnostics_runtime_log_fast_state"
+                                         else self.maps[name]),
             "global_load_ptr": lambda _name: self.none,
             "pcc_gc_frame_enter": self.frame_enter, "pcc_gc_frame_leave": self.frame_leave,
             "pcc_gc_load_ptr": gc_load, "pcc_gc_store_root": self.store_root,
