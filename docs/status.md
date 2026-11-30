@@ -4166,7 +4166,15 @@ in the relevant section or issue and removes the entry.
          assignment, unicode-escape, blank-final and static-member cases,
          plus the two static-demand-import outputs.
        - pcc1 json whole-string paths: WorkerMemoryError, the 1 GiB guard
-         accounting noted below.
+         accounting noted below. The shared ordinary (4), shared
+         integration (4) and ci-contracts (1) failures are the same error:
+         each lane batch runs pytest with 6 xdist workers under one 1 GiB
+         run_process_tree_sample cap (batch peaks 0.94-1.07 GB), and every
+         compile inside a test admits work against that whole tree
+         (other_processes 0.83-0.92 GB, the idle sibling workers), so no
+         compile worker fits. Raising the batch cap, fewer workers per batch
+         or a separate batch for compile-starting nodes each changes a
+         guard or worker contract: the maintainer's decision.
        - Complete pytest jobs: capacity, not node failures. macOS
          not-integration stopped at collection (MEMORY_LIMIT, 2.93 GB tree
          cap, 103 s); Linux not-integration reached 1% before its 2400 s
