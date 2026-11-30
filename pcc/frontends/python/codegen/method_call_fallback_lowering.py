@@ -675,6 +675,20 @@ class MethodCallFallbackLoweringMixin:
                     expr.span,
                     call_expr=expr,
                 )
+            # The same holds for any other native receiver expression, such
+            # as an instance field this class only initializes to None while
+            # another function installs the real object
+            # (``self.state = None`` here, ``owner.state = State()`` there).
+            # The slot call roots the receiver and looks the method up on the
+            # actual object; an actual None raises AttributeError natively.
+            if (
+                getattr(self, "_strict_no_libpython", False)
+                and not getattr(self, "_freestanding_module", False)
+                and not getattr(self, "_runtime_port_module", False)
+                and not getattr(self, "_generator_ctx_stack", ())
+                and not self._expr_looks_cpython(attr.obj)
+            ):
+                return self._emit_slot_method_call(expr, "method." + attr.name)
             # Flow-insensitive inference can leave a guarded Optional[str]
             # receiver as ``NoneType`` inside branches like
             # ``x.strip() if x is not None else None``. Marshal the
