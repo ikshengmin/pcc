@@ -60,6 +60,9 @@ class ClassType:
         self.definition = None
         # Fixed by the first declaration's class-key ([dcl.type.elab]/3).
         self.is_union = False
+        # A class-virt-specifier belongs to this canonical nominal identity,
+        # not a spelling, typedef, projected C tag or individual declaration.
+        self.is_final = False
 
     @property
     def complete(self):
@@ -410,6 +413,12 @@ def parse_class(parser):
         return c_ast.Decl(
             None, [], [], [], c_record(dtype, None, name.coord), None, None, name.coord
         )
+    # [class]/2: final is an identifier outside the class-virt-specifier
+    # position. In particular, the class may itself be named final.
+    final = parser._accept("final")
+    if final is not None and parser._peek().value not in (":", "{"):
+        raise CppDiagnostic("cpp.invalid-class-final",
+                            "final requires a class definition and can appear only once", final.coord)
     base = None
     if dtype.is_union and parser._peek().value == ":":
         raise CppDiagnostic("cpp.invalid-union-base", "a union cannot have base classes", parser._peek().coord)
@@ -420,6 +429,7 @@ def parse_class(parser):
         _unsupported(parser._peek(), "elaborated class declarations are not implemented here")
     parser._expect("{")
     definition = ClassDefinition(dtype, parser.scope, keyword.value)
+    dtype.is_final = final is not None
     definition.base = base
     definition.layout_types = parser.types
     parent = parser.scope

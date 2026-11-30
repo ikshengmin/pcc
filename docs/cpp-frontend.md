@@ -664,3 +664,21 @@ change. Whole ordinary C++ plus the CI validation and qualification contracts:
 6290 passed and 49 subtests passed, guard peak 183,455,744 B. These are local
 diagnostic and host-test observations, not a Linux Clang or macOS pass; the
 next hosted cycle must execute all 86 qualified reference nodes.
+
+
+### Ordinary class-head `final`
+
+For ordinary non-template class definitions, the contextual class-virt-specifier
+`final` is retained on the canonical class identity after the actual definition.
+A forward declaration or type alias does not create a second identity or erase
+that fact. Every already-admitted direct base-specifier resolves its nominal
+class first, then rejects derivation from a final class before layout or object
+emission ([class]/2, [class.derived]). `final` remains an ordinary identifier
+when used as the class name; a final derived class itself is legal. This change
+does not alter C projection, constructor, virtual-dispatch or ABI layout rules,
+and does not admit template class-head final or new base-specifier shapes.
+
+The bounded NumPy 2.4.4 test authenticates the original `half.hpp` and extracts
+its exact `class Half final {` head and private `uint16_t bits_;` member,
+then uses an explicitly authored ordinary class body with those tokens. This
+does not compile the full original Half class or any generated NumPy config.

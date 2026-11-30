@@ -118,6 +118,9 @@ def parse_base_clause(parser, definition_keyword, dtype):
     if base is dtype:
         raise CppDiagnostic("cpp.invalid-base", "a class cannot be its own base", name.coord)
     require_complete(base, name.coord)
+    if base.is_final:
+        raise CppDiagnostic("cpp.derive-final-class",
+                            "cannot derive from final class '" + base.name + "'", name.coord)
     if parser._peek().value == ",":
         unsupported("multiple base classes are not implemented", parser._peek().coord)
     if parser._peek().value == "...":
