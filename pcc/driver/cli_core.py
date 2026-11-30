@@ -143,7 +143,7 @@ def _seed_package_site_for_python_entry(src_path: str) -> None:
 # CLI and the bootstrap CLI cannot drift apart on run-cache keys
 # (AUD-P2-CLI-SHARED-HELPER-DUPLICATION).
 from pcc.driver.cli_shared_paths import _fnv1a_update_bytes_u64, _fnv1a_update_u64, _iter_py_sources_under
-from pcc.driver.cli_language_entry import pending_language_message
+from pcc.driver.cli_language_entry import go_unavailable_message, is_go_program, pending_language_message
 
 
 def _is_python_object_link_input(argument):
@@ -1549,6 +1549,15 @@ def _cli_main_impl(argv=None) -> int:
     if pending_entry:
         _write_text(pending_entry, err=True)
         return 1
+    if is_go_program(path):
+        # Lazy: the Go frontend is not in native pcc1's static closure yet.
+        try:
+            import importlib
+            go_program = importlib.import_module("pcc.driver.cli_go_program")
+        except Exception:
+            _write_text(go_unavailable_message(path), err=True)
+            return 1
+        return go_program.compile_go_program(path, output_path, lambda text: _write_text(text, err=True))
     if path.endswith(".py"):
         if freestanding_libc_raw:
             _write_text(

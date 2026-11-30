@@ -124,6 +124,18 @@ recorded separately, and a ledger entry:
    lowered to an owned write to stderr (Go's builtin destination) for
    integers, bools and strings; `fmt.Println` follows the pinned `fmt`
    closure (interfaces, slices, `defer`), not this milestone.
+   Done on the host (Claude, 2026-11-30, local Mac, host pcc0): `pcc
+   FILE.go -o OUT` compiles package main through
+   `pcc/driver/cli_go_program.py` and links it with pcc's own linker
+   (arm64 Darwin Mach-O; x86_64 Linux static ELF). On Apple arm64,
+   print/println and terminal panics use libSystem (`write`,
+   `pthread_sigmask`, `sigpending`, `sigwait`, `_exit`) with the Linux
+   helper's SIGPIPE contract, since macOS has no stable system-call ABI;
+   dynamic signed-shift panics stay Linux-only. Six programs match go1.23.6
+   (exit status, stdout, stderr; the first line of a panic). Native pcc1
+   does not contain the Go frontend yet and reports it; bringing a frontend
+   into pcc1 is its own unit (today's pcc1 also stubs the C++ parser:
+   `no-libpython function unavailable: pcc.frontends.cpp.parser.parse`).
 4. Rust `fn main()`: a crate-root entry wrapper and exit status, and an
    owned `_print` provider for the expanded format plan of integer, bool
    and `&str` Display captures (stdout, then `eprintln!` to stderr), under

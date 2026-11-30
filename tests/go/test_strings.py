@@ -79,9 +79,8 @@ def test_named_string_index_graduates_only_on_the_checked_target():
     linux = str(compile_go(spelling, target_triple="x86_64-unknown-linux-gnu"))
     assert "string_index_ready" in linux and "string_index_bad" in linux
     assert "icmp ult i64" in linux
-    with pytest.raises(GoDiagnostic, match="owned Linux terminal panic") as caught:
-        compile_go(spelling, target_triple="arm64-apple-darwin")
-    assert caught.value.code == "go.unsupported.string-bounds-panic"
+    darwin = str(compile_go(spelling, target_triple="arm64-apple-darwin"))
+    assert "string_index_ready" in darwin and "string_index_bad" in darwin and "syscall" not in darwin
 
 
 @pytest.mark.integration

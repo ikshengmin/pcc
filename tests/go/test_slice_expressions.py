@@ -113,10 +113,9 @@ def test_borrowed_dynamic_string_slice_checks_before_pointer_access():
     assert "__pcc_go_builtin_integer" in ir
 
 
-def test_dynamic_string_slice_keeps_darwin_terminal_panic_boundary():
-    with pytest.raises(GoDiagnostic, match="owned Linux terminal panic") as caught:
-        compile_go(BORROWED_DYNAMIC, "borrowed.go", target_triple="arm64-apple-darwin")
-    assert caught.value.code == "go.unsupported.string-bounds-panic"
+def test_dynamic_string_slice_panics_through_libsystem_on_apple_arm64():
+    text = str(compile_go(BORROWED_DYNAMIC, "borrowed.go", target_triple="arm64-apple-darwin"))
+    assert "@_exit(" in text and "syscall" not in text
 
 
 @pytest.mark.integration
@@ -180,8 +179,8 @@ def test_named_string_index_checks_unsigned_bound_before_load():
         source = "package main;func read(s string)byte{return s[" + constant + "]};func main(){}"
         with pytest.raises(GoDiagnostic, match="nonnegative and representable as int"):
             compile_go(source)
-    with pytest.raises(GoDiagnostic, match="owned Linux terminal panic"):
-        compile_go(INDEX_NATIVE, "index_native.go", target_triple="arm64-apple-darwin")
+    darwin = str(compile_go(INDEX_NATIVE, "index_native.go", target_triple="arm64-apple-darwin"))
+    assert "string_index_ready" in darwin and "icmp ult i64" in darwin and "syscall" not in darwin
 
 
 @pytest.mark.integration

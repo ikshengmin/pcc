@@ -8,16 +8,20 @@ allocator or runtime. No defer, recover, goroutine, interface-payload or foreign
 callback route is admitted. Full Go panicking/unwind remains unimplemented.
 """
 from pcc.ir.compat import ir
+from pcc.backend.self_backend_target_match import is_aarch64_darwin_triple
 from pcc.frontends.go.diagnostics import UnsupportedGo
 from pcc.frontends.go.types import Results, integer_signed, is_string, result_types
 from pcc.frontends.go.records import underlying
 
 
-I8, I64 = ir.IntType(8), ir.IntType(64)
+I8, I32, I64 = ir.IntType(8), ir.IntType(32), ir.IntType(64)
 SIGPIPE = 13
 SIGPIPE_MASK = 1 << (SIGPIPE - 1)
 KERNEL_SIGNAL_MASK_BYTES = 8
 SIG_BLOCK, SIG_SETMASK = 0, 2
+# Darwin <signal.h>: sigset_t is a 32-bit mask; errno values match Linux here.
+DARWIN_SIG_BLOCK, DARWIN_SIG_SETMASK = 1, 3
+EINTR, EPIPE = 4, 32
 
 
 def number(n):
@@ -34,6 +38,21 @@ class BuiltinIO:
         self.exit_number = 94 if machine in ('aarch64', 'arm64') else 231
         self.mask_number, self.pending_number, self.wait_number = (
             (135, 136, 137) if machine in ('aarch64', 'arm64') else (14, 127, 128))
+        # macOS has no stable system-call ABI: its libSystem entries are the
+        # platform interface (as for the C frontend), not a foreign runtime.
+        self.darwin = is_aarch64_darwin_triple(owner.module.triple)
+
+    def external(self, name, result, parameters):
+        existing = self.owner.module.globals.get(name)
+        if existing is not None:
+            return existing
+        return ir.Function(self.owner.module, ir.FunctionType(result, parameters), name)
+
+    def exit_status(self, builder, code):
+        if self.darwin:
+            builder.call(self.external('_exit', ir.VoidType(), [I32]), [ir.Constant(I32, code)])
+        else:
+            self.syscall(builder, self.exit_number, number(code))
 
     def syscall(self, builder, operation, *arguments):
         args = [*arguments, *[number(0) for _ in range(6-len(arguments))]]
@@ -42,6 +61,8 @@ class BuiltinIO:
     def write_helper(self):
         if self.write_function is not None:
             return self.write_function
+        if self.darwin:
+            return self.darwin_write_helper()
         f = ir.Function(self.owner.module, ir.FunctionType(ir.VoidType(), [I8.as_pointer(), I64]),
                         '__pcc_go_builtin_write_all')
         f.linkage = 'internal'
@@ -106,6 +127,84 @@ class BuiltinIO:
         # signal mask or permit an unsafe write. This fail-closed OS boundary
         # is not an emulation of a Go source panic.
         self.syscall(b, self.exit_number, number(2))
+        b.unreachable()
+        b.position_at_end(blocks['done'])
+        b.ret_void()
+        return f
+
+    def darwin_write_helper(self):
+        """The Linux helper's contract over libSystem on Apple arm64.
+
+        Block SIGPIPE in this thread only, write every byte to fd 2 (retrying
+        EINTR), and on EPIPE consume only a SIGPIPE this write made pending;
+        a SIGPIPE pending before the write, or none (SIG_IGN), is left alone.
+        The caller's signal mask is restored; an OS policy failure exits 2.
+        """
+        f = ir.Function(self.owner.module, ir.FunctionType(ir.VoidType(), [I8.as_pointer(), I64]),
+                        '__pcc_go_builtin_write_all')
+        f.linkage = 'internal'
+        self.write_function = f
+        sigset = I32.as_pointer()
+        mask = self.external('pthread_sigmask', I32, [I32, sigset, sigset])
+        pending_call = self.external('sigpending', I32, [sigset])
+        write = self.external('write', I64, [I32, I8.as_pointer(), I64])
+        errno = self.external('__error', I32.as_pointer(), [])
+        wait = self.external('sigwait', I32, [sigset, I32.as_pointer()])
+        blocks = {name: f.append_basic_block(name) for name in (
+            'entry', 'block_signal', 'pending', 'condition', 'write', 'advance',
+            'retry', 'epipe', 'drain', 'consume', 'restore', 'done', 'signal_failure')}
+        b = ir.IRBuilder(blocks['entry'])
+        pointer, remaining = b.alloca(I8.as_pointer()), b.alloca(I64)
+        signal_set, old_mask, pending, now = b.alloca(I32), b.alloca(I32), b.alloca(I32), b.alloca(I32)
+        received = b.alloca(I32)
+        b.store(f.args[0], pointer)
+        b.store(f.args[1], remaining)
+        b.store(ir.Constant(I32, SIGPIPE_MASK), signal_set)
+        b.store(ir.Constant(I32, 0), old_mask)
+        b.store(ir.Constant(I32, 0), pending)
+        b.cbranch(b.icmp_unsigned('>', f.args[1], number(0)), blocks['block_signal'], blocks['done'])
+        b.position_at_end(blocks['block_signal'])
+        result = b.call(mask, [ir.Constant(I32, DARWIN_SIG_BLOCK), signal_set, old_mask])
+        b.cbranch(b.icmp_signed('==', result, ir.Constant(I32, 0)), blocks['pending'], blocks['signal_failure'])
+        b.position_at_end(blocks['pending'])
+        result = b.call(pending_call, [pending])
+        b.cbranch(b.icmp_signed('==', result, ir.Constant(I32, 0)), blocks['condition'], blocks['restore'])
+        b.position_at_end(blocks['condition'])
+        count = b.load(remaining)
+        b.cbranch(b.icmp_unsigned('>', count, number(0)), blocks['write'], blocks['restore'])
+        b.position_at_end(blocks['write'])
+        address = b.load(pointer)
+        written = b.call(write, [ir.Constant(I32, 2), address, count])
+        b.cbranch(b.icmp_signed('>', written, number(0)), blocks['advance'], blocks['retry'])
+        b.position_at_end(blocks['advance'])
+        b.store(b.gep(address, [written]), pointer)
+        b.store(b.sub(count, written), remaining)
+        b.branch(blocks['condition'])
+        b.position_at_end(blocks['retry'])
+        failed = b.icmp_signed('<', written, number(0))
+        code = b.load(b.call(errno, []))
+        interrupted = b.and_(failed, b.icmp_signed('==', code, ir.Constant(I32, EINTR)))
+        b.cbranch(interrupted, blocks['condition'], blocks['epipe'])
+        b.position_at_end(blocks['epipe'])
+        newly_pending = b.icmp_unsigned('==', b.and_(b.load(pending), ir.Constant(I32, SIGPIPE_MASK)),
+                                        ir.Constant(I32, 0))
+        broken = b.and_(failed, b.icmp_signed('==', code, ir.Constant(I32, EPIPE)))
+        b.cbranch(b.and_(broken, newly_pending), blocks['drain'], blocks['restore'])
+        b.position_at_end(blocks['drain'])
+        # Darwin has no timed sigwait: wait only for a SIGPIPE now pending.
+        result = b.call(pending_call, [now])
+        raised = b.icmp_unsigned('!=', b.and_(b.load(now), ir.Constant(I32, SIGPIPE_MASK)), ir.Constant(I32, 0))
+        b.cbranch(b.and_(b.icmp_signed('==', result, ir.Constant(I32, 0)), raised),
+                  blocks['consume'], blocks['restore'])
+        b.position_at_end(blocks['consume'])
+        result = b.call(wait, [signal_set, received])
+        b.cbranch(b.icmp_signed('==', result, ir.Constant(I32, 0)), blocks['restore'], blocks['signal_failure'])
+        b.position_at_end(blocks['restore'])
+        restored = b.call(mask, [ir.Constant(I32, DARWIN_SIG_SETMASK), old_mask,
+                                 ir.Constant(sigset, None)])
+        b.cbranch(b.icmp_signed('==', restored, ir.Constant(I32, 0)), blocks['done'], blocks['signal_failure'])
+        b.position_at_end(blocks['signal_failure'])
+        self.exit_status(b, 2)
         b.unreachable()
         b.position_at_end(blocks['done'])
         b.ret_void()
@@ -181,7 +280,7 @@ class BuiltinIO:
         is the actual uncaught case, as for the scalar payloads below.
         """
         self.text(b'panic: ' + runtime_error.error_text.encode() + b'\n')
-        self.syscall(self.owner.builder, self.exit_number, number(2))
+        self.exit_status(self.owner.builder, 2)
         self.owner.builder.unreachable()
 
     def string_bounds_panic(self, value, limit, *, signed, mode):
@@ -210,13 +309,13 @@ class BuiltinIO:
         if low:
             self.text(b']')
         self.text(b'\n')
-        self.syscall(b, self.exit_number, number(2))
+        self.exit_status(b, 2)
         b.unreachable()
 
     def emit(self, expr):
-        if 'linux' not in self.owner.module.triple.split('-'):
+        if 'linux' not in self.owner.module.triple.split('-') and not self.darwin:
             raise UnsupportedGo(expr.token, 'go.unsupported.builtin-io',
-                                'bootstrap output and terminal panic currently require owned Linux I/O')
+                                'bootstrap output and terminal panic currently require owned Linux or Apple arm64 I/O')
         runtime_error = (getattr(expr.args[0], 'runtime_error', None)
                          if expr.value == 'panic' and len(expr.args) == 1 else None)
         if runtime_error is not None:
@@ -239,6 +338,6 @@ class BuiltinIO:
             # No admitted source can install deferred cleanup/recovery or
             # spawn another goroutine. This is the actual uncaught terminal
             # case, not a claim of general panic/unwind or a returned error.
-            self.syscall(self.owner.builder, self.exit_number, number(2))
+            self.exit_status(self.owner.builder, 2)
             self.owner.builder.unreachable()
         return None

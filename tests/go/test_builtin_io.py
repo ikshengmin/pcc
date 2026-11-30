@@ -134,10 +134,14 @@ def test_unsupported_payload_and_builtin_shadowing_are_not_silent_dispatch(code,
     assert caught.value.code == 'go.unsupported.' + code
 
 
-def test_nonlinux_output_is_an_explicit_target_boundary():
-    with pytest.raises(UnsupportedGo) as caught:
-        compile_go(source('print("x")'), target_triple='arm64-apple-darwin')
-    assert caught.value.code == 'go.unsupported.builtin-io'
+def test_apple_arm64_output_uses_libsystem_not_raw_system_calls():
+    # macOS has no stable system-call ABI; Linux keeps its raw system calls.
+    text = str(compile_go(source('print("x")'), target_triple='arm64-apple-darwin'))
+    for name in ('@write(', '@pthread_sigmask(', '@sigpending(', '@sigwait(', '@__error('):
+        assert name in text, name
+    assert 'syscall' not in text
+    linux = str(compile_go(source('print("x")')))
+    assert '@write(' not in linux
 
 
 @pytest.mark.parametrize('statement', ['defer f()', 'go f()'])

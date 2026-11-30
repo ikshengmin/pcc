@@ -73,11 +73,9 @@ def test_other_runtime_owned_error_uses_stay_interface_gaps(use):
     assert caught.value.code == 'go.unsupported.interface-types'
 
 
-def test_nonlinux_dynamic_division_is_an_explicit_target_boundary():
-    with pytest.raises(UnsupportedGo) as caught:
-        compile_go(DIVIDE_BY_ZERO, 'panic.go', target_triple='arm64-apple-darwin')
-    assert caught.value.code == 'go.unsupported.builtin-io'
-    assert (caught.value.line, caught.value.column) == (2, 39)
+def test_apple_arm64_dynamic_division_exits_through_libsystem():
+    text = str(compile_go(DIVIDE_BY_ZERO, 'panic.go', target_triple='arm64-apple-darwin'))
+    assert '@_exit(' in text and 'syscall' not in text
 
 
 @pytest.mark.integration

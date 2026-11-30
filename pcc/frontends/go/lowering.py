@@ -492,7 +492,7 @@ class Lowerer:
         if expr.kind == 'function_ref':
             return self.functions[expr.symbol.abi_symbol]
         if expr.kind == 'indirect_call':
-            if 'linux' not in self.module.triple.split('-'):
+            if 'linux' not in self.module.triple.split('-') and not self.builtin_io.darwin:
                 raise UnsupportedGo(expr.token, 'go.unsupported.builtin-io',
                                     'nil function calls require the owned terminal-panic provider')
             from pcc.frontends.go.runtime_provider import NIL_FUNCTION_ERROR
@@ -562,9 +562,9 @@ class Lowerer:
             return self.builder.not_(equal) if expr.value == "!=" else equal
         if expr.kind in ("string_slice", "checked_string_slice"):
             checked = expr.kind == "checked_string_slice"
-            if checked and "linux" not in self.module.triple.split("-"):
+            if checked and "linux" not in self.module.triple.split("-") and not self.builtin_io.darwin:
                 raise UnsupportedGo(expr.token, "go.unsupported.string-bounds-panic",
-                                    "checked string slices currently require owned Linux terminal panic support")
+                                    "checked string slices currently require owned Linux or Apple arm64 terminal panic support")
             base, *provided = expr.args
             header = self.expression(base)
             values = iter(provided)
@@ -621,9 +621,9 @@ class Lowerer:
             return ir.Constant(ir_type(expr.type), dtype.count)
         if expr.kind in ("index", "checked_string_index") and is_string(expr.args[0].type):
             checked = expr.kind == "checked_string_index"
-            if checked and "linux" not in self.module.triple.split("-"):
+            if checked and "linux" not in self.module.triple.split("-") and not self.builtin_io.darwin:
                 raise UnsupportedGo(expr.token, "go.unsupported.string-bounds-panic",
-                                    "checked string index currently requires owned Linux terminal panic support")
+                                    "checked string index currently requires owned Linux or Apple arm64 terminal panic support")
             base, index = expr.args
             value = self.expression(base)
             signed = integer_signed(index.type)
@@ -812,9 +812,9 @@ class Lowerer:
         runtime.divideError panic; for signed types MIN / -1 == MIN and
         MIN % -1 == 0, so -1 never reaches a trapping machine division.
         """
-        if 'linux' not in self.module.triple.split('-'):
+        if 'linux' not in self.module.triple.split('-') and not self.builtin_io.darwin:
             raise UnsupportedGo(expr.token, 'go.unsupported.builtin-io',
-                                'the dynamic division-by-zero panic currently requires owned Linux I/O')
+                                'the dynamic division-by-zero panic currently requires owned Linux or Apple arm64 I/O')
         from pcc.frontends.go.runtime_provider import runtime_object
         panic_block = self.function.append_basic_block("division_by_zero")
         divide_block = self.function.append_basic_block("division")

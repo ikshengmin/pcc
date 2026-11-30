@@ -15,20 +15,21 @@ from pathlib import Path
 import pytest
 
 from pcc.driver.cli_core import cli_main
-from pcc.driver.cli_language_entry import pending_language_entry, pending_language_message
+from pcc.driver.cli_language_entry import (
+    go_unavailable_message, is_go_program, pending_language_entry, pending_language_message,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 
 PROGRAMS = {
     "hello.rs": ("Rust", "fn add(a: i64, b: i64) -> i64 { a + b }\nfn main() { println!(\"{}\", add(20, 22)); }\n"),
-    "hello.go": ("Go", "package main\n\nfunc main() { println(42) }\n"),
     "Hello.java": ("Java", "public class Hello {\n    public static void main(String[] args) {\n"
                            "        System.out.println(42);\n    }\n}\n"),
 }
 
 
 @pytest.mark.parametrize("name,language", [
-    ("a.rs", "Rust"), ("A.RS", "Rust"), ("b.go", "Go"), ("C.java", "Java"), ("dir/x.JAVA", "Java"),
+    ("a.rs", "Rust"), ("A.RS", "Rust"), ("C.java", "Java"), ("dir/x.JAVA", "Java"),
 ])
 def test_pending_languages_are_recognized_by_suffix(name, language):
     found = pending_language_entry(name)
@@ -38,9 +39,17 @@ def test_pending_languages_are_recognized_by_suffix(name, language):
     assert "no command-line program entry yet" in message
 
 
-@pytest.mark.parametrize("name", ["a.c", "a.cpp", "a.py", "a.rsx", "a.gox", "a.javax", "rs", ""])
+@pytest.mark.parametrize("name", ["a.c", "a.cpp", "a.py", "a.rsx", "a.go", "a.javax", "rs", ""])
 def test_other_inputs_keep_their_route(name):
     assert pending_language_entry(name) is None and pending_language_message(name) == ""
+
+
+def test_go_has_a_program_route_and_an_explicit_pcc1_boundary():
+    # tests/go/test_go_cli_program.py runs the route; a compiler without the
+    # Go frontend (native pcc1 today) reports this instead of parsing C.
+    assert is_go_program("x.go") and is_go_program("X.GO") and not is_go_program("x.gox")
+    message = go_unavailable_message("x.go")
+    assert message.startswith("Error: Go source x.go has no command-line program entry in this compiler")
 
 
 @pytest.mark.parametrize("name", sorted(PROGRAMS))
@@ -58,13 +67,13 @@ def test_host_cli_fails_explicitly_before_the_c_frontend(name, tmp_path, capsys)
 
 
 def test_python_m_pcc_shares_the_boundary(tmp_path):
-    language, text = PROGRAMS["hello.go"]
-    source = tmp_path / "hello.go"
+    language, text = PROGRAMS["Hello.java"]
+    source = tmp_path / "Hello.java"
     source.write_text(text)
     result = subprocess.run([sys.executable, "-m", "pcc", str(source), "-o", str(tmp_path / "out")],
                             cwd=ROOT, capture_output=True, text=True, timeout=300)
     assert result.returncode == 1, result.stderr
-    assert "Error: Go source " + str(source) + " has no command-line program entry yet" in result.stderr
+    assert "Error: Java source " + str(source) + " has no command-line program entry yet" in result.stderr
     assert not (tmp_path / "out").exists()
 
 

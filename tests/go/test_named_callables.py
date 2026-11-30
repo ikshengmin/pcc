@@ -213,10 +213,9 @@ def test_the_entire_original_bytes_iter_file_keeps_all_applied_results_and_captu
     first=unit.functions[0].body[0].exprs[0]
     assert first.kind=='func_literal' and first.value.body[0].kind=='for'
 
-def test_unavailable_nonnative_panic_owner_is_never_replaced_with_null_call():
-    with pytest.raises(UnsupportedGo) as exc:
-        compile_go('package main;func main(){var f func();f()}','nil.go',target_triple='arm64-apple-darwin')
-    assert exc.value.code=='go.unsupported.builtin-io'
+def test_apple_arm64_nil_call_reaches_the_terminal_panic_not_a_null_call():
+    text=str(compile_go('package main;func main(){var f func();f()}','nil.go',target_triple='arm64-apple-darwin'))
+    assert '@_exit(' in text and 'syscall' not in text
 
 def test_bounded_nested_type_application_precedes_host_recursive_expansion():
     with pytest.raises(UnsupportedGo) as exc:
