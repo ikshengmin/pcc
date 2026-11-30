@@ -4111,6 +4111,27 @@ in the relevant section or issue and removes the entry.
        instruction. Next: the `object.__new__` construction as one
        candidate with a Stage1 native compile check and a five-pair
        worker A/B, or the read-count reduction as a design unit.
+       CI triage for Codex (Claude, 2026-11-30, run 46326189249 at
+       938e0cbcf; failing nodes rerun on local Mac at ad2c61db7):
+       - Fixed: the AArch64 peephole oracles and mutants that 7f919cd91
+         broke (6ed3374a2).
+       - WorkerMemoryError in six shared nodes (stackmap batch cleanup,
+         noop span compiled peepholes, json whole-string paths, cross-module
+         int slots, freestanding GC frame registry): the 1 GiB tree budget
+         also counts the pytest worker itself (`outside_owner_rss_bytes`
+         560-800 MB, accumulated from earlier tests in the same xdist
+         worker), leaving 10-170 MB for a 45-200 MB compiler worker. All
+         pass locally. Not changed (the 1 GiB guard is a contract); the fix
+         belongs in how the guard roots the compile, not its limit.
+       - Project frontiers still fail by design at each project's first
+         blocker: go-enry (`errors/join.go:8:2`, `unsafe`), ZXing
+         (`GenericGF.java:44:17`, instance methods), math/bits (whole
+         project), commons-numbers (`java.unsupported.declared-result-type`),
+         fallible-streaming-iterator (implicit prelude source dependency).
+       - JDK reference lanes (assignment expressions, unicode escapes, blank
+         final locals, static demand imports, static member classes): CI's
+         Temurin 21 accepted programs the tests expect it to reject, or its
+         output differs; unrun locally (no JDK).
        The typed CFG pass input is an immutable producer-owned record stream
        with one aligned opcode header per event. Stage1 host replay
        (Codex, Linux, 2026-11-26, ab8696fc): retain exact event indices and
