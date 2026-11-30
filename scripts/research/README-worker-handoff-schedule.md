@@ -109,3 +109,25 @@ ordering across batches, early close, allocation exceptions, and admission
 refusal cleanup. These host checks do not establish a Stage1 wall-time gain,
 native execution, or Stage2/3 qualification. The 140.319 s source-view event is
 an owner measurement, not time attributed entirely to row materialization.
+
+## Observed admission timeline (not counterfactual replay)
+
+```sh
+"$PYTHON" scripts/research/replay_worker_handoff_schedule.py \
+  --artifact /path/to/existing-bootstrap-mac.zip --observed-timeline
+```
+
+This mode uses the dedicated admission log bound by the successful Stage1
+receipt's SHA-256, byte count, owner PID, source identity and canonical gate
+metrics. It reports all complete indexed attempt intervals (including
+cancelled attempts), launch and terminal reservations separately, peak samples,
+occupancy and exclusive time. It refuses incomplete, unbound or malformed
+evidence. It cannot reconstruct live growth from two reservation endpoints,
+nor infer per-worker simultaneous RSS from independent peaks.
+
+The result deliberately reports causal replay unavailable. It lists missing
+observations of launch, poll, seal, cleanup, live reservation growth,
+synchronized worker RSS, decision state and contention/retry counterfactuals.
+A later diagnostic must reconcile the recorded baseline before any proposed
+policy replay is eligible; neither this report nor the frozen-work mode
+changes the actual scheduler or its resource guards.
