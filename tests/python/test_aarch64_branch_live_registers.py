@@ -193,7 +193,9 @@ def test_mode7_producer_and_append_failure_order(monkeypatch,failure):
 
 @pytest.mark.parametrize('kind,mode,name,old,new',[
     ('wsp',7,'WSP_branch_domain',' and move[1] != sem.REGISTER_WSP',''),
-    ('mov',7,'target_live','                    # The taken target may observe the scratch definition.\n                    p.output.append(a)\n',''),
+    ('mov',7,'target_live',
+     '                    dirty_start = len(p.output)\n                    p.output.append(a)\n                    consumed = 2\n            elif mode == 8',
+     '                    dirty_start = len(p.output)\n                    consumed = 2\n            elif mode == 8'),
     ('cset',14,'register_live','                        p.output.append(b)\n                        p.output.append(c)\n                        replacement = d', '                        p.output.append(c)\n                        replacement = d'),
 ])
 def test_guard_and_retention_mutants_killed(monkeypatch,kind,mode,name,old,new):

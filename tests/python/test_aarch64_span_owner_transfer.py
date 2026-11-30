@@ -142,9 +142,9 @@ def test_nontransfer_routes(monkeypatch, route):
 def test_full_finish_drops_capability_strong_reference(monkeypatch):
     seen = []
     run = p._run_owned_stack
-    def observe(f, s, span, mode, transfer=None):
+    def observe(f, s, span, mode, transfer=None, window_mask=None):
         ref = weakref.ref(f.spans)
-        result = run(f, s, span, mode, transfer)
+        result = run(f, s, span, mode, transfer, window_mask)
         if mode == 1:
             assert transfer is not None and transfer.owner is None
             assert ref() is None, 'retired owner must not remain strongly retained'

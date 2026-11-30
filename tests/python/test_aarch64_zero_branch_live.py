@@ -166,8 +166,16 @@ def mutate(function,old,new):
 def test_missing_retention_killed_by_independent_control_flow(monkeypatch,side,width):
     check(width,'cbz',False)
     if side=='typed':
-        old='                    if branch[0] == "cbz":\n                        p.output.append(a)\n'
-        monkeypatch.setattr(p,'_run',mutate(p._run,old,''))
+        # Drop only the cbz retention; the window mask's retained-run flush
+        # and dirty-span lines before it stay (they are dead on this route).
+        old=('                    if branch[0] == "cbz":\n'
+             '                        if retained_start >= 0 and retained_start < index:\n'
+             '                            p.output.extend_from(p.ids, retained_start, index - retained_start)\n'
+             '                            retained_start = index\n'
+             '                        dirty_start = len(p.output)\n'
+             '                        p.output.append(a)\n')
+        new=old.replace('                        p.output.append(a)\n','')
+        monkeypatch.setattr(p,'_run',mutate(p._run,old,new))
     else:
         old='                    if opcode == "cbz":\n                        out.append(lines[index])\n'
         monkeypatch.setattr(o.legacy,'_fold_zero_test_branch',mutate(o.legacy._fold_zero_test_branch,old,'                    if opcode == "cbz":\n'))

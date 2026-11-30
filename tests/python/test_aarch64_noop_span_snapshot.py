@@ -713,7 +713,7 @@ def test_compiled_real_peepholes_keep_native_snapshots_and_changed_output(
 
 # Proof/mutation obligations live in this already-inventoried CI module.
 # No new lane, relaxed marker, altered budget or workflow is required.
-from tests.python.default_oracle_specialization import _DefaultFalse, assert_frozen_default
+from tests.python.default_oracle_specialization import _DefaultFalse, assert_frozen_default, strip_window_mask
 FROZEN = Path(__file__)
 
 def test_default_source_matches_reviewed_corrected_frozen_oracle():
@@ -726,7 +726,7 @@ def test_uncorrected_historical_matcher_is_not_a_full_default_oracle():
 @pytest.mark.parametrize('old,new', [
     ('owned_matcher_only: bool = False', 'owned_matcher_only: bool = 0'),
     ('owned_matcher_only: bool = False', 'owned_matcher_only: bool = None'),
-    ('    p = _Pass(fragments, semantics, span)\n    try:\n        changed', '    owned_matcher_only = True\n    p = _Pass(fragments, semantics, span)\n    try:\n        changed'),
+    ('    p = _Pass(fragments, semantics, span, window_mask) if window_mask is not None else _Pass(fragments, semantics, span)\n    try:\n        changed', '    owned_matcher_only = True\n    p = _Pass(fragments, semantics, span, window_mask) if window_mask is not None else _Pass(fragments, semantics, span)\n    try:\n        changed'),
     ('        if owned_matcher_only is not False:\n            sparse_positions', '        if owned_matcher_only != False:\n            sparse_positions'),
     ('        if owned_matcher_only is not False:\n            sparse_positions', '        observed()\n        if owned_matcher_only is not False:\n            sparse_positions'),
     ('elif owned_matcher_only is not False and mode == 14 and owned_matcher_only:', 'elif observed() and owned_matcher_only is not False and mode == 14 and owned_matcher_only:'),
@@ -747,7 +747,7 @@ def test_unknown_left_operand_is_retained(expression):
     ('changed = False', 'changed = True'),
     ('        changed = False\n', ''),
     ('changed = True', 'changed = fragments.closed = True'),
-    ('            return result\n        return p.finish()', '            return result\n        else:\n            observed()\n        return p.finish()'),
+    ('            return result\n        if retained_start >= 0', '            return result\n        else:\n            observed()\n        if retained_start >= 0'),
 ])
 def test_snapshot_projection_rejects_extra_effects(old,new):
     text=SOURCE.read_text();assert old in text
@@ -790,7 +790,10 @@ REVERSED_DELTAS += [('statements','branch_live_registers-mode14',MODE14_OLD,MODE
 @pytest.mark.parametrize('kind,owner,old,new', REVERSED_DELTAS)
 def test_each_safety_regression_is_rejected_by_whole_default_proof(kind,owner,old,new):
     tree=ast.parse(SOURCE.read_text())
-    function=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='_run')
+    position=next(i for i,n in enumerate(tree.body) if isinstance(n,ast.FunctionDef) and n.name=='_run')
+    # The deltas are statements of the frozen matcher: reverse them on the
+    # window mask's default route, which strip_window_mask proves equal.
+    function=tree.body[position]=strip_window_mask(tree.body[position])
     if kind=='expression':
         edit=_ExactNode(ast.parse(new,mode='eval').body,ast.parse(old,mode='eval').body)
     else:

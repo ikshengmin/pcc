@@ -4,9 +4,17 @@ import copy
 
 FLAG = 'owned_matcher_only'
 SCRATCH = {'sparse_positions', 'sparse_cursor', 'scan'}
+# The optional necessary-window summary (7f919cd91). Its default None route
+# must reduce to the frozen matcher: the mask is replaced by None, and its
+# private retained-run and dirty-span locals must prove dead and vanish.
+MASK = 'window_mask'
+MASK_SCRATCH = ('retained_start', 'dirty_start')
 
 def _bool(node):
     return isinstance(node, ast.Constant) and type(node.value) is bool
+
+def _none(node):
+    return isinstance(node, ast.Constant) and node.value is None
 
 class _DefaultFalse(ast.NodeTransformer):
     def visit_Name(self, node):
@@ -26,6 +34,9 @@ class _DefaultFalse(ast.NodeTransformer):
         if (len(node.ops) == 1 and isinstance(node.ops[0], ast.IsNot)
                 and _bool(node.left) and _bool(node.comparators[0])):
             return ast.copy_location(ast.Constant(node.left.value is not node.comparators[0].value), node)
+        if (len(node.ops) == 1 and isinstance(node.ops[0], (ast.Is, ast.IsNot))
+                and _none(node.left) and _none(node.comparators[0])):
+            return ast.copy_location(ast.Constant(isinstance(node.ops[0], ast.Is)), node)
         return node
 
     def visit_BoolOp(self, node):
@@ -85,8 +96,113 @@ class _DefaultFalse(ast.NodeTransformer):
         return node
 
 
-def specialize_default(function):
+class _MaskNone(_DefaultFalse):
+    """Fold the window mask's None default; the flag stays symbolic."""
+
+    def visit_Name(self, node):
+        if node.id == MASK:
+            assert isinstance(node.ctx, ast.Load), 'window mask is assigned'
+            return ast.copy_location(ast.Constant(None), node)
+        return node
+
+
+class _RetainedNegative(ast.NodeTransformer):
+    """retained_start starts at -1 and is rebound only under >= 0 guards."""
+
+    def visit_Compare(self, node):
+        node = self.generic_visit(node)
+        if (len(node.ops) == 1 and isinstance(node.left, ast.Name)
+                and node.left.id == MASK_SCRATCH[0]
+                and isinstance(node.comparators[0], ast.Constant)
+                and node.comparators[0].value == 0 and type(node.comparators[0].value) is int):
+            if isinstance(node.ops[0], ast.GtE):
+                return ast.copy_location(ast.Constant(False), node)
+            if isinstance(node.ops[0], ast.Lt):
+                return ast.copy_location(ast.Constant(True), node)
+        return node
+
+
+def _is_minus_one(node):
+    return (isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub)
+            and isinstance(node.operand, ast.Constant) and node.operand.value == 1
+            and type(node.operand.value) is int)
+
+
+def _pure_dirty_value(node):
+    # -1 or len(p.output): no call with effects, no other name.
+    if _is_minus_one(node):
+        return True
+    return ast.dump(node, include_attributes=False) == ast.dump(
+        ast.parse('len(p.output)', mode='eval').body, include_attributes=False)
+
+
+def _assigns(stmt, name):
+    if isinstance(stmt, ast.AnnAssign):
+        return isinstance(stmt.target, ast.Name) and stmt.target.id == name
+    return (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name) and stmt.targets[0].id == name)
+
+
+def _drop_statements(body, drop):
+    result = []
+    for stmt in body:
+        if drop(stmt):
+            continue
+        for field in ('body', 'orelse', 'finalbody'):
+            if isinstance(getattr(stmt, field, None), list):
+                setattr(stmt, field, _drop_statements(getattr(stmt, field), drop))
+        for handler in getattr(stmt, 'handlers', ()):
+            handler.body = _drop_statements(handler.body, drop)
+        result.append(stmt)
+    return result
+
+
+def _dead_dirty(stmt):
+    name = MASK_SCRATCH[1]
+    if _assigns(stmt, name):
+        return stmt.value is not None and _pure_dirty_value(stmt.value)
+    if isinstance(stmt, ast.If) and not stmt.orelse and stmt.body:
+        test = stmt.test
+        return (isinstance(test, ast.Compare) and isinstance(test.left, ast.Name)
+                and test.left.id == name and len(test.ops) == 1
+                and isinstance(test.ops[0], ast.Lt)
+                and isinstance(test.comparators[0], ast.Constant)
+                and test.comparators[0].value == 0
+                and all(_assigns(s, name) and _pure_dirty_value(s.value) for s in stmt.body))
+    return False
+
+
+def strip_window_mask(function):
+    """Reduce an optional window-mask parameter to the frozen default route.
+
+    Returns a copy without the parameter. Every trace of the mask and its two
+    private locals must be removed by proof; any survivor is an assertion.
+    """
     function = copy.deepcopy(function)
+    args = function.args
+    names = [a.arg for a in args.args]
+    if MASK not in names:
+        return function
+    assert names[-1] == MASK and len(args.defaults) >= 1 and _none(args.defaults[-1])
+    assert not any(isinstance(n, ast.Name) and n.id == MASK and not isinstance(n.ctx, ast.Load)
+                   for n in ast.walk(function)), 'window mask is assigned'
+    args.args.pop(); args.defaults.pop()
+    function = _MaskNone().visit(function)
+    retained = MASK_SCRATCH[0]
+    inits = [n for n in ast.walk(function) if isinstance(n, ast.AnnAssign)
+             and isinstance(n.target, ast.Name) and n.target.id == retained]
+    assert len(inits) == 1 and _is_minus_one(inits[0].value), 'retained run is not off by default'
+    function = _RetainedNegative().visit(function)
+    function = _MaskNone().visit(function)
+    function.body = _drop_statements(function.body, lambda s: s is inits[0])
+    function.body = _drop_statements(function.body, _dead_dirty)
+    assert not any(isinstance(n, ast.Name) and n.id in MASK_SCRATCH + (MASK,)
+                   for n in ast.walk(function)), 'default route retains window-mask machinery'
+    return ast.fix_missing_locations(function)
+
+
+def specialize_default(function):
+    function = strip_window_mask(function)
     args = function.args
     assert not args.posonlyargs and not args.kwonlyargs and args.vararg is None and args.kwarg is None
     assert [a.arg for a in args.args] == ['fragments', 'semantics', 'span', 'mode', FLAG]
@@ -147,8 +263,9 @@ def assert_frozen_default(source_text, frozen_test_text, *, corrected=False, run
         import inspect
         assert inspect.isfunction(runtime_function) and runtime_function.__name__ == '_run'
         assert runtime_function.__code__.co_firstlineno == functions[0].lineno
-        assert type(runtime_function.__defaults__) is tuple and len(runtime_function.__defaults__) == 1
+        assert type(runtime_function.__defaults__) is tuple and len(runtime_function.__defaults__) in (1, 2)
         assert runtime_function.__defaults__[0] is False and runtime_function.__kwdefaults__ is None
+        assert len(runtime_function.__defaults__) == 1 or runtime_function.__defaults__[1] is None
         from types import CodeType
         module_code = compile(source_text, runtime_function.__code__.co_filename, 'exec', dont_inherit=True)
         expected_codes = [value for value in module_code.co_consts
