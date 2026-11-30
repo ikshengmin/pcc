@@ -153,6 +153,18 @@ recorded separately, and a ledger entry:
    managed `String[]`, class initialization in JLS 12.4 order, and an owned
    minimal `System.out.println` for `int`, `long`, `boolean` and `String`
    on the shared managed runtime.
+   Done on the host (Claude, 2026-11-30, local Mac, host pcc0; the user
+   chose the compiler-owned entry over compiling OpenJDK's System and
+   PrintStream first, by answering "continue"): `pcc FILE.java -o OUT`
+   through `pcc/driver/cli_java_program.py`. The parser admits main's
+   `String[] args` (also `String args[]`, `String...`) as an unmodeled
+   startup array that main may not use; `System.out.print/println` on the
+   implicit java.lang.System (never a source class, import, field or local
+   named System) prints int, long, short, byte, boolean and String literals
+   through `pcc/frontends/platform_output.py` (shared with Rust); the
+   startup ignores SIGPIPE as the JVM does. Four programs match Temurin
+   21.0.13.1+2. Not yet: String values, char and floating output, using
+   args, other PrintStream members, and native pcc1.
 6. README: one "Compile <language>" section per language that passed its
    CLI test, naming the platforms it ran on.
 

@@ -102,6 +102,9 @@ class SourceMethod:
     initialization_steps: tuple = ()
     # The @Override marker token (JLS 9.6.4.4), checked once types resolve.
     override: Token | None = None
+    # JLS 12.1.4 `public static void main(String[] args)`: the startup array
+    # is not modeled; its parameter name is reserved and every use rejected.
+    startup_arguments: Token | None = None
 
     @property
     def descriptor(self):
@@ -825,7 +828,11 @@ class SourceParser:
             if not self.class_model and result.text not in DECLARED | {"void"} and not isinstance(result_type, NamedType):
                 self.type_boundary(result, "source method results require boolean, integral primitives or void",
                                    code="java.unsupported.declared-result-type")
-            parameters, parameter_types, parameter_final = self.parameters(method_name, receiver="static" not in mods)
+            startup = (method_name.text == "main" and {"public", "static"} <= mods
+                       and result.text == "void" and self.peek(1).text == "String")
+            parameters, parameter_types, parameter_final = self.parameters(
+                method_name, receiver="static" not in mods, startup=startup)
+            startup_arguments = self.last_startup_arguments
             result_type = self.array_suffix(result_type, signature=True)
             self.throws_boundary()
             if result.text not in DECLARED | {"void"} and not isinstance(result_type, (ArrayType, NamedType)):
@@ -836,7 +843,8 @@ class SourceParser:
                 override.annotation_error("method does not override or implement a method from a supertype")
             methods.append(SourceMethod(method_name, result_type, parameters, self.block(),
                                         owner=owner, modifiers=frozenset(mods), parameter_types=parameter_types,
-                                        parameter_final=parameter_final, override=override))
+                                        parameter_final=parameter_final, override=override,
+                                        startup_arguments=startup_arguments))
         program.methods, program.fields, program.constructors = tuple(methods), tuple(fields), tuple(constructors)
         program.instance_initializers, program.initialization_steps = tuple(initializers), tuple(initialization_steps)
         program.static_initializers = tuple(static_initializers)
@@ -848,9 +856,41 @@ class SourceParser:
             self.peek().error("throws clauses require the owned Throwable hierarchy and checked-exception analysis",
                               code="java.unsupported.throwable-types")
 
-    def parameters(self, token, *, receiver=False, native_constructor=False):
+    def startup_parameter(self):
+        """JLS 12.1.4 main's only parameter: `String[] a`, `String a[]` or `String... a`.
+
+        Returns the name token, or None (leaving the tokens) for any other shape.
+        """
+        texts = [self.peek(i).text for i in range(7)]
+        if texts[0] != "String":
+            return None
+        if texts[1:3] == ["[", "]"] and texts[4] == ")":
+            name_index = 3
+        elif texts[1] == "..." and texts[3] == ")":
+            name_index = 2
+        elif texts[1:4] == [".", ".", "."] and texts[5] == ")":
+            name_index = 4
+        elif texts[2:4] == ["[", "]"] and texts[4] == ")":
+            name_index = 1
+        else:
+            return None
+        for _ in range(name_index):
+            self.take()
+        name = self.identifier()
+        while self.peek().text in ("[", "]"):
+            self.take()
+        return name
+
+    def parameters(self, token, *, receiver=False, native_constructor=False, startup=False):
         self.expect("(")
         parameters, types, finals = [], [], []
+        self.last_startup_arguments = None
+        if startup:
+            name = self.startup_parameter()
+            if name is not None:
+                self.last_startup_arguments = name
+                self.expect(")")
+                return (), (), ()
         if self.peek().text != ")":
             while True:
                 finals.append(bool(self.accept("final")))

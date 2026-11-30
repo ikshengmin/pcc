@@ -252,7 +252,57 @@ class SourceLowerer:
             if node.value in ("/", "%"):
                 return emit_nonzero_division(self.builder, OPERATIONS[node.value], left, node.children[1].constant)
             return emit_binary(self.builder, OPERATIONS[node.value], left, right)
+        if kind == "system_output":
+            return self.system_output(node)
         raise AssertionError("unlowered typed source expression " + kind)
+
+    def system_output(self, node):
+        """Owned System.out.print/println: each value, then a line feed for println.
+
+        A String literal's UTF-16 units are written as UTF-8 (PrintStream's
+        default charset on these hosts), an unpaired surrogate as '?', as the
+        JDK encoder replaces it. Integers print as decimal, booleans as
+        true/false. A failed write stops silently, as PrintStream does.
+        """
+        from pcc.frontends.platform_output import PlatformOutput
+        writer = self.__dict__.setdefault("platform_output", PlatformOutput(self.module, "__pcc_java_out", None))
+        fd = ir.Constant(ir.IntType(32), 1)
+        for argument in node.children:
+            if argument.dtype == "String literal":
+                units = bytes(b for unit in argument.value for b in int(unit).to_bytes(2, "little"))
+                self.write_literal(writer, fd, units.decode("utf-16-le", "surrogatepass").encode("utf-8", "replace"))
+            elif argument.dtype == "boolean":
+                value = self.expression(argument)
+                true, false = self.literal_bytes(b"true"), self.literal_bytes(b"false")
+                self.builder.call(writer.write_helper(), [
+                    fd, self.builder.select(value, true, false),
+                    self.builder.select(value, ir.Constant(ir.IntType(64), 4), ir.Constant(ir.IntType(64), 5))])
+            else:
+                value = self.expression(argument)
+                if value.type.width < 64:
+                    value = self.builder.sext(value, ir.IntType(64))
+                self.builder.call(writer.integer_helper(), [fd, value, ir.Constant(ir.IntType(1), 1)])
+        if node.value.endswith(".println"):
+            self.write_literal(writer, fd, b"\n")
+        return None
+
+    def literal_bytes(self, data):
+        cache = self.__dict__.setdefault("output_literals", {})
+        if data not in cache:
+            storage = ir.GlobalVariable(self.module, ir.ArrayType(ir.IntType(8), max(1, len(data))),
+                                        "__pcc_java_out_text_" + str(len(cache)))
+            storage.linkage = "private"
+            storage.global_constant = True
+            storage.initializer = ir.Constant(ir.ArrayType(ir.IntType(8), max(1, len(data))),
+                                              bytearray(data or b"\0"))
+            cache[data] = storage
+        zero = ir.Constant(ir.IntType(32), 0)
+        return self.builder.gep(cache[data], [zero, zero])
+
+    def write_literal(self, writer, fd, data):
+        if data:
+            self.builder.call(writer.write_helper(), [fd, self.literal_bytes(data),
+                                                      ir.Constant(ir.IntType(64), len(data))])
 
     def assignment(self, node, rhs):
         slot = self.statics.slot(node.symbol)

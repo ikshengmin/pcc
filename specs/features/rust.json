@@ -4345,10 +4345,10 @@
       "scope": "Host pcc and python -m pcc: a crate-root .rs file whose fn main() takes no parameters and returns () compiles through pcc/driver/cli_rust_program.py (owned admission without rustc, self backend, owned Mach-O or static ELF link; startup calls main and exits 0) on arm64 Darwin and x86_64 Linux hosts. println!/eprintln! write integer (up to 64 bits), bool and &str Display captures through pcc/frontends/rust/std_output.py; other Display types and format specifications stay explicit errors, and a failed write exits 101 without std's panic text. Missing: native pcc1, whose closure does not contain the Rust frontend. Steps of 'Command-line entry' in docs/multilanguage-roadmap.md.",
       "status": "missing",
       "tests": [
-        "tests/python/test_cli_language_entry.py::test_pending_languages_are_recognized_by_suffix",
-        "tests/python/test_cli_language_entry.py::test_host_cli_fails_explicitly_before_the_c_frontend",
-        "tests/python/test_cli_language_entry.py::test_python_m_pcc_shares_the_boundary",
-        "tests/python/test_cli_language_entry.py::test_pcc1_shares_the_boundary",
+        "tests/python/test_cli_language_entry.py::test_program_routes_are_recognized_by_suffix",
+        "tests/python/test_cli_language_entry.py::test_no_language_is_pending",
+        "tests/python/test_cli_language_entry.py::test_a_compiler_without_the_frontend_reports_it",
+        "tests/python/test_cli_language_entry.py::test_pcc1_reports_its_missing_frontends",
         "tests/rust/test_rust_cli_program.py::test_owned_rust_program_runs_with_std_output_semantics",
         "tests/rust/test_rust_cli_program.py::test_owned_rust_program_matches_the_rustc_reference"
       ],

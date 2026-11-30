@@ -202,6 +202,42 @@ class SourceAnalyzer(NativeArrayAnalyzer, LocalInferenceAnalyzer):
         finally:
             self.current_field = previous
 
+    SYSTEM_OUTPUT_TYPES = frozenset(("int", "long", "short", "byte", "boolean"))
+
+    def system_output(self, node, assigned):
+        """`System.out.println(x)` / `System.out.print(x)` on java.lang.System.
+
+        Owned output for the command-line entry (docs/multilanguage-roadmap.md,
+        Command-line entry, step 5): the implicit java.lang.System, never a
+        source class, import, field or local named System. Arguments: none
+        (println only), an int/long/short/byte/boolean value, or a String
+        literal. PrintStream never throws on a failed write; nor does this.
+        Other PrintStream members and argument types stay explicit errors.
+        """
+        if node.value not in ("System.out.println", "System.out.print") or self.project is None:
+            return False
+        if any("System" in scope for scope in self.scopes):
+            return False
+        if self.project.simple_field(self, "System", node.token) is not None:
+            return False
+        if self.project.visible_simple_type(self.program, "System", node.token) is not None:
+            return False
+        name = node.value.rsplit(".", 1)[1]
+        if len(node.children) > 1 or name == "print" and not node.children:
+            node.token.error("System.out." + name + " requires one argument" + (" or none" if name == "println" else ""))
+        for argument in node.children:
+            if argument.kind == "string":
+                argument.dtype = "String literal"
+                continue
+            self.expression(argument, assigned)
+            if argument.dtype not in self.SYSTEM_OUTPUT_TYPES:
+                argument.token.error("System.out." + name + " of " + str(argument.dtype)
+                                     + " requires complete implicit-type metadata for java.io.PrintStream; "
+                                     "int, long, short, byte, boolean and String literals are owned",
+                                     code="java.unsupported.implicit-type-metadata")
+        node.kind, node.dtype, node.symbol = "system_output", "void", None
+        return True
+
     def string_constant(self, node):
         if node.kind == "string":
             units = tuple(node.value)
@@ -593,6 +629,8 @@ class SourceAnalyzer(NativeArrayAnalyzer, LocalInferenceAnalyzer):
             if self.native_array_domain and field.native_storage is not None:
                 before_runtime_field(self, field, node)
                 node.symbol = field.native_storage
+            return
+        if kind == "call" and self.system_output(node, assigned):
             return
         if kind == "call":
             singleton = False
