@@ -99,8 +99,13 @@ def pytest_configure(config):
         schedule = config.workerinput.get("pcc_validation_schedule")
     else:
         schedule = local_schedule
-    if not collecting and schedule != {"workers": 6, "dist": "loadgroup"}:
-        raise pytest.UsageError("execution requires original six controller workers and loadgroup")
+    # The serial runner declares each batch's worker count: six, or fewer for
+    # the declared compile-worker batches (pyproject [tool.pcc-ci]).
+    declared = os.environ.get("PCC_VALIDATION_WORKERS", "6")
+    if not declared.isdigit() or not 1 <= int(declared) <= 6:
+        raise pytest.UsageError("invalid declared batch worker count")
+    if not collecting and schedule != {"workers": int(declared), "dist": "loadgroup"}:
+        raise pytest.UsageError("execution requires the declared controller workers and loadgroup")
     if config.getoption("markexpr") or config.getoption("keyword"):
         raise pytest.UsageError("lane partition owns the complete unfiltered marker union")
 

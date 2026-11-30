@@ -194,8 +194,44 @@ def resource_exclusion_groups(config, domain):
     return tuple(sorted(policy.get(domain, {})))
 
 
-def batches(rows, lane, *, resource_groups=()):
+DEFAULT_WORKERS = 6
+
+
+def compile_worker_policy(config):
+    """Modules whose tests start compiler workers, and their pytest workers.
+
+    Read explicit scheduling semantics: the declared files run in their own
+    batches with fewer pytest workers under the same tree guard. Six idle
+    pytest workers fill most of the 1-GiB tree, so a compile worker beside
+    them is refused admission (WorkerMemoryError). Other batches keep six.
+    """
+    policy = config.get("tool", {}).get("pcc-ci", {}).get("compile_worker_batches")
+    if policy is None:
+        return DEFAULT_WORKERS, ()
+    files = policy.get("files") if isinstance(policy, dict) else None
+    workers = policy.get("workers") if isinstance(policy, dict) else None
+    if (set(policy) != {"workers", "files"} or type(workers) is not int
+            or not 1 <= workers < DEFAULT_WORKERS or not isinstance(files, list) or not files
+            or any(not isinstance(path, str) or not path.startswith("tests/") or not path.endswith(".py")
+                   for path in files)
+            or files != sorted(set(files))):
+        raise ValueError("invalid CI compile-worker batch policy")
+    return workers, tuple(files)
+
+
+def batch_workers(batch, compile_files, compile_workers):
+    """The pytest worker count of one planned batch."""
+    files = {row["file"] for row in batch}
+    if files & set(compile_files):
+        return compile_workers
+    return DEFAULT_WORKERS
+
+
+def batches(rows, lane, *, resource_groups=(), compile_files=()):
     """Keep modules and default groups atomic; split opted-in resources serially.
+
+    A module/group component containing a declared compile-worker file is
+    planned in batches of its own, after the ordinary ones.
 
     The caller must complete each guarded batch before admitting the next one.
     Resource-only groups promise no cross-module session/fixture dependency.
@@ -234,16 +270,21 @@ def batches(rows, lane, *, resource_groups=()):
     for row in selected:
         components.setdefault(find(row["file"]), []).append(row)
     groups = sorted(components.values(), key=lambda values: min(row["file"] for row in values))
+    compile_set = set(compile_files)
     target = 250 if lane == "ordinary" else 10
-    result, current = [], []
-    for group in groups:
-        if current and (len(current) + len(group) > target or
-                        len({row["file"] for row in current + group}) > 10):
+    result = []
+    for kind in (False, True):
+        current = []
+        for group in groups:
+            if bool(compile_set & {row["file"] for row in group}) != kind:
+                continue
+            if current and (len(current) + len(group) > target or
+                            len({row["file"] for row in current + group}) > 10):
+                result.append(current)
+                current = []
+            current.extend(group)
+        if current:
             result.append(current)
-            current = []
-        current.extend(group)
-    if current:
-        result.append(current)
     identities = [row["canonical_nodeid"] for batch in result for row in batch]
     if len(identities) != len(set(identities)) or set(identities) != {row["canonical_nodeid"] for row in selected}:
         raise ValueError("batch union is not exact and disjoint")
@@ -264,14 +305,17 @@ def guarded_command(directory, command):
             "--stderr", str(directory / "target.stderr"), "--", *command]
 
 
-def pytest_command(directory, files, *, collect=False):
+def pytest_command(directory, files, *, collect=False, workers=DEFAULT_WORKERS):
     command = [sys.executable, "-m", "pytest", "-x", "--maxfail=0", "-vv", "--tb=short", "-m", "",
                "-p", "scripts.ci_validation_inventory", "-p", "scripts.pytest_live_report",
                "--pcc-live-report", str(directory / "live.jsonl"), "--pcc-live-subtests",
                "--basetemp", str(directory / "tmp"), "--junitxml", str(directory / "junit.xml")]
     if collect:
-        # Single-process collection only. Every test-body run retains six.
+        # Single-process collection only. Test bodies run with six workers,
+        # or the declared compile-worker count in their own batches.
         command += ["--collect-only", "-n0"]
+    elif workers != DEFAULT_WORKERS:
+        command += ["-n", str(workers)]
     return command + files
 
 
@@ -319,15 +363,15 @@ def run_guard(directory, command, environment, original):
     return result["returncode"]
 
 
-def summarize_batch(directory, expected, frozen_rows=None):
+def summarize_batch(directory, expected, frozen_rows=None, workers=DEFAULT_WORKERS):
     """Keep valid partial evidence; admission errors never erase earlier reports."""
     errors, events, mapping = [], [], {}
     try:
         witnesses = [json.loads(path.read_text()) for path in sorted((directory / "inventory").glob("gw*.json"))]
-        if len(witnesses) != 6 or any(row != witnesses[0] for row in witnesses):
-            raise ValueError("six identical worker inventories required")
+        if len(witnesses) != workers or any(row != witnesses[0] for row in witnesses):
+            raise ValueError("identical worker inventories required, one per planned worker")
         witness = witnesses[0]
-        if witness["collect_only"] or witness["workers"] != 6 or witness["dist"] != "loadgroup":
+        if witness["collect_only"] or witness["workers"] != workers or witness["dist"] != "loadgroup":
             raise ValueError("original execution scheduling differs")
         if frozen_rows is not None:
             files = sorted({row["file"] for row in frozen_rows})
@@ -488,6 +532,8 @@ def run(args):
         config = tomllib.loads((ROOT / "pyproject.toml").read_text())
         resources = resource_exclusion_groups(config, args.domain)
         receipt["group_policy"] = {name: "resource-exclusion-only" for name in resources}
+        compile_workers, compile_files = compile_worker_policy(config)
+        receipt["compile_worker_batches"] = {"workers": compile_workers, "files": list(compile_files)}
         options = shlex.split(config["tool"]["pytest"]["ini_options"]["addopts"])
         if options != ["-n", "6", "--dist=loadgroup", "-m", "not integration"]:
             raise ValueError("default pytest policy changed")
@@ -611,7 +657,7 @@ def run(args):
                 resources = tuple(group for group in resources if any(group in row["groups"] for row in rows))
         receipt["unrun"] = [dict(row, status="UNRUN_PREREQUISITE") for row in rows
                             if row["canonical_nodeid"] in local_ids and not row["selected_by_repository"]]
-        plan = batches(planner_rows, args.lane, resource_groups=resources)
+        plan = batches(planner_rows, args.lane, resource_groups=resources, compile_files=compile_files)
         receipt["unattempted"] = [row["canonical_nodeid"] for batch in plan for row in batch]
         save(args.out / "batch-plan.json", [[row["canonical_nodeid"] for row in batch] for batch in plan])
         for index, batch in enumerate(plan):
@@ -619,18 +665,23 @@ def run(args):
             directory.mkdir()
             expected = [row["canonical_nodeid"] for row in batch]
             save(directory / "selection.json", expected)
+            workers = batch_workers(batch, compile_files, compile_workers)
             env.update(PCC_VALIDATION_SELECTION=str(directory / "selection.json"),
                        PCC_VALIDATION_INVENTORY=str(directory / "inventory"),
+                       PCC_VALIDATION_WORKERS=str(workers),
                        PCC_MARKER_REPORT_DIR=str(directory / "marker-reports"))
             code, guard_error = None, None
             try:
-                code = run_guard(directory, pytest_command(directory, sorted({row["file"] for row in batch})), env, original)
+                code = run_guard(directory, pytest_command(directory, sorted({row["file"] for row in batch}),
+                                                           workers=workers), env, original)
             except Exception as error:
                 guard_error = type(error).__name__ + ": " + str(error)
             batch_files = {row["file"] for row in batch}
-            summary = summarize_batch(directory, expected, [row for row in rows if row["file"] in batch_files])
+            summary = summarize_batch(directory, expected, [row for row in rows if row["file"] in batch_files],
+                                      workers=workers)
             save(directory / "outcomes.json", summary)
-            result = {"directory": directory.name, "returncode": code, "guard_error": guard_error, **summary}
+            result = {"directory": directory.name, "returncode": code, "guard_error": guard_error,
+                      "workers": workers, **summary}
             proceed, reason = batch_continuation(result)
             result.update(continue_independent_batches=proceed, continuation_reason=reason)
             receipt["batches"].append(result)

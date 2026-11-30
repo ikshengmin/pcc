@@ -52,7 +52,8 @@ def _source_group_items(root, platform):
 
 
 def _source_group_inventory(directory, monkeypatch, *, platform, worker=None,
-                            scoped=True, worker_first=False, gate_first=False, drift=None):
+                            scoped=True, worker_first=False, gate_first=False, drift=None,
+                            workers=6, declared=None):
     from scripts import ci_validation_inventory as inventory
     from xdist.remote import WorkerInteractor
 
@@ -66,6 +67,10 @@ def _source_group_inventory(directory, monkeypatch, *, platform, worker=None,
     monkeypatch.setenv("PCC_VALIDATION_REFERENCES", str(directory / "references.json"))
     monkeypatch.setenv("PCC_VALIDATION_COLLECTION", str(directory / "modules.json"))
     monkeypatch.delenv("PCC_VALIDATION_SELECTION", raising=False)
+    if declared is None:
+        monkeypatch.delenv("PCC_VALIDATION_WORKERS", raising=False)
+    else:
+        monkeypatch.setenv("PCC_VALIDATION_WORKERS", declared)
     if worker is not None:
         selected = module + ("::test_native" if platform == "macos-arm64" else "::test_reference")
         (directory / "selection.json").write_text(json.dumps([selected]))
@@ -77,7 +82,7 @@ def _source_group_inventory(directory, monkeypatch, *, platform, worker=None,
                              getvalue=lambda name: name == "loadgroup", pluginmanager=manager,
                              hook=manager.hook)
     if worker is not None:
-        config.workerinput = {"workerid": worker, "pcc_validation_schedule": {"workers": 6, "dist": "loadgroup"}}
+        config.workerinput = {"workerid": worker, "pcc_validation_schedule": {"workers": workers, "dist": "loadgroup"}}
 
     class StockWorkerHook:
         def pytest_collection_modifyitems(self, config, items):
@@ -866,7 +871,7 @@ def test_execution_inventory_uses_controller_policy_not_worker_local_n0(tmp_path
     text = (ROOT / "scripts/ci_validation_inventory.py").read_text()
     assert 'node.workerinput["pcc_validation_schedule"] = schedule' in text
     assert 'schedule = config.workerinput.get("pcc_validation_schedule")' in text
-    assert 'schedule != {"workers": 6, "dist": "loadgroup"}' in text
+    assert 'schedule != {"workers": int(declared), "dist": "loadgroup"}' in text
     assert '"local_schedule": local_schedule' in text
 
     module = "tests/cpp/test_source_group_model.py"
@@ -1015,7 +1020,7 @@ def test_terminal_receipts_keep_failure_and_unfinished_nodes_not_false_pass(tmp_
     assert result['pytest_exitstatus'] == 1
     (inventory / 'gw5.json').unlink()
     missing = run.summarize_batch(tmp_path, ['a.py::test_1', 'a.py::test_2'])
-    assert any('six identical' in error for error in missing['evidence_errors'])
+    assert any('identical worker inventories' in error for error in missing['evidence_errors'])
     assert len(missing['unattributed_reports']) == 3
     assert all(row['status'] == 'UNRUN_OR_SKIPPED' for row in missing['outcomes'])
 
@@ -1817,7 +1822,7 @@ def test_campaign_keyboard_interrupt_persists_terminal_status_and_propagates(
         return 0
 
     # Model a previously completed batch; evidence validation has separate tests.
-    def summarized(directory, expected, frozen_rows):
+    def summarized(directory, expected, frozen_rows, workers=6):
         return {"outcomes": [{"nodeid": node, "status": "PASS", "terminal_node": True}
                              for node in expected],
                 "pytest_exitstatus": 0, "pytest_testsfailed": 0,
@@ -2030,3 +2035,66 @@ def test_darwin_external_abi_compiler_children_share_one_exclusion_group(tmp_pat
     WorkerInteractor.pytest_collection_modifyitems(None, stock_config, items)
     assert all(item.nodeid.endswith('@darwin-external-abi-compiler') for item in items)
     assert len({item.nodeid for item in items}) == len(owners)
+
+
+def test_compile_worker_modules_run_in_their_own_smaller_batches(tmp_path, monkeypatch):
+    """Compile-worker modules keep the 1-GiB tree guard with fewer pytest workers."""
+    import tomllib
+
+    config = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    workers, files = run.compile_worker_policy(config)
+    assert 1 <= workers < 6 and files
+    assert all((ROOT / path).is_file() for path in files)
+    assert config["tool"]["pytest"]["ini_options"]["addopts"].startswith("-n 6 ")
+    assert run.compile_worker_policy({}) == (6, ())
+    for policy in ({"workers": 6, "files": ["tests/a.py"]}, {"workers": 0, "files": ["tests/a.py"]},
+                   {"workers": 2, "files": []}, {"workers": 2, "files": ["tests/b.py", "tests/a.py"]},
+                   {"workers": 2, "files": ["tests/a.py", "tests/a.py"]}, {"workers": 2},
+                   {"workers": 2, "files": ["tests/a.py"], "rss": 1}, {"workers": "2", "files": ["tests/a.py"]}):
+        with pytest.raises(ValueError):
+            run.compile_worker_policy({"tool": {"pcc-ci": {"compile_worker_batches": policy}}})
+
+    rows = [row(path, index) for path in ("a.py", "b.py", "c.py", "d.py") for index in range(2)]
+    rows += [row("e.py", 0, group=("shared",)), row("b.py", 9, group=("shared",))]
+    plan = run.batches(rows, "ordinary", compile_files=("b.py",))
+    # The module/group component of b.py (with e.py through its group) stays
+    # indivisible and runs after the ordinary batches.
+    assert [sorted({entry["file"] for entry in batch}) for batch in plan] == [["a.py", "c.py", "d.py"], ["b.py", "e.py"]]
+    assert sorted(entry["canonical_nodeid"] for batch in plan for entry in batch) == sorted(
+        entry["canonical_nodeid"] for entry in rows)
+    assert [run.batch_workers(batch, ("b.py",), 2) for batch in plan] == [6, 2]
+    assert len(run.batches(rows, "ordinary")) == 1
+
+    command = run.pytest_command(tmp_path, ["b.py"], workers=2)
+    assert command[command.index("-n") + 1] == "2" and "-n0" not in command
+    assert "-n" not in run.pytest_command(tmp_path, ["a.py"])
+    collection = run.pytest_command(tmp_path, ["b.py"], collect=True, workers=2)
+    assert collection.count("-n0") == 1 and "-n" not in collection
+
+    inventory = tmp_path / "inventory"
+    inventory.mkdir()
+    witness = {"collect_only": False, "workers": 2, "dist": "loadgroup", "selected": ["b.py::test_0"],
+               "rows": [{"nodeid": "b.py::test_0", "canonical_nodeid": "b.py::test_0"}]}
+    for index in range(2):
+        (inventory / f"gw{index}.json").write_text(json.dumps(witness))
+    events = [{"event": "start", "maxfail": 0}]
+    events += [{"event": "report", "nodeid": "b.py::test_0", "when": when, "outcome": "passed"}
+               for when in ("setup", "call", "teardown")]
+    events.append({"event": "finish", "exitstatus": 0, "testsfailed": 0})
+    (tmp_path / "live.jsonl").write_text("".join(json.dumps(entry) + "\n" for entry in events))
+    passed = run.summarize_batch(tmp_path, ["b.py::test_0"], workers=2)
+    assert passed["evidence_errors"] == [] and [entry["status"] for entry in passed["outcomes"]] == ["PASS"]
+    assert run.summarize_batch(tmp_path, ["b.py::test_0"])["evidence_errors"]
+    for index in range(2, 6):
+        (inventory / f"gw{index}.json").write_text(json.dumps(dict(witness, workers=6)))
+    assert run.summarize_batch(tmp_path, ["b.py::test_0"], workers=2)["evidence_errors"]
+
+    # The inventory plugin admits only the runner-declared worker count.
+    witness, _, _ = _source_group_inventory(tmp_path / "two", monkeypatch, platform="linux-x86_64",
+                                            worker="gw1", workers=2, declared="2")
+    assert witness["workers"] == 2 and witness["dist"] == "loadgroup"
+    for name, (scheduled, declared) in {"undeclared": (2, None), "mismatch": (6, "2"),
+                                        "invalid": (2, "two"), "zero": (0, "0")}.items():
+        with pytest.raises(pytest.UsageError):
+            _source_group_inventory(tmp_path / name, monkeypatch, platform="linux-x86_64",
+                                    worker="gw0", workers=scheduled, declared=declared)

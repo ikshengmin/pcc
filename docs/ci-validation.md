@@ -88,7 +88,19 @@ final node-ID decoration. Partition-dependent gate, group or identity drift is
 an evidence error, never an automatic omission or a new qualification claim.
 
 Every source-lane test-body process retains six workers, `loadgroup`, the existing
-90-second/1-GiB aggregate process-tree guard and 1-GiB free-disk floor. Collection
+90-second/1-GiB aggregate process-tree guard and 1-GiB free-disk floor, except
+the modules declared in `[tool.pcc-ci.compile_worker_batches]` of `pyproject.toml`.
+Their tests start compiler workers, which admit work against the whole guarded
+tree; beside six pytest workers no compile worker fits (WorkerMemoryError). Their
+module/group components are planned in batches of their own after the ordinary
+batches and run with the declared smaller worker count (`-n`, at least one and
+fewer than six) under the same guard, timeout and disk floor; nothing else is
+raised. The runner passes that count to the inventory plugin as
+`PCC_VALIDATION_WORKERS`; the plugin refuses any other controller schedule,
+the batch summary requires exactly that many identical worker inventories, and
+the receipt records the policy and each batch's `workers`. The coverage join
+replays the same plan. A listed file that is renamed or removed fails the CI
+contract test instead of silently returning to six workers. Collection
 alone uses one process. Each job retains the 15-minute envelope. Resource,
 source-identity or infrastructure anomalies stop that job. Source batches do not
 inject fail-fast: ordinary assertion failures retain later nodes and independent

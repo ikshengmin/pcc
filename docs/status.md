@@ -4172,9 +4172,12 @@ in the relevant section or issue and removes the entry.
          run_process_tree_sample cap (batch peaks 0.94-1.07 GB), and every
          compile inside a test admits work against that whole tree
          (other_processes 0.83-0.92 GB, the idle sibling workers), so no
-         compile worker fits. Raising the batch cap, fewer workers per batch
-         or a separate batch for compile-starting nodes each changes a
-         guard or worker contract: the maintainer's decision.
+         compile worker fits. The maintainer chose "Separate compile batch"
+         (2026-12-01): the modules listed in
+         `[tool.pcc-ci.compile_worker_batches]` run in their own batches
+         with two pytest workers under the unchanged 1 GiB guard (see
+         docs/ci-validation.md). Contract-tested and run as a real
+         two-worker inventory session locally; not yet observed in CI.
        - Complete pytest jobs: capacity, not node failures. macOS
          not-integration stopped at collection (MEMORY_LIMIT, 2.93 GB tree
          cap, 103 s); Linux not-integration reached 1% before its 2400 s

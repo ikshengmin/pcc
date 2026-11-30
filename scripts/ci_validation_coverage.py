@@ -209,12 +209,15 @@ def campaign(artifact, item, manifest, manifest_sha, current, source, root):
     config = tomllib.loads((root / 'pyproject.toml').read_text())
     resources = runner.resource_exclusion_groups(config, domain)
     require(receipt.get('group_policy') == {name: 'resource-exclusion-only' for name in resources}, 'group policy changed')
+    compile_workers, compile_files = runner.compile_worker_policy(config)
+    require(receipt.get('compile_worker_batches') == {'workers': compile_workers, 'files': list(compile_files)},
+            'compile-worker batch policy changed')
     if not complete:
         resources = tuple(group for group in resources if any(group in row['groups'] for row in rows))
     local = set(partition['local_nodeids'])
     selection = [dict(row, selected_by_repository=row['selected_by_repository'] and row['canonical_nodeid'] in local)
                  for row in rows]
-    batches = runner.batches(selection, lane, resource_groups=resources)
+    batches = runner.batches(selection, lane, resource_groups=resources, compile_files=compile_files)
     plan = [[row['canonical_nodeid'] for row in batch] for batch in batches]
     require(read(directory / 'batch-plan.json') == plan, 'batch plan differs')
     require(sorted(path.name for path in directory.glob('batch-*') if path.is_dir())
@@ -226,11 +229,13 @@ def campaign(artifact, item, manifest, manifest_sha, current, source, root):
         live_host(path, HOSTS[platform])
         code = guard(path, (0, 1))
         files = {row['file'] for row in batch}
+        workers = runner.batch_workers(batch, compile_files, compile_workers)
         require(sorted(item.name for item in (path / 'inventory').glob('*.json'))
-                == [f'gw{worker}.json' for worker in range(6)], 'six exact worker inventories required')
-        summary = runner.summarize_batch(path, expected, [row for row in rows if row['file'] in files])
+                == sorted(f'gw{worker}.json' for worker in range(workers)), 'exact worker inventories required')
+        summary = runner.summarize_batch(path, expected, [row for row in rows if row['file'] in files],
+                                         workers=workers)
         require(read(path / 'outcomes.json') == summary, 'stored outcomes differ from raw phases')
-        result = dict(directory=path.name, returncode=code, guard_error=None, **summary)
+        result = dict(directory=path.name, returncode=code, guard_error=None, workers=workers, **summary)
         proceed, reason = runner.batch_continuation(result)
         require(proceed, 'batch continuation failed: ' + reason)
         result.update(continue_independent_batches=proceed, continuation_reason=reason)

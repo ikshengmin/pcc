@@ -32,12 +32,20 @@ def mutate(path, change):
     put(path, value)
 
 
-def model(tmp_path, monkeypatch, *, owner_deselected=False, owned_lane='reference', go_source=False, shared_handoff=False):
+def model(tmp_path, monkeypatch, *, owner_deselected=False, owned_lane='reference', go_source=False, shared_handoff=False,
+          compile_batch=False):
     root = tmp_path / 'checkout'
     root.mkdir()
-    (root / 'pyproject.toml').write_text('[tool.pcc-ci.group_policy]\n')
     domain = 'shared' if shared_handoff else 'go'
     module = 'tests/go/test_model.py'
+    policy = '[tool.pcc-ci.group_policy]\n'
+    compile_workers, compile_files = 6, []
+    if compile_batch:
+        # The declared compile-worker module runs in its own batches with two
+        # pytest workers and two exact worker inventories.
+        compile_workers, compile_files = 2, [module]
+        policy += '[tool.pcc-ci.compile_worker_batches]\nworkers = 2\nfiles = ["%s"]\n' % module
+    (root / 'pyproject.toml').write_text(policy)
     node = module + '::test_reference'
     manifest = {'schema': 1, 'default_platform': 'linux-x86_64', 'overrides': [
         {'domain': 'go', 'lane': 'reference', 'nodeid': node,
@@ -113,7 +121,8 @@ def model(tmp_path, monkeypatch, *, owner_deselected=False, owned_lane='referenc
         directories[(lane, platform)] = directory
         partition = owners.partition(raw, manifest, domain, lane, platform, complete=platform == 'linux-x86_64')
         receipt = dict(domain=domain, lane=lane, workers=6, dist='loadgroup', timeout_s=90, rss_bytes=runner.RSS,
-                       group_policy={}, unattempted=[], unrun=[], collection_pending_modules=[],
+                       group_policy={}, compile_worker_batches={'workers': compile_workers, 'files': compile_files},
+                       unattempted=[], unrun=[], collection_pending_modules=[],
                        raw_union_count=len(raw), lane_count=len(partition['local_nodeids']), batches=[])
         receipt['coverage'] = dict(schema=1, context=current, host=coverage.HOSTS[platform],
                                    manifest_sha256=sha, scope='domain' if platform == 'linux-x86_64' else 'owned-modules',
@@ -186,7 +195,7 @@ def model(tmp_path, monkeypatch, *, owner_deselected=False, owned_lane='referenc
                                        returncode=0, raw_count=len(raw), selected_count=len(selected))]
         local = set(partition['local_nodeids'])
         selected_rows = [dict(row, selected_by_repository=row['selected_by_repository'] and row['canonical_nodeid'] in local) for row in raw]
-        batches = runner.batches(selected_rows, lane)
+        batches = runner.batches(selected_rows, lane, compile_files=tuple(compile_files))
         put(directory / 'batch-plan.json', [[row['canonical_nodeid'] for row in batch] for batch in batches])
         for index, batch in enumerate(batches):
             path = directory / f'batch-{index:03}'
@@ -200,9 +209,10 @@ def model(tmp_path, monkeypatch, *, owner_deselected=False, owned_lane='referenc
                 for row in batch_rows:
                     row['nodeid'] = row['canonical_nodeid'] + '@' + row['groups'][0]
                 scheduled = [row['nodeid'] for row in batch_rows if row['canonical_nodeid'] in selection]
-            execution = dict(collect_only=False, workers=6, dist='loadgroup', rows=batch_rows,
+            workers = runner.batch_workers(batch, compile_files, compile_workers)
+            execution = dict(collect_only=False, workers=workers, dist='loadgroup', rows=batch_rows,
                              raw_nodeids=[row['canonical_nodeid'] for row in batch_rows], selected=scheduled)
-            for worker in range(6):
+            for worker in range(workers):
                 put(path / f'inventory/gw{worker}.json', execution)
             reports = [dict(event='start', maxfail=0, platform='linux' if platform == 'linux-x86_64' else 'darwin', machine=coverage.HOSTS[platform]['machine'])]
             for ident in scheduled:
@@ -211,9 +221,10 @@ def model(tmp_path, monkeypatch, *, owner_deselected=False, owned_lane='referenc
             reports.append(dict(event='finish', exitstatus=0, testsfailed=0))
             events(path / 'live.jsonl', reports)
             put(path / 'result.json', guarded)
-            summary = runner.summarize_batch(path, selection, [row for row in raw if row['file'] in batch_files])
+            summary = runner.summarize_batch(path, selection, [row for row in raw if row['file'] in batch_files],
+                                             workers=workers)
             put(path / 'outcomes.json', summary)
-            result = dict(directory=path.name, returncode=0, guard_error=None, **summary)
+            result = dict(directory=path.name, returncode=0, guard_error=None, workers=workers, **summary)
             proceed, reason = runner.batch_continuation(result)
             result.update(continue_independent_batches=proceed, continuation_reason=reason)
             receipt['batches'].append(result)
@@ -269,6 +280,28 @@ def test_modeled_two_owner_pass_uses_real_summary_functions(tmp_path, monkeypatc
     assert join(data)['status'] == 'FAIL'
     receipt.write_bytes(saved)
     mutate(receipt, lambda row: row['coverage'].update(host=coverage.HOSTS['linux-x86_64']))
+    assert join(data)['status'] == 'FAIL'
+
+
+def test_compile_worker_batches_replay_their_declared_worker_count(tmp_path, monkeypatch):
+    data = model(tmp_path, monkeypatch, compile_batch=True)
+    result = join(data)
+    assert result['status'] == 'PASS', result
+    directory = data['directories'][('reference', 'macos-arm64')]
+    receipt = json.loads((directory / 'receipt.json').read_text())
+    assert receipt['compile_worker_batches'] == {'workers': 2, 'files': ['tests/go/test_model.py']}
+    assert receipt['batches'] and all(batch['workers'] == 2 for batch in receipt['batches'])
+    inventory = directory / 'batch-000' / 'inventory'
+    assert sorted(path.name for path in inventory.glob('*.json')) == ['gw0.json', 'gw1.json']
+    # Six inventories for a two-worker batch, or a receipt that drops the
+    # policy, are not the declared schedule.
+    for worker in range(2, 6):
+        (inventory / f'gw{worker}.json').write_bytes((inventory / 'gw0.json').read_bytes())
+    assert join(data)['status'] == 'FAIL'
+    for worker in range(2, 6):
+        (inventory / f'gw{worker}.json').unlink()
+    assert join(data)['status'] == 'PASS'
+    mutate(directory / 'receipt.json', lambda row: row.update(compile_worker_batches={'workers': 6, 'files': []}))
     assert join(data)['status'] == 'FAIL'
 
 

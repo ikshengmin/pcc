@@ -77,6 +77,23 @@ markers = [
 [tool.pcc-ci.group_policy.go]
 go-reference = "resource-exclusion-only"
 
+# Only the serial guarded CI runner consumes this too. Modules whose tests
+# start compiler workers run in their own batches with fewer pytest workers
+# under the same 1-GiB tree guard: six idle pytest workers already hold most
+# of that tree, so no compile worker fits beside them (the maintainer's
+# decision, 2026-12-01). Every other batch keeps the six-worker default.
+[tool.pcc-ci.compile_worker_batches]
+workers = 2
+files = [
+    "tests/python/test_aarch64_noop_span_snapshot.py",
+    "tests/python/test_aarch64_stackmap_batch_cleanup_native.py",
+    "tests/python/test_ci_weakset_owners.py",
+    "tests/python/test_cross_module_int_abi_slots.py",
+    "tests/python/test_cross_module_none_return_abi.py",
+    "tests/python/test_freestanding_gc_frame_registry.py",
+    "tests/python/test_pcc_json_whole_string_paths.py",
+]
+
 [dependency-groups]
 dev = [
     "black>=26.3.1",

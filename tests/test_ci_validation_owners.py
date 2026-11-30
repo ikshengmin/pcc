@@ -455,7 +455,7 @@ def test_mocked_campaign_transfers_never_pass_or_mask_local_failures(tmp_path, m
                 monkeypatch.setattr(owners.shutil, "which", lambda _: "/changed/clang")
         return 0
     monkeypatch.setattr(run, "run_guard", guard)
-    def summarize(directory, expected, raw):
+    def summarize(directory, expected, raw, workers=6):
         assert raw == rows  # Planner partition must not contaminate raw witnesses.
         return {"outcomes": [{"nodeid": node, "status": "PASS", "terminal_node": True} for node in expected],
                 "pytest_exitstatus": 0, "pytest_testsfailed": 0, "session_events": [],
