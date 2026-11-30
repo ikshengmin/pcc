@@ -131,3 +131,33 @@ synchronized worker RSS, decision state and contention/retry counterfactuals.
 A later diagnostic must reconcile the recorded baseline before any proposed
 policy replay is eligible; neither this report nor the frozen-work mode
 changes the actual scheduler or its resource guards.
+
+## Host-only causal observation
+
+For a **separate, explicitly instrumented** CPython Stage1 run (CPython 3.12+
+with `sys.monitoring`), wrap the ordinary host compiler invocation, keeping
+all existing build arguments, budgets, watchdogs and environment unchanged:
+
+```sh
+"$PYTHON" -m scripts.research.trace_stage1_admission \
+  --output /fresh/path/stage1-admission.jsonl --phase indexed-backend -- \
+  <ordinary pcc command arguments>
+```
+
+The selected phase matches the combined indexed frontend/backend pool. The
+observer sets line/return events only on the existing scheduler code object;
+it introduces no changes to the compiler or the native pcc1 import closure.
+It writes the actual scheduler source SHA-256, pool/task identities, sequence,
+monotonic time, observed ready decisions, launch and poll edges, handoff
+preparation/retirement, synchronized RSS and evolving reservation snapshots.
+A successful observed pool ends with `pool_return`. Missing selection,
+truncation, callback failure, stale output, or ambiguous source sites fail
+closed; the original scheduler exception takes precedence. No command,
+source text, token, environment or private input path is written. The output
+is exclusive-created, capped approximately at 64 MiB including a small
+terminal truncation record, and must never be used as performance A/B timing.
+
+This captures observational evidence only. The existing offline model does
+not consume this stream yet, and a validated causal replay with synchronized
+CPU competition, memory and retries remains required before any production
+admission change.

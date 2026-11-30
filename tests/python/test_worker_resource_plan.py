@@ -2456,3 +2456,63 @@ def test_trim_receipt_does_not_mask_single_worker_high_water_refusal(tmp_path, m
     r = dict((k, int(v)) for k, v in (field.split("=") for field in lines[0].split()[3:]))
     assert (r["count_before"], r["position"], r["first_task"], r["task"]) == (2,0,1,1)
     assert r["available_bytes"] == available < r["after_bytes"] == demand
+
+
+def test_stage1_host_observer_no_production_hooks(tmp_path, monkeypatch):
+    from scripts.research.trace_stage1_admission import Stage1AdmissionObserver
+
+    state, commands, tasks = _spec_lifetime_fixture(tmp_path, monkeypatch)
+    path = tmp_path / 'causal.jsonl'
+    for i, t in enumerate(tasks):
+        t['diagnostic_phase'] = 'indexed-backend'
+        t['diagnostic_indices'] = [i]
+    with Stage1AdmissionObserver(path, phase='indexed-backend'):
+        pool.run_resource_worker_processes(commands, tasks, 1, 512*MIB, observations=[])
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    events = [r['event'] for r in rows]
+    assert events.count('decision_begin') == events.count('decision') == events.count('launch_begin') == events.count('launch_end') == 2
+    assert events.count('poll_exit') == events.count('retire_end') == 2
+    assert events[-2:] == ['cleanup_begin', 'pool_return']
+    assert [r['seq'] for r in rows] == list(range(len(rows)))
+    assert [r['monotonic_ns'] for r in rows] == sorted(r['monotonic_ns'] for r in rows)
+    assert 'PCC_SPEC_LIFETIME' not in path.read_text()
+    assert all(token not in path.read_text() for _, _, token in state['starts'])
+    assert state['retired'] == [100, 101]
+
+
+def test_stage1_host_observer_real_children(tmp_path, monkeypatch):
+    from scripts.research.trace_stage1_admission import Stage1AdmissionObserver
+
+    monkeypatch.delenv(policy.TREE_STATE_ENV, raising=False)
+    path = tmp_path / 'causal.jsonl'
+    code = 'from pcc.frontends.python.worker_resource_plan import publish_worker_resource; publish_worker_resource("complete")'
+    tasks = [task(tmp_path / f'report{i}', estimate=16*MIB) for i in range(2)]
+    for i, t in enumerate(tasks):
+        t['diagnostic_phase'] = 'indexed-backend'
+        t['diagnostic_indices'] = [i]
+    obs = []
+    with Stage1AdmissionObserver(path):
+        pool.run_resource_worker_processes([command(code)]*2, tasks, 1, 512*MIB, observations=obs)
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    starts = [row['data'] for row in rows if row['event'] == 'launch_end']
+    exits = [row['data'] for row in rows if row['event'] == 'poll_exit']
+    assert len(starts) == len(exits) == len(obs) == 2
+    assert [x[:2] for x in starts] == [x[:2] for x in exits]
+    assert all(p > 0 for _, p, *_ in starts)
+    assert all(x[2] == 0 for x in exits)
+    assert pool._HOST_WORKERS == {}
+    assert len({row['source_sha256'] for row in rows}) == 1
+    assert rows[0]['source_sha256'] == hashlib.sha256(Path(pool.__file__).read_bytes()).hexdigest()
+
+
+def test_stage1_host_observer_refuses_no_matching_pool_or_truncation(tmp_path, monkeypatch):
+    from scripts.research.trace_stage1_admission import Stage1AdmissionObserver
+
+    for phase, cap in (('not-selected', 10000), ('', 1)):
+        state, commands, tasks = _spec_lifetime_fixture(tmp_path, monkeypatch)
+        path = tmp_path / f'{cap}.jsonl'
+        with pytest.raises(RuntimeError, match='observation incomplete'):
+            with Stage1AdmissionObserver(path, phase=phase, max_bytes=cap):
+                pool.run_resource_worker_processes(commands, tasks, 1, 512*MIB, observations=[])
+        assert state['retired'] == [100, 101]
+        assert all(sys.monitoring.get_tool(i) != 'pcc-stage1-admission' for i in range(6))
