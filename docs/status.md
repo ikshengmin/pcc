@@ -8206,6 +8206,7 @@ in the relevant section or issue and removes the entry.
 
    Claims:
    - Stage2 complementary same-IR container/TLS backend static attribution: Codex, Linux, 2026-11-27T01:41Z, area selfhost-cross-backend
+   - Stage1/Stage2 shared arena metadata record access cost and emission allocation structural attribution: Codex, Linux, 2026-11-30T22:23Z, area backend-arena-metadata
 9. **Then: review this mechanism.** Maintainer decision of 2026-11-22: once
    pcc's kernel is stable, the "推进" mechanism in AGENTS.md and this work
    order are reviewed again. The trigger is the fixed point meeting its
