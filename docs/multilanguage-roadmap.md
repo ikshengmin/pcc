@@ -167,6 +167,9 @@ recorded separately, and a ledger entry:
    args, other PrintStream members, and native pcc1.
 6. README: one "Compile <language>" section per language that passed its
    CLI test, naming the platforms it ran on.
+   Done (Claude, 2026-11-30): README "Compile C++, Go, Rust and Java", each
+   example run exactly as written on macOS arm64 and printing 42; the
+   README names that platform and pcc1's missing frontends.
 
 pcc1 carries all four (the user, 2026-11-30: "pcc1 也要支持 4 语言"): each
 language's frontend enters pcc1's static closure through `cli_core` when its
