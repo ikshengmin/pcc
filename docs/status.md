@@ -4128,10 +4128,19 @@ in the relevant section or issue and removes the entry.
          (`GenericGF.java:44:17`, instance methods), math/bits (whole
          project), commons-numbers (`java.unsupported.declared-result-type`),
          fallible-streaming-iterator (implicit prelude source dependency).
-       - JDK reference lanes (assignment expressions, unicode escapes, blank
-         final locals, static demand imports, static member classes): CI's
-         Temurin 21 accepted programs the tests expect it to reject, or its
-         output differs; unrun locally (no JDK).
+       - JDK reference lanes: reproduced on the Mac with the same JDK
+         (Temurin 21.0.13.1+2 from sdkman, the user's suggestion; the test
+         harness itself needs Linux's libjvm.so, so javac ran directly).
+         javac accepts four originals that JLS 21 rejects and the owned
+         frontend rejects: `(boolean)(flag&&(x=42)>0)` then `return x`
+         (JLS 16: a cast does not carry definite assignment when true), the
+         blank-final variant of it, `\u00` followed by fullwidth digits
+         (JLS 3.3: ASCII hex digits only), and `Outer.Middle.Inner.f()` where
+         Middle also declares a method Inner (JLS 6.5.2 reclassifies it as an
+         ExpressionName). The assignment test says "No waiver" for exactly
+         this; not changed. Deciding a stricter reference, or a separate
+         JDK-lenient lane, is for the maintainer. The static-demand-import
+         output difference (JDK 4 against expected 42) is not analyzed yet.
        The typed CFG pass input is an immutable producer-owned record stream
        with one aligned opcode header per event. Stage1 host replay
        (Codex, Linux, 2026-11-26, ab8696fc): retain exact event indices and
