@@ -14,11 +14,10 @@ RUNTIME = Path(__file__).resolve().parents[2] / "pcc/runtime/py"
 
 
 class CollectorConfiguration:
-    def __init__(self, backend, requested_count_free=False, provenance=2):
-        assert backend in range(5) and provenance in (0, 2)
-        self.requested_count_free = requested_count_free
+    def __init__(self, backend, provenance=2):
+        # The one collector (item 2 (d)) has no count-free mode to request.
+        assert backend == 0 and provenance in (0, 2)
         self.cells = dict(gc_state_initial_values())
-        self.cells["pcc_gc_backend4_no_refcounts"] = int(requested_count_free)
         self.events = []
         self.lock_depth = 0
         environment = {"PCC_GC_BACKEND": str(backend),
@@ -44,8 +43,6 @@ class CollectorConfiguration:
             "pcc_gc_alloc_stage_enable": lambda enabled: self.events.append(("alloc-stage", enabled)),
             "pcc_gc_tracking_enter_flag_mode": lambda: self.events.append("flag-mode"),
         }
-        load_functions(RUNTIME / "freestanding_gc_forwarding_identity.py",
-                       {"pcc_gc_refresh_read_barrier"}, ns)
         load_functions(RUNTIME / "freestanding_gc_public_collection.py",
                        {"pcc_gc_config_ensure"}, ns)
         ns["_init_config"] = ns["pcc_gc_config_ensure"]
@@ -156,8 +153,7 @@ class ConfiguredConsumer:
     oracle and proves configuration/admission only, not tracing reclamation.
     """
     def configure_consumer(self):
-        self.configuration = CollectorConfiguration(
-            self.backend, requested_count_free=self.count_free, provenance=2)
+        self.configuration = CollectorConfiguration(self.backend, provenance=2)
         for name, value in self.configuration.cells.items():
             self.global_cell(name).fields[0] = value
         self.count_free = bool(self.configuration.cells["pcc_gc_backend4_no_refcounts"])
@@ -220,8 +216,6 @@ class ConfiguredConsumer:
         load_functions(RUNTIME / "freestanding_gc_root_operations.py",
                        {"pcc_gc_try_init_ptr_locked", "pcc_gc_shade_gray_atomic"},
                        self.namespace)
-        load_functions(RUNTIME / "freestanding_gc_barrier_dispatcher.py",
-                       {"pcc_gc_count_free_store_shade"}, self.namespace)
         self.init_ptr_body = self.namespace["pcc_gc_try_init_ptr_locked"]
         self.init_ptr_source = RUNTIME / "freestanding_gc_root_operations.py"
 

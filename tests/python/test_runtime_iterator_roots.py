@@ -96,72 +96,6 @@ class _IteratorMemory(ConfiguredConsumer, _GetterMemory):
         assert self.depth == self.pins == 0
 
 
-@pytest.mark.parametrize("backend", (3, 4))
-@pytest.mark.parametrize("gate", (1, 2, 3, 4, 5))
-@pytest.mark.parametrize("after_unlink", (False, True))
-def test_sequence_next_reloads_length_owner_and_teardown_result(backend, gate, after_unlink):
-    memory = _IteratorMemory(backend=backend, gate=gate, after_unlink=after_unlink)
-    if backend in (3, 4):
-        # GC3 promotes in place; GC4 cannot relocate at ordinary parks.
-        # Retain old gate inputs without inventing unregister callbacks.
-        # GC4 relocation still requires separate stopped-world coverage.
-        expected_cells = {
-            "pcc_gc_backend_selected": backend,
-            "pcc_gc_config_initialized": 1,
-            "pcc_gc_backend_frozen": 1,
-            "pcc_gc_backend4_no_refcounts": 1,
-            "pcc_gc_nonmoving_count_free": 1,
-            "pcc_gc_read_barrier_enabled": 0,
-            "pcc_gc_refcount_provenance_probe": 2,
-        }
-
-        def consumer_cells():
-            return {name: memory.globals[name].fields[0] for name in expected_cells}
-
-        assert consumer_cells() == expected_cells
-        item, source, iterator, items = memory.item, memory.lst, memory.iterator, memory.items
-        aliases = (item, source, iterator)
-        prior_pins = tuple(value.flags & abi.PY_FLAG_GC_PINNED for value in aliases)
-        callbacks, original_gc = [], memory.gc
-        observations_start = len(memory.thread_gate.observations)
-
-        def observe_callback(name):
-            callbacks.append((name, memory.depth, memory.no_park_depth))
-            original_gc(name)
-
-        memory.gc = observe_callback
-    result = memory.next()
-    assert result is memory.item and result.alive and result.references == 2
-    assert memory.resolve(memory.iterator).fields[24] == 1
-    if backend in (3, 4):
-        assert consumer_cells() == expected_cells
-        assert result is item and memory.item is item
-        assert memory.lst is source and memory.iterator is iterator
-        assert iterator.fields[16] is source and iterator.fields[24] == 1
-        assert memory.items is items and source.fields[abi.PYLISTOBJECT_ITEMS_OFFSET] is items
-        assert items.fields[0] is item and all(value.alive for value in aliases)
-        assert tuple(value.flags & abi.PY_FLAG_GC_PINNED for value in aliases) == prior_pins
-        assert memory.forward == {} and memory.moves == 0
-        assert memory.registrations == memory.unregister_calls == 0
-        assert (memory.gate, memory.after_unlink) == (gate, after_unlink)
-        # Provider callbacks are not all parks. Only unlocked, park-enabled
-        # runtime boundaries reach the real ordinary/application-gate check.
-        assert memory.ordinary_parks == [
-            name for name, depth, no_park in callbacks
-            if depth == no_park == 0
-            and name in ("graph_lock", "graph_unlock", "retain_finish", "no_park_exit")
-        ]
-        assert "graph_unlock" in memory.ordinary_parks
-        assert "unregister" not in {name for name, _, _ in callbacks}
-        assert memory.thread_gate.observations[observations_start:] == [
-            (0, 0)
-        ] * len(memory.ordinary_parks)
-        assert memory.no_park_depth == 0
-        assert not memory.native_frames and not memory.native_ranges
-    assert memory.error is None
-    memory.assert_balanced()
-
-
 @pytest.mark.parametrize("backend", (0,))
 @pytest.mark.parametrize("callable_iterator", (False, True))
 @pytest.mark.parametrize("prior_pin", (False, True))
@@ -172,29 +106,6 @@ def test_iterator_owned_return_restores_existing_pin_and_reference(backend, call
     assert result is memory.item and result.alive and result.references == 2
     assert bool(result.flags & abi.PY_FLAG_GC_PINNED) == prior_pin
     assert memory.error is None
-    memory.assert_balanced()
-
-
-@pytest.mark.parametrize("backend", (3, 4))
-@pytest.mark.parametrize("gate", (1, 2, 3, 4, 5))
-@pytest.mark.parametrize("outcome", ("value", "stop", "equality error", "call error"))
-@pytest.mark.parametrize("after_unlink", (False, True))
-def test_callable_iterator_cleanup_keeps_live_addresses(backend, gate, outcome, after_unlink):
-    memory = _IteratorMemory(backend=backend, gate=gate, after_unlink=after_unlink,
-                             callable_iterator=True, stop=outcome == "stop",
-                             eq_error=outcome == "equality error",
-                             call_error=outcome == "call error")
-    result = memory.next()
-    if outcome == "value":
-        assert result is memory.item and result.alive and result.references == 2
-        assert memory.error is None
-    else:
-        assert result is None
-        assert memory.item.references == 1
-        assert memory.error == ((8, None) if outcome == "stop" else outcome)
-        assert memory.resolve(memory.iterator).fields[24] == (-2 if outcome == "stop" else -1)
-    assert memory.resolve(memory.callable).references == 1
-    assert memory.resolve(memory.sentinel).references == 1
     memory.assert_balanced()
 
 

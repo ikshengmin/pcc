@@ -44,6 +44,7 @@ class _GetterMemory:
         self.stack_slots = []
         self.objects, self.payloads, self.handles, self.forward = [], [], {}, {}
         self.depth = self.moves = self.pins = self.registrations = 0
+        self.collections = 0
         self.no_park_depth = 0
         self.native_frames, self.native_ranges = [], {}
         self.error = None
@@ -118,34 +119,13 @@ class _GetterMemory:
         value.fields[offset] = item
 
     def gc(self, phase):
-        if self.depth or self.no_park_depth or phase != self.phase or self.backend not in (3, 4):
+        # A collection point of the one collector (item 2 (d)): it never
+        # moves an object, so raw addresses stay valid; it is counted so a
+        # test can tell the point was reached. The former backend 3/4
+        # relocation went with those collectors.
+        if self.depth or self.no_park_depth or phase != self.phase:
             return
-        if self.count_free:
-            # No relocation while this mutator is parked outside a gate.
-            return
-        for old in list(self.objects):
-            if not old.alive or old.flags & (abi.PY_FLAG_IMMORTAL | abi.PY_FLAG_GC_PINNED):
-                continue
-            new = self.make(old.tag, old.flags)
-            new.references, new.fields = old.references, old.fields.copy()
-            self.forward[old] = new
-            for slot in self.handles.values():
-                owner, offset = self.pointer(slot)
-                if self.read(owner, offset) is old:
-                    self.write(owner, offset, new)
-            for obj in self.objects:
-                if obj.alive:
-                    obj.fields = {offset: new if value is old else value
-                                  for offset, value in obj.fields.items()}
-            for payload in self.payloads:
-                payload.fields = {offset: new if value is old else value
-                                  for offset, value in payload.fields.items()}
-            if self.item is old:
-                self.item = new
-            if self.lst is old:
-                self.lst = new
-            old.alive = False
-            self.moves += 1
+        self.collections += 1
 
     def no_park_enter(self):
         self.no_park_depth += 1
@@ -372,13 +352,14 @@ def test_count_free_list_getter_leaves_stack_slots_to_the_conservative_scan(name
     assert memory.depth == 0
 
 
-@pytest.mark.parametrize("backend", (0, 1, 2, 3))
 @pytest.mark.parametrize("name", ("py_list_get", "py_list_getitem", "py_list_get_for_frame"))
-def test_list_getter_nonmoving_paths_keep_reference_contract(name, backend):
-    memory = _GetterMemory(backend=backend)
+def test_list_getter_nonmoving_paths_keep_reference_contract(name):
+    # The one collector (item 2 (d)): the frame getter takes the slot's
+    # reference; the other getters return a new one.
+    memory = _GetterMemory(backend=0)
     result = memory.namespace[name](memory.lst, 0)
     assert result is memory.item
-    assert result.references == (1 if backend == 0 and name == "py_list_get_for_frame" else 2)
+    assert result.references == (1 if name == "py_list_get_for_frame" else 2)
     assert not memory.native_frames and not memory.native_ranges
     assert not memory.handles and not memory.moves and not memory.pins
 
@@ -388,7 +369,7 @@ def test_list_getter_restores_existing_pin(name):
     memory = _GetterMemory(prior_pin=True)
     result = memory.namespace[name](memory.lst, 0)
     assert result is memory.item and result.flags & abi.PY_FLAG_GC_PINNED
-    assert result.references == 2
+    assert result.references == (1 if name == "py_list_get_for_frame" else 2)
     assert not memory.native_frames and not memory.native_ranges
     assert not memory.handles and not memory.pins
 
@@ -409,7 +390,8 @@ def test_list_getter_null_and_tagged_elements_need_no_pin(name, backend, value):
 def test_list_getter_ignores_legacy_registry_allocation_failure(name, failed_root):
     memory = _GetterMemory(fail_register=failed_root)
     result = memory.namespace[name](memory.lst, 0)
-    assert result is memory.item and result.alive and result.references == 2
+    assert result is memory.item and result.alive
+    assert result.references == (1 if name == "py_list_get_for_frame" else 2)
     assert memory.registrations == 0, 'local frames must not allocate registry nodes'
     assert not memory.native_frames and not memory.native_ranges
     assert not memory.handles and not memory.pins
@@ -426,7 +408,7 @@ def test_list_getter_out_of_range_balances_roots_and_keeps_raising_contract(name
 
 
 class _FieldMemory(_GetterMemory):
-    def __init__(self, backend=4, stale_receiver=False, count_free=False):
+    def __init__(self, backend=4, count_free=False):
         super().__init__(backend=backend, phase="before_call", count_free=count_free)
         self.klass = self.make(abi.PY_TYPE_CLASS, abi.PY_FLAG_IMMORTAL)
         self.klass.fields[abi.PYCLASSOBJECT_N_FIELDS_OFFSET] = 1
@@ -439,20 +421,6 @@ class _FieldMemory(_GetterMemory):
         self.global_cell("pcc_gc_config_initialized").fields[0] = 1
         self.namespace.update({"pcc_gc_note_relocation_read": self.resolve})
         self.load("pcc/runtime/py/py_class.py")
-        if stale_receiver:
-            self.gc("before_call")
-            self.record = self.resolve(self.record)
-
-
-@pytest.mark.parametrize("backend", (4,))
-@pytest.mark.parametrize("name", ("py_instance_get_field", "py_valuebox_get_field"))
-def test_instance_field_getter_uses_healed_receiver_before_deriving_field_slot(backend, name):
-    memory = _FieldMemory(backend=backend, stale_receiver=True)
-    assert not memory.original.alive and memory.record.alive
-    result = memory.namespace[name](memory.original, 0)
-    assert result is memory.item and result.alive
-    assert result.references == 2
-    assert not memory.handles and memory.depth == 0 and memory.pins == 0
 
 
 @pytest.mark.parametrize("backend", (4,))
@@ -471,9 +439,8 @@ def test_count_free_instance_field_getter_reads_in_one_transaction(backend, name
     assert not memory.handles and memory.depth == 0
 
 
-@pytest.mark.parametrize("backend", (0, 1, 2, 3))
-def test_instance_field_getter_keeps_nonmoving_fast_path(backend):
-    memory = _FieldMemory(backend=backend)
+def test_instance_field_getter_keeps_nonmoving_fast_path():
+    memory = _FieldMemory(backend=0)
     result = memory.namespace["py_instance_get_field"](memory.record, 0)
     assert result is memory.item and result.references == 2
     assert not memory.moves and not memory.handles and not memory.pins
@@ -705,7 +672,7 @@ def test_missing_field_dynamic_lookup_keeps_all_live_temporaries(backend, cache,
     assert memory.item.references == (1 if found else 2)
     assert memory.resolve(dynamic).references == (2 if found else 1)
     assert all(memory.resolve(key).references == 0 for key in memory.keys)
-    assert memory.moves > 0
+    assert memory.collections > 0
     assert not memory.handles and memory.depth == memory.pins == 0
     assert memory.error is None
     assert result.flags & abi.PY_FLAG_GC_PINNED == 0
@@ -736,7 +703,7 @@ def test_missing_field_descriptor_result_survives_temporary_cleanup(cache, data_
     assert memory.item.references == (2 if alias else 1)
     assert not memory.handles and memory.depth == memory.pins == 0
     assert result.flags & abi.PY_FLAG_GC_PINNED == 0
-    assert memory.error is None and memory.moves > 0
+    assert memory.error is None and memory.collections > 0
 
 
 @pytest.mark.parametrize('cache', [False, True])
@@ -872,7 +839,7 @@ def test_missing_field_real_descriptor_callback_roots_internal_owners(cache, pro
     assert memory.item.references == 1 and memory.resolve(method).references == 1
     assert memory.resolve(memory.record).references == 1 and memory.resolve(memory.klass).references == 1
     assert all(memory.resolve(value).references == 0 for value in arguments)
-    assert memory.error is None and memory.moves > 0
+    assert memory.error is None and memory.collections > 0
     assert not memory.handles and memory.depth == memory.pins == 0
 
 
@@ -1127,4 +1094,4 @@ def test_property_accessor_attribute_returns_exact_retained_field(field, missing
     assert not memory.frames and not memory.handles and not memory.leases
     assert memory.pins == memory.depth == 0
     if failure != 1 or phase not in ('retain_finish', 'release'):
-        assert memory.moves > 0
+        assert memory.collections > 0
