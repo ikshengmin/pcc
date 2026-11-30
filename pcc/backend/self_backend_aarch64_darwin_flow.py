@@ -289,7 +289,8 @@ def _rotate_top_tested_loops(kernel: IndexedFunctionKernel, order: list[int]) ->
         candidate_index -= 1
         if header == order[0]:
             continue
-        if kernel.terminator_header(header).first != PARSED_INSTRUCTION_KIND_BR_COND:
+        header_record: CompilerInt4 = kernel.terminator_header(header)
+        if header_record.first != PARSED_INSTRUCTION_KIND_BR_COND:
             continue
         header_position = position[header]
         latch = -1
@@ -305,7 +306,8 @@ def _rotate_top_tested_loops(kernel: IndexedFunctionKernel, order: list[int]) ->
                 break
             if position[predecessor] > range_end:
                 range_end = position[predecessor]
-            kind = kernel.terminator_header(predecessor).first
+            predecessor_record: CompilerInt4 = kernel.terminator_header(predecessor)
+            kind = predecessor_record.first
             successors = kernel.cfg_successor_count(predecessor)
             if kind == PARSED_INSTRUCTION_KIND_BR and successors == 1:
                 if latch < 0 or position[predecessor] > position[latch]:
@@ -318,9 +320,11 @@ def _rotate_top_tested_loops(kernel: IndexedFunctionKernel, order: list[int]) ->
         if not valid or (latch < 0 and conditional_latch < 0):
             continue
         if conditional_latch >= 0:
-            other = kernel.terminator_header(conditional_latch).fourth
+            latch_record: CompilerInt4 = kernel.terminator_header(conditional_latch)
+            other = latch_record.fourth
             if other == header:
-                other = kernel.terminator_span(conditional_latch).first
+                latch_span: CompilerInt4 = kernel.terminator_span(conditional_latch)
+                other = latch_span.first
             if other == header:
                 continue
             if latch >= 0:
@@ -351,8 +355,10 @@ def _rotate_top_tested_loops(kernel: IndexedFunctionKernel, order: list[int]) ->
                     pending.append(predecessor)
         if not valid:
             continue
-        true_target = kernel.terminator_header(header).fourth
-        false_target = kernel.terminator_span(header).first
+        target_header: CompilerInt4 = kernel.terminator_header(header)
+        true_target = target_header.fourth
+        target_span: CompilerInt4 = kernel.terminator_span(header)
+        false_target = target_span.first
         if not (0 <= true_target < block_count and 0 <= false_target < block_count):
             continue
         true_inside = in_loop[true_target] == stamp

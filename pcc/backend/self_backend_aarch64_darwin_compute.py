@@ -260,12 +260,14 @@ def _gep_add_shifted_index(
     scaled: CompilerInt4 = adjacent_index_shift(kernel, block_id, gep_position)
     if scaled.first < 0:
         return missing
-    if adjacent_gep_register_address(kernel, block_id, gep_position).third >= 0:
+    register_address: CompilerInt4 = adjacent_gep_register_address(kernel, block_id, gep_position)
+    if register_address.third >= 0:
         return missing
     block: CompilerInt4 = kernel.block_fact(block_id)
     metadata: CompilerInt4 = kernel.instruction_metadata_by_id(block.first + gep_position)
     header: CompilerInt4 = kernel.gep_header(metadata.second)
-    element_size = kernel.type_span(header.first).third
+    element_span: CompilerInt4 = kernel.type_span(header.first)
+    element_size = element_span.third
     element_shift = -1
     if element_size == 1:
         element_shift = 0
@@ -295,7 +297,8 @@ def _shift_folded_into_gep(kernel: IndexedFunctionKernel | None, block_id: int, 
     register_address: CompilerInt4 = adjacent_gep_register_address(kernel, block_id, position + 1)
     if register_address.third >= 0:
         return register_address.third == scaled.second
-    return _gep_add_shifted_index(kernel, block_id, position + 1).first >= 0
+    shifted_index: CompilerInt4 = _gep_add_shifted_index(kernel, block_id, position + 1)
+    return shifted_index.first >= 0
 
 
 def _emit_shifted_operand_binop(
@@ -1363,11 +1366,13 @@ def emit_compute_instruction_by_id(
                     return []
                 if not indexed_dest_has_slot:
                     return []
-                if (op == "shl" or op == "lshr" or op == "ashr") and adjacent_shift_operand(
-                    func, indexed_kernel, block_id, instruction_index,
-                ).first >= 0:
-                    # Selected into the next operation's shifted operand.
-                    return []
+                if op == "shl" or op == "lshr" or op == "ashr":
+                    shift_operand: CompilerInt4 = adjacent_shift_operand(
+                        func, indexed_kernel, block_id, instruction_index,
+                    )
+                    if shift_operand.first >= 0:
+                        # Selected into the next operation's shifted operand.
+                        return []
                 if op == "shl" and _shift_folded_into_gep(indexed_kernel, block_id, instruction_index):
                     # Selected into the next GEP's address.
                     return []

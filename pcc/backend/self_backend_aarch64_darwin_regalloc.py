@@ -2936,22 +2936,25 @@ def allocate_aarch64_block_registers(func: ParsedFunction) -> None:
                         kernel, cast_record
                     ):
                         alias_pairs.append((dest_id, cast_record.third))
-                    elif (
-                        cast_record.third >= 0
-                        and kernel.call_texts[cast_record.first] == "zext"
-                        and kernel.type_header(cast_record.fourth).second == 64
-                        and defined_by_narrow_load(kernel, cast_record.third)
-                    ):
-                        # The load already zeroed the upper bits: the zext
-                        # holds its source's 64-bit register bits, so the two
-                        # share one register even while both are live.
-                        alias_pairs.append((dest_id, cast_record.third))
                     elif cast_record.third >= 0:
-                        # Other casts read their operand before writing the
-                        # result, so a source that dies here may share the
-                        # register (sext, zext, trunc); the merge checks the
-                        # intervals are disjoint.
-                        cast_pairs.append((dest_id, cast_record.third))
+                        narrow_zext = False
+                        if kernel.call_texts[cast_record.first] == "zext":
+                            cast_type: CompilerInt4 = kernel.type_header(cast_record.fourth)
+                            narrow_zext = (
+                                cast_type.second == 64
+                                and defined_by_narrow_load(kernel, cast_record.third)
+                            )
+                        if narrow_zext:
+                            # The load already zeroed the upper bits: the zext
+                            # holds its source's 64-bit register bits, so the two
+                            # share one register even while both are live.
+                            alias_pairs.append((dest_id, cast_record.third))
+                        else:
+                            # Other casts read their operand before writing the
+                            # result, so a source that dies here may share the
+                            # register (sext, zext, trunc); the merge checks the
+                            # intervals are disjoint.
+                            cast_pairs.append((dest_id, cast_record.third))
                 elif kind_id == PARSED_INSTRUCTION_KIND_GEP:
                     zero_base: CompilerInt2 = zero_byte_gep_base(kernel, metadata.second)
                     if zero_base.first >= 0 and zero_base.second >= 0:
