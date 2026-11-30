@@ -10038,6 +10038,7 @@ def test_self_backend_supports_large_struct_assignment_by_memory_copy(tmp_path):
     assert result == 0
 
 
+@pytest.mark.xdist_group(name="darwin-external-abi-compiler")
 @pytest.mark.pcc_gate(platforms=("darwin",), machines=("arm64",))
 def test_self_backend_supports_external_global_data_symbol(tmp_path):
     helper_obj = tmp_path / "helper_global.o"
@@ -10192,6 +10193,7 @@ def test_self_backend_supports_partial_tail_two_register_struct_return_by_value(
     assert result == 0
 
 
+@pytest.mark.xdist_group(name="darwin-external-abi-compiler")
 @pytest.mark.pcc_gate(platforms=("darwin",), machines=("arm64",))
 def test_self_backend_supports_external_mixed_aggregate_and_scalar_call_boundary(
     tmp_path,
@@ -10222,6 +10224,7 @@ def test_self_backend_supports_external_mixed_aggregate_and_scalar_call_boundary
     assert result == 0
 
 
+@pytest.mark.xdist_group(name="darwin-external-abi-compiler")
 @pytest.mark.pcc_gate(platforms=("darwin",), machines=("arm64",))
 def test_self_backend_supports_external_mixed_aggregate_and_fp_call_boundary(tmp_path):
     helper_obj = tmp_path / "helper_fp.o"
@@ -10250,6 +10253,7 @@ def test_self_backend_supports_external_mixed_aggregate_and_fp_call_boundary(tmp
     assert result == 0
 
 
+@pytest.mark.xdist_group(name="darwin-external-abi-compiler")
 @pytest.mark.pcc_gate(platforms=("darwin",), machines=("arm64",))
 def test_self_backend_supports_external_two_aggregate_call_boundary(tmp_path):
     helper_obj = tmp_path / "helper_two_agg.o"
@@ -10278,6 +10282,7 @@ def test_self_backend_supports_external_two_aggregate_call_boundary(tmp_path):
     assert result == 0
 
 
+@pytest.mark.xdist_group(name="darwin-external-abi-compiler")
 @pytest.mark.pcc_gate(platforms=("darwin",), machines=("arm64",))
 def test_self_backend_supports_external_aggregate_then_pointer_call_boundary(tmp_path):
     helper_obj = tmp_path / "helper_agg_ptr.o"
@@ -10306,6 +10311,7 @@ def test_self_backend_supports_external_aggregate_then_pointer_call_boundary(tmp
     assert result == 0
 
 
+@pytest.mark.xdist_group(name="darwin-external-abi-compiler")
 @pytest.mark.pcc_gate(platforms=("darwin",), machines=("arm64",))
 def test_self_backend_supports_external_partial_tail_aggregate_return_boundary(
     tmp_path,
@@ -10336,6 +10342,7 @@ def test_self_backend_supports_external_partial_tail_aggregate_return_boundary(
     assert result == 0
 
 
+@pytest.mark.xdist_group(name="darwin-external-abi-compiler")
 @pytest.mark.pcc_gate(platforms=("darwin",), machines=("arm64",))
 def test_self_backend_supports_external_two_register_aggregate_return_boundary(
     tmp_path,
@@ -10366,6 +10373,7 @@ def test_self_backend_supports_external_two_register_aggregate_return_boundary(
     assert result == 0
 
 
+@pytest.mark.xdist_group(name="darwin-external-abi-compiler")
 @pytest.mark.pcc_gate(platforms=("darwin",), machines=("arm64",))
 def test_self_backend_supports_external_heterogeneous_aggregate_call_boundary(tmp_path):
     helper_obj = tmp_path / "helper_pair_triple.o"
@@ -10396,6 +10404,7 @@ def test_self_backend_supports_external_heterogeneous_aggregate_call_boundary(tm
     assert result == 0
 
 
+@pytest.mark.xdist_group(name="darwin-external-abi-compiler")
 @pytest.mark.pcc_gate(platforms=("darwin",), machines=("arm64",))
 def test_self_backend_supports_external_aggregate_return_to_external_call_chain(
     tmp_path,
@@ -10428,6 +10437,7 @@ def test_self_backend_supports_external_aggregate_return_to_external_call_chain(
     assert result == 0
 
 
+@pytest.mark.xdist_group(name="darwin-external-abi-compiler")
 @pytest.mark.pcc_gate(platforms=("darwin",), machines=("arm64",))
 def test_self_backend_supports_nested_external_partial_tail_return_to_external_call(
     tmp_path,
@@ -10460,6 +10470,7 @@ def test_self_backend_supports_nested_external_partial_tail_return_to_external_c
     assert result == 0
 
 
+@pytest.mark.xdist_group(name="darwin-external-abi-compiler")
 @pytest.mark.pcc_gate(platforms=("darwin",), machines=("arm64",))
 def test_self_backend_supports_nested_external_mixed_shape_aggregate_transition(
     tmp_path,
@@ -10496,6 +10507,7 @@ def test_self_backend_supports_nested_external_mixed_shape_aggregate_transition(
     assert result == 0
 
 
+@pytest.mark.xdist_group(name="darwin-external-abi-compiler")
 @pytest.mark.pcc_gate(platforms=("darwin",), machines=("arm64",))
 def test_self_backend_supports_nested_external_partial_tail_return_to_fp_boundary(
     tmp_path,
@@ -10528,6 +10540,7 @@ def test_self_backend_supports_nested_external_partial_tail_return_to_fp_boundar
     assert result == 0
 
 
+@pytest.mark.xdist_group(name="darwin-external-abi-compiler")
 @pytest.mark.pcc_gate(platforms=("darwin",), machines=("arm64",))
 def test_self_backend_supports_nested_external_partial_tail_return_to_pointer_boundary(
     tmp_path,

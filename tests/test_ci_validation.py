@@ -2001,3 +2001,32 @@ def test_static_initializer_and_defer_oracles_preserve_owned_sibling_lanes(
             assert helper not in calls
         assert classify(module, name, integration, registry) == (
             "reference" if name == reference else "ordinary")
+
+
+def test_darwin_external_abi_compiler_children_share_one_exclusion_group(tmp_path):
+    """Every actual native helper owner must serialize its host-compiler children."""
+    from xdist.remote import WorkerInteractor
+    source = ROOT / 'tests/c/test_self_backend.py'
+    tree = ast.parse(source.read_text())
+    owners = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+              and node.name.startswith('test_') and any(
+                  isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+                  and call.func.id == '_compile_native_helper' for call in ast.walk(node))]
+    assert len(owners) == 13
+    items = []
+    for node in owners:
+        groups = [decorator for decorator in node.decorator_list if isinstance(decorator, ast.Call)
+                  and ast.unparse(decorator.func) == 'pytest.mark.xdist_group']
+        assert len(groups) == 1, node.name
+        assert not groups[0].args and len(groups[0].keywords) == 1
+        group = ast.literal_eval(groups[0].keywords[0].value)
+        assert group == 'darwin-external-abi-compiler'
+        item = _SourceGroupItem(tmp_path, node.name, [pytest.mark.xdist_group(name=group).mark])
+        item.path = source
+        item._nodeid = str(source.relative_to(ROOT))+'::'+node.name
+        items.append(item)
+    stock_config = SimpleNamespace(getvalue=lambda name: name == 'loadgroup',
+                                  getoption=lambda name: False if name == 'collectonly' else None)
+    WorkerInteractor.pytest_collection_modifyitems(None, stock_config, items)
+    assert all(item.nodeid.endswith('@darwin-external-abi-compiler') for item in items)
+    assert len({item.nodeid for item in items}) == len(owners)
