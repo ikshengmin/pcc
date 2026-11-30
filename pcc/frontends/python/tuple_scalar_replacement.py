@@ -26,7 +26,9 @@ Nothing else can observe the tuple: no identity, no escape, no frame view.
 """
 from __future__ import annotations
 
-from dataclasses import fields, replace
+from pcc.frontends.python.pipeline_ast_wire import (
+    _py_ast_field_names, _py_ast_field_value, _py_ast_node_replace,
+)
 
 from pcc.frontends.python.py_ast import (
     Assign,
@@ -74,10 +76,10 @@ def _children(node):
     """The AST nodes directly below ``node`` (statements, expressions,
     handlers), in field order."""
     out = []
-    for field in fields(node):
-        if field.name in ("span", "ty", "annotation", "return_ty"):
+    for field_name in _py_ast_field_names(node):
+        if field_name in ("span", "ty", "annotation", "return_ty"):
             continue
-        value = getattr(node, field.name)
+        value = _py_ast_field_value(node, field_name, None)
         _collect_nodes(value, out)
     return out
 
@@ -294,10 +296,10 @@ def _scan_stmt(candidate: _Candidate, stmt, bound: bool) -> None:
         _scan(candidate, stmt.else_body, bound)
         _scan(candidate, stmt.finally_body, bound)
         return
-    for field in fields(stmt):
-        if field.name in ("span", "ty", "annotation", "return_ty"):
+    for field_name in _py_ast_field_names(stmt):
+        if field_name in ("span", "ty", "annotation", "return_ty"):
             continue
-        value = getattr(stmt, field.name)
+        value = _py_ast_field_value(stmt, field_name, None)
         if isinstance(value, tuple) and value and all(isinstance(item, Stmt) for item in value):
             _scan(candidate, value, bound)
         else:
@@ -408,15 +410,15 @@ def _rewrite_stmt(stmt, plans):
         # A nested scope never mentions a replaced local.
         return [stmt]
     changes = {}
-    for field in fields(stmt):
-        if field.name in ("span", "ty", "annotation", "return_ty"):
+    for field_name in _py_ast_field_names(stmt):
+        if field_name in ("span", "ty", "annotation", "return_ty"):
             continue
-        value = getattr(stmt, field.name)
+        value = _py_ast_field_value(stmt, field_name, None)
         rewritten = _rewrite_value(value, plans)
         if rewritten is not value:
-            changes[field.name] = rewritten
+            changes[field_name] = rewritten
     if changes:
-        return [replace(stmt, **changes)]
+        return [_py_ast_node_replace(stmt, changes)]
     return [stmt]
 
 
@@ -462,7 +464,7 @@ def _rewrite_value(value, plans):
         body = _rewrite_stmts(value.body, plans)
         exc_type = _rewrite_expr(value.exc_type, plans) if value.exc_type is not None else None
         if body != value.body or exc_type is not value.exc_type:
-            return replace(value, body=body, exc_type=exc_type)
+            return _py_ast_node_replace(value, {"body": body, "exc_type": exc_type})
         return value
     if isinstance(value, Expr):
         return _rewrite_expr(value, plans)
@@ -486,15 +488,15 @@ def _rewrite_expr(expr, plans):
     if isinstance(expr, Lambda) or _is_call_to(expr, _NESTED_SCOPE_CALLS):
         return expr
     changes = {}
-    for field in fields(expr):
-        if field.name in ("span", "ty"):
+    for field_name in _py_ast_field_names(expr):
+        if field_name in ("span", "ty"):
             continue
-        value = getattr(expr, field.name)
+        value = _py_ast_field_value(expr, field_name, None)
         rewritten = _rewrite_value(value, plans)
         if rewritten is not value:
-            changes[field.name] = rewritten
+            changes[field_name] = rewritten
     if changes:
-        return replace(expr, **changes)
+        return _py_ast_node_replace(expr, changes)
     return expr
 
 
@@ -505,20 +507,23 @@ def _plan_function(fd: FuncDef):
     names = set()
     _names_in_scope(fd.body, names)
     parameters = {arg.name for arg in fd.args}
-    plans = {}
-    for name in sorted(names):
-        if name in parameters or name.startswith("__pcc_tuple_"):
+    # Discover literal-assignment candidates in one traversal. The separate
+    # scope-name walk above is still authoritative for hidden-name collisions
+    # and excludes comprehensions; discovery preserves its original traversal.
+    assigned_names = set()
+    pending = list(fd.body)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (FuncDef, ClassDef, Lambda)):
             continue
-        assigned = False
-        pending = list(fd.body)
-        while pending and not assigned:
-            node = pending.pop()
-            if isinstance(node, (FuncDef, ClassDef, Lambda)):
-                continue
-            if _literal_assignment_of(node, name) is not None:
-                assigned = True
-            pending.extend(_children(node))
-        if not assigned:
+        if isinstance(node, Assign) and node.has_value and len(node.targets) == 1:
+            target = node.targets[0]
+            if isinstance(target, Name) and _literal_assignment_of(node, target.ident) is not None:
+                assigned_names.add(target.ident)
+        pending.extend(_children(node))
+    plans = {}
+    for name in sorted(assigned_names):
+        if name not in names or name in parameters or name.startswith("__pcc_tuple_"):
             continue
         candidate = _Candidate(name)
         _scan(candidate, fd.body, False)
@@ -534,12 +539,12 @@ def _plan_function(fd: FuncDef):
 
 def _rewrite_function(fd: FuncDef) -> FuncDef:
     body = _rewrite_nested(fd.body)
-    plans = _plan_function(replace(fd, body=body) if body is not fd.body else fd)
+    plans = _plan_function(_py_ast_node_replace(fd, {"body": body}) if body is not fd.body else fd)
     if plans:
         body = _rewrite_stmts(body, plans)
     if body is fd.body:
         return fd
-    return replace(fd, body=body)
+    return _py_ast_node_replace(fd, {"body": body})
 
 
 def _rewrite_nested(stmts):
@@ -553,7 +558,7 @@ def _rewrite_nested(stmts):
         elif isinstance(stmt, ClassDef):
             body = _rewrite_nested(stmt.body)
             if body is not stmt.body:
-                new = replace(stmt, body=body)
+                new = _py_ast_node_replace(stmt, {"body": body})
         if new is not stmt:
             changed = True
         out.append(new)

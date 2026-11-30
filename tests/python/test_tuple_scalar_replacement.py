@@ -18,6 +18,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from pcc.frontends.python.py_lift import parse_and_lift
 
 
@@ -70,6 +72,32 @@ def test_escaping_or_ambiguous_locals_stay_tuples():
         "    t = (1, 2)\n    yield t[0]\n",                      # generator
     ):
         assert _hidden_names("def f(n):\n" + body) == set(), body
+
+
+def test_literal_assignment_discovery_scales_with_ast_not_local_names(monkeypatch):
+    from pcc.frontends.python import tuple_scalar_replacement as rewrite
+
+    original_children = rewrite._children
+    visits = [0]
+
+    def counted_children(node):
+        visits[0] += 1
+        return original_children(node)
+
+    monkeypatch.setattr(rewrite, "_children", counted_children)
+
+    def count(size):
+        source = "def f():\n" + "".join(
+            f"    scalar_{i} = {i}\n" for i in range(size)
+        ) + "    return 0\n"
+        function = parse_and_lift(source, "probe.py", "probe").body[0]
+        visits[0] = 0
+        assert rewrite._plan_function(function) == {}
+        return visits[0]
+
+    small, large = count(64), count(128)
+    assert small > 0
+    assert large <= small * 2 + 16, (small, large)
 
 
 PROGRAM = (
@@ -146,6 +174,59 @@ PROGRAM = (
     "print(item_assignment())\n"
     "print(big_ints())\n"
 )
+
+
+@pytest.mark.integration
+def test_native_tuple_planner_and_rewrite_match_typed_host_ast(
+    tmp_path, monkeypatch, pcc_runtime_archive, python_program_compiler,
+):
+    from pcc.frontends.python import tuple_scalar_replacement as rewrite
+    from pcc.frontends.python.pipeline_ast_wire import (
+        _read_py_ast_wire, _write_py_ast_wire_v2,
+    )
+    from pcc.frontends.python.type_infer import infer_module
+
+    typed = tmp_path / "typed.json"
+    output = tmp_path / "rewritten.json"
+    original = rewrite.scalar_replace_local_tuples
+    # Capture the exact inferred input before the pass instead of comparing
+    # native and host after both optimizers have already run.
+    with monkeypatch.context() as patch:
+        patch.setattr(rewrite, "scalar_replace_local_tuples", lambda body: body)
+        module = infer_module(parse_and_lift(PROGRAM, "probe.py", "probe"))
+    _write_py_ast_wire_v2(str(typed), module.body)
+    expected = original(module.body)
+    assert expected != module.body
+    source = tmp_path / "native_tuple_rewrite.py"
+    binary = tmp_path / "native_tuple_rewrite"
+    source.write_text('''import sys
+from pcc.frontends.python.pipeline_ast_wire import _read_py_ast_wire, _write_py_ast_wire_v2
+from pcc.frontends.python.py_ast import FuncDef
+from pcc.frontends.python.tuple_scalar_replacement import _plan_function, scalar_replace_local_tuples
+
+def main():
+    body = _read_py_ast_wire(sys.argv[1])
+    count = 0
+    for fd in body:
+        if isinstance(fd, FuncDef):
+            count += len(_plan_function(fd))
+    print(count)
+    _write_py_ast_wire_v2(sys.argv[2], scalar_replace_local_tuples(body))
+
+main()
+''', encoding="utf-8")
+    python_program_compiler(
+        str(source), str(binary), backend="self",
+        runtime_archive=str(pcc_runtime_archive),
+    )
+    run = subprocess.run(
+        [str(binary), str(typed), str(output)], capture_output=True,
+        text=True, timeout=30,
+    )
+    assert run.returncode == 0, run.stderr
+    assert run.stdout == "3\n"
+    assert run.stderr == ""
+    assert _read_py_ast_wire(str(output)) == expected
 
 
 def _env() -> dict[str, str]:

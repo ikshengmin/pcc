@@ -8158,9 +8158,37 @@ in the relevant section or issue and removes the entry.
    fixed point and memory before default change. No production default/CI gate
    change and no whole-stage improvement claim. Release scope.
 
+   2026-12-01 tuple scalar replacement: use the existing canonical typed AST
+   field/constructor owners instead of unsupported native dataclass reflection;
+   discover literal-assignment candidates once, preserving the separate scope
+   name and all escape/dominance/type checks. A real native positive input
+   previously yielded zero plans while host yielded one. Owned frozen pcc1
+   (95817d5f source, explicit compact runtime archive) compiled the isolated
+   exact changed module and rewrote positive and mixed typed fixtures, 1 and
+   3 plans respectively, complete resulting ASTs equal to the host oracle.
+   The new native integration test checks the same full AST boundary, not
+   merely plan equality. Baseline work-count RED (64/128 noncandidate
+   locals: 12,804/50,180 child visits); 3 focused host tests PASS.
+   Five paired actual class_gen worker runs on the frozen compiler closure:
+   whole CPU median 47.376 -> 44.710 s (-5.63%, 4/5), wall 47.543 ->
+   44.841 s, RSS 780152 -> 780816 KiB; all ten raw assemblies exact
+   SHA256 9f27d4243107f6f56b2ce3f7bacda36a1c33285aa86c20539f12581ba1fb35e6.
+   Planner CPU 1.789 -> .090 s (-94.96%, 5/5), infer 2237 -> 532 ms;
+   unchanged parse timing noisy 316 -> 375 ms, codegen 41640 -> 40767 ms.
+   In separate strict native four-real-method planner replay, both arms
+   used corrected AST traversal; repeated candidate discovery vs single
+   discovery 943.058 -> 59.553 ms (-93.69%, 5/5), whole harness CPU
+   4.169 -> 3.242 s (unchanged decode/control 3.161 s), RSS 110528 ->
+   116920 KiB (+5.78%, control variability). This is not comparison to
+   the original native no-op, not whole Stage2 or current 747-module
+   cold bootstrap acceptance. Complete source/test integration and
+   self-host CI still require qualification. Next: measure shared
+   current-source definition-body/arena allocation and the native
+   frontend's actual now-active pass on the full workload; no gate or
+   CI change. Release scope.
+
    Claims:
    - Stage2 complementary same-IR container/TLS backend static attribution: Codex, Linux, 2026-11-27T01:41Z, area selfhost-cross-backend
-   - Stage1/Stage2 tuple scalar replacement literal-assignment candidate discovery: Codex, Linux, 2026-11-30T20:23Z, area frontend-python-tuple-discovery
 9. **Then: review this mechanism.** Maintainer decision of 2026-11-22: once
    pcc's kernel is stable, the "推进" mechanism in AGENTS.md and this work
    order are reviewed again. The trigger is the fixed point meeting its
