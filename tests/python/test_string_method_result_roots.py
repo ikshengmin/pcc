@@ -63,10 +63,13 @@ def probe(value):
         output = re.escape(stored.group(1))
         output_reload = re.search(r'%(?!call\.slot\.published)[-\w.]+ = load ptr, ptr ' + output + r'\b', body)
         assert output_reload is not None
-    # An untyped receiver's strip/split family uses its guarded route, whose
-    # receiver root is named after the method (strip.receiver, ...).
+    # A parameter receiver is read from its function-scope frame slot. A
+    # route that copies it into its own receiver root (strip.receiver, ...)
+    # clears that root before the frame leaves.
     assert not re.search(r'@pcc_gc_foreign_lease_(?:acquire|release)\(', body)
-    assert re.search(r'@pcc_gc_store_root\(ptr %[\w.]*receiver[^\n]*ptr null\)', body)
+    for receiver in set(re.findall(
+            r'@pcc_gc_frame_enter_lifo_local_mapped\(ptr [^,]+, ptr (%[\w.]*receiver[\w.]*)\)', body)):
+        assert re.search(r'@pcc_gc_store_root\(ptr ' + re.escape(receiver) + r', ptr null\)', body), receiver
     assert 'str.result.current' not in body
     if 'limit' in case:
         assert re.search(r'@py_index_i64_checked_slots\(ptr %str.method.argument', body)

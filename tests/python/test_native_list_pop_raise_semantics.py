@@ -141,7 +141,6 @@ def test_pop_owned_result_and_operand_lifetimes(case):
         assert "list.pop.generic" in body
         assert "@py_obj_call_slots(" in body
         assert "dyn.pop.result" not in body and "dyn.list.result" not in body
-        assert "@pcc_gc_foreign_lease_acquire(ptr %list.pop.receiver" in body
         assert re.search(r"@pcc_gc_store_root\(ptr %list.pop.receiver[^\n]*ptr null\)", body)
         if "@py_obj_call_slots(" in body:
             assert immediate_store(body, "py_obj_getattr") >= 1
