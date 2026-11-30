@@ -8061,9 +8061,35 @@ in the relevant section or issue and removes the entry.
    gates/design independently; no duplicate candidate edits.
    Stage1 script smoke first, GC/CI priority heavy; no CI.
 
+   2026-11-30 Stage2 runtime-only x64 compact MIR: actual source-bound #671
+   local diagnostic same frozen 194-member runtime archive, exact eight hottest
+   objects (70.6% sampled) baseline byte-reproduced; typed compact only those
+   eight, all 15 actual 729-function/326733-op native fragment outputs exact.
+   Five alternating triples CPU 11.246->9.727s/control11.326, paired
+   normalized -11.66%, 5/5 wins both arms, control max8.95%; wall -11.59%,
+   RSS within control noise. Actual #671 Stage1 bundle pcc1 exact SHA28988193
+   local same class_gen worker COMPLETE 400.712s/1.609GB, raw ASM ed4dfb5f
+   exact host ordinary 47.999s/0.728GB counterpart; diagnostics enabled
+   so no controlled whole-stage speed claim. Native frontend 148.004s,
+   94.621M allocation events, recorded STW9.216s, backend220.659s incl
+   verify32.464, stackmap39.670, emit133.482s. Exact hosted archive PC
+   attribution 3953/4110 runtime, 1112 entry-linear, 409 stack-zero.
+   Explicit experimental PCC_RUNTIME_X86_TYPED_MIR_COMPACT=1 now binds
+   runtime-only existing compact config, application MIR remains OFF;
+   native allocator still explicitly rejected on build, source/target/config
+   verification unchanged for consumption; foreign target rejected. Six
+   focused tests, strict 636-module selected owner zero fallback/stub/bridge.
+   Actual current full 194-source owned archive e2cd225b in144.694s peak
+   300.859MB, full source/codegen/target/config receipt verified; ordinary
+   runtime config explicitly rejects reuse. Real native fragment and threaded
+   cycle/weakref regression both exact with application MIR OFF, no host cc.
+   Next: cold local Stage1 and Stage2 same explicit archive/config, six workers
+   and existing bounds; validate whole compiler, native archive consumption,
+   fixed point and memory before default change. No production default/CI gate
+   change and no whole-stage improvement claim. Release scope.
+
    Claims:
    - Stage2 complementary same-IR container/TLS backend static attribution: Codex, Linux, 2026-11-27T01:41Z, area selfhost-cross-backend
-   - Stage2 runtime-only compact MIR configuration and actual archive qualification, exact owned_runtime_build.py and test_x86_typed_mir.py only; no native allocator gate change: Codex, Linux, 2026-11-30T10:44Z, area selfhost-runtime-config
 9. **Then: review this mechanism.** Maintainer decision of 2026-11-22: once
    pcc's kernel is stable, the "推进" mechanism in AGENTS.md and this work
    order are reviewed again. The trigger is the fixed point meeting its

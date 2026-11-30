@@ -32,6 +32,20 @@ _RUNTIME_IR_OUTPUT_ENV = (
 )
 
 
+def _runtime_only_compact_mir_requested() -> bool:
+    value = str(os.environ.get("PCC_RUNTIME_X86_TYPED_MIR_COMPACT", "") or "").strip().lower()
+    if value in ("", "0", "false", "no", "off"):
+        return False
+    if value in ("1", "true", "yes", "on"):
+        return True
+    raise ValueError("invalid runtime-only x64 compact MIR request")
+
+
+def _require_runtime_only_compact_mir_target(target: str) -> None:
+    if _runtime_only_compact_mir_requested() and not is_x86_64_linux_triple(target):
+        raise ValueError("runtime-only compact MIR requires Linux x64")
+
+
 def runtime_build_config() -> dict:
     from pcc.backend.self_backend_aarch64_darwin_regalloc import (
         boolean_register_lowering_enabled,
@@ -56,6 +70,12 @@ def runtime_build_config() -> dict:
         config["x86_typed_mir"] = True
         if str(os.environ.get("PCC_SELF_X86_TYPED_MIR_COMPACT", "") or "").strip().lower() in ("1", "true", "yes", "on"):
             config["x86_typed_mir_compact"] = True
+    if _runtime_only_compact_mir_requested():
+        # A native compiler may consume the already-qualified archive with
+        # this exact configuration without executing the host-only allocator.
+        # The build boundary below still rejects a native MIR request.
+        config["x86_typed_mir"] = True
+        config["x86_typed_mir_compact"] = True
     return config
 
 
@@ -484,7 +504,36 @@ def _emit_runtime_module_object(name, source, ir_path, object_path, ir_text, tar
             # The receipt hashes the IR the object was emitted from.
             with open(ir_path, "w", encoding="utf-8") as stream:
                 stream.write(ir_text)
-    data = emit_owned_object(ir_text, target)
+    # The receipt configuration is authoritative at the object boundary.
+    # Runtime-only mode changes these flags only during runtime object
+    # emission, and ordinary/default mode keeps the untouched fast path.
+    typed = bool(config.get("x86_typed_mir", False))
+    compact = typed and bool(config.get("x86_typed_mir_compact", False))
+    keys = ("PCC_SELF_X86_TYPED_MIR", "PCC_SELF_X86_TYPED_MIR_COMPACT")
+    if is_x86_64_linux_triple(target):
+        current_typed = str(os.environ.get(keys[0], "") or "").strip().lower() in ("1", "true", "yes", "on")
+        current_compact = current_typed and str(os.environ.get(keys[1], "") or "").strip().lower() in ("1", "true", "yes", "on")
+    else:
+        current_typed, current_compact = typed, compact
+    if (current_typed, current_compact) != (typed, compact):
+        if typed:
+            from pcc.backend.self_backend_x86_64_linux import _require_x86_typed_mir_host
+
+            _require_x86_typed_mir_host()
+        previous = {key: os.environ.get(key) for key in keys}
+        try:
+            os.environ[keys[0]] = "1" if typed else "0"
+            os.environ[keys[1]] = "1" if compact else "0"
+            data = emit_owned_object(ir_text, target)
+        finally:
+            for key in keys:
+                value = previous[key]
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+    else:
+        data = emit_owned_object(ir_text, target)
     with open(object_path, "wb") as stream:
         stream.write(data)
     write_pcc_python_receipt(object_path=Path(object_path), ir_path=Path(ir_path),
@@ -572,6 +621,11 @@ def build_runtime_archive(runtime_dir: str, archive: str, target: str) -> None:
     resolve_self_backend_target(target)
     if target_os_name(target) not in ("darwin", "linux", "win32"):
         raise ValueError("owned platform runtime builder target is unsupported: " + target)
+    _require_runtime_only_compact_mir_target(target)
+    if _runtime_only_compact_mir_requested():
+        from pcc.backend.self_backend_x86_64_linux import _require_x86_typed_mir_host
+
+        _require_x86_typed_mir_host()
     # Production objects cannot be consumed with an unknown compiler identity.
     # Validate the complete source closure before creating outputs or locking:
     # a partial source copy must fail here, not after building the archive.
@@ -701,6 +755,7 @@ def ensure_target_runtime(runtime_dir: str, target: str, *, packaged_archive: st
     resolve_self_backend_target(target)
     if target_os_name(target) not in ("darwin", "linux", "win32"):
         raise ValueError("owned platform runtime builder target is unsupported: " + target)
+    _require_runtime_only_compact_mir_target(target)
     override = str(os.environ.get("PCC_RUNTIME_DIR", "") or "").strip()
     if override:
         runtime_dir = os.path.abspath(override)

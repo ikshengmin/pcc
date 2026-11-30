@@ -1035,3 +1035,75 @@ def test_mir_register_only_retirement_custom_lowerer_never_calls_new_helper():
         setattr(custom, name, getattr(original, name))
     live = (1 << 6) | (1 << 2047)
     assert custom.retire((0,1,2,3,4,1), live, {15}) == ['  mov r13d, 0']
+
+
+def test_runtime_only_compact_mir_does_not_enable_native_application_allocator(monkeypatch):
+    import pytest
+    from pcc.frontends.python.owned_runtime_build import runtime_build_config
+    from pcc.frontends.python.pipeline_self_backend_cache import _effective_backend_configuration
+    from pcc.backend import BackendUnavailable
+    monkeypatch.delenv('PCC_RUNTIME_X86_TYPED_MIR_COMPACT', raising=False)
+    monkeypatch.setenv('PCC_SELF_X86_TYPED_MIR', '0')
+    monkeypatch.setenv('PCC_SELF_X86_TYPED_MIR_COMPACT', '0')
+    original = runtime_build_config()
+    key = _effective_backend_configuration()
+    base = x64.emit_x86_64_linux_asm(CALL_LOOP)
+    monkeypatch.setenv('PCC_RUNTIME_X86_TYPED_MIR_COMPACT', '1')
+    monkeypatch.setattr(x64, '_x86_typed_mir_compiler_name', lambda: 'pcc')
+    assert runtime_build_config() == dict(original, x86_typed_mir=True, x86_typed_mir_compact=True)
+    assert _effective_backend_configuration() == key
+    assert x64.emit_x86_64_linux_asm(CALL_LOOP) == base
+    monkeypatch.setenv('PCC_SELF_X86_TYPED_MIR', '1')
+    with pytest.raises(BackendUnavailable, match='host compiler only'):
+        runtime_build_config()
+
+
+def test_runtime_only_compact_mir_emitter_flags_are_local_and_restored(tmp_path, monkeypatch):
+    import pytest
+    import os
+    from pcc.frontends.python import owned_runtime_build as build
+    from pcc.backend import owned_object_emit
+    from pcc.tools import runtime_archive_provenance
+    monkeypatch.setenv('PCC_RUNTIME_X86_TYPED_MIR_COMPACT', '1')
+    monkeypatch.setenv('PCC_SELF_X86_TYPED_MIR', '0')
+    monkeypatch.delenv('PCC_SELF_X86_TYPED_MIR_COMPACT', raising=False)
+    config = build.runtime_build_config()
+    seen = []
+    def emit(ir, target):
+        seen.append((ir, target, os.environ.get('PCC_SELF_X86_TYPED_MIR'),
+                     os.environ.get('PCC_SELF_X86_TYPED_MIR_COMPACT')))
+        return b'owned-object'
+    monkeypatch.setattr(owned_object_emit, 'emit_owned_object', emit)
+    monkeypatch.setattr(runtime_archive_provenance, 'write_pcc_python_receipt', lambda **kw: seen.append(kw['runtime_build_config']))
+    src = tmp_path/'unit.py';ir = tmp_path/'unit.ll';obj = tmp_path/'unit.o';src.write_text('');ir.write_text('test')
+    assert build._emit_runtime_module_object('unit', str(src), str(ir), str(obj), 'test',
+                                            'x86_64-unknown-linux-gnu', str(tmp_path), config, None, None) == b'owned-object'
+    assert seen == [('test', 'x86_64-unknown-linux-gnu', '1', '1'), config]
+    assert os.environ.get('PCC_SELF_X86_TYPED_MIR') == '0'
+    assert 'PCC_SELF_X86_TYPED_MIR_COMPACT' not in os.environ
+    def failed(*args):
+        assert os.environ['PCC_SELF_X86_TYPED_MIR'] == '1'
+        raise ValueError('emitter failure')
+    monkeypatch.setattr(owned_object_emit, 'emit_owned_object', failed)
+    with pytest.raises(ValueError, match='emitter failure'):
+        build._emit_runtime_module_object('unit', str(src), str(ir), str(obj), 'test',
+                                         'x86_64-unknown-linux-gnu', str(tmp_path), config, None, None)
+    assert os.environ.get('PCC_SELF_X86_TYPED_MIR') == '0'
+    assert 'PCC_SELF_X86_TYPED_MIR_COMPACT' not in os.environ
+
+
+def test_runtime_only_compact_mir_native_build_and_foreign_target_fail_closed(tmp_path, monkeypatch):
+    import pytest
+    from pcc.backend import BackendUnavailable
+    from pcc.frontends.python import owned_runtime_build as build
+    monkeypatch.setenv('PCC_RUNTIME_X86_TYPED_MIR_COMPACT', '1')
+    monkeypatch.setenv('PCC_SELF_X86_TYPED_MIR', '0')
+    monkeypatch.setattr(build, 'require_native_provisioning_allowed', lambda: None)
+    monkeypatch.setattr(x64, '_x86_typed_mir_compiler_name', lambda: 'pcc')
+    archive = tmp_path/'out.a'
+    with pytest.raises(BackendUnavailable, match='host compiler only'):
+        build.build_runtime_archive(str(tmp_path), str(archive), 'x86_64-unknown-linux-gnu')
+    assert not archive.exists() and not (tmp_path/'out.a.objects').exists()
+    with pytest.raises(ValueError, match='requires Linux x64'):
+        build.ensure_target_runtime(str(tmp_path), 'aarch64-unknown-linux-gnu', explicit_archive=str(archive))
+    assert not archive.exists()
