@@ -100,6 +100,13 @@ recorded separately, and a ledger entry:
    fails with an explicit diagnostic that names the language and its
    missing entry (never a C parse error). One test per extension, run
    through `pcc`, `python -m pcc` and `pcc1`.
+   Done for the boundary (Claude, 2026-11-30, local Mac, host pcc0):
+   `pcc/driver/cli_language_entry.py`, called by `cli_core` before the
+   Python and C routes, so `pcc`, `python -m pcc` and `pcc1` share it;
+   `tests/python/test_cli_language_entry.py` runs the host CLI and
+   `python -m pcc`; its pcc1 lane needs `PCC1` (unrun until a Stage1 of this
+   source). Ledger rows `rust.cli.program-entry`, `go.cli.program-entry`
+   and `java.cli.program-entry` are `missing`.
 2. C++ `<cstdio>` on arm64 Darwin and Linux aarch64: the owned C++
    `va_list` for those ABIs (AAPCS64; Darwin's char-pointer va_list), so a
    `printf` hello world compiles on the Mac; then the README's
@@ -119,6 +126,14 @@ recorded separately, and a ledger entry:
    on the shared managed runtime.
 6. README: one "Compile <language>" section per language that passed its
    CLI test, naming the platforms it ran on.
+
+pcc1 carries all four (the user, 2026-11-30: "pcc1 也要支持 4 语言"): each
+language's frontend enters pcc1's static closure through `cli_core` when its
+entry lands, like the C and C++ frontends today (C++ is 73 Stage1 modules).
+That grows Stage1: Rust, Go and Java are about 34k source lines, at about 65
+IR lines per source line about 2.2M IR lines, about 6% of today's 35.5M
+(an estimate, not a measurement), growing with each frontend. Step 1 alone
+adds one module of about 5k IR lines.
 
 ## Immediate source dependencies
 

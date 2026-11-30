@@ -4335,6 +4335,23 @@
         "rust.current-45118.program.trait_static_values",
         "rust.current-45118.differential.trait_static_values"
       ]
+    },
+    {
+      "id": "rust.cli.program-entry",
+      "title": "Rust program entry through pcc, python -m pcc and pcc1",
+      "chapter_ids": [
+        "rust.ref.4"
+      ],
+      "scope": "Missing: the shared CLI has no Rust program entry. Until it lands, a .rs input fails in pcc/driver/cli_language_entry.py with the message-only CLI boundary 'Rust source PATH has no command-line program entry yet' instead of reaching the C frontend; that boundary is not a Rust frontend diagnostic. Program startup and output are the later steps of 'Command-line entry' in docs/multilanguage-roadmap.md.",
+      "status": "missing",
+      "tests": [
+        "tests/python/test_cli_language_entry.py::test_pending_languages_are_recognized_by_suffix",
+        "tests/python/test_cli_language_entry.py::test_host_cli_fails_explicitly_before_the_c_frontend",
+        "tests/python/test_cli_language_entry.py::test_python_m_pcc_shares_the_boundary",
+        "tests/python/test_cli_language_entry.py::test_pcc1_shares_the_boundary"
+      ],
+      "diagnostics": [],
+      "evidence": []
     }
   ],
   "diagnostics": {

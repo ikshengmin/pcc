@@ -143,6 +143,7 @@ def _seed_package_site_for_python_entry(src_path: str) -> None:
 # CLI and the bootstrap CLI cannot drift apart on run-cache keys
 # (AUD-P2-CLI-SHARED-HELPER-DUPLICATION).
 from pcc.driver.cli_shared_paths import _fnv1a_update_bytes_u64, _fnv1a_update_u64, _iter_py_sources_under
+from pcc.driver.cli_language_entry import pending_language_message
 
 
 def _is_python_object_link_input(argument):
@@ -1542,6 +1543,12 @@ def _cli_main_impl(argv=None) -> int:
         # reads this in ``debug_info_lowering``; the C frontend takes
         # ``emit_debug`` through its own evaluator argument.
         os.environ["PCC_PY_DEBUG_INFO"] = "1"
+    # Rust, Go and Java sources have no program entry yet: fail explicitly
+    # instead of letting the C path report a C syntax error.
+    pending_entry = pending_language_message(path)
+    if pending_entry:
+        _write_text(pending_entry, err=True)
+        return 1
     if path.endswith(".py"):
         if freestanding_libc_raw:
             _write_text(
