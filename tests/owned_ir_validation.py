@@ -23,3 +23,20 @@ def verify_ir_text(text, *, progress=None):
     if progress is not None:
         progress("verify", "complete")
     return module
+
+
+_OBJECT_MAGICS = (b"\x7fELF", b"\xcf\xfa\xed\xfe")
+
+
+def emits_declared_target_object(text):
+    """Emit TEXT for the target triple it declares; True for an ELF or Mach-O object.
+
+    Standalone code generation declares the host triple, so a module built on
+    macOS cannot be emitted for x86_64 Linux. The emission check is the same
+    on every host.
+    """
+    from pcc.backend.owned_object_emit import emit_owned_object
+
+    declared = re.search(r'^\s*target\s+triple\s*=\s*"([^"]+)"', str(text), re.MULTILINE)
+    assert declared is not None, "module declares no target triple"
+    return emit_owned_object(text, declared.group(1))[:4] in _OBJECT_MAGICS

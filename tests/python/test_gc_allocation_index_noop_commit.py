@@ -181,38 +181,6 @@ class Registration(Index):
             assert self.zpage_commits == 0 and self.selections == []
 
 
-@pytest.mark.parametrize('backend', (1, 2, 3, 4))
-@pytest.mark.parametrize('mark_active', (0, 1))
-def test_capacity_already_available_has_only_actual_insert_generation(backend, mark_active):
-    model = Registration(backend, mark_active=mark_active)
-    before = model.generation()
-    model.generation_stores.clear()
-    model.register()
-    model.assert_published()
-    assert model.commits == 0
-    assert model.generation_stores == [
-        (before + 1, ('relaxed',)), (before + 2, ('release',)),
-    ]
-    assert model.load(model.object, 12) & 56 == (32 if mark_active else 8)
-    assert model.load(model.object, 12) & 0x400000
-    assert model.load('pcc_gc_cycle_requested') == 1
-
-
-@pytest.mark.parametrize('backend', (1, 2, 3, 4))
-def test_growth_keeps_real_plan_commit_and_transfers_buffer_ownership(backend):
-    model = Registration(backend)
-    model.fill_index()
-    before = model.generation()
-    model.register()
-    model.assert_published()
-    assert model.commits == 1 and model.generation() == before + 4
-    assert model.load('pcc_py_gc_object_cap') >= 16384
-    table = model.load('pcc_py_gc_object_slots')
-    assert table in model.prepared and table not in model.freed
-    for key in (model.kept, model.removed, 0x50000, 0x60000):
-        assert model.call('pcc_gc_object_index_find', key) != 0
-
-
 def test_competing_growth_replans_and_frees_the_now_unused_prepared_table():
     model = Registration()
     model.fill_index()

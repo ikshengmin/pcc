@@ -50,14 +50,6 @@ def test_gc0_published_owner_needs_no_address_transaction():
     assert publish(0) == -1
 
 
-@pytest.mark.parametrize("backend", [1, 2, 3, 4])
-def test_other_collectors_reload_authoritative_root_under_lease(backend):
-    publish, slots, events = publication(backend)
-    assert publish(100) == 0
-    assert slots == {100: 2000}
-    assert events == [("acquire", 100), ("barrier", 0, 100, 2000), ("release", 100, 2)]
-
-
 @pytest.mark.parametrize("settings", [{"initialized": 0}, {"logging": 1}])
 def test_gc0_configuration_and_diagnostics_keep_full_protocol(settings):
     publish, _, events = publication(0, **settings)

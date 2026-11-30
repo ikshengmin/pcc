@@ -8,7 +8,6 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 RAW = ROOT / 'pcc/runtime/py/py_capi_method_entry.py'
 BODY = RAW.with_name('py_capi_method_call_runtime.py')
-BARRIERS = RAW.with_name('freestanding_gc_barrier_dispatcher.py')
 
 
 class MethodModel:
@@ -93,12 +92,14 @@ class MethodModel:
             pcc_thread_no_park_enter=self.enter, pcc_thread_no_park_exit=self.exit,
             pcc_gc_note_frame_enter_checked=self.register, pcc_gc_note_frame_leave=self.leave,
             pcc_gc_root_copy_lease=self.copy, pcc_gc_root_copy_borrowed_lease=self.copy,
+            pcc_gc_root_copy=self.root_copy, pcc_gc_root_copy_borrowed=self.root_copy,
             pcc_gc_foreign_lease_acquire=self.acquire,
             pcc_gc_foreign_lease_release=self.release,
             pcc_gc_store_root=self.store_root,
             pcc_gc_note_slot_write_barrier=self.barrier,
             pcc_py_gc_minor_graph_lock=self.lock, pcc_py_gc_minor_graph_unlock=self.unlock,
             pcc_gc_pin_slot_for_take=self.pin, pcc_gc_take_pinned_slot=self.take,
+            pcc_gc_take_slot=self.take_slot,
             pcc_platform_abort=lambda: (_ for _ in ()).throw(RuntimeError('root failure')),
             pcc_capi_is_type_object_value=self.is_type,
             pcc_capi_builtin_type_token=self.translate,
@@ -113,14 +114,7 @@ class MethodModel:
             call_ptr_ptr_ptr_i64_ptr=self.foreign_fast,
             PY_TYPE_TUPLE=7, PY_TYPE_DICT=6, PY_TYPE_STR=4,
         )
-        # The actual root-slot barrier the _adopt helpers call.
-        barrier = [
-            node for node in ast.parse(BARRIERS.read_text()).body
-            if isinstance(node, ast.FunctionDef) and node.name == 'pcc_gc_note_root_slot_barrier'
-        ]
-        assert len(barrier) == 1
-        barrier[0].decorator_list = []
-        exec(compile(ast.Module(body=barrier, type_ignores=[]), str(BARRIERS), 'exec'), self.ns)
+        # One collector: root slots have no store barrier (item 2 (d)).
         for path in (BODY, RAW):
             nodes = []
             for node in ast.parse(path.read_text()).body:
@@ -191,7 +185,7 @@ class MethodModel:
         if base in self.forwarded:
             raise AssertionError(('stale pointer load', base, offset))
         if base in self.objects:
-            assert self.depth or self.objects[base]['leases'] or self.objects[base]['pinned'], ('raw unleased read', base, offset)
+            assert self.objects[base], ('raw read of a dead object', base, offset)
         assert address in self.memory or self.contains(address), ('bad load', base, offset)
         return self.memory.get(address, 0)
 
@@ -285,42 +279,7 @@ class MethodModel:
             if isinstance(frame_map, int):
                 assert self.contains(frame_map)
                 assert self.memory[frame_map] == self.frames[slots], "mutated live frame map"
-        if self.depth or self.graph:
-            return
-        moving = [obj for obj, rec in self.objects.items() if not rec['leases'] and not rec['pinned'] and not rec['immortal']]
-        if not moving:
-            return
-        changes = {}
-        for old in moving:
-            self.next_object += 128
-            changes[old] = self.next_object
-        for old, new in changes.items():
-            rec = self.objects.pop(old)
-            self.objects[new] = rec
-            self.forwarded[old] = new
-            if rec['kind'] == 'tuple':
-                self.memory[new + 16] = self.memory.pop(old + 16)
-                for i in range(rec['value']):
-                    self.memory[new + 24 + i * 8] = self.memory.pop(old + 24 + i * 8)
-            elif rec['kind'] == 'list':
-                self.memory[new + 32] = self.memory.pop(old + 32)
-        for base, count in self.frames.items():
-            for i in range(abs(count)):
-                addr = base + i * 8
-                self.memory[addr] = changes.get(self.memory.get(addr, 0), self.memory.get(addr, 0))
-        for obj, rec in self.objects.items():
-            if rec['kind'] == 'tuple':
-                for i in range(rec['value']):
-                    addr = obj + 24 + i * 8
-                    self.memory[addr] = changes.get(self.memory[addr], self.memory[addr])
-            elif rec['kind'] == 'dict':
-                rec['value'] = [(changes.get(k, k), changes.get(v, v)) for k, v in rec['value']]
-            elif rec['kind'] == 'list':
-                for i in range(rec['value'][1]):
-                    addr = rec['value'][0] + i * 8
-                    self.memory[addr] = changes.get(self.memory[addr], self.memory[addr])
-        self.tls = changes.get(self.tls, self.tls)
-        self.relocations += len(changes)
+        # The one collector never moves an object (item 2 (d)).
 
     def rooted(self, slot):
         return any(base <= slot < base + abs(count) * 8 for base, count in self.frames.items())
@@ -329,7 +288,6 @@ class MethodModel:
         if obj in (0, self.TYPE) or obj & 1:
             return
         assert obj in self.objects, ('dead or stale raw pointer', obj)
-        assert self.depth or self.objects[obj]['leases'] or self.objects[obj]['pinned'], ('unleased object', obj)
 
     def enter(self):
         self.depth += 1
@@ -368,6 +326,19 @@ class MethodModel:
         if obj and not obj & 1 and not self.objects[obj]['immortal']:
             self.objects[obj]['leases'] += 1
             return 1
+        return 0
+
+    def root_copy(self, destination, source):
+        # The status-only copy (24ae31a11): a new reference in an empty
+        # registered destination, no lease token; 0 or -1.
+        self.poll()
+        assert self.rooted(destination) and self.memory.get(destination, 0) == 0
+        if self.operation('copy'):
+            return -1
+        obj = self.memory.get(source, 0)
+        assert obj != self.TYPE, 'native type must never enter an owning managed slot'
+        self.incref(obj)
+        self.memory[destination] = obj
         return 0
 
     def acquire(self, slot):
@@ -428,6 +399,13 @@ class MethodModel:
         if obj and not obj & 1:
             assert self.objects[obj]['pinned']
             self.objects[obj]['pinned'] = bool(prior)
+        return obj
+
+    def take_slot(self, slot):
+        # The one collector's take: the slot's reference moves to the
+        # caller and the slot is cleared; nothing is pinned.
+        obj = self.memory.get(slot, 0)
+        self.memory[slot] = 0
         return obj
 
     def is_type(self, value):
@@ -521,6 +499,7 @@ class MethodModel:
         for item in positional:
             self.require(item)
         self.argument_leases = [self.objects[item]['leases'] if item in self.objects else 0 for item in positional]
+        self.argument_refs = [self.objects[item]['refs'] if item in self.objects else 0 for item in positional]
         self.poll()  # Arbitrary callback collection / reentry is allowed.
         for item in keyword_items:
             self.require(item)
@@ -629,7 +608,8 @@ def test_actual_dispatch_all_supported_flags_roots_children_through_callbacks(fl
     result = model.run()
     assert model.called == 1 and not model.tls
     assert model.objects[result]['value'] == 2**63 - 2
-    assert model.relocations > 0
+    # The one collector never moves an object (item 2 (d)).
+    assert model.relocations == 0
     model.assert_balanced(result)
 
 
@@ -750,7 +730,7 @@ def test_dynamic_frames_chunk_at_registry_bound_without_an_arity_shortcut():
     view = model.allocate(64)
     assert model.ns['_method_view_allocate'](view, 100001, 0) == 1
     assert list(model.frames.values()) == [65536, 34465]
-    assert model.memory[view + 32] == 2
+    assert model.memory[view + model.ns['_VIEW_REGISTERED'] * 8] == 2
     assert model.depth == model.graph == 0
 
 
@@ -758,7 +738,12 @@ def test_dynamic_frames_chunk_at_registry_bound_without_an_arity_shortcut():
 def test_repeated_positional_and_keyword_aliases_have_independent_counts():
     model = MethodModel(mode='arg', flags=130, repeated=True)
     result = model.run()
-    assert model.argument_leases == [3, 3]
+    single = MethodModel(mode='arg', flags=130)
+    single.assert_balanced(single.run())
+    # One collector: each alias's root copy holds its own reference and no
+    # address lease is taken (item 2 (d)).
+    assert model.argument_leases == [0, 0]
+    assert model.argument_refs[0] == model.argument_refs[1] > single.argument_refs[0]
     model.assert_balanced(result)
 
 
@@ -791,27 +776,26 @@ def test_inherited_no_park_fails_before_registration_or_callback():
 def test_later_chunk_registration_failure_unwinds_only_registered_chunks():
     model = MethodModel(fail_registration=2)
     slots = model.allocate(128)
-    tokens = model.allocate(128)
     raw_result = model.allocate(8)
     view = model.allocate(64)
     model.frames[slots] = 16
     assert model.ns['_method_view_allocate'](view, 100001, 0) == 0
     assert list(model.frames.values()) == [16, 65536]
-    assert model.memory[view + 32] == 1
+    assert model.memory[view + model.ns['_VIEW_REGISTERED'] * 8] == 1
     # Failed registration occurs before filling any owner. Model the no-op
     # NULL slot drop directly so this unwind test does not simulate 65536
     # redundant moving collections; production finish still runs its loop.
-    def empty_drop(base, leases, index):
+    def empty_drop(base, index):
         assert model.memory.get(base + index * 8, 0) == 0
-        assert model.memory.get(leases + index * 8, 0) == 0
     model.ns['_method_drop'] = empty_drop
-    assert model.ns['_method_finish'](slots, tokens, view, raw_result) == 0
+    assert model.ns['_method_finish'](slots, view, raw_result) == 0
     assert model.frames == {slots: 16}
     assert model.tls == model.resolve(model.original_error)
     assert not any(rec['leases'] for rec in model.objects.values())
     assert not model.calloc_blocks
-    for index in (0, 1, 2, 7):
-        assert model.memory[view + index * 8] not in model.regions
+    # The vector, owner and frame-map buffers were all freed.
+    for name in ('_VIEW_VECTOR', '_VIEW_OWNERS', '_VIEW_MAPS'):
+        assert model.memory[view + model.ns[name] * 8] not in model.regions
 
 
 def test_real_entry_and_body_ir_enforce_the_slot_boundary(tmp_path, monkeypatch):

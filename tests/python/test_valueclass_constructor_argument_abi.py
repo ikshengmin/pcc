@@ -5,7 +5,7 @@ import subprocess
 
 import pytest
 
-from pcc.backend.owned_object_emit import emit_owned_object
+from tests.owned_ir_validation import emits_declared_target_object
 from pcc.frontends.python.codegen.layer1 import L1CodeGen
 from pcc.frontends.python.pipeline_context import build_closed_world_context
 from pcc.frontends.python.type_infer import infer_module
@@ -43,7 +43,7 @@ def _generate_modules(tmp_path, monkeypatch, sources):
         codegen._prefer_native_callable_values = True
         text = str(codegen.generate(typed))
         (tmp_path / (module.name + ".ll")).write_text(text)
-        assert emit_owned_object(text, "x86_64-unknown-linux-gnu")[:4] == b"\x7fELF"
+        assert emits_declared_target_object(text)
         texts[module.name] = text
         codegens[module.name] = codegen
     return exports, texts, codegens

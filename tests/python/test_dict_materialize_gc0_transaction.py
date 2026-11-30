@@ -477,15 +477,3 @@ def test_without_container_mode_each_transaction_is_a_graph_transaction(kind):
     status, _ = run(receiver, kind)
     assert status == 1
     assert heap.calls.count(("lock",)) == 1 + 4 and ("table_lock",) not in heap.calls
-
-
-@pytest.mark.parametrize("backend", (1, 2, 3, 4))
-def test_the_count_free_tracers_share_the_transaction(backend):
-    heap = Heap()
-    heap.flags.update({"pcc_gc_nonmoving_count_free": 1, "pcc_gc_refcount_atomic": 0,
-                       "pcc_gc_backend_selected": backend})
-    run = _materializer(heap)
-    receiver, keys, _ = _sample(heap)
-    status, out = run(receiver, "keys")
-    assert status == 1 and heap.children(out) == list(keys)
-    assert ("lock",) not in heap.calls

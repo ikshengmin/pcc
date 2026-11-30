@@ -63,8 +63,8 @@ class Model:
             "_foreign_lease_acquire", "pcc_gc_foreign_lease_release",
             "pcc_gc_object_is_address_pinned",
             "_mode_lease_shard_index", "_mode_lease_reserve_shard",
-            "_mode_lease_release_shard", "pcc_gc_mode_leases_freeze",
-            "pcc_gc_mode_leases_thaw", "pcc_gc_foreign_lease_count_quiescent"}, self.ns)
+            "_mode_lease_release_shard",
+            "pcc_gc_foreign_lease_count_quiescent"}, self.ns)
 
     def load(self, base, offset=0):
         return self.memory.get((base,offset),0)
@@ -179,18 +179,6 @@ def test_no_node_heap_immortal_nonleaf_has_mode_guard(backend,tag):
 
 # Only the relocating collector has a moving state; a dying object fails
 # closed on GC3 as well.
-@pytest.mark.parametrize("backend,flags",[(4,1|4096),(4,1|65536),(4,1|524288),(3,1|524288)])
-def test_no_node_immortal_in_a_moving_or_dying_state_fails_closed(backend,flags):
-    m=Model(backend); slot=m.object(node=False,flags=flags,tag=abi.PY_TYPE_FILE)
-    assert m.acquire(slot) == -1 and m.active() == 0
-
-
-@pytest.mark.parametrize("flags,tag,proven",[(0,4,False),(4096,4,True),(65536,4,True),(0,5,True),(524288,4,True)])
-def test_unknown_or_potentially_moving_no_node_fails_closed(flags,tag,proven):
-    m=Model(4); slot=m.object(node=False,flags=flags,tag=tag,proven=proven)
-    assert m.acquire(slot) == -1 and m.active() == 0
-
-
 @pytest.mark.parametrize("backend", (0,))
 def test_noop_token_never_decrements_a_later_node(backend):
     m=Model(backend); slot=m.object(node=False,flags=1,proven=False)
@@ -198,21 +186,6 @@ def test_noop_token_never_decrements_a_later_node(backend):
     m.object(flags=0); assert m.acquire(slot) == 1
     assert m.release(slot,0) == 0 and m.count() == 1 and m.active() == 1
     assert m.release(slot,1) == 0
-
-
-@pytest.mark.parametrize("backend", (0,))
-@pytest.mark.parametrize("value", ["null", "tagged", "static_immortal"])
-def test_intrinsic_values_keep_noop_token_without_mode_guard(backend, value):
-    m = Model(backend)
-    slot = m.object(node=False, flags=1, proven=False)
-    if value != "static_immortal":
-        m.store(slot, 0, 0 if value == "null" else 7)
-    assert m.acquire(slot) == 0
-    assert m.active() == 0
-    assert _mode_setter(m)((backend + 1) % 5) == 0
-    before = dict(m.memory)
-    assert m.release(slot, 0) == 0
-    assert m.memory == before
 
 
 @pytest.mark.parametrize("counter",["node","active"])
@@ -240,153 +213,6 @@ def test_legacy_pin_is_independent_of_count():
     assert m.pinned() == 1 and m.load(1000,12) == 64
 
 
-def _mode_setter(model):
-    ns=model.ns
-    # One live mutator: switching into GC3/GC4 is refused only when others run.
-    ns.update(_init_config=model.ensure_config,
-        _mode_leases_freeze=ns["pcc_gc_mode_leases_freeze"],
-        _mode_leases_thaw=ns["pcc_gc_mode_leases_thaw"],
-        pcc_threads_enabled=lambda:0, pcc_thread_live_count=lambda:1,
-        _object_graph_lock=model.lock, _object_graph_unlock=model.unlock,
-        _forwarding_head=lambda:0, _object_head=lambda:0,
-        _tracing_cycle_epoch_advance_unlocked=lambda:1,
-        _set_gray_count=lambda v:None, atomic_store_i32=model.store,
-        _clear_object_list=lambda:model.events.append(("clear_nodes",model.active())),
-        _backend_uses_forwarding=lambda:int(model.load("pcc_gc_backend_selected",0) in (3,4)),
-        _forwarding_clear_all=lambda:None, _identity_clear_all=lambda:None,
-        pcc_gc_reset_relocation_set=lambda:None, _backend4_store_buffer_clear=lambda:None,
-        _stop_cms_worker=lambda:0, _maybe_start_cms_worker=lambda:None,
-        # No collector thread here: the pause is idle and needs no join.
-        _release_cms_worker_pause=lambda:None,
-        _release_cms_worker_pause_unless_kept=lambda keeps:None,
-        _is_cms_worker=lambda:0)
-    # Atomic stores carry one memory-order argument beyond ordinary stores.
-    ns["atomic_store_i32"]=lambda base,offset,value,order:model.store(base,offset,value)
-    # Keep the real policy-publication bodies. Their stores and recursive
-    # graph locks use model memory; this does not execute the thread kernel.
-    _functions(RUNTIME / "freestanding_thread_kernel_pthread.py", {
-        "pcc_thread_enable_conservative_roots"}, ns)
-    _functions(RUNTIME / "freestanding_gc_forwarding_identity.py", {
-        "pcc_gc_refresh_read_barrier", "_graph_lock", "_graph_unlock"}, ns)
-    _functions(RUNTIME / "py_gc_backend.py", {
-        "pcc_gc_set_backend", "_publish_frame_registry_inactive"}, ns)
-    return ns["pcc_gc_set_backend"]
-
-
-@pytest.mark.parametrize("backend", (0,))
-def test_mode_setter_models_root_policy_and_registry_publication(backend):
-    m = Model(0)
-    setter = _mode_setter(m)
-    m.store("pcc_gc_frame_registry_inactive", 0, 1)
-    m.store("pcc_gc_read_barrier_enabled", 0, 1)
-    publications = []
-
-    def record_store(base, offset, value):
-        if base == "pcc_gc_backend_selected":
-            publications.append((value, m.depth, m.active(),
-                                 m.load("pcc_thread_conservative_roots_enabled")))
-        m.store(base, offset, value)
-
-    m.ns["store_i32"] = record_store
-    registry_at_unlock = []
-    m.on_unlock = lambda: registry_at_unlock.append(
-        m.load("pcc_gc_frame_registry_inactive"))
-    assert setter(backend) == 0
-    assert publications == [(backend, 1, -1, int(backend != 0))]
-    # GC0 first publishes inactive, then enables frame roots outside the
-    # graph lock and republishes. Tracing collectors keep the registry active.
-    assert registry_at_unlock == [int(backend == 0)]
-    assert m.load("pcc_gc_backend0_frame_roots_enabled") == int(backend == 0)
-    assert m.load("pcc_gc_frame_registry_inactive") == 0
-    assert m.load("pcc_gc_read_barrier_enabled") == 0
-    assert m.depth == 0 and m.active() == 0
-    # Conservative-root admission is one-way, including selecting GC0 later.
-    assert setter(0) == 0
-    assert m.load("pcc_thread_conservative_roots_enabled") == int(backend != 0)
-
-
-def test_mode_setter_models_read_barrier_for_live_relocation_set():
-    m = Model(4)
-    setter = _mode_setter(m)
-    m.store("pcc_gc_relocation_set_head", 0, 1000)
-    assert setter(4) == 0
-    assert m.load("pcc_gc_read_barrier_enabled") == 1
-    m.store("pcc_gc_relocation_set_head", 0, 0)
-    assert setter(4) == 0
-    assert m.load("pcc_gc_read_barrier_enabled") == 0
-    assert m.depth == 0 and m.active() == 0
-
-
-@pytest.mark.parametrize("before",range(5))
-@pytest.mark.parametrize("after",range(5))
-@pytest.mark.parametrize("initialized", [False, True])
-def test_mode_change_and_same_mode_reset_refuse_live_leases(before,after,initialized):
-    m=Model(before, initialized=initialized); slot=m.object(node=before != 0,flags=262144)
-    assert m.load("pcc_gc_config_initialized", 0) == int(initialized)
-    token=m.acquire(slot)
-    assert token == (2 if before == 0 else 1)
-    assert m.load("pcc_gc_config_initialized", 0) == 1
-    # In the checked path, first-use initialization must not turn later
-    # leases into uncounted no-ops.
-    second=m.acquire(slot)
-    assert second == token and m.active() == 2
-    setter=_mode_setter(m)
-    m.ns["pending_exception"]=object(); error=m.ns["pending_exception"]
-    assert setter(after) == -1
-    assert m.load("pcc_gc_backend_selected",0) == before
-    assert m.ns["pending_exception"] is error
-    assert m.active() == 2
-    assert m.release(slot,token) == 0
-    assert m.active() == 1
-    assert setter(after) == -1
-    assert m.load("pcc_gc_backend_selected",0) == before
-    assert m.release(slot,second) == 0
-    assert m.active() == 0
-    assert setter(after) == 0
-    assert m.load("pcc_gc_backend_selected",0) == after
-
-
-@pytest.mark.parametrize("after", range(5))
-def test_backend_teardown_gap_rejects_new_acquisition(after):
-    m=Model(4); slot=m.object(node=False,flags=262144)
-    setter=_mode_setter(m); observed=[]
-    m.on_unlock=lambda:observed.append((
-        m.load("pcc_gc_backend_selected",0), m.active(), m.acquire(slot)))
-    assert setter(after) == 0
-    assert observed == [(after, -1, -1)]
-    if after == 0:
-        assert ("clear_nodes",-1) in m.events
-    assert m.active() == 0
-
-
-@pytest.mark.parametrize("backend", [1, 2])
-def test_lease_free_same_mode_reset_keeps_collector_in_no_park_scope(backend):
-    m = Model(backend)
-    setter = _mode_setter(m)
-    lifecycle = []
-
-    def unexpected_pause():
-        raise AssertionError("same-mode GC1/2 reset must not pause the collector")
-
-    m.ns.update(
-        pcc_threads_enabled=lambda: 1,
-        pcc_py_gc_minor_graph_lock_depth=lambda: 0,
-        pcc_thread_no_park_depth=lambda: 1,
-        pcc_thread_owns_stopped_world=lambda: 0,
-        _stop_cms_worker=unexpected_pause,
-        _release_cms_worker_pause=unexpected_pause,
-        _maybe_start_cms_worker=lambda: lifecycle.append("ensure_started"),
-    )
-    assert setter(backend) == 0
-    assert m.load("pcc_gc_backend_selected", 0) == backend
-    assert m.load("pcc_gc_cycle_requested", 0) == 1 and m.active() == 0
-    assert lifecycle == ["ensure_started"]
-    # A different collector still requires a legal lifecycle pause.
-    before = dict(m.memory)
-    assert setter(3 - backend) == -1
-    assert m.memory == before and lifecycle == ["ensure_started"]
-
-
 def _node_functions(model):
     next_pointer=[100000]
     def allocate(size):
@@ -403,35 +229,6 @@ def _node_functions(model):
     return model.ns
 
 
-def test_node_fresh_prepare_reuse_and_live_promotion_preserve_count_contract():
-    m=Model(); ns=_node_functions(m)
-    fresh=ns["pcc_gc_object_node_alloc"](); assert m.load(fresh,80) == 0
-    prepared=ns["pcc_gc_object_node_prepare"](); assert m.load(prepared,80) == 0
-    m.store("prepared_slot",0,prepared)
-    assert ns["pcc_gc_object_node_take_prepared"]("prepared_slot") == prepared
-    m.store(fresh,80,2)
-    ns["_clear_promotion_state"](fresh)
-    assert m.load(fresh,80) == 2
-    with pytest.raises(RuntimeError): ns["pcc_gc_object_node_release"](fresh)
-    with pytest.raises(RuntimeError): ns["pcc_gc_object_node_finish_detached"](fresh)
-    m.store(fresh,80,0)
-    ns["pcc_gc_object_node_release"](fresh)
-    assert ns["pcc_gc_object_node_alloc"]() == fresh
-    assert m.load(fresh,80) == 0
-
-
-def test_lease_count_is_not_copied_or_reset_during_forwarding():
-    # Execute the exact final forwarding rejection before any graph mutation.
-    m=Model(4); source=m.object(); m.object(2000)
-    assert m.acquire(source) == 1
-    ns=m.ns
-    ns.update(pcc_gc_object_is_known_no_lock=lambda p:int(p in m.nodes))
-    _functions(RUNTIME / "freestanding_gc_forwarding_identity.py", {"pcc_gc_install_forwarding_unlocked"},ns)
-    assert ns["pcc_gc_install_forwarding_unlocked"](1000,2000) == -2
-    assert m.count(1000) == 1 and m.count(2000) == 0
-    assert m.release(source,1) == 0
-
-
 def test_tracked_immortal_requires_count_and_forwarded_shell_resolves_first():
     m=Model(4); slot=m.object(flags=1)
     assert m.acquire(slot) == 1
@@ -440,18 +237,6 @@ def test_tracked_immortal_requires_count_and_forwarded_shell_resolves_first():
     m.ns["pcc_gc_resolve_root_slot_unlocked"]=lambda s,o:2000
     assert m.acquire(slot) == 1
     assert m.count(1000) == 0 and m.count(2000) == 1
-
-
-def test_final_copy_rejects_a_lease_acquired_after_plan_preparation():
-    m=Model(4); slot=m.object(); m.object(2000)
-    m.store("pcc_gc_relocation_set_head",0,3000); m.store(3000,0,1000)
-    m.ns.update(pcc_gc_forwarding_find=lambda p:0)
-    _functions(RUNTIME / "freestanding_gc_relocation_copy.py", {"pcc_gc_backend4_relocate_copy_preallocated_unlocked"},m.ns)
-    assert m.acquire(slot) == 1
-    # No payload-plan access is allowed: the final lock-reacquired gate must
-    # reject before moving/copying any field or consulting prepared payload.
-    assert m.ns["pcc_gc_backend4_relocate_copy_preallocated_unlocked"](1000,64,2000,4000,5000,6000) == 0
-    assert m.count(1000) == 1 and m.count(2000) == 0
 
 
 def test_gc3_oldification_rejects_live_count_without_touching_payload():
@@ -465,22 +250,6 @@ def test_gc3_oldification_rejects_live_count_without_touching_payload():
     assert m.acquire(slot) == 1
     assert m.ns["pcc_gc_generational_oldify_copy"](1000) == 0
     assert m.count() == 1
-
-
-@pytest.mark.parametrize("name,file",[
-    ("pcc_gc_tracing_clear_unreachable","freestanding_gc_sweep_slots.py"),
-    ("pcc_gc_tracing_finalize_unreachable","freestanding_gc_tracing_sweep_collector.py"),
-])
-def test_sweep_destructive_entries_refuse_leased_owner(name,file):
-    m=Model(4); slot=m.object(flags=1024)
-    # The pin-checking clear delegates to its unpinned half.
-    names = {name, "pcc_gc_tracing_clear_unpinned"} if name.endswith("clear_unreachable") else {name}
-    _functions(RUNTIME/file,names,m.ns)
-    assert m.acquire(slot) == 1
-    # Destructors/weakref invalidation are intentionally not supplied. A call
-    # past the new guard would fail rather than silently pass this model.
-    m.ns[name](1000)
-    assert m.load(1000,12) == 1024 and m.count() == 1
 
 
 # This owned-IR callee performs raw address checks that Python string equality
@@ -764,91 +533,10 @@ def test_direct_free_and_note_freeing_leave_lease_metadata_untouched():
     assert m.load(11000,32) == 0 and m.load(1000,12) == 0
 
 
-def test_node_pool_never_reuses_a_corrupt_live_lease():
-    m=Model(); ns=_node_functions(m)
-    m.store("pcc_gc_object_node_free_head",0,100000)
-    m.store("pcc_gc_object_node_free_count",0,1)
-    m.store(100000,80,1)
-    with pytest.raises(RuntimeError): ns["pcc_gc_object_node_alloc"]()
-    assert m.load(100000,80) == 1
-
-
-def test_allocated_immortal_no_node_needs_mode_guard():
-    m=Model(0); slot=m.object(node=False,flags=1,tag=5,proven=True)
-    assert m.acquire(slot) == 2
-    assert m.active() == 1
-    assert _mode_setter(m)(4) == -1
-    assert m.release(slot,2) == 0
-
-
 def _atomic_mode_model():
     model = Model(0)
     model.store('pcc_gc_refcount_atomic', 0, 1)
     return model
-
-
-def test_threaded_nonmoving_leases_keep_independent_mode_guards_without_graph_lock():
-    model = _atomic_mode_model()
-    slot = model.object(node=False, flags=262144)
-    tokens = [model.acquire(slot), model.acquire(slot)]
-    assert tokens == [2, 2] and model.active() == 2
-    assert not any(event[0] == 'lock' for event in model.events)
-    assert _mode_setter(model)(4) == -1
-    assert model.release(slot, tokens[0]) == 0
-    assert model.active() == 1 and _mode_setter(model)(0) == -1
-    assert model.release(slot, tokens[1]) == 0
-    assert model.active() == 0 and _mode_setter(model)(4) == 0
-
-
-def test_completed_transition_between_gate_and_reservation_reloads_new_owner():
-    model = _atomic_mode_model()
-    slot = model.object(node=False, flags=262144)
-    setter = _mode_setter(model)
-
-    def switch_and_replace(base, offset, expected, desired):
-        assert (base, offset, expected, desired) == (
-            'pcc_gc_mode_lease_shards',
-            model.ns['_mode_lease_shard_index'](1000) * 128, 0, 1)
-        assert setter(4) == 0
-        model.object(obj=2000)
-        model.store(slot, 0, 2000)
-
-    model.on_compare_exchange = switch_and_replace
-    assert model.acquire(slot) == 1
-    assert model.active() == 1 and model.count(2000) == 1
-    assert ('reload', slot) in model.events
-    assert model.release(slot, 1) == 0 and model.active() == 0
-
-
-def test_lease_entering_after_mode_check_prevents_transition_publication():
-    model = _atomic_mode_model()
-    slot = model.object(node=False, flags=262144)
-    setter = _mode_setter(model)
-
-    def enter(base, offset, expected, desired):
-        assert (base, expected, desired) == ('pcc_gc_foreign_lease_active', 0, -1)
-        assert model.acquire(slot) == 2
-
-    model.on_compare_exchange = enter
-    assert setter(4) == -1
-    assert model.load('pcc_gc_backend_selected') == 0 and model.active() == 1
-    assert model.release(slot, 2) == 0
-    assert setter(4) == 0 and model.active() == 0
-
-
-def test_mode_lease_release_preserves_a_concurrent_acquisition():
-    model = _atomic_mode_model()
-    slot = model.object(node=False, flags=262144)
-    assert model.acquire(slot) == 2
-
-    def enter(base, offset, expected, desired):
-        assert (expected, desired) == (1, 0)
-        assert model.acquire(slot) == 2
-
-    model.on_compare_exchange = enter
-    assert model.release(slot, 2) == 0 and model.active() == 1
-    assert _mode_setter(model)(4) == -1
-    assert model.release(slot, 2) == 0 and model.active() == 0
 
 
 def test_indexed_lease_count_preserves_a_concurrent_mode_only_lease():
@@ -880,17 +568,6 @@ def test_atomic_mode_reservation_retries_overflow_without_wrapping():
     assert model.acquire(slot) == -2 and model.active() == 2**63 - 1
 
 
-def test_failed_epoch_advance_releases_transition_reservation():
-    model = _atomic_mode_model()
-    setter = _mode_setter(model)
-    model.ns['_tracing_cycle_epoch_advance_unlocked'] = lambda: 0
-    assert setter(4) == -1
-    assert model.active() == 0 and model.load('pcc_gc_backend_selected') == 0
-    slot = model.object(node=False, flags=262144)
-    assert model.acquire(slot) == 2
-    assert model.release(slot, 2) == 0 and model.active() == 0
-
-
 def test_atomic_nonmoving_path_preserves_unknown_pointer_rejection():
     model = _atomic_mode_model()
     slot = model.object(node=False, flags=262144, proven=False)
@@ -919,7 +596,7 @@ def test_uncertain_non_granule_lease_checks_current_index_under_graph_lock():
     assert model.release(slot, 2) == 0 and model.active() == 0
 
 
-@pytest.mark.parametrize("backend", (0, 1, 2, 3))
+@pytest.mark.parametrize("backend", (0,))
 def test_a_production_lease_on_a_non_moving_collector_is_a_no_op(backend):
     # The collector is fixed once an object exists (pcc_gc_set_backend) and
     # GC0-3 never move one: the lease takes no mode reservation, graph lock,
@@ -942,63 +619,3 @@ def test_checked_runs_and_moving_collectors_keep_the_counted_lease(backend, chec
     token = m.acquire(slot)
     assert token == (2 if backend == 0 else 1) and m.active() == 1
     assert m.release(slot, token) == 0 and m.active() == 0
-
-
-@pytest.mark.parametrize("backend", (4,))
-def test_a_production_lease_on_a_moving_collector_still_counts(backend):
-    m = Model(backend)
-    m.store("pcc_gc_refcount_provenance_probe", 0, 0)
-    slot = m.object(flags=262144)
-    assert m.acquire(slot) == 1 and m.count() == 1
-    assert m.release(slot, 1) == 0 and m.count() == 0
-
-
-@pytest.mark.parametrize("backend", (4,))
-@pytest.mark.parametrize("probe", (0, 1))
-def test_a_count_free_stack_slot_lease_is_held_by_the_conservative_scan(backend, probe):
-    # The slot stays stable for the whole lease and lies in this thread's
-    # stack: a count-free collector's conservative scan keeps its object
-    # alive and in place, so the lease is a no-op token without the graph
-    # lock. The provenance probe keeps the checked, counted path.
-    m = Model(backend)
-    m.store("pcc_gc_refcount_provenance_probe", 0, probe)
-    slot = m.object(flags=262144)
-    asked = []
-    m.ns["pcc_gc_stack_slot_root_is_conservative"] = lambda candidate: asked.append(candidate) or 1
-    before = dict(m.memory)
-    token = m.acquire(slot)
-    if probe:
-        assert token == 1 and m.count() == 1 and not asked
-        assert m.release(slot, token) == 0 and m.count() == 0
-    else:
-        assert token == 0 and asked == [slot]
-        assert m.events == [] and m.memory == before and m.count() == 0
-        assert m.release(slot, token) == 0 and m.events == []
-
-
-@pytest.mark.parametrize("before", range(5))
-@pytest.mark.parametrize("after", range(5))
-def test_the_collector_is_fixed_once_an_object_exists(before, after):
-    # The first managed allocation sets pcc_gc_backend_frozen; from then on
-    # another collector is refused before any worker stop, lock or state
-    # change. A same-backend reset stays legal.
-    m = Model(before)
-    m.store("pcc_gc_backend_frozen", 0, 1)
-    setter = _mode_setter(m)
-    stops = []
-    m.ns["_stop_cms_worker"] = lambda: stops.append(after) or 0
-    before_memory = dict(m.memory)
-    result = setter(after)
-    if after == before:
-        assert result == 0 and m.load("pcc_gc_backend_selected") == before
-    else:
-        assert result == -1 and stops == [] and m.events == []
-        assert m.memory == before_memory
-
-
-@pytest.mark.parametrize("after", range(5))
-def test_the_collector_can_be_selected_before_the_first_object(after):
-    m = Model(0)
-    assert m.load("pcc_gc_backend_frozen") == 0
-    assert _mode_setter(m)(after) == 0
-    assert m.load("pcc_gc_backend_selected") == after

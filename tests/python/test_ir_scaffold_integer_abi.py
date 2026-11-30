@@ -4,7 +4,7 @@ import re
 
 import pytest
 
-from pcc.backend.owned_object_emit import emit_owned_object
+from tests.owned_ir_validation import emits_declared_target_object
 from pcc.frontends.python.codegen.layer1 import L1CodeGen
 from pcc.frontends.python.pipeline_context import build_closed_world_context
 from pcc.frontends.python.type_infer import infer_module
@@ -42,7 +42,7 @@ def test_scaffold_preserves_boxed_integer_operand(tmp_path, monkeypatch, express
     codegen._prefer_native_callable_values = True
     text = str(codegen.generate(typed))
     (tmp_path / 'probe.ll').write_text(text)
-    assert emit_owned_object(text, 'x86_64-unknown-linux-gnu')[:4] == b'\x7fELF'
+    assert emits_declared_target_object(text)
     body = re.search(r'^define [^\n]*@user_probe_probe\([^\n]*\{\n([\s\S]*?)^\}', text, re.M).group(1)
     symbol = 'user_pcc_ir_ir_' + suffix
     call = re.search(r'\bcall [^\n]*@' + symbol + r'\(([^\n]*)\)', body)
@@ -92,7 +92,7 @@ def test_scaffold_preserves_declared_machine_argument_and_return(tmp_path, monke
     assert 'call i64 (i64) @user_machine_machine(i64 7)' in text
     caller_body = re.search(r'^define [^\n]*@machine_caller\([^\n]*\{\n([\s\S]*?)^\}', text, re.M).group(1)
     assert not re.search(r'call [^\n]*@py_int_from_i64\(', caller_body)
-    assert emit_owned_object(text, 'x86_64-unknown-linux-gnu')[:4] == b'\x7fELF'
+    assert emits_declared_target_object(text)
 
 
 @pytest.mark.parametrize("contextual", [False, True])
@@ -127,7 +127,7 @@ def test_scaffold_constant_adapts_raw_value_with_imprecise_semantic_type_once(tm
     codegen._prefer_native_callable_values = True
     text = str(codegen.generate(typed))
     (tmp_path / 'raw_dynamic_constant.ll').write_text(text)
-    assert emit_owned_object(text, 'x86_64-unknown-linux-gnu')[:4] == b'\x7fELF'
+    assert emits_declared_target_object(text)
     body = re.search(r'^define [^\n]*@user_probe_probe\([^\n]*\{\n([\s\S]*?)^\}', text, re.M).group(1)
     lengths = re.findall(r'(%[^\s=]+) = call [^\n]*@py_list_len\(', body)
     assert len(lengths) == 1, body

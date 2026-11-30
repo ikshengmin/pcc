@@ -44,34 +44,6 @@ def _registered_non_slab_after_publication_oom(backend):
     return model
 
 
-@pytest.mark.parametrize('backend', (1, 2, 3, 4))
-def test_publication_oom_locked_object_lookup_keeps_registered_node(backend):
-    model = _registered_non_slab_after_publication_oom(backend)
-    model.lock(2)
-    try:
-        # Baseline find_published returned NULL without a fallback.
-        assert model.call('pcc_gc_object_index_find', model.object) != 0
-    finally:
-        model.unlock()
-
-
-@pytest.mark.parametrize('backend', (1, 2, 3, 4))
-def test_publication_oom_public_provenance_keeps_non_slab_object(backend):
-    model = _registered_non_slab_after_publication_oom(backend)
-    model.ns.update({
-        '_object_graph_lock': lambda: model.lock(2),
-        'pcc_capi_is_type_object_value': lambda obj: 0,
-        '_forwarding_find': lambda obj: 0,
-        '_forwarding_target_exists': lambda obj: 0,
-    })
-    load_bodies(model.ns, ROOT / 'py_gc_backend.py',
-                {'_pointer_is_managed_no_lock', 'pcc_gc_pointer_is_managed'})
-    # All required raw/large-object provenance checks run through production
-    # bodies. This is not an assertion that the optional fast probe must hit.
-    assert model.call('pcc_gc_pointer_is_managed', model.object) == 1
-    assert not model.locked
-
-
 def test_initial_publication_oom_preserves_node_and_absent_results():
     model = Index(publication_oom=True)
     assert model.call('pcc_gc_object_index_find', model.kept) == 0xB000

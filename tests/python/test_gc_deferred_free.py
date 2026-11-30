@@ -240,34 +240,6 @@ def test_begin_admits_only_normal_count_free_nonmoving_owner(backend, reason):
     assert [rt.counter(i) for i in range(8)] == [0] * 8
 
 
-@pytest.mark.parametrize("backend", (1, 2))
-def test_intrusive_queue_preserves_allocator_words_and_frees_only_after_resume(backend):
-    rt = Runtime(backend)
-    objects = [rt.alloc(size) for size in (16, 128, 32768)]
-    snapshots = {obj: dict(rt.memory[obj]) for obj in objects}
-    assert rt.call("begin", 0) == 1
-    for obj in objects:
-        assert rt.call("try_enqueue", obj, TERMINAL) == 1
-        assert {k: v for k, v in rt.memory[obj].items() if k != 0} == {
-            k: v for k, v in snapshots[obj].items() if k != 0}
-    assert [rt.counter(i) for i in range(8)] == [3, 32912, 0, 0, 0, 0, 0, 0]
-    assert rt.live_usable == 32912 and not rt.events and not rt.atomics
-    rt.reuse_on_free = True
-
-    def during_free(obj):
-        assert rt.scalar(PREFIX + "active") == 0
-        assert rt.counter(7) == 1
-        assert rt.world == rt.graph == rt.no_park == 0
-
-    rt.free_hook = during_free
-    rt.world = 0
-    assert rt.call("close") == 3
-    assert rt.call("close") == 0
-    assert rt.events == [("free", obj, 0, 1) for obj in objects]
-    assert rt.live_usable == 0
-    assert [rt.counter(i) for i in range(8)] == [0, 0, 3, 3, 3, 0, 32912, 0]
-
-
 @pytest.mark.parametrize("extra,remove,tag", [
     (0, CANDIDATE, 3), (0, DEALLOCATING, 3),
     (1, 0, 3), (64, 0, 3), (4096, 0, 3), (16384, 0, 3),
@@ -305,62 +277,6 @@ def test_fixed_caps_keep_original_free_fallback_and_report_coverage(shape):
     assert rt.call("close") == len(admitted)
     assert [rt.counter(i) for i in range(2, 7)] == [len(sizes), len(admitted), len(admitted), 1, pending]
     assert rt.live_usable == 0
-
-
-@pytest.mark.parametrize("backend", (1, 2))
-def test_saturated_block_cap_rejects_without_size_query_or_queue_mutation(backend):
-    rt = Runtime(backend)
-    assert rt.ns["_MAX_BLOCKS"] == 4096
-    assert rt.call("begin", 0) == 1
-    accepted = [rt.alloc(16) for _ in range(4096)]
-    for obj in accepted:
-        assert rt.call("try_enqueue", obj, TERMINAL) == 1
-    before = {field: rt.scalar(PREFIX + field) for field in
-              ("head", "tail", "pending_count", "pending_bytes")}
-
-    def forbidden_size_query(obj):
-        raise AssertionError("a full queue must reject before reading usable size")
-
-    original_query = rt.ns["malloc_usable_size"]
-    rt.ns["malloc_usable_size"] = forbidden_size_query
-    # Count saturation wins even when size would also reject. The combined
-    # fallback counter still records exactly one attempt, not two reasons.
-    for usable in (-1, 0, 16, 1048577):
-        obj = rt.alloc(16)
-        rt.write(obj, -16, usable)
-        snapshot = dict(rt.memory[obj])
-        assert rt.call("try_enqueue", obj, TERMINAL) == 0
-        assert rt.memory[obj] == snapshot
-        assert {field: rt.scalar(PREFIX + field) for field in before} == before
-    rt.ns["malloc_usable_size"] = original_query
-    rt.world = 0
-    assert rt.call("close") == 4096
-    assert [rt.counter(i) for i in range(2, 6)] == [4100, 4096, 4096, 4]
-    assert rt.freed == set(accepted)
-
-
-@pytest.mark.parametrize("backend", (1, 2))
-@pytest.mark.parametrize("usable,expected", [(-1, 0), (0, 0), (16, 1),
-                                           (1048576, 1), (1048577, 0)])
-def test_unsaturated_queue_still_checks_exact_usable_size(backend, usable, expected):
-    rt = Runtime(backend)
-    obj = rt.alloc(max(16, usable))
-    rt.write(obj, -16, usable)
-    probes = []
-
-    def size_query(pointer):
-        probes.append(pointer)
-        return rt.read(pointer, -16)
-
-    rt.ns["malloc_usable_size"] = size_query
-    assert rt.call("begin", 0) == 1
-    assert rt.call("try_enqueue", obj, TERMINAL) == expected
-    assert probes == [obj]
-    assert rt.counter(0) == expected
-    assert rt.counter(1) == (usable if expected else 0)
-    rt.world = 0
-    assert rt.call("close") == expected
-    assert [rt.counter(i) for i in range(2, 6)] == [1, expected, expected, 1 - expected]
 
 
 def test_queue_is_tls_but_completed_accounting_is_process_wide_and_i64():
@@ -484,24 +400,6 @@ class CollectionRuntime(Runtime):
             "pcc_gc_external_resource_poll": lambda: self.events.append(("poll", self.world, self.counter(0))),
         })
         _load(RUNTIME / "py_obj.py", self.ns, {"_gc_tracing_automatic_collect", "pcc_gc_collect"})
-
-
-@pytest.mark.parametrize("entry", ("pcc_gc_collect", "_gc_tracing_automatic_collect"))
-@pytest.mark.parametrize("backend", (1, 2, 3, 4))
-@pytest.mark.parametrize("held", (0, 1))
-def test_real_outer_owner_drains_after_actual_resume_before_poll_callback_return(entry, backend, held):
-    rt = CollectionRuntime(backend, held)
-    assert rt.ns[entry](0) == 1
-    free_event = next(row for row in rt.events if row[0] == "free")
-    if backend in (1, 2, 3) and held == 0:
-        assert free_event[2] == 0
-        assert rt.counter(3) == rt.counter(4) == 1
-        assert rt.events.index(("resume", 0)) < rt.events.index(free_event)
-    else:
-        assert free_event[2] == held + 2
-        assert rt.counter(3) == 0
-    assert rt.events.index(free_event) < rt.events.index(("poll", held, 0))
-    assert rt.counter(0) == rt.counter(1) == 0 and rt.world == held
 
 
 def test_start_callback_reentry_finishes_before_outer_scope_begins():

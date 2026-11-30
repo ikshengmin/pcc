@@ -54,8 +54,8 @@ def test_method_publication_keeps_an_authoritative_result_owner(kind):
     assert 'class.method.publication' in text
     assert '@py_class_add_method(' in text and '@py_class_setattr_raw(' in text
     # The terminal callable producer and descriptor constructors must publish
-    # before the first lease, error check, or other parking call.
-    pattern = re.compile(r'(%[^ ]+) = call [^\n]*@(pcc_gc_take_pinned_slot|py_staticmethod_new|py_classmethod_new)\([^\n]*\)\n'
+    # before the first error check or other parking call.
+    pattern = re.compile(r'(%[^ ]+) = call [^\n]*@(pcc_gc_take_slot|pcc_gc_take_pinned_slot|py_staticmethod_new|py_classmethod_new)\([^\n]*\)\n'
                          r'\s*store ptr \1, ptr (%[^ ,\n]*class\.method\.[^ ,\n]*)')
     matches = list(pattern.finditer(text))
     assert matches, kind

@@ -3,7 +3,7 @@ import re
 
 import pytest
 
-from tests.python.test_foreign_address_leases import Model, _mode_setter
+from tests.python.test_foreign_address_leases import Model
 from tests.python.test_slot_call_operand_roots import _calls, _emit, _probe_function
 from tests.python.test_explicit_machine_arithmetic_boundaries import _run_native_all_gc
 
@@ -34,44 +34,6 @@ def test_rebound_global_and_cell_receivers_keep_independent_owners(source):
     body = _probe_function(_emit(source))
     leases = _calls(body, "pcc_gc_borrowed_lease_acquire")
     assert not any("value.addr" in call or "shared" in call for call in leases)
-
-
-@pytest.mark.parametrize("backend", (0,))
-def test_borrowed_lease_preserves_owner_counts_and_blocks_mode_reset(backend):
-    model = Model(backend)
-    slot = model.object(flags=262144)
-    model.store(1000, 0, 7)
-    token = model.ns["pcc_gc_borrowed_lease_acquire"](slot)
-    assert token == 1 and model.count() == 1 and model.active() == 1
-    assert model.load(1000, 0) == 7
-    assert _mode_setter(model)((backend + 1) % 5) == -1
-    assert model.release(slot, token) == 0
-    assert model.count() == 0 and model.active() == 0 and model.load(1000, 0) == 7
-
-
-@pytest.mark.parametrize("backend", (3, 4))
-def test_borrowed_lease_reloads_after_parking_without_transferring_ownership(backend):
-    model = Model(backend)
-    slot = model.object(1000, flags=262144)
-    model.object(2000, flags=262144)
-    model.store(1000, 0, 5)
-    model.store(2000, 0, 9)
-    model.store(3000, 8, 2000)
-    def parked():
-        # Match published forwarding metadata, not just an index double.
-        model.store(1000, 12, model.load(1000, 12) | 2048)
-        model.store("pcc_gc_forwarding_population", 0, 1)
-        model.ns["pcc_gc_forwarding_index_find"] = lambda value: 3000 if value == 1000 else 0
-    model.on_lock = parked
-    # The owning resolver can transfer counts; a borrowed input cannot use it.
-    original = model.ns["pcc_gc_resolve_root_slot_unlocked"]
-    model.ns["pcc_gc_resolve_root_slot_unlocked"] = lambda *args: (_ for _ in ()).throw(AssertionError("owning resolver"))
-    token = model.ns["pcc_gc_borrowed_lease_acquire"](slot)
-    assert token == 1 and model.load(slot, 0) == 2000
-    assert model.count(1000) == 0 and model.count(2000) == 1
-    assert model.load(1000, 0) == 5 and model.load(2000, 0) == 9
-    model.ns["pcc_gc_resolve_root_slot_unlocked"] = original
-    assert model.release(slot, token) == 0 and model.active() == 0
 
 
 PROGRAM = r'''import gc

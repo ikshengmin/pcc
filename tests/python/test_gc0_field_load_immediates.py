@@ -120,14 +120,3 @@ def test_a_heap_value_is_retained_under_the_instances_own_lock():
         "retain finish",
     ]
     assert field.out == 0x5000
-
-
-@pytest.mark.parametrize('backend', (1, 2))
-@pytest.mark.parametrize('word', (0, 17, 0x5000))
-def test_nonmoving_tracing_field_reader_uses_the_writers_container_lock(backend, word):
-    field = Field(word, own_lock=1, backend=backend)
-    assert field.run() == [
-        ("container lock", "inst"), "locked load", ("retain prepare", word),
-        ("container unlock", "inst"), "retain finish",
-    ]
-    assert field.out == word

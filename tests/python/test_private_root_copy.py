@@ -32,59 +32,6 @@ def probe():
     assert all("@pcc_gc_root_copy(" in line for line in copies)
 
 
-@pytest.mark.parametrize("backend", (3, 4))
-@pytest.mark.parametrize("borrowed", (0, 1))
-def test_private_copy_reloads_after_lock_wait_without_address_transaction(backend, borrowed):
-    from tests.python.test_foreign_address_leases import _functions
-    from tests.python.test_runtime_entry_handoff import HandoffModel
-
-    model = HandoffModel(backend)
-    _functions(ROOT / "pcc/runtime/py/py_obj.py", {
-        "pcc_gc_root_copy_local", "pcc_gc_root_copy_owned_prepare_locked",
-    }, model.ns)
-    source = model.object(1000)
-    model.object(2000)
-    destination = model.empty()
-    model.on_lock = lambda: model.store(source, 0, 2000)
-    assert model.ns["pcc_gc_root_copy_local"](destination, source, borrowed) == 0
-    assert model.load(destination, 0) == 2000
-    assert model.references == {1000: 1, 2000: 2}
-    assert model.active() == 0
-    assert ("retain_publish", destination, 1000) not in model.events
-    assert ("borrowed_reload", source) in model.events if borrowed else ("reload", source) in model.events
-    assert ("reload", source) not in model.events if borrowed else ("borrowed_reload", source) not in model.events
-
-
-@pytest.mark.parametrize("backend", (3, 4))
-def test_private_borrowed_copy_heals_forwarding_without_source_reference_transfer(backend):
-    from tests.python.test_foreign_address_leases import _functions
-    from tests.python.test_runtime_entry_handoff import HandoffModel
-
-    model = HandoffModel(backend)
-    source = model.object(1000)
-    model.object(2000)
-    destination = model.empty()
-    model.store("pcc_gc_read_barrier_enabled", 0, 1)
-    model.ns.update(
-        _gc_forwarding_population=lambda: 1,
-        _gc_relocation_candidate=lambda value: int(value == 1000),
-        _gc_backend4_should_check_slot=lambda owner, slot: 1,
-        pcc_gc_backend4_slot_needs_resolve=lambda value: int(value == 1000),
-        pcc_gc_note_load=lambda: None,
-        pcc_gc_note_relocation_read=lambda value: 2000 if value == 1000 else value,
-    )
-    def forbidden_owning_resolver(*args):
-        raise AssertionError("borrowed alias used the owning-slot resolver")
-    model.ns["pcc_gc_resolve_root_slot_unlocked"] = forbidden_owning_resolver
-    _functions(ROOT / "pcc/runtime/py/py_obj.py", {
-        "pcc_gc_root_copy_local", "pcc_gc_load_borrowed_ptr",
-    }, model.ns)
-    assert model.ns["pcc_gc_root_copy_local"](destination, source, 1) == 0
-    assert model.load(source, 0) == model.load(destination, 0) == 2000
-    assert model.references == {1000: 1, 2000: 2}
-    assert model.active() == 0
-
-
 def test_private_and_shared_sources_select_distinct_copy_protocols(tmp_path):
     from pcc.frontends.python.pipeline import compile_python
 

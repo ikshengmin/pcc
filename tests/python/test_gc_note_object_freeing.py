@@ -113,76 +113,6 @@ class NoteRuntime(WatchRuntime):
         assert self.locks == 0
 
 
-@pytest.mark.parametrize("backend", (1, 2))
-@pytest.mark.parametrize("state", range(5), ids=("empty", "building", "ready", "draining", "quarantined"))
-def test_ordinary_note_reuses_one_locked_lookup_for_every_mailbox_state(backend, state):
-    rt = NoteRuntime(backend, state)
-    rt.note(rt.obj)
-    rt.assert_one_transaction()
-    assert rt.kinds() == ["lock", "find", "identity", "debit", "remove", "unlink", "release", "unlock"]
-    assert rt.index == {} and rt.live_bytes == 0
-    assert rt.end(rt.record) == 1
-    assert rt.tls["pcc_gc_last_noted_free"] == rt.obj
-
-
-@pytest.mark.parametrize("backend", (1, 2))
-@pytest.mark.parametrize("state", range(5), ids=("empty", "building", "ready", "draining", "quarantined"))
-def test_negative_owner_is_authoritative_before_watch_even_with_empty_mailbox(backend, state):
-    rt = NoteRuntime(backend, state, freeing=-37, lease=1)
-    before = dict(rt.memory[rt.node])
-    rt.note(rt.obj)
-    rt.assert_one_transaction()
-    assert rt.kinds() == ["lock", "find", "unlock"]
-    assert rt.memory[rt.node] == before and rt.index == {rt.obj: rt.node}
-    assert rt.live_bytes == 64 and rt.end(rt.record) == 0
-    assert rt.tls["pcc_gc_last_noted_free"] == -123
-
-
-@pytest.mark.parametrize("backend", (1, 2))
-def test_positive_lease_is_rejected_after_watch_without_retiring_metadata(backend):
-    rt = NoteRuntime(backend, state=2, lease=1)
-    rt.note(rt.obj)
-    rt.assert_one_transaction()
-    assert rt.kinds() == ["lock", "find", "unlock"]
-    assert rt.index == {rt.obj: rt.node} and rt.live_bytes == 64
-    assert rt.memory[rt.node][32] == 0 and rt.end(rt.record) == 1
-    assert rt.tls["pcc_gc_last_noted_free"] == -123
-
-
-@pytest.mark.parametrize("backend", (1, 2))
-def test_gray_retirement_preserves_other_header_flags(backend):
-    rt = NoteRuntime(backend, state=1)
-    rt.memory[rt.obj][12] = 16 | 64 | 1024
-    rt.gray_work = 1
-    rt.note(rt.obj)
-    rt.assert_one_transaction()
-    assert rt.memory[rt.obj][12] == 64 | 1024
-    assert rt.gray_work == 0 and rt.live_bytes == 0
-
-
-@pytest.mark.parametrize("backend", (1, 2))
-@pytest.mark.parametrize("outcome", ("missing", "provenance-failure", "untracked"))
-def test_early_exits_balance_lock_and_preserve_last_note_order(backend, outcome):
-    rt = NoteRuntime(backend, state=4)
-    if outcome == "missing":
-        rt.index.clear()
-    elif outcome == "provenance-failure":
-        rt.granule, rt.provenance_result = -1, -1
-    else:
-        rt.tracked = 0
-    rt.note(rt.obj)
-    rt.assert_one_transaction()
-    assert rt.live_bytes == 64 and rt.end(rt.record) == 1
-    assert "remove" not in rt.kinds() and "finish" not in rt.kinds()
-    if outcome == "provenance-failure":
-        assert "identity" not in rt.kinds()
-        assert rt.tls["pcc_gc_last_noted_free"] == -123
-    else:
-        assert rt.tls["pcc_gc_last_noted_free"] == rt.obj
-    if outcome == "missing":
-        assert rt.tls["pcc_gc_last_alloc"] == 0
-
-
 def test_gc0_keeps_its_original_untracked_transaction():
     rt = NoteRuntime(0)
     rt.tracked = 0
@@ -190,23 +120,3 @@ def test_gc0_keeps_its_original_untracked_transaction():
     rt.assert_one_transaction()
     assert rt.index == {rt.obj: rt.node} and rt.live_bytes == 64
     assert rt.end(rt.record) == 1 and "finish" not in rt.kinds()
-
-
-@pytest.mark.parametrize("backend", (3, 4))
-def test_moving_backend_refetches_node_after_forwarding_work(backend):
-    rt = NoteRuntime(backend)
-    replacement = rt.allocate(88)
-    rt.memory[replacement] = dict(rt.memory[rt.node])
-
-    def replace_node(obj, frame):
-        rt.event("replace-node", obj)
-        rt.index[obj] = replacement
-        rt.reused.add(rt.node)
-
-    rt.ns["_forwarding_detach_into_finish"] = replace_node
-    rt.note(rt.obj)
-    assert rt.lookups == (2 if backend == 3 else 3)
-    assert rt.kinds().count("lock") == rt.kinds().count("unlock") == 1
-    assert ("release", replacement) in rt.events
-    assert rt.index == {} and rt.live_bytes == 0
-    assert rt.end(rt.record) == 1 and rt.kinds()[-1] == "finish"

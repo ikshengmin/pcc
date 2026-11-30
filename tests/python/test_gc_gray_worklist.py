@@ -368,29 +368,6 @@ def test_unselected_collectors_do_not_allocate_or_take(backend, enabled):
     assert memory.scalar(FAILURES) == 0
 
 
-@pytest.mark.parametrize("backend", [1, 2, 3, 4])
-def test_full_batch_publishes_exactly_at_64_without_replacement_allocation(backend):
-    memory = _BatchMemory()
-    memory.set_scalar(BACKEND, backend)
-    tokens = [0x100000000 + index * 8 for index in range(CAPACITY + 1)]
-    for token in tokens[:CAPACITY - 1]:
-        memory.call("note", token)
-    block = memory.local()
-    assert memory.local_count() == CAPACITY - 1
-    assert memory.scalar(PUBLISHED) == 0 and len(memory.allocations) == 1
-    memory.call("note", tokens[CAPACITY - 1])
-    assert memory.local() == 0 and memory.scalar(PUBLISHED) == block
-    assert len(memory.allocations) == len(memory.cas_attempts) == 1
-    memory.call("note", tokens[-1])
-    assert memory.local() != block and memory.local_count() == 1
-    assert len(memory.allocations) == 2
-    # Local children take priority, then the immutable published batch in order.
-    assert memory.drain() == [tokens[-1], *tokens[:-1]]
-    assert memory.freed == [block]
-    memory.call("unregister")
-    assert len(memory.freed) == 2 and memory.local() == 0
-
-
 def test_empty_flush_does_not_allocate_and_reusable_empty_block_is_not_published():
     memory = _BatchMemory()
     memory.call("flush")
@@ -1233,33 +1210,6 @@ class _RawCollectorMemory(_BatchMemory):
                 return self.namespace["pcc_gc_" + walk]()
             finally:
                 self.thread.graph_owned = False
-
-
-@pytest.mark.parametrize("backend", [1, 2, 4])
-@pytest.mark.parametrize("walk", ["drain_all_gray_unlocked", "drain_all_gray_locked_slice"])
-def test_actual_common_consumer_traces_a_queued_root_and_live_child_without_list_fallback(
-    walk, backend,
-):
-    memory = _RawCollectorMemory()
-    # GC4 queues its shades as GC1/GC2 do: a seeded root is taken from the
-    # queue instead of being searched for from the object-list head.
-    memory.set_scalar(BACKEND, backend)
-    root, child, borrowed = [memory.object(name) for name in ("root", "child", "borrowed")]
-    memory.object_data[root]["edges"] = [child, child, root]
-    memory.object_data[root]["borrowed"] = [borrowed]
-    memory.shade(root)
-    # No object-list walk can rescue the root; only the production queue can.
-    memory.set_scalar("pcc_gc_object_head", 0)
-    assert memory.mark(walk) == 2
-    assert memory.traces == {"root": 1, "child": 1}
-    assert memory.gray == memory.scalar("pcc_gc_trace_stack_count") == 0
-    assert memory.scalar("pcc_gc_trace_stack_owner") == 0
-    assert memory.gray_changes == [1, 1, -1, -1]
-    assert memory.load(root, 12, 4) & 56 == BLACK
-    assert memory.load(child, 12, 4) & 56 == BLACK
-    assert memory.load(borrowed, 12, 4) & 56 == WHITE
-    memory.locked_call("clear_stopped")
-    memory.call("unregister")
 
 
 @pytest.mark.parametrize("walk", ["drain_all_gray_unlocked", "drain_all_gray_locked_slice"])

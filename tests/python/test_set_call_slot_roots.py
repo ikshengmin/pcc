@@ -684,46 +684,6 @@ def test_set_call_removal_revalidates_candidate_at_commit(kind):
     assert receiver == {replacement}
 
 
-@pytest.mark.parametrize("path", ("source", "candidate", "replacement"))
-@pytest.mark.parametrize("backend", (3, 4))
-def test_set_call_forwarded_key_preserves_owning_references(path, backend):
-    memory = Memory("none")
-    key = Collision(1)
-    old = memory.wrap(key)
-    new = memory.wrap(key)
-    transfers = memory.install_owning_forwarding(old, new, backend)
-    slots, tokens = Block(), Block()
-    for index in range(10):
-        memory.write(slots, index * 8, None)
-        memory.write(tokens, index * 8, -1)
-        memory.roots[object()] = memory.add(slots, index * 8)
-    target, source = memory.new_set(), memory.new_set()
-    memory.write(slots, 0, target)
-    memory.write(slots, 8, source)
-    target.leases, source.leases = 1, 1
-    owner = target if path == "candidate" else source
-    memory.write(owner.fields[40], 16, 1)
-    memory.write(owner.fields[40], 24, old)
-    owner.fields[16], owner.fields[32] = 1, 1
-
-    if path == "candidate":
-        item = memory.wrap(Collision(1))
-        item.leases = 1
-        memory.write(slots, 56, item)
-        assert memory.ns["_set_call_lookup"](slots, tokens, 0, 1, 0) == 1
-        expected_refs = 1
-    elif path == "source":
-        assert memory.ns["_set_call_apply"](slots, tokens, 0, 1, 0) == 1
-        expected_refs = 2  # Original source owner and the newly inserted key.
-    else:
-        assert memory.ns["_set_call_replace"](slots, 0, 1) == 1
-        expected_refs = 2
-    assert memory.depth == 0 and memory.error is None
-    assert memory.read(owner.fields[40], 24) is new
-    assert old.refs == 0 and new.refs == expected_refs
-    assert transfers == ([(new, 1), (old, -1)] if backend == 3 else [])
-
-
 def test_set_call_insert_commits_before_another_mutator_reuses_earlier_tombstone():
     memory = Memory("none")
     slots, tokens = Block(), Block()

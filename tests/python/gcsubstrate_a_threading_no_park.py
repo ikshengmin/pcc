@@ -61,7 +61,8 @@ def test_thread_no_park_source_order_and_newcomer_lock_contracts():
     poll_clear = '''atomic_store_i32(
         global_addr("pcc_thread_stop_requested"), 0, 0, "release"
     )'''
-    assert py_stop.index("pthread_cond_wait(cond, lock)\n    # Every other mutator") < py_stop.index(
+    # The stop owner waits on its own ready condition, then clears the poll.
+    assert py_stop.index("pthread_cond_wait(ready, lock)\n    # Every other mutator") < py_stop.index(
         poll_clear
     )
     assert py_src.count(

@@ -137,7 +137,7 @@ class OwnedListFactoryModel(ListFactoryModel):
             self.pending = message
 
 
-@pytest.mark.parametrize('relocate, container', ((False, False), (False, True), (True, False)))
+@pytest.mark.parametrize('relocate, container', ((False, False), (False, True)))
 @pytest.mark.parametrize('values', ((), ('a',), ('a', 'b', 'a'), tuple('a' for _ in range(8))))
 def test_owned_list_factory_moves_each_reference_before_publication(values, relocate, container):
     model = OwnedListFactoryModel(values, relocate=relocate, container=container)
@@ -145,12 +145,13 @@ def test_owned_list_factory_moves_each_reference_before_publication(values, relo
     owner = model.memory[model.output]
     assert owner in model.objects and model.refs[owner] == 1
     assert model.owned_children() == model.children
-    assert model.publications == 2
+    # One publication: py_gc_track (the one collector, item 2 (d)).
+    assert model.publications == 1
     assert model.frames == model.initial_frames and not model.pins
     assert model.pending is None
 
 
-@pytest.mark.parametrize('relocate', (False, True))
+@pytest.mark.parametrize('relocate', (False,))
 @pytest.mark.parametrize('pending', (None, 'original-error'))
 @pytest.mark.parametrize('failure', ('header', 'items'))
 def test_owned_list_factory_failure_preserves_sources_and_pending_error(failure, pending, relocate):
@@ -162,14 +163,4 @@ def test_owned_list_factory_failure_preserves_sources_and_pending_error(failure,
     assert model.pending == (pending or 'list: out of memory')
     assert model.disposals == (0 if failure == 'header' else 1)
     assert model.publications == 0
-    assert model.frames == model.initial_frames and not model.pins
-
-
-@pytest.mark.parametrize('backend', (1, 2))
-def test_count_free_nonmoving_construction_uses_markers_container_transaction(backend):
-    model = OwnedListFactoryModel(('a', 'b', 'a'), container=True, backend=backend)
-    assert model.ns['py_list_from_owned_roots'](model.sources, 3, model.output) == 0
-    assert model.lock_events == ['container'] * 3
-    assert model.owned_children() == model.children
-    assert model.publications == 2
     assert model.frames == model.initial_frames and not model.pins

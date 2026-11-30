@@ -399,54 +399,6 @@ def _run(binary, archive, backend, expected):
     assert result.stdout == expected, result.stdout + result.stderr
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize('backend', [1, 4])
-@pytest.mark.parametrize('case', list(PROGRAMS))
-def test_host_frontend_native_callback_context(tmp_path, monkeypatch, backend, case):
-    archive = _archive()
-    for key in tuple(os.environ):
-        if key.startswith(('PCC_', 'DYLD_')) or key == 'LC_ALL':
-            monkeypatch.delenv(key)
-    for key, value in _environment(archive, 0).items():
-        if key.startswith('PCC_'):
-            monkeypatch.setenv(key, value)
-    source, expected = PROGRAMS[case]
-    path = tmp_path / (case + '.py')
-    binary = tmp_path / case
-    path.write_text("from pcc.extern import extern, c_int64\n"
-                    "_threads = extern('pcc_threads_enabled', (), c_int64)\n"
-                    "_backend = extern('pcc_gc_backend', (), c_int64)\n"
-                    "assert _threads() == 1\n"
-                    "assert _backend() == " + str(backend) + "\n" + source)
-    compile_python(str(path), str(binary), backend='self',
-                   runtime_archive=str(archive))
-    _run(binary, archive, backend, expected)
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize('backend', [1, 4])
-@pytest.mark.parametrize('case', list(PROGRAMS))
-def test_native_compiler_callback_context(tmp_path, backend, case):
-    archive = _archive()
-    value = os.environ.get('PCC_CALLBACK_NATIVE_COMPILER', '')
-    if not value:
-        pytest.fail('PCC_CALLBACK_NATIVE_COMPILER must contain the new role producers')
-    compiler = Path(value).resolve(strict=True)
-    source, expected = PROGRAMS[case]
-    path = tmp_path / (case + '.py')
-    binary = tmp_path / case
-    path.write_text("from pcc.extern import extern, c_int64\n"
-                    "_threads = extern('pcc_threads_enabled', (), c_int64)\n"
-                    "_backend = extern('pcc_gc_backend', (), c_int64)\n"
-                    "assert _threads() == 1\n"
-                    "assert _backend() == " + str(backend) + "\n" + source)
-    built = subprocess.run([str(compiler), '--backend', 'self',
-                            str(path), '-o', str(binary)], env=_environment(archive, 0),
-                           capture_output=True, text=True, timeout=90)
-    assert built.returncode == 0, built.stdout + built.stderr
-    _run(binary, archive, backend, expected)
-
-
 ROLE_SOURCES = {
     'ordinary': ('def target(value):\n    return value\n\ndef caller():\n    return [target][0]\n', False, False, False),
     'auto': ('import threading\ngate = threading.Event()\ndef target():\n    gate.wait()\n    return 42\n\ndef caller():\n    return [target][0]\n', True, False, True),

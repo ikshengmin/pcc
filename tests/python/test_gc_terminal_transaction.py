@@ -121,70 +121,6 @@ class TerminalRuntime(Runtime):
         return [event[0] for event in self.events]
 
 
-@pytest.mark.parametrize("backend", (1, 2))
-@pytest.mark.parametrize("state", range(5))
-@pytest.mark.parametrize("origin", ("live", "reserved", "free", "raw"))
-def test_already_noted_terminal_keeps_one_transaction_through_retirement(backend, state, origin):
-    rt = TerminalRuntime(backend, state)
-    obj = rt.object(origin)
-
-    def on_unlock():
-        assert ("retire", obj, 1) in rt.events
-        assert obj not in rt.exact and rt.granules.get(obj) != "live"
-        assert obj not in rt.freed
-
-    rt.unlock_hook = on_unlock
-    rt.terminal(obj)
-    assert rt.kinds() == (["lock", "find", "retire"]
-                         + ([] if origin == "live" else ["exact"])
-                         + ["unlock", "free"])
-    assert rt.graph == 0 and obj in rt.freed
-    # A duplicate terminal call must stop before reading the reclaimed header.
-    before = list(rt.events)
-    rt.terminal(obj)
-    assert rt.events == before
-
-
-@pytest.mark.parametrize("backend", (1, 2))
-@pytest.mark.parametrize("state", (0, 1, 2, 3, 4))
-@pytest.mark.parametrize("tag", (3, 15), ids=("scalar", "cleared-gen"))
-def test_negative_owner_wins_even_with_already_noted_tls(backend, state, tag):
-    rt = TerminalRuntime(backend, state)
-    obj = rt.object(tag=tag)
-    node = rt.owner(obj, freeing=-37)
-    before = dict(rt.memory[obj]), dict(rt.memory[node])
-    rt.terminal(obj)
-    assert rt.kinds() == ["lock", "find", "unlock"]
-    assert (rt.memory[obj], rt.memory[node]) == before
-    assert rt.nodes[obj] == node and rt.granules[obj] == "live" and not rt.freed
-    if state:
-        assert rt.unregister(obj) == -1  # Public callers keep the owner guard.
-        assert rt.kinds() == ["lock", "find", "unlock"] * 2
-
-
-@pytest.mark.parametrize("backend", (1, 2))
-def test_positive_lease_blocks_already_noted_terminal_retirement(backend):
-    rt = TerminalRuntime(backend)
-    obj = rt.object()
-    node = rt.owner(obj, lease=1)
-    rt.terminal(obj)
-    assert rt.kinds() == ["lock", "find", "unlock"]
-    assert rt.nodes[obj] == node and rt.granules[obj] == "live" and not rt.freed
-
-
-@pytest.mark.parametrize("backend", (1, 2))
-@pytest.mark.parametrize("noted", (False, True))
-def test_failed_granule_retirement_preserves_exact_provenance_and_storage(backend, noted):
-    rt = TerminalRuntime(backend)
-    obj = rt.object("reserved", noted)
-    rt.retirement_failures.add(obj)
-    rt.terminal(obj)
-    assert rt.graph == 0 and not rt.freed and obj in rt.exact
-    assert rt.granules[obj] == "reserved" and "exact" not in rt.kinds()
-    assert rt.kinds().count("retire") == 1 and rt.kinds().count("note") == int(not noted)
-    assert rt.kinds().count("find") == (1 if noted else 2)
-
-
 @pytest.mark.parametrize("backend", (0,))
 @pytest.mark.parametrize("noted", (False, True))
 @pytest.mark.parametrize("origin", ("live", "reserved", "free", "raw"))
@@ -202,54 +138,6 @@ def test_only_nonmoving_already_noted_path_fuses_transactions(backend, noted, or
     assert rt.kinds().count("note") == int(not noted)
     assert ("retire", obj, int(fused)) in rt.events and obj in rt.freed
     assert obj not in rt.exact
-
-
-@pytest.mark.parametrize("backend", (1, 2))
-def test_new_note_path_rechecks_owner_after_unlock_instead_of_caching_unowned(backend):
-    rt = TerminalRuntime(backend)
-    obj = rt.object(noted=False)
-    rt.unlock_hook = lambda: rt.owner(obj, freeing=-73)
-    # Model a note observing the newly claimed negative owner and returning.
-    rt.note_hook = lambda obj: None
-    rt.terminal(obj)
-    assert rt.kinds() == ["lock", "find", "unlock", "note", "lock", "find", "unlock"]
-    assert rt.granules[obj] == "live" and not rt.freed
-
-
-@pytest.mark.parametrize("backend", (1, 2))
-def test_nested_free_overwriting_last_note_requires_original_public_path(backend):
-    rt = TerminalRuntime(backend)
-    outer = rt.object()
-    nested = rt.object()  # The nested destructor is now the last noted object.
-    rt.terminal(nested)
-    rt.events.clear()
-    rt.terminal(outer)
-    assert rt.kinds() == ["lock", "find", "unlock", "note", "lock", "find",
-                          "unlock", "retire", "free"]
-    assert rt.scalar("pcc_gc_last_noted_free") == outer
-
-
-@pytest.mark.parametrize("backend", (1, 2))
-def test_origin_flags_are_captured_before_retirement_and_queue_runs_unlocked(backend):
-    rt = TerminalRuntime(backend)
-    obj = rt.object()
-    original_retire = rt.ns["pcc_gc_granule_object_retire"]
-
-    def retire(obj):
-        result = original_retire(obj)
-        rt.write(obj, 12, 0)
-        return result
-
-    def enqueue(obj, flags):
-        assert rt.graph == 0 and flags == TERMINAL
-        rt.events.append(("enqueue", obj))
-        return 1
-
-    rt.ns["pcc_gc_granule_object_retire"] = retire
-    rt.ns["pcc_gc_deferred_free_try_enqueue"] = enqueue
-    rt.terminal(obj)
-    assert rt.kinds() == ["lock", "find", "retire", "unlock", "enqueue"]
-    assert not rt.freed
 
 
 @pytest.mark.parametrize("backend,flags", ((1, 0), (2, 0), (1, 65536), (2, 65536)))

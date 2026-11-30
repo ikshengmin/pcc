@@ -105,20 +105,6 @@ def test_provenance_mode_rejects_before_any_unmanaged_header_load(operation):
 
 
 @pytest.mark.parametrize('operation', ['py_incref', 'py_decref'])
-@pytest.mark.parametrize('immortal', [True, False])
-@pytest.mark.parametrize('backend', [1, 2, 3, 4])
-def test_tracing_collectors_change_no_count(operation, immortal, backend):
-    # A tracing collector never counts (8429b667), so no mode can pair one
-    # with the checked prepare/finish tail: the operation returns before any
-    # header load, provenance check or count change.
-    # managed=False turns any object-header load into a model failure.
-    model = RefcountModel(backend=backend, immortal=immortal, managed=False)
-    model.ns[operation]('object')
-    assert model.events == []
-    assert model.count == 17
-
-
-@pytest.mark.parametrize('operation', ['py_incref', 'py_decref'])
 def test_logging_keeps_the_existing_slow_path(operation):
     model = RefcountModel(logging=True)
     model.ns[operation]('object')

@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 
-@pytest.mark.parametrize("tracing", [0, 1])
+@pytest.mark.parametrize("tracing", [0])  # count-free tracing (1) was removed with GC1-GC4
 def test_permanent_raw_class_publishes_a_stable_traced_owner(tracing):
     from pcc.runtime.py import py_abi_constants as abi
     from test_gc4_conservative_root_seeding import body

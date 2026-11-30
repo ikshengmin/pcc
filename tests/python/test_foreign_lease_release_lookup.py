@@ -219,143 +219,7 @@ def _calls(model, kind):
     return [event for event in model.audit if event[0] == kind]
 
 
-@pytest.mark.parametrize("backend", (4,))
-@pytest.mark.parametrize("borrowed", (False, True))
-@pytest.mark.parametrize("flags", (0, 1, 64, 128 | 4096, 65536, 262144))
-@pytest.mark.parametrize("initialized,probe,logging", (
-    (True, 0, 0), (True, 1, 0), (True, 0, 1), (False, 0, 0),
-))
-def test_exact_live_release_reuses_one_lookup(backend, borrowed, flags,
-                                             initialized, probe, logging):
-    def setup(model):
-        slot = model.object(flags=flags)
-        model.store(1000, 0, 7)  # A live external owner for the borrowed case.
-        acquire = model.ns["pcc_gc_borrowed_lease_acquire"] if borrowed else model.acquire
-        assert acquire(slot) == 1
-        # Acquisition initializes configuration; exercise a defensive release
-        # before initialization separately without changing object ownership.
-        model.store("pcc_gc_config_initialized", 0, int(initialized))
-        return slot, 1
-    old, current, status = _paired_release(setup, backend=backend,
-        initialized=initialized, probe=probe, logging=logging)
-    assert status == 0
-    assert len(_calls(old, "find")) == 2 and len(_calls(old, "resolve")) == 1
-    assert _calls(current, "find") == [("find", 1000, 1)]
-    assert _calls(current, "resolve") == _calls(current, "forward") == []
-    assert _calls(current, "incref") == _calls(current, "decref") == []
-    assert len([event for event in _calls(current, "atomic_load")
-                if event[1] == PUBLISHED and event[3] == "acquire"]) == 1
-    # The second read of the unchanged slot occurs only after exact live-node
-    # admission, and supplies the header read before the unchanged common tail.
-    guarded_reads = [event for event in _calls(current, "read")
-                     if (event[1], event[2]) in {(21000, 0), (11000, 32), (1000, 12)}]
-    assert guarded_reads == [
-        ("read", 21000, 0, 1), ("read", 11000, 32, 1),
-        ("read", 21000, 0, 1), ("read", 1000, 12, 1),
-        ("read", 11000, 32, 1),
-    ]
-    assert current.load(1000, 12) == flags and current.load(21000) == 1000
-    assert current.load(1000) == 7 and current.count() == current.active() == 0
-    writes = _calls(current, "write")
-    assert writes == [("write", CENTRAL, 0, 0), ("write", 11000, 80, 0)]
-    assert _calls(current, "cas_order") == [("cas_order", CENTRAL, 1, 0, "acq_rel", "acquire")]
-    assert current.events == [("lock", 1), ("cas", CENTRAL, 1, 0, 1), ("unlock", 0)]
-
-
-@pytest.mark.parametrize("backend", (4,))
-def test_release_reloads_only_after_graph_entry_and_keeps_unlock_poll(backend):
-    def setup(model):
-        slot = model.object()
-        other = model.object(2000)
-        assert model.acquire(other) == 1
-        model.unreadable_headers.add(1000)
-        model.on_lock = lambda: model.store(slot, 0, 2000)
-        model.on_unlock = lambda: model.events.append(("poll", model.load(CENTRAL)))
-        return slot, 1
-    _, current, status = _paired_release(setup, backend=backend)
-    assert status == 0 and current.count(1000) == current.count(2000) == 0
-    assert _calls(current, "find") == [("find", 2000, 1)]
-    assert [(event[1], event[3]) for event in _calls(current, "read")
-            if event[1] == 21000] == [(21000, 1), (21000, 1)]
-    assert current.events[-2:] == [("unlock", 0), ("poll", 0)]
-
-
-@pytest.mark.parametrize("backend", (4,))
-@pytest.mark.parametrize("source_state", ("live", "inactive", "freeing", "dying"))
-def test_forwarding_fallback_heals_slot_with_original_rc_rules(backend, source_state):
-    def setup(model):
-        slot = model.object(flags=FORWARDED | (DYING if source_state == "dying" else 0))
-        model.object(2000)
-        model.store(12000, 80, 1)
-        model.store(CENTRAL, 0, 1)
-        if source_state == "inactive":
-            del model.nodes[1000]
-            model.publish()
-            model.unreadable_headers.add(1000)
-        elif source_state == "freeing":
-            model.store(11000, 32, 1)
-            model.unreadable_headers.add(1000)
-        model.edge(1000, 2000)
-        return slot, 1
-    _, current, status = _paired_release(setup, backend=backend)
-    assert status == 0 and current.load(21000) == 2000 and current.count(2000) == 0
-    assert len(_calls(current, "resolve")) == 1
-    assert _calls(current, "find")[-1] == ("find", 2000, 1)
-    assert _calls(current, "incref") == ([] if backend == 4 else [("incref", 2000)])
-    assert _calls(current, "decref") == ([] if backend == 4 else [("decref", 1000)])
-
-
-@pytest.mark.parametrize("flags", (FORWARDED, FORWARDED | DYING, DYING))
-@pytest.mark.parametrize("target", ("missing", 0, 1000))
-def test_missing_null_or_self_forwarding_preserves_flag_cleanup(flags, target):
-    def setup(model):
-        slot = model.object(flags=flags)
-        model.store(11000, 80, 1)
-        model.store(CENTRAL, 0, 1)
-        if target != "missing":
-            model.edge(1000, target)
-        return slot, 1
-    _, current, status = _paired_release(setup)
-    # DYING does not itself reject release; the unchanged tail uses node/count.
-    assert status == 0 and current.count() == current.active() == 0
-    assert current.load(1000, 12) == (flags if flags & DYING else flags & ~FORWARDED)
-    assert current.load(21000) == 1000
-    assert len(_calls(current, "resolve")) == 1
-    assert not _calls(current, "incref") and not _calls(current, "decref")
-
-
-def test_release_heals_a_forwarded_source_without_a_refcount_callback():
-    # The relocating collector counts no reference. Healing the leased slot
-    # calls neither py_incref nor py_decref, so no user code can replace,
-    # remove or retire the target's node between the resolver and the lookup
-    # that releases its lease (the window the counted heal had to re-find
-    # across).
-    def setup(model):
-        slot = model.object(flags=FORWARDED)
-        model.object(2000)
-        model.object(3000)
-        model.store(11000, 80, 9)  # Tentative source node must never decrement.
-        model.store(12000, 80, 5)
-        model.store(13000, 80, 7)
-        model.store(CENTRAL, 0, 1)
-        model.edge(1000, 2000)
-
-        def callback(value):
-            raise AssertionError("refcount callback during a count-free heal")
-
-        model.on_incref = model.on_decref = callback
-        return slot, 1
-    _, current, status = _paired_release(setup)
-    assert status == 0
-    assert current.load(11000, 80) == 9 and current.load(13000, 80) == 7
-    assert current.load(12000, 80) == 4 and current.active() == 0
-    assert _calls(current, "find")[-1] == ("find", 2000, 1)
-    assert len(_calls(current, "resolve")) == 1
-    assert not _calls(current, "incref") and not _calls(current, "decref")
-    assert current.load(21000) == 2000
-
-
-@pytest.mark.parametrize("backend", (0, 1, 2, 3))
+@pytest.mark.parametrize("backend", (0,))
 def test_a_nonmoving_collector_leases_no_address(backend):
     # Collectors 0-3 never move an object: acquire answers the no-op token
     # before it reads the slot, and releasing that token changes nothing.
@@ -368,43 +232,6 @@ def test_a_nonmoving_collector_leases_no_address(backend):
     assert model.release(slot, 0) == 0
     assert model.count() == 0 and model.active() == 0
     assert not _calls(model, "write")
-
-
-@pytest.mark.parametrize("backend", (4,))
-def test_acquire_resolves_full_chain_and_release_balances_terminal_lease(backend):
-    def setup(model):
-        slot = model.object(flags=FORWARDED)
-        model.object(2000, flags=FORWARDED)
-        model.object(3000)
-        model.edge(1000, 2000)
-        model.edge(2000, 3000)
-        assert model.acquire(slot) == 1
-        assert model.load(slot) == 3000
-        assert [model.count(obj) for obj in (1000, 2000, 3000)] == [0, 0, 1]
-        return slot, 1
-    _, current, status = _paired_release(setup, backend=backend)
-    assert status == 0 and current.load(21000) == 3000
-    assert [current.count(obj) for obj in (1000, 2000, 3000)] == [0, 0, 0]
-    assert current.active() == 0
-
-
-@pytest.mark.parametrize("backend", (4,))
-def test_stranded_source_lease_cannot_consume_another_owners_count(backend):
-    # Synthesize the old invalid state explicitly. Acquisition no longer
-    # creates it, but release must still refuse to steal a target's count.
-    def setup(model):
-        slot = model.object()
-        model.object(2000, flags=FORWARDED)
-        model.object(3000)
-        model.store(slot, 0, 2000)
-        model.edge(2000, 3000)
-        model.store(12000, 80, 1)
-        model.store(CENTRAL, 0, 1)
-        return slot, 1
-    _, current, status = _paired_release(setup, backend=backend)
-    assert status == -3 and current.load(21000) == 3000
-    assert current.count(2000) == 1 and current.count(3000) == 0
-    assert current.active() == 1
 
 
 @pytest.mark.parametrize("kind", ("null", "tagged", "unknown", "missing_node", "unindexed_publication_oom", "freeing", "zero_node"))
@@ -448,23 +275,6 @@ def test_failed_identity_guard_does_not_read_unknown_header_or_consume_guard(kin
     assert not any(event[0] == "read" and event[2] == 12 for event in before_resolve)
 
 
-@pytest.mark.parametrize("backend", (4,))
-def test_publication_oom_keeps_exact_registered_lease_releasable(backend):
-    def setup(model):
-        slot = model.object()
-        assert model.acquire(slot) == 1
-        model.store(PUBLISHED, 0, 0)
-        return slot, 1
-    _, current, status = _paired_release(setup, backend=backend)
-    assert status == 0 and current.count() == current.active() == 0
-    assert _calls(current, "find") == [("find", 1000, 1)]
-    assert not _calls(current, "resolve")
-    assert _calls(current, "fence") == [("fence", "acquire"), ("fence", "acquire")]
-    assert _calls(current, "write") == [
-        ("write", CENTRAL, 0, 0), ("write", 11000, 80, 0),
-    ]
-
-
 @pytest.mark.parametrize("central", (0, -1, -7))
 def test_inactive_central_never_loads_slot_or_node(central):
     def setup(model):
@@ -476,19 +286,6 @@ def test_inactive_central_never_loads_slot_or_node(central):
     assert status == -3 and not _calls(current, "find") and not _calls(current, "resolve")
     assert not any(event[1] in {21000, 1000, 11000} for event in _calls(current, "read"))
     assert not _calls(current, "write")
-
-
-@pytest.mark.parametrize("count", (0, -1, -7))
-def test_bad_node_count_never_consumes_another_owners_central_guard(count):
-    def setup(model):
-        slot = model.object()
-        other = model.object(2000)
-        assert model.acquire(other) == 1
-        model.store(11000, 80, count)
-        return slot, 1
-    _, current, status = _paired_release(setup)
-    assert status == -3 and current.active() == 1 and current.count(2000) == 1
-    assert current.count(1000) == count and not _calls(current, "write")
 
 
 @pytest.mark.parametrize("token,slot_value,expected", (
@@ -518,40 +315,6 @@ def test_mode_token_uses_only_address_shard_and_never_header(value):
     _, current, status = _paired_release(setup)
     assert status == (-1 if value in {0, 7} else -3)
     assert not _calls(current, "find") and not _calls(current, "resolve")
-
-
-@pytest.mark.parametrize("observed", (0, -1, 2))
-def test_central_cas_retry_keeps_acquire_release_order_and_decrement_sequence(observed):
-    def setup(model):
-        slot = model.object()
-        assert model.acquire(slot) == 1
-        model.on_compare_exchange = lambda *args: model.store(CENTRAL, 0, observed)
-        return slot, 1
-    _, current, status = _paired_release(setup)
-    assert status == (0 if observed == 2 else -3)
-    assert current.count() == (0 if observed == 2 else 1)
-    assert all(event[-2:] == ("acq_rel", "acquire") for event in _calls(current, "cas_order"))
-    if observed == 2:
-        assert [(event[2], event[3]) for event in _calls(current, "cas_order")] == [(1, 0), (2, 1)]
-        assert _calls(current, "write")[-2:] == [("write", CENTRAL, 0, 1), ("write", 11000, 80, 0)]
-
-
-@pytest.mark.parametrize("backend", (4,))
-def test_overlapping_release_legacy_pin_and_double_release(backend):
-    def setup(model):
-        slot = model.object(flags=64)
-        assert [model.acquire(slot), model.acquire(slot)] == [1, 1]
-        assert model.release(slot, 1) == 0
-        assert model.count() == 1 and model.load(1000, 12) == 64
-        return slot, 1
-    old, current, status = _paired_release(setup, backend=backend)
-    assert status == 0 and current.count() == 0 and current.load(1000, 12) == 64
-    for model in (old, current):
-        other = model.object(2000)
-        assert model.acquire(other) == 1
-        before = dict(model.memory)
-        assert model.release(21000, 1) == -3
-        assert model.memory == before and model.count(2000) == 1
 
 
 def test_release_guard_ast_preserves_common_tail_and_short_circuit_dominance():
@@ -595,7 +358,7 @@ def test_mode_token_keeps_shard_balance_after_node_registration(backend):
     assert not any(event[0] == "lock" for event in current.events)
 
 
-@pytest.mark.parametrize("backend", (0, 1, 2, 3))
+@pytest.mark.parametrize("backend", (0,))
 def test_configured_nonmoving_acquire_remains_noop(backend):
     def setup(model):
         slot = model.object()

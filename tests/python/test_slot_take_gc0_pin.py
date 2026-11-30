@@ -131,17 +131,6 @@ def test_collectors_that_may_move_it_pin_the_current_object_inside_the_transacti
     assert words.events == ["lock", "load", ("pin", "object"), "unlock"]
 
 
-@pytest.mark.parametrize("backend", (1, 2, 3, 4))
-@pytest.mark.parametrize("prior", (0, PINNED))
-def test_count_free_collectors_pin_a_root_they_keep_in_place_without_the_lock(backend, prior):
-    # GC1/GC2 never move; GC3/GC4 keep in place what a stack slot names.
-    words = Words(backend=backend, count_free=True, stack_slot=True)
-    words.memory[("slot", 0)] = "object"
-    words.memory[("object", 12)] = prior | 8
-    assert words.namespace()("slot", 0) == prior
-    assert words.events == [("pin", "object")]
-
-
 def test_uninitialized_configuration_takes_the_transaction():
     words = Words(backend=0, initialized=0)
     words.memory[("slot", 0)] = "object"

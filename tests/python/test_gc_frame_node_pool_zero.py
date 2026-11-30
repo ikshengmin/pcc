@@ -147,36 +147,6 @@ class PoolMemory:
         assert self.namespace["global_load_ptr"](PREFIX + "pool_counts") == 0
 
 
-@pytest.mark.parametrize("backend", (3, 4))
-@pytest.mark.parametrize("count", range(17))
-def test_cached_nodes_restore_every_byte_without_a_second_zero_fill(backend, count):
-    memory = PoolMemory(backend)
-    first, second = memory.allocation(count), memory.allocation(count)
-    for cycle in range(4):
-        memory.poison_and_release(first, count, 0xA1 + cycle)
-        memory.poison_and_release(second, count, 0xB1 + cycle)
-        assert memory.load(second, 16, 8) == first  # Nonzero pool link.
-        assert memory.cached() == memory.bucket_count(count) == 2
-        attempts, zeros = memory.attempts, len(memory.zero_calls)
-        popped = memory.allocation(count)
-        assert popped == second
-        assert memory.cached() == memory.bucket_count(count) == 1
-        assert memory.allocation(count) == first
-        assert memory.cached() == memory.bucket_count(count) == 0
-        assert memory.attempts == attempts
-        assert len(memory.zero_calls) == zeros
-        first, second = second, first
-    memory.poison_and_release(first, count)
-    memory.poison_and_release(second, count)
-    memory.call("tls_pool_drain")
-    memory.assert_drained()
-    assert first in memory.freed_set and second in memory.freed_set
-    fresh = memory.allocation(count)
-    assert fresh not in (first, second)
-    memory.poison_and_release(fresh, count)
-    memory.call("tls_pool_drain")
-
-
 @pytest.mark.parametrize("backend", (0,))
 @pytest.mark.parametrize("count", (0, 1, 16, 17, 31))
 def test_fresh_zeroing_oversize_and_nonmoving_bypass(backend, count):
@@ -191,52 +161,6 @@ def test_fresh_zeroing_oversize_and_nonmoving_bypass(backend, count):
         assert memory.attempts == 1  # No TLS metadata allocation.
     memory.call("tls_pool_drain")
     memory.assert_drained()
-
-
-@pytest.mark.parametrize("backend", (3, 4))
-def test_pool_capacity_spans_all_buckets_and_drain_is_idempotent(backend):
-    memory = PoolMemory(backend)
-    nodes = [(memory.allocation(index % 17), index % 17) for index in range(1025)]
-    for node, count in nodes:
-        memory.poison_and_release(node, count)
-    assert memory.cached() == 1024
-    assert memory.freed == [nodes[-1][0]]
-    assert sum(memory.bucket_count(count) for count in range(17)) == 1024
-    expected = {node for node, _count in nodes[:-1]}
-    popped = [(memory.allocation(count), count) for _node, count in nodes[:-1]]
-    assert {node for node, _count in popped} == expected
-    assert memory.cached() == 0
-    for node, count in popped:
-        memory.poison_and_release(node, count)
-    memory.call("tls_pool_drain")
-    memory.assert_drained()
-    assert expected <= memory.freed_set
-    freed = list(memory.freed)
-    memory.call("tls_pool_drain")
-    memory.call("release", 0)
-    assert memory.freed == freed
-
-
-@pytest.mark.parametrize("backend", (3, 4))
-@pytest.mark.parametrize("failed_call", (1, 2, 3))
-def test_allocation_failure_preserves_partial_metadata_and_recovers(backend, failed_call):
-    memory = PoolMemory(backend)
-    memory.fail_on.add(failed_call)
-    node = memory.call("alloc", 4)
-    if failed_call == 3:
-        assert node == 0  # Metadata exists, fresh node allocation failed.
-    else:
-        # Failure to allocate either metadata array retains fresh allocation.
-        memory.assert_zero(node, 4)
-        memory.poison_and_release(node, 4)
-        assert memory.cached() == 1
-        assert memory.allocation(4) == node
-        memory.poison_and_release(node, 4)
-    memory.call("tls_pool_drain")
-    memory.assert_drained()
-    replacement = memory.allocation(4)
-    memory.poison_and_release(replacement, 4)
-    memory.call("tls_pool_drain")
 
 
 @pytest.mark.parametrize("failed_metadata_call", (1, 2))

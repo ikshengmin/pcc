@@ -5,7 +5,7 @@ import pytest
 
 from pcc.runtime.py import py_abi_constants as abi
 from runtime_body_model import atomic_i64_ops
-from test_foreign_address_leases import Model, RUNTIME, _mode_setter
+from test_foreign_address_leases import Model, RUNTIME
 from test_runtime_entry_handoff import HandoffModel
 
 
@@ -110,88 +110,6 @@ def test_threaded_gc0_root_copy_without_probe_takes_one_reference_and_no_lease()
     # A destination that already owns a value is refused unchanged.
     assert value.copy(destination, source) == -4
     assert value.load(1000, abi.PYOBJECTHEADER_REFCOUNT_OFFSET) == 1
-
-
-@pytest.mark.parametrize("occupied", range(COUNT))
-def test_transition_partial_freeze_restores_prefix_and_preserves_live_shard(occupied):
-    value = model()
-    value.store(SHARDS, occupied * STRIDE, 7)
-    before = counts(value)
-    setter = _mode_setter(value)
-    value.ns["_tracing_cycle_epoch_advance_unlocked"] = lambda: pytest.fail("mutated epoch with live shard")
-    assert setter(4) == -1
-    assert value.load(CENTRAL) == 0 and counts(value) == before
-    assert value.load("pcc_gc_backend_selected") == 0 and value.active() == 7
-
-
-def test_full_freeze_and_thaw_leave_central_reserved_until_last():
-    value = model()
-    value.store(CENTRAL, 0, -1)
-    assert value.ns["pcc_gc_mode_leases_freeze"]() == 0
-    assert counts(value) == [-1] * COUNT and value.active() == -1
-    assert value.ns["_mode_lease_reserve_shard"](17) == -1
-    value.ns["pcc_gc_mode_leases_thaw"]()
-    assert counts(value) == [0] * COUNT and value.load(CENTRAL) == -1
-    assert value.ns["_mode_lease_reserve_shard"](17) == -1
-    value.store(CENTRAL, 0, 0)
-    assert value.active() == 0
-
-
-def test_thaw_tail_race_rolls_back_exact_reservation_before_header_read():
-    value = model()
-    source = leaf(value, 65536)
-    selected = index(value, 65536)
-
-    def complete_thaw_but_hold_central(base, offset, expected, desired):
-        assert (base, offset, expected, desired) == (SHARDS, selected * STRIDE, 0, 1)
-        value.store(CENTRAL, 0, -1)
-        assert value.ns["pcc_gc_mode_leases_freeze"]() == 0
-        value.ns["pcc_gc_mode_leases_thaw"]()
-
-    original = value.ns["load_i32"]
-    def forbid_header(base, offset=0):
-        assert base != 65536, "header read while transition still owns central sentinel"
-        return original(base, offset)
-
-    value.ns["load_i32"] = forbid_header
-    value.on_compare_exchange = complete_thaw_but_hold_central
-    assert value.acquire(source) == -1
-    assert counts(value) == [0] * COUNT and value.load(CENTRAL) == -1
-
-
-@pytest.mark.parametrize("collide", (False, True))
-def test_completed_transition_pointer_change_never_debits_rewritten_slot(collide):
-    value = model()
-    old, new = addresses(value, collide)
-    source = leaf(value, old)
-    leaf(value, new)
-    setter = _mode_setter(value)
-
-    def move_across_completed_modes(base, offset, expected, desired):
-        assert base == SHARDS and offset == index(value, old) * STRIDE
-        assert setter(4) == 0
-        value.store(source, 0, new)
-        assert setter(0) == 0
-
-    value.on_compare_exchange = move_across_completed_modes
-    assert value.acquire(source) == 2
-    expected = [0] * COUNT
-    expected[index(value, new)] = 1
-    assert counts(value) == expected and value.load(CENTRAL) == 0
-    assert value.release(source, 2) == 0 and value.active() == 0
-
-
-@pytest.mark.parametrize("backend", (0,))
-@pytest.mark.parametrize("target", range(5))
-def test_mode_and_same_mode_reset_refuse_live_mode_token(backend, target):
-    value = model(backend)
-    source = leaf(value, 65536)
-    assert value.acquire(source) == 2
-    setter = _mode_setter(value)
-    assert setter(target) == -1
-    assert value.active() == 1 and value.load("pcc_gc_backend_selected") == backend
-    assert value.release(source, 2) == 0
-    assert setter(target) == 0 and value.active() == 0
 
 
 def test_mixed_indexed_and_mode_guards_preserve_central_and_shard_owners():

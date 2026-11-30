@@ -64,7 +64,7 @@ def test_foreign_format_result_uses_shared_output_slot(tmp_path, expression, sit
     text = _emit(prefix + 'def probe():\n' + setup + statement)
     (tmp_path / 'probe.ll').write_text(text)
     body = _body(text)
-    calls, _roots = _published(body, 'py_obj_format')
+    calls, _roots = _published(body, 'py_(?:obj|builtin)_format')
     _published(body, 'py_cpy_to_pcc_obj')
     # The selected compatibility producers still own foreign evaluation.
     assert '@py_cpy_call_noargs' in body
@@ -83,16 +83,18 @@ def probe():
     body = _body(text)
     value = re.search(r'%cpy\.call0\.make_value[^\s]* = call [^\n]*@py_cpy_call_noargs', body)
     spec = re.search(r'%cpy\.call0\.make_spec[^\s]* = call [^\n]*@py_cpy_call_noargs', body)
-    calls, roots = _published(body, 'py_obj_format')
+    calls, roots = _published(body, 'py_(?:obj|builtin)_format')
     bridges, operands = _published(body, 'py_cpy_to_pcc_obj')
     assert value and spec and len(calls) == 1 and len(bridges) == 2
     assert value.start() < bridges[0].start() < spec.start() < bridges[1].start() < calls[0].start()
     assert '@pcc_gc_take_pinned_slot' not in body[bridges[0].end():calls[0].start()]
     assert operands[0] != operands[1] != roots[0]
     tail = body[calls[0].end():]
-    assert '@pcc_gc_foreign_lease_release' in tail
+    # One collector: the operand roots are cleared and the result is taken
+    # without a lease or pin (item 2 (d)).
+    assert '@pcc_gc_foreign_lease_release' not in body
     assert '@pcc_gc_store_root' in tail
-    assert '@pcc_gc_take_pinned_slot' in tail
+    assert '@pcc_gc_take_slot' in tail
 
 
 def test_format_preserves_strict_no_libpython_import_failure(tmp_path):
@@ -135,10 +137,11 @@ def test_original_class_global_name_formatting_source(tmp_path):
                  and node.name == 'ClassLowering')
     method = next(node for node in owner.body if isinstance(node, ast.FunctionDef)
                   and node.name == '_class_global_name')
-    # Preserve this original method's exact text and its original import.
+    # Preserve this original method's exact text and its original imports.
     lines = original.splitlines(keepends=True)
     method_source = ''.join(lines[method.lineno - 1:method.end_lineno])
     source = ('from pcc.frontends.python.codegen.module_name_lowering import module_symbol_suffix\n'
+              'from pcc.frontends.python.symbol_names import identifier_symbol\n'
               'class ClassLowering:\n' + method_source)
     module = infer_module(parse_and_lift(source, str(path), 'pcc.frontends.python.codegen.class_gen'))
     codegen = L1CodeGen(module, emit_cpy_main_exitcode=False, ir_scaffold_mode='off')
@@ -148,5 +151,5 @@ def test_original_class_global_name_formatting_source(tmp_path):
     (tmp_path / 'original-method.ll').write_text(text)
     method_ir = re.search(r'^define [^\n]*@user_pcc_frontends_python_codegen_class_gen_ClassLowering__class_global_name\([^\n]*\) \{\n(.*?)^\}', text, re.M | re.S)
     assert method_ir is not None
-    _published(method_ir[1], 'py_obj_format')
+    _published(method_ir[1], 'py_(?:obj|builtin)_format')
     _published(method_ir[1], 'py_cpy_to_pcc_obj')

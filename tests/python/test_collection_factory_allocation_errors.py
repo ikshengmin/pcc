@@ -14,7 +14,7 @@ class ListFactoryModel:
         self.no_park_depth = 0
         self.global_words = {
             'pcc_gc_config_initialized': 1,
-            'pcc_gc_backend_selected': 4,
+            'pcc_gc_backend_selected': 0,  # the one collector (item 2 (d))
             'pcc_gc_backend0_frame_roots_enabled': 0,
         }
         self.pins, self.objects = set(), set()
@@ -143,7 +143,11 @@ class ListFactoryModel:
     def store(self, ptr, offset, value):
         self.memory[ptr + offset] = value
         if value is not None and value == self.fresh:
-            assert any(base <= ptr + offset < base + count * 8 for base, count in self.frames.items())
+            # Frame roots are required only where they are enabled; with the
+            # one collector's frame roots off, the fresh object's count owns it.
+            if (self.global_words['pcc_gc_backend_selected'] != 0
+                    or self.global_words['pcc_gc_backend0_frame_roots_enabled'] != 0):
+                assert any(base <= ptr + offset < base + count * 8 for base, count in self.frames.items())
             self.fresh = None
 
     def enter(self, count, base):
@@ -232,7 +236,7 @@ class ListFactoryModel:
         return obj
 
 
-@pytest.mark.parametrize('relocate', (False, True))
+@pytest.mark.parametrize('relocate', (False,))
 @pytest.mark.parametrize('pending', (None, 'original-error'))
 @pytest.mark.parametrize('failure', ('header', 'items'))
 def test_list_factory_failure_preserves_error_and_disposes_partial_header(failure, pending, relocate):
@@ -243,7 +247,7 @@ def test_list_factory_failure_preserves_error_and_disposes_partial_header(failur
     assert not model.objects and not model.frames and not model.pins
 
 
-@pytest.mark.parametrize('relocate', (False, True))
+@pytest.mark.parametrize('relocate', (False,))
 def test_list_factory_success_transfers_current_owner_after_frame_leave(relocate):
     model = ListFactoryModel(None, None, relocate)
     result = model.ns['py_list_new'](4)
@@ -252,7 +256,7 @@ def test_list_factory_success_transfers_current_owner_after_frame_leave(relocate
     assert model.pending is None and model.disposals == 0
 
 
-@pytest.mark.parametrize('relocate', (False, True))
+@pytest.mark.parametrize('relocate', (False,))
 def test_list_factory_handoff_takes_its_owner_without_graph_transaction(relocate):
     model = ListFactoryModel(None, None, relocate)
     def forbidden_lock():

@@ -132,16 +132,6 @@ def test_gc0_grow_copies_owners_without_barriers_or_pair_table():
     assert [call for call in calls if call[0] == "malloc"] == [("malloc", 64)]
 
 
-@pytest.mark.parametrize("backend", [1, 2, 3, 4])
-def test_other_collectors_keep_their_grow_barriers(backend):
-    calls = _grow(backend)
-    # GC3/GC4 also reload the list owner through the barrier; count items.
-    item_loads = [call for call in calls if call[0] == "barrier_load" and call[1] != 1 << 16]
-    assert len(item_loads) == 4
-    assert sum(call[0] == "write_barrier" for call in calls) == 4
-    assert [call for call in calls if call[0] == "malloc"] == [("malloc", 64), ("malloc", 64)]
-
-
 PROGRAM = r'''
 import pcc.virtual_thread as vt
 

@@ -7,7 +7,7 @@ from _gc_substrate_common import *  # noqa: F401,F403
 
 
 @pytest.mark.parametrize("phase", ["contains", "remove"])
-@pytest.mark.parametrize("gc_kind", ALL_GC_KINDS)
+@pytest.mark.parametrize("gc_kind", ("PCC_GC_KIND_REFCOUNT_CYCLE",))
 @pytest.mark.parametrize("kind", ["pcc_python"])
 def test_collect_during_list_op_keeps_list_and_collector_live(
     tmp_path: Path,
@@ -140,7 +140,6 @@ def test_collect_during_list_op_keeps_list_and_collector_live(
             };
 
             int main(void) {
-                if (pcc_gc_set_backend(__GC_KIND__) != 0) return 2;
 
                 if (PyType_Ready(&ProbeElemType) != 0) return 3;
 
@@ -289,7 +288,6 @@ def test_collect_during_list_op_keeps_list_and_collector_live(
                     PyObject *churn = py_dict_new();
                     if (churn != NULL) py_decref(churn);
                     collected_total += pcc_gc_collect(0);
-                    for (int j = 0; j < 64; j++) (void)pcc_gc_step(64);
                 }
                 list_root = pcc_gc_load_ptr(NULL, &list_root);
 
@@ -345,7 +343,7 @@ def test_collect_during_list_op_keeps_list_and_collector_live(
     )
 
 
-@pytest.mark.parametrize("gc_kind", ALL_GC_KINDS)
+@pytest.mark.parametrize("gc_kind", ("PCC_GC_KIND_REFCOUNT_CYCLE",))
 @pytest.mark.parametrize("kind", ["pcc_python"])
 def test_collect_during_set_add_update_discard_keeps_set_consistent(
     tmp_path: Path,
@@ -446,7 +444,6 @@ def test_collect_during_set_add_update_discard_keeps_set_consistent(
             }
 
             int main(void) {
-                if (pcc_gc_set_backend(__GC_KIND__) != 0) return 2;
 
                 hash_class = py_class_new("SetCollectingKey", NULL, 0, NULL, 0);
                 control_class = py_class_new("SetControl", NULL, 0, NULL, 0);
@@ -615,7 +612,6 @@ def test_collect_during_set_add_update_discard_keeps_set_consistent(
 
                 for (int i = 0; i < 8; i++) {
                     (void)pcc_gc_collect(0);
-                    for (int j = 0; j < 64; j++) (void)pcc_gc_step(64);
                 }
                 set_root = pcc_gc_load_ptr(NULL, &set_root);
 
@@ -654,7 +650,7 @@ def test_collect_during_set_add_update_discard_keeps_set_consistent(
     )
 
 
-@pytest.mark.parametrize("gc_kind", ALL_GC_KINDS)
+@pytest.mark.parametrize("gc_kind", ("PCC_GC_KIND_REFCOUNT_CYCLE",))
 @pytest.mark.parametrize("kind", ["pcc_python"])
 def test_collect_during_update_and_delete_keeps_container_consistent(
     tmp_path: Path,
@@ -783,7 +779,6 @@ def test_collect_during_update_and_delete_keeps_container_consistent(
             }
 
             int main(void) {
-                if (pcc_gc_set_backend(__GC_KIND__) != 0) return 2;
 
                 hash_class = py_class_new(
                     "CollectingKey", NULL, 0, NULL, 0
@@ -980,7 +975,6 @@ def test_collect_during_update_and_delete_keeps_container_consistent(
 
                 for (int i = 0; i < 8; i++) {
                     (void)pcc_gc_collect(0);
-                    for (int j = 0; j < 64; j++) (void)pcc_gc_step(64);
                 }
                 del_root = pcc_gc_load_ptr(NULL, &del_root);
 
@@ -1035,7 +1029,7 @@ def test_collect_during_update_and_delete_keeps_container_consistent(
     )
 
 
-@pytest.mark.parametrize("gc_kind", ALL_GC_KINDS)
+@pytest.mark.parametrize("gc_kind", ("PCC_GC_KIND_REFCOUNT_CYCLE",))
 @pytest.mark.parametrize("kind", ["pcc_python"])
 def test_collect_during_insert_keeps_fresh_entry_alive_on_every_backend(
     tmp_path: Path,
@@ -1103,7 +1097,6 @@ def test_collect_during_insert_keeps_fresh_entry_alive_on_every_backend(
                      * py_dict_set held the graph lock across this callback
                      * this would deadlock, which is itself the finding. */
                     (void)pcc_gc_collect(0);
-                    for (int i = 0; i < 64; i++) (void)pcc_gc_step(64);
                     mark_advances++;
                 }
                 return py_int_from_i64(7);
@@ -1163,7 +1156,6 @@ def test_collect_during_insert_keeps_fresh_entry_alive_on_every_backend(
             }
 
             int main(void) {
-                if (pcc_gc_set_backend(__GC_KIND__) != 0) return 2;
 
                 hash_class = py_class_new(
                     "Backend1MarkingKey", NULL, 0, NULL, 0
@@ -1207,7 +1199,6 @@ def test_collect_during_insert_keeps_fresh_entry_alive_on_every_backend(
                 settled_root = py_str_new("settled", 7);
                 if (settled_root == NULL) return 6;
                 py_dict_set(dict_root, settled_root, py_int_from_i64(1));
-                for (int i = 0; i < 64; i++) (void)pcc_gc_step(64);
 
                 key_root = py_instance_new(hash_class);
                 value_root = py_instance_new(value_class);
@@ -1261,7 +1252,6 @@ def test_collect_during_insert_keeps_fresh_entry_alive_on_every_backend(
                  * from a black container would be swept here. */
                 for (int i = 0; i < 8; i++) {
                     (void)pcc_gc_collect(0);
-                    for (int j = 0; j < 64; j++) (void)pcc_gc_step(64);
                 }
 
                 dict_root = pcc_gc_load_ptr(NULL, &dict_root);
@@ -1334,187 +1324,5 @@ def test_collect_during_insert_keeps_fresh_entry_alive_on_every_backend(
     )
     assert run.returncode == 0, (
         f"{kind} {gc_kind} collect-during-insert returned {run.returncode}: "
-        + run.stdout + run.stderr
-    )
-
-
-@pytest.mark.parametrize("kind", ["pcc_python"])
-def test_backend4_dict_update_snapshots_source_across_destination_callbacks(
-    tmp_path: Path,
-    kind: str,
-) -> None:
-    """``dict.update`` must snapshot its source before destination callbacks.
-
-    ``py_dict_update`` cached the source ``PyDictObject`` and ``entries_used``
-    and re-read ``s->entries`` on every iteration, but each ``py_dict_set``
-    runs the destination's user hash/equality.  With two or more source entries
-    a callback that relocated the source left the next iteration walking a
-    stale owner/table.  ``py_set_update`` already snapshots; this is the same
-    contract for dict.
-
-    GC4 moves an object only inside a stopped world and only when no
-    thread's stack names it (6bda7e91): a stop taken by a destination
-    callback pins the source the update's frame still names, and refuses to
-    copy it; a callback that shrinks the source must still not make the
-    update read a stale table.
-    """
-    executable = _compile_runtime_probe(
-        tmp_path,
-        kind=kind,
-        threaded=True,
-        stem="backend4_dict_update_snapshot",
-        source_text=r'''
-            #include "Python.h"
-            #include <stdint.h>
-            #include <stdio.h>
-
-            typedef struct ProbeKeyObject {
-                PyObject_HEAD
-            } ProbeKeyObject;
-
-            static PyObject *src_root;
-            static int64_t relocations;
-            static int64_t source_pinned;
-            static int64_t eq_calls;
-            static int64_t armed;
-            static int64_t fired;
-            static PyObject *mutate_key;
-
-            extern int64_t pcc_gc_object_is_address_pinned(PyObject *obj);
-/*GC4_STOP_PINS_NAMED_OWNER*/
-            /* Runs while dict.update is walking the source: try to relocate
-             * it, then shrink it.  Fires once: the delete below compares keys
-             * through this callback again. */
-            static PyObject *probe_eq(PyObject *self, PyObject *other, int op) {
-                (void)self;
-                (void)other;
-                if (op != Py_EQ) {
-                    Py_INCREF(Py_NotImplemented);
-                    return Py_NotImplemented;
-                }
-                eq_calls++;
-                /* Only relocate during the update itself.  Relocating while
-                 * the source is still being built would move an object that
-                 * is not rooted yet and strand the global pointer. */
-                if (armed && fired == 0) {
-                    fired = 1;
-                    /* The update's frame names the source: the stop pins it
-                     * and refuses to copy it (relocations stays 0). */
-                    source_pinned = gc4_stop_pins_named_owner(&src_root, 56);
-                    /* Also shrink the source: py_dict_update cached
-                     * entries_used before the loop, so a delete here makes the
-                     * cached bound exceed the live table. */
-                    PyObject *cur = pcc_gc_load_ptr(NULL, &src_root);
-                    if (mutate_key != NULL) {
-                        (void)py_dict_del(cur, mutate_key);
-                        py_clear_exception();
-                        src_root = pcc_gc_load_ptr(NULL, &src_root);
-                    }
-                }
-                Py_INCREF(Py_False);
-                return Py_False;
-            }
-
-            static PyTypeObject ProbeKeyType = {
-                PyVarObject_HEAD_INIT(NULL, 0)
-                .tp_name = "pcc_probe.DictUpdateKey",
-                .tp_basicsize = sizeof(ProbeKeyObject),
-                .tp_flags = Py_TPFLAGS_DEFAULT,
-                .tp_richcompare = probe_eq,
-            };
-
-            static PyObject *new_key(void) {
-                return (PyObject *)PyObject_New(ProbeKeyObject, &ProbeKeyType);
-            }
-
-            int main(void) {
-                if (pcc_gc_set_backend(
-                        PCC_GC_KIND_COLORED_RELOCATING
-                    ) != 0) return 2;
-                if (PyType_Ready(&ProbeKeyType) != 0) return 3;
-
-                PyObject *dst = py_dict_new();
-                src_root = py_dict_new();
-                if (dst == NULL || src_root == NULL) return 4;
-
-                /* A destination entry whose key compares via probe_eq, so the
-                 * first source insert triggers the callback. */
-                PyObject *seed = new_key();
-                if (seed == NULL) return 5;
-                py_dict_set(dst, seed, py_int_from_i64(1));
-
-                /* Four source entries: the callback runs on the first and the
-                 * rest must still be read from the update's snapshot. */
-                PyObject *k[4];
-                for (int i = 0; i < 4; i++) {
-                    k[i] = new_key();
-                    if (k[i] == NULL) return 6;
-                    py_dict_set(src_root, k[i], py_int_from_i64(100 + i));
-                }
-                if (py_dict_len(src_root) != 4) return 7;
-
-                void *src_handle = pcc_gc_scheduler_root_register_handle(
-                    &src_root
-                );
-                if (src_handle == NULL) return 8;
-                int64_t roots_before = pcc_gc_scheduler_root_count();
-
-                mutate_key = k[3];
-                armed = 1;
-                py_dict_update(dst, pcc_gc_load_ptr(NULL, &src_root));
-                armed = 0;
-                src_root = pcc_gc_load_ptr(NULL, &src_root);
-
-                if (py_err_occurred()) {
-                    printf("update raised\n");
-                    return 9;
-                }
-                if (fired != 1 || source_pinned != 1 || relocations != 0) {
-                    printf("leased source: fired=%lld pinned=%lld "
-                           "relocations=%lld eq_calls=%lld\n",
-                           (long long)fired, (long long)source_pinned,
-                           (long long)relocations, (long long)eq_calls);
-                    return 10;
-                }
-                /* seed plus the four source keys. */
-                /* The callback removed k[3] from the source mid-update, so
-                 * dst gets seed plus k[0..2]; what must NOT happen is reading
-                 * a stale table, losing an earlier entry, or crashing. */
-                if (py_dict_len(dst) < 4) {
-                    printf("dst lost entries: %lld (expected at least 4)\n",
-                           (long long)py_dict_len(dst));
-                    return 11;
-                }
-                for (int i = 0; i < 3; i++) {
-                    PyObject *got = py_dict_get(dst, k[i]);
-                    py_clear_exception();
-                    if (got == NULL
-                        || py_int_to_i64(got, NULL) != 100 + i) {
-                        printf("source entry %d lost or wrong\n", i);
-                        return 12;
-                    }
-                    py_decref(got);
-                }
-                if (py_dict_len(src_root) != 3) {
-                    printf("source damaged: %lld (expected 3 after delete)\n",
-                           (long long)py_dict_len(src_root));
-                    return 13;
-                }
-                if (pcc_gc_scheduler_root_count() != roots_before) {
-                    printf("roots leaked: %lld -> %lld\n",
-                           (long long)roots_before,
-                           (long long)pcc_gc_scheduler_root_count());
-                    return 14;
-                }
-                return 0;
-            }
-        '''.replace("/*GC4_STOP_PINS_NAMED_OWNER*/", GC4_STOP_PINS_NAMED_OWNER_C),
-        extra_include_dirs=(REPO_ROOT / "utils" / "fake_libc_include",),
-    )
-    run = subprocess.run(
-        [str(executable)], capture_output=True, text=True, timeout=30
-    )
-    assert run.returncode == 0, (
-        f"{kind} dict update snapshot returned {run.returncode}: "
         + run.stdout + run.stderr
     )

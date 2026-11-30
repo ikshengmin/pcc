@@ -174,18 +174,6 @@ def test_stable_known_preserves_header_guards(state):
 
 
 # Only GC4 relocates and takes the relocation read (03cbd1849).
-@pytest.mark.parametrize('backend', (4,))
-def test_public_read_keeps_its_own_node_across_other_object_release(backend):
-    model = Nodes()
-    model.store('pcc_gc_backend_selected', 0, backend)
-    model.arm_shift(retire_neighbor=True)
-    assert model.call('pcc_gc_note_relocation_read', model.kept) == model.kept
-    assert model.nodes[model.neighbor] in model.freed
-    # Only the two injected writers took the graph lock; a known live,
-    # unforwarded object still returns before the read's locked resolver.
-    assert model.events.count('lock') == model.events.count('unlock') == 2
-
-
 def test_slot_hint_does_not_lose_known_object_after_shift():
     model = Nodes(neighbor=False)
     model.store(model.kept, 12, 2048)

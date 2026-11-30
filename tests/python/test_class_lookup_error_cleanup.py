@@ -62,7 +62,7 @@ class _LookupCleanupModel(SpecialCallModel):
         )
         _functions(
             RUNTIME / "freestanding_gc_root_operations.py",
-            {"pcc_gc_pin", "pcc_gc_unpin", "pcc_gc_take_pinned_slot"},
+            {"pcc_gc_pin", "pcc_gc_unpin", "pcc_gc_take_pinned_slot", "pcc_gc_take_slot"},
             self.ns,
         )
 
@@ -106,10 +106,7 @@ class _LookupCleanupModel(SpecialCallModel):
         saved_error = self.slots + 7 * self.abi.C_POINTER_SIZE
         assert saved_error in self.registered.values()
         assert self.load(saved_error) == self.original
-        assert (
-            self.load(self.original, self.abi.PYOBJECTHEADER_FLAGS_OFFSET)
-            & self.abi.PY_FLAG_GC_PINNED
-        )
+        # One collector: the saved slot's reference keeps it; no pin.
         # The slot-6 alias was already released. TLS and the saved slot are
         # now the only owners, so replacing TLS would destroy an unheld error.
         assert self.references[self.original] == 2
@@ -122,10 +119,6 @@ class _LookupCleanupModel(SpecialCallModel):
         assert value == self.original, "cleanup restored the wrong exception"
         assert self.references[value] == 1
         assert self.slots + 7 * self.abi.C_POINTER_SIZE in self.registered.values()
-        assert (
-            self.load(value, self.abi.PYOBJECTHEADER_FLAGS_OFFSET)
-            & self.abi.PY_FLAG_GC_PINNED
-        )
         self.restored.append(value)
         self.retain(value)
         self.set_error_owned(value)

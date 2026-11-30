@@ -135,7 +135,7 @@ class ProtocolModel:
         return _FORWARDING if self.forwarded and value == _OBJECT else 0
 
 
-@pytest.mark.parametrize("backend", [0, 1, 2])
+@pytest.mark.parametrize("backend", (0,))
 @pytest.mark.parametrize("value", [0, 7, _OBJECT])
 def test_nonmoving_owner_resolution_needs_no_pointer_index(backend, value):
     model = ProtocolModel(backend)
@@ -157,46 +157,6 @@ def test_nonmoving_resolver_keeps_uninitialized_and_checked_paths(settings):
 
 
 # Only GC4 relocates (03cbd1849); GC3 is nonmoving like GC1/GC2.
-@pytest.mark.parametrize("backend", [4])
-@pytest.mark.parametrize("known", [False, True])
-def test_moving_resolution_keeps_the_owning_slot_transfer(backend, known):
-    model = ProtocolModel(backend)
-    model.store(_RESULT_SLOT, 0, _OBJECT)
-    model.store(_OBJECT, 12, 2048 | 64)
-    model.store(_FORWARDING, 8, _RELOCATED)
-    model.known = known
-    model.forwarded = True
-    model.store("pcc_gc_forwarding_population", 0, 1)
-    assert model.ns["pcc_gc_resolve_root_slot_unlocked"](_RESULT_SLOT, 0) == _RELOCATED
-    assert model.load(_RESULT_SLOT) == _RELOCATED
-    expected = [
-        ("object-index", _OBJECT), ("forwarding-index", _OBJECT),
-        ("forwarding-index", _RELOCATED), ("object-index", _RELOCATED),
-    ]
-    assert model.events == expected
-
-
-@pytest.mark.parametrize("backend", [4])
-@pytest.mark.parametrize("known", [False, True])
-def test_moving_borrowed_resolution_rewrites_without_owner_transfer(backend, known):
-    model = ProtocolModel(backend)
-    model.store(_OBJECT, 12, 2048 | 64)
-    model.store(_FORWARDING, 8, _RELOCATED)
-    model.known = known
-    model.forwarded = True
-    model.store("pcc_gc_forwarding_population", 0, 1)
-    before = dict(model.memory)
-    assert model.ns["pcc_gc_resolve_borrowed_root_slot_unlocked"](
-        _SLOTS, _INDEX * 8,
-    ) == _RELOCATED
-    assert model.memory == {**before, (_RESULT_SLOT, 0): _RELOCATED}
-    assert model.events == [
-        ("object-index", _OBJECT), ("forwarding-index", _OBJECT),
-        ("forwarding-index", _RELOCATED), ("object-index", _RELOCATED),
-    ]
-    assert model.error == "pending exception"
-
-
 def test_nonmoving_gc3_resolution_returns_the_object_without_lookups():
     # GC3 keeps every object at its address (03cbd1849): even a stale
     # forwarding entry is not consulted, and neither slot changes.
@@ -228,27 +188,6 @@ def test_gc0_adoption_preserves_owner_pin_and_pending_exception(adopt, prior_pin
     assert model.memory == before
     assert model.events == []
     assert model.error == "pending exception"
-
-
-@pytest.mark.parametrize("adopt", ["_special_adopt", "_named_adopt"])
-@pytest.mark.parametrize("backend", [1, 2, 3, 4])
-def test_other_collectors_keep_the_lease_until_the_owner_is_dropped(adopt, backend):
-    model = ProtocolModel(backend)
-    model.store(_RESULT_SLOT, 0, _OBJECT)
-    assert model.ns[adopt](_SLOTS, _TOKENS, _INDEX) == 0
-    current = _RELOCATED if backend >= 3 else _OBJECT
-    token = model.acquire_status
-    assert model.load(_RESULT_SLOT) == current
-    assert model.load(_TOKEN_SLOT) == token
-    assert model.events == [
-        ("acquire", _RESULT_SLOT), ("lock",),
-        ("barrier", 0, _RESULT_SLOT, current), ("unlock",),
-    ]
-    model.ns[adopt.replace("adopt", "drop")](_SLOTS, _TOKENS, _INDEX)
-    assert model.events[-2:] == [
-        ("release", _RESULT_SLOT, token), ("clear", _RESULT_SLOT, current),
-    ]
-    assert model.load(_RESULT_SLOT) == 0 and model.load(_TOKEN_SLOT) == 0
 
 
 @pytest.mark.parametrize("adopt", ["_special_adopt", "_named_adopt"])
