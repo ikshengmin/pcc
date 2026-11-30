@@ -112,9 +112,9 @@ def test_worker_gc_phase_exact_callsite_no_runtime_changes():
     assert len(flags) == 1 and 'worker_timing' in ast.unparse(flags[0].test)
     assert imports[0] in list(ast.walk(flags[0]))
     calls = [node for node in ast.walk(worker) if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) and node.func.value.id == 'worker_gc_timing']
-    assert len(calls) == 6
+    assert len(calls) == 8
     phases = [(node.func.attr, node.args[1].value) for node in calls]
-    assert sorted(phases) == sorted((op, phase) for phase in ('ast', 'infer', 'frontend_generate') for op in ('begin', 'complete'))
+    assert sorted(phases) == sorted((op, phase) for phase in ('ast', 'infer', 'frontend_generate', 'backend_call') for op in ('begin', 'complete'))
     # No diagnostic collect/reset/trim/log API; actual existing host-batch collect unchanged.
     source = Path(memory.__file__).read_text()
     diagnostic = source[source.index('class WorkerGcPhaseTiming'):]
@@ -190,3 +190,48 @@ def test_worker_gc_phase_gate_cancellation_propagates(monkeypatch):
              'os': SimpleNamespace(environ={'PCC_PROFILE_WORKER_GC': '1'})}
     with pytest.raises(KeyboardInterrupt):
         exec(code, state)
+
+
+def test_worker_gc_backend_call_existing_metric_contract(monkeypatch):
+    _native(monkeypatch)
+    seen, reads = [], []
+    counter = {metric: 100 for metric in memory._WORKER_GC_COUNTER_IDS}
+
+    def read(metric):
+        reads.append(metric)
+        return counter[metric]
+
+    monkeypatch.setattr(memory, "_worker_gc_metric", read)
+    monkeypatch.setattr(memory, "_worker_gc_emit", seen.append)
+    timer = memory.WorkerGcPhaseTiming()
+    timer.begin(214, "backend_call")
+    counter[0] += 23
+    counter[1] += 71
+    counter[120] += 3
+    timer.complete(214, "backend_call")
+    assert reads == list(memory._WORKER_GC_COUNTER_IDS) * 2
+    assert len(seen) == 1
+    assert "index=214 phase=backend_call gc_available=1" in seen[0]
+    assert "gc_allocations_delta=23" in seen[0]
+    assert "gc_write_barriers_delta=71" in seen[0]
+    assert "gc_stw_sum_us_delta=3" in seen[0]
+
+
+def test_worker_gc_backend_call_is_ordinary_indexed_assembly_only():
+    tree = ast.parse(Path(execution.__file__).read_text())
+    worker = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                  and node.name == "run_codegen_worker")
+    route = next(node for node in ast.walk(worker) if isinstance(node, ast.If)
+                 and ast.unparse(node.test) == "not indexed_sidecar_output"
+                 and any("emit_indexed_assembly(" in ast.unparse(child) for child in node.body))
+    first, last = route.body[0], route.body[-1]
+    for node, method in ((first, "begin"), (last, "complete")):
+        assert isinstance(node, ast.If)
+        assert ast.unparse(node.test) == "worker_gc_timing is not None"
+        assert ast.unparse(node.body[0]) == f"worker_gc_timing.{method}(index, 'backend_call')"
+    # Existing sampler subroute remains in this exact owner. No added cache,
+    # section-stream, sidecar or failed-operation completion sites.
+    assert any("backend_asm_sampled(" in ast.unparse(child) for child in route.body)
+    assert not any("emit_x86_64_streamed_module(" in ast.unparse(child)
+                   or "emit_aarch64_darwin_indexed_transport(" in ast.unparse(child)
+                   for child in route.body)

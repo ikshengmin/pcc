@@ -1220,6 +1220,8 @@ def run_codegen_worker(
                             if phase_timing is not None:
                                 phase_timing.add(2, phase_started)
                         elif not indexed_sidecar_output:
+                            if worker_gc_timing is not None:
+                                worker_gc_timing.begin(index, "backend_call")
                             phase_started = phase_timing.start() if phase_timing is not None else 0
                             if (worker_cpu_pc_request is not None and worker_cpu_pc_request['asm']
                                     and worker_cpu_pc_request['phase'] == 'backend_call'
@@ -1248,6 +1250,8 @@ def run_codegen_worker(
                                 )
                             if phase_timing is not None:
                                 phase_timing.add(2, phase_started)
+                            if worker_gc_timing is not None:
+                                worker_gc_timing.complete(index, "backend_call")
                         if (
                             release_direct_frontend
                             and emit_direct

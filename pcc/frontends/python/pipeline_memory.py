@@ -147,7 +147,7 @@ _WORKER_GC_GAUGE_NAMES = (
     "debt_bytes_end", "max_recorded_pause_us_since_reset_end",
     "max_stw_us_since_reset_end",
 )
-_WORKER_GC_PHASES = ("ast", "infer", "frontend_generate")
+_WORKER_GC_PHASES = ("ast", "infer", "frontend_generate", "backend_call")
 
 
 def _worker_gc_emit(line: str) -> None:
