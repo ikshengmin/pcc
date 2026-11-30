@@ -608,3 +608,159 @@ def test_array_field_constructor_bounds_admit_only_exact_literal_endpoints(count
     program = compile_source(source)
     assert program.managed_runtime and program.emit_object().startswith(b"\x7fELF")
     assert "@pcc_rt_managed_ref_store" in str(program.module)
+
+
+# Unchanged original paired-loop prefix; reference fields and methods remain
+# excluded rather than approximated by this reduced source program.
+TABLE_LOOP_PREFIX = """    int x = 1;
+    for (int i = 0; i < size; i++) {
+      expTable[i] = x;
+      x *= 2; // 2 (the polynomial x) is a primitive element
+      if (x >= size) {
+        x ^= primitive;
+        x &= size - 1;
+      }
+    }
+    for (int i = 0; i < size - 1; i++) {
+      logTable[expTable[i]] = i;
+    }
+"""
+TABLE_LOOP_CASES = (
+    ("AZTEC_DATA_12", "0b1000001101001", 4096, 1),
+    ("AZTEC_DATA_10", "0b10000001001", 1024, 1),
+    ("AZTEC_DATA_6", "0b1000011", 64, 1),
+    ("AZTEC_PARAM", "0b10011", 16, 1),
+    ("QR_CODE_FIELD_256", "0b100011101", 256, 0),
+    ("DATA_MATRIX_FIELD_256", "0b100101101", 256, 1),
+    ("EMPTY", "-1", 0, 1),
+    ("SINGLE", "-1", 1, 1),
+    ("ODD", "-2147483648", 3, 1),
+)
+TABLE_LOOP_CONSTRUCTOR = ARRAY_FIELD_CONSTRUCTOR.replace(
+    "    logTable = new int[size];\n", "    logTable = new int[size];\n" + TABLE_LOOP_PREFIX
+).replace(
+    "  private static final int[] ORDER = {0};", "".join(
+        "  public static final GenericGF " + name + " = new GenericGF(" + primitive + ", " +
+        str(size) + ", " + str(base) + ");\n"
+        for name, primitive, size, base in TABLE_LOOP_CASES
+    ) + "  private static final int[] ORDER = {0};"
+).replace(
+    "  static int order(){return ORDER[0];}",
+    "  static int order(){return ORDER[0];}\n  static GenericGF table(int n){" +
+    "".join("if(n==" + str(i) + ")return " + case[0] + ";" for i, case in enumerate(TABLE_LOOP_CASES)) +
+    "return null;}"
+)
+
+
+def expected_gf_tables(primitive, size):
+    exp, log = [0] * size, [0] * size
+    x = 1
+    for i in range(size):
+        exp[i] = x
+        x *= 2
+        if x >= size:
+            x = (x ^ primitive) & (size - 1)
+    for i in range(size - 1):
+        log[exp[i]] = i
+    return exp, log
+
+
+def test_zxing_original_paired_table_loops_owned_ir(monkeypatch):
+    import hashlib
+    from pathlib import Path
+    original = (Path(__file__).resolve().parents[2] /
+        "projects/zxing-3.5.4/core/src/main/java/com/google/zxing/common/reedsolomon/GenericGF.java").read_bytes()
+    assert hashlib.sha256(original).hexdigest() == "512a921b17327a5f4228a203e8dc73cb8c9dff9d6f9a8a9094afd5654aa4a982"
+    assert TABLE_LOOP_PREFIX.encode() in original and TABLE_LOOP_PREFIX in TABLE_LOOP_CONSTRUCTOR
+    for name, primitive, size, base in TABLE_LOOP_CASES[:6]:
+        declaration = "public static final GenericGF " + name + " = new GenericGF(" + primitive + ", " + str(size) + ", " + str(base) + ");"
+        assert declaration.encode() in original and declaration in TABLE_LOOP_CONSTRUCTOR
+    forbid_bytecode_or_external_owner(monkeypatch)
+    program = compile_source(TABLE_LOOP_CONSTRUCTOR, filename="GenericGF.java")
+    assert program.managed_runtime and program.emit_object().startswith(b"\x7fELF")
+    text = str(program.module)
+    assert "java_gf_exp_test" in text and "java_gf_log_test" in text
+    assert "icmp slt i32" in text and "icmp sge i32" in text
+    assert "@pcc_rt_managed_ref_load" in text and "@pcc_rt_managed_ref_store" in text
+    assert "py_cpy_" not in text
+
+
+@pytest.mark.parametrize("old,new", (
+    ("int x = 1;", "int x = 2;"),
+    ("int x = 1;", "int primitive = 1;"),
+    ("i < size; i++", "i <= size; i++"),
+    ("i < size; i++", "i < size; i--"),
+    ("expTable[i] = x;", "logTable[i] = x;"),
+    ("expTable[i] = x;", "expTable[i+1] = x;"),
+    ("x *= 2;", "x *= 3;"),
+    ("if (x >= size)", "if (x > size)"),
+    ("x &= size - 1;", "x &= size;"),
+    ("logTable[expTable[i]] = i;", "logTable[expTable[i]+1] = i;"),
+    ("i < size - 1; i++", "i < size; i++"),
+    ("logTable[expTable[i]] = i;", "expTable[logTable[i]] = i;"),
+    ("logTable = new int[size];", "logTable = new int[primitive];"),
+))
+def test_zxing_paired_loop_boundary_fails_closed_before_ir(old, new, monkeypatch):
+    from pcc.frontends.java.source_lowering import SourceLowerer
+    monkeypatch.setattr(SourceLowerer, "lower", lambda *_: pytest.fail("unproved loops reached IR"))
+    with pytest.raises(JavaError):
+        compile_source(TABLE_LOOP_CONSTRUCTOR.replace(old, new, 1), filename="GenericGF.java")
+
+
+@pytest.mark.parametrize("mutation", ("condition", "index", "mask", "local-binding"))
+def test_zxing_paired_loop_revalidates_actual_ast(mutation):
+    from pcc.frontends.java.source_lowering import SourceLowerer
+    from pcc.frontends.java.source_project import SourceProject
+    from pcc.frontends.java.source_syntax import SourceParser
+    program = SourceParser(TABLE_LOOP_CONSTRUCTOR, "GenericGF.java").parse()
+    project = SourceProject([program]).analyze()
+    local, first, second = program.constructors[0].body.children[-3:]
+    if mutation == "condition":
+        first.children[1].value = "<="
+    elif mutation == "index":
+        second.children[3].children[0].children[0].children[1].kind = "integer"
+    elif mutation == "mask":
+        first.children[3].children[2].children[1].children[1].children[0].children[0].value = "primitive"
+    else:
+        local.symbol = program.constructors[0].parameters[0]
+    with pytest.raises(UnsupportedJava):
+        SourceLowerer(program, "x86_64-unknown-linux-gnu", project.programs).lower(("run", "()I"))
+
+
+@pytest.mark.integration
+@pytest.mark.xdist_group(name="java-raw-reference")
+@pytest.mark.pcc_gate(unavailable=None if os.environ.get("PCC_JAVA_RAW_REFERENCE") else
+                      "select an existing development JDK with PCC_JAVA_RAW_REFERENCE")
+def test_zxing_paired_loop_identical_source_selected_jdk(tmp_path):
+    from pathlib import Path
+    from tests.java.test_source_raw_reference import JVM_LIMITS, record_process, tool_identity
+    java = Path(os.environ["PCC_JAVA_RAW_REFERENCE"]).resolve(strict=True)
+    before = tool_identity(java)
+    source = tmp_path / "GenericGF.java"
+    source.write_bytes(TABLE_LOOP_CONSTRUCTOR.encode())
+    observer = tmp_path / "PccTableObserve.java"
+    observer.write_text("""public class PccTableObserve {
+      public static void main(String[] args) throws Exception {
+        var exp=GenericGF.class.getDeclaredField("expTable");exp.setAccessible(true);
+        var log=GenericGF.class.getDeclaredField("logTable");log.setAccessible(true);
+        for(int i=0;i<""" + str(len(TABLE_LOOP_CASES)) + """;i++){
+          var x=GenericGF.table(i);
+          int[] a=(int[])exp.get(x),b=(int[])log.get(x);
+          System.out.println(a!=b);
+          System.out.println(java.util.Arrays.toString(a));
+          System.out.println(java.util.Arrays.toString(b));
+        }
+      }
+    }""")
+    compiler = record_process((str(java), *JVM_LIMITS, "--module", "jdk.compiler/com.sun.tools.javac.Main",
+                               "-proc:none", "-encoding", "UTF-8", "-source", "21", "-target", "21",
+                               "-classpath", str(tmp_path), "-d", str(tmp_path), str(source), str(observer)),
+                              tmp_path, "compile", 20)
+    assert compiler[0] == 0, compiler
+    actual = record_process((str(java), *JVM_LIMITS, "-cp", str(tmp_path), "PccTableObserve"), tmp_path, "execute", 20)
+    expected = []
+    for _, primitive, size, _ in TABLE_LOOP_CASES:
+        a, b = expected_gf_tables(int(primitive, 0), size)
+        expected.extend(("true", str(a), str(b)))
+    assert actual == (0, ("\n".join(expected)+"\n").encode(), b"")
+    assert source.read_bytes() == TABLE_LOOP_CONSTRUCTOR.encode() and tool_identity(java) == before

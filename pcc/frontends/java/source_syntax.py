@@ -1089,8 +1089,9 @@ class SourceParser:
             operation = self.take().text
             children = [] if operation in ("++", "--") else [self.expression()]
             return Node("assign", name, operation, children)
-        expression = self.expression(1, statement_target=True) if self.class_model else self.expression()
-        if self.class_model and self.peek().text in ASSIGNMENTS | {"++", "--"}:
+        constructor_table = bool(self.native_constructor_depth)
+        expression = self.expression(1, statement_target=True) if self.class_model or constructor_table else self.expression()
+        if (self.class_model or constructor_table) and self.peek().text in ASSIGNMENTS | {"++", "--"}:
             operation = self.take()
             target = expression
             while target.kind == "group":

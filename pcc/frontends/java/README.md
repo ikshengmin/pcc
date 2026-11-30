@@ -142,11 +142,21 @@ proves the size by an actual nonnegative int literal within the existing
 the shared traced reference slots; temporary child roots are retired only
 after successful storage, and failure drops unpublished owners. A direct
 same-class known-nonnull static reference may read the child array length
-via a checked rooted load. No general array field access, element mutation,
-constructor loops, reference-typed instance fields or dynamic sizes are
-admitted. The reduced ZXing component retains the original three scalar and
-two array declarations/first five assignments: the untouched whole project
-remains unsupported.
+via a checked rooted load. Following the exact two array allocations of
+the reduced ZXing GenericGF constructor, the paired-loop slice admits
+the original `int x=1`, exponent-table recurrence and logarithm-table
+inversion, with exact lexical binding and complete body revalidation before
+native emission. Both arrays use the same proved nonnegative literal size
+within 65536. The exponent loop's signed int doubling is bounded and masking
+forces every subsequent exponent into the array extent; sizes zero and one
+have an empty logarithm loop. The first loop's store and second loop's
+indirect store preserve source order. Both child arrays remain independently
+rooted through the private loops, and no raw payload escapes. No general array
+field access, element mutation, arbitrary constructor loops, other reference
+fields or dynamic sizes are admitted. The reduced component retains the
+original three scalar and two array declarations, first five assignments and
+paired loops: the later GenericGFPoly constructions and untouched whole project
+remain unsupported.
 The richer separate class model keeps its existing constructor-body checks.
 
 Complete unchanged source maps exercise this static native path and independent

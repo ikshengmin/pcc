@@ -369,3 +369,81 @@ def test_array_field_constructor_native_child_edges_survive_collection(tmp_path,
     result = subprocess.run([str(executable)], capture_output=True, timeout=8)
     assert (result.returncode, result.stdout, result.stderr) == (0, b"", b"")
     assert object_identity(ROOT, selected.parent) == identity
+
+
+@pytest.mark.integration
+@pytest.mark.xdist_group(name="java-managed-reference")
+@pytest.mark.pcc_gate(probe=lambda: bool(os.environ.get("PCC_RUNTIME_ARCHIVE")) and
+                      (os.environ.get("PCC_CI_REQUIRE_JAVA_MANAGED_INPUT")=="1" or bool(os.environ.get("PCC_JAVA_MANAGED_OBJECT"))) and sys.platform=="linux"
+                      and platform.machine()=="x86_64")
+def test_zxing_paired_table_loops_native_values_and_gc(tmp_path, monkeypatch):
+    from pcc.driver.project import TranslationUnit
+    from pcc.frontends.c.evaluator.c_evaluator import CEvaluator
+    from scripts.ci_validation_java_managed import object_identity
+    from tests.owned_runtime_c_fixture import admitted_runtime
+    from tests.java.test_source_frontend import forbid_bytecode_or_external_owner
+    from tests.java.test_source_managed_reference_calls import TABLE_LOOP_CONSTRUCTOR, TABLE_LOOP_CASES
+
+    archive = admitted_runtime()
+    selected = Path(os.environ["PCC_JAVA_MANAGED_OBJECT"]).resolve(strict=True)
+    identity = object_identity(ROOT, selected.parent)
+    local = tmp_path / selected.name
+    payload = selected.read_bytes()
+    assert hashlib.sha256(payload).hexdigest() == identity["sha256"]
+    local.write_bytes(payload)
+    with monkeypatch.context() as patch:
+        forbid_bytecode_or_external_owner(patch)
+        program = compile_sources({"GenericGF.java": TABLE_LOOP_CONSTRUCTOR}, entry_class="GenericGF")
+        assert program.managed_runtime
+        obj = tmp_path / "actual-paired-table.o"
+        obj.write_bytes(program.emit_object())
+        table = method_symbol("GenericGF", "table", "(I)LGenericGF;")
+        make = method_symbol("GenericGF", "make", "()LGenericGF;")
+        order = method_symbol("GenericGF", "order", "()I")
+        cases = ",".join("{"+str(int(p,0))+","+str(n)+","+str(b)+"}" for _,p,n,b in TABLE_LOOP_CASES)
+        observer = (
+            "extern int "+program.entry_symbol+"(void);"
+            "extern void *"+table+"(int);extern void *"+make+"(void);extern int "+order+"(void);"
+            "extern long pcc_gc_scheduler_root_count(void);"
+            "extern long pcc_rt_managed_collect(void);"
+            "extern int pcc_rt_managed_identity_equal(void *,void *);"
+            "extern void pcc_rt_managed_drop(void *);"
+            "extern void *pcc_rt_managed_data(void *);"
+            "extern long pcc_rt_managed_payload_size(void *);"
+            "extern long pcc_rt_managed_element_count(void *);"
+            "extern int pcc_rt_managed_ref_load(void *,long,void **);"
+            "static int cases[][3]={"+cases+"};"
+            "int main(void){long before=pcc_gc_scheduler_root_count();"
+            "int k=0;for(;k<8;k++){if("+program.entry_symbol+"()!=258)return 1;"
+            "long roots=before+13;if(pcc_gc_scheduler_root_count()!=roots)return 2;"
+            "int j=0;for(;j<"+str(len(TABLE_LOOP_CASES))+";j++){"
+            "void *parent="+table+"(j);if(!parent)return 3;"
+            "int n=cases[j][1],primitive=cases[j][0],base=cases[j][2];"
+            "pcc_rt_managed_collect();int *p=(int*)pcc_rt_managed_data(parent);"
+            "if(p[0]!=n||p[1]!=primitive||p[2]!=base||pcc_rt_managed_payload_size(parent)!=12)return 4;"
+            "void *a=0,*b=0;if(pcc_rt_managed_ref_load(parent,0,&a)||pcc_rt_managed_ref_load(parent,1,&b))return 5;"
+            "if(!a||!b||pcc_rt_managed_identity_equal(a,b)||pcc_gc_scheduler_root_count()!=roots+3)return 6;"
+            "if(pcc_rt_managed_element_count(a)!=n||pcc_rt_managed_element_count(b)!=n)return 7;"
+            "int *exp=(int*)pcc_rt_managed_data(a),*log=(int*)pcc_rt_managed_data(b);"
+            "int expected[4096];int i=0,x=1;for(;i<n;i++)expected[i]=0;"
+            "for(i=0;i<n;i++){if(exp[i]!=x)return 8;"
+            "x*=2;if(x>=n){x^=primitive;x&=n-1;}}"
+            "for(i=0;i<n-1;i++)expected[exp[i]]=i;"
+            "for(i=0;i<n;i++)if(log[i]!=expected[i])return 9;"
+            "pcc_rt_managed_drop(b);pcc_rt_managed_drop(a);pcc_rt_managed_collect();"
+            "if(pcc_gc_scheduler_root_count()!=roots+1||pcc_rt_managed_ref_load(parent,0,&a)||!a)return 10;"
+            "if(pcc_rt_managed_element_count(a)!=n)return 11;"
+            "pcc_rt_managed_drop(a);pcc_rt_managed_drop(parent);"
+            "if(pcc_gc_scheduler_root_count()!=roots)return 12;}"
+            "void *p="+make+"();if(!p||"+order+"()!=13)return 13;"
+            "pcc_rt_managed_drop(p);pcc_rt_managed_collect();"
+            "if(pcc_gc_scheduler_root_count()!=roots)return 14;}return 0;}"
+        )
+        evaluator = CEvaluator(backend="self", target_triple=TARGET)
+        units = evaluator.compile_translation_units([TranslationUnit("observe.c", "observe.c", observer)],
+                                                    use_system_cpp=False, use_compile_cache=False)
+        executable = tmp_path / "observe-paired-table"
+        evaluator.emit_executable(units, str(executable), link_args=[str(obj), str(local), str(archive)])
+    result = subprocess.run([str(executable)], capture_output=True, timeout=8)
+    assert (result.returncode, result.stdout, result.stderr) == (0, b"", b"")
+    assert object_identity(ROOT, selected.parent) == identity

@@ -108,7 +108,7 @@ class NativeReferenceLowering:
         if owner is None:
             owner = lower.method.owner
         program = next(p for p in lower.programs if p.name == owner)
-        from .source_static_constructors import check_static_constructor_declarations, native_constructor_plan, check_constructor_array_arguments
+        from .source_static_constructors import check_static_constructor_declarations, native_constructor_plan, native_constructor_table_plan, check_constructor_array_arguments
         check_static_constructor_declarations(program)
         plan = native_constructor_plan(program, program.constructors[0]) if len(program.constructors) == 1 else None
         if (program.enclosing_name is not None or program.superclass is not None
@@ -174,7 +174,76 @@ class NativeReferenceLowering:
                     builder.store(arguments[index], builder.bitcast(place, lower.i32.as_pointer()), align=4)
                 else:
                     self.construct_array_field(node, result, offset, arguments[index])
+            table = native_constructor_table_plan(program, program.constructors[0], plan)
+            if table is not None:
+                exp_slot, log_slot, size_index, primitive_index = table
+                self.construct_table_loops(result, exp_slot, log_slot, arguments[size_index], arguments[primitive_index])
         return result
+
+    def construct_table_loops(self, parent, exp_slot, log_slot, size, primitive):
+        """Only after the current parsed AST's exact bounded recurrence proof."""
+        lower = self.lowerer
+        builder = lower.builder
+        i32, i64 = lower.i32, ir.IntType(64)
+        zero, one, two = (ir.Constant(i32, n) for n in (0, 1, 2))
+        load = self.external("pcc_rt_managed_ref_load", i32,
+                             [self.pointer, i64, self.pointer.as_pointer()])
+        scratch = self.child_scratch()
+        status = builder.call(load, [parent, ir.Constant(i64, exp_slot), scratch])
+        self.child_failure(status, "java_gf_exp_load", [parent])
+        exp = builder.load(scratch)
+        status = builder.call(load, [parent, ir.Constant(i64, log_slot), scratch])
+        self.child_failure(status, "java_gf_log_load", [exp, parent])
+        log = builder.load(scratch)
+        data = self.external("pcc_rt_managed_data", self.pointer, [self.pointer])
+        # Both arrays have independent owning roots, and the admitted GC0
+        # payload cannot move. No safepoints or calls occur inside either loop.
+        exp_data = builder.bitcast(builder.call(data, [exp]), i32.as_pointer())
+        log_data = builder.bitcast(builder.call(data, [log]), i32.as_pointer())
+        limit = builder.sub(size, one)
+        origin = builder.block
+        exp_test = lower.function.append_basic_block("java_gf_exp_test")
+        exp_body = lower.function.append_basic_block("java_gf_exp_body")
+        exp_mask = lower.function.append_basic_block("java_gf_exp_mask")
+        exp_next = lower.function.append_basic_block("java_gf_exp_next")
+        log_test = lower.function.append_basic_block("java_gf_log_test")
+        log_body = lower.function.append_basic_block("java_gf_log_body")
+        done = lower.function.append_basic_block("java_gf_done")
+        builder.branch(exp_test)
+        builder.position_at_end(exp_test)
+        index = builder.phi(i32)
+        x = builder.phi(i32)
+        index.add_incoming(zero, origin)
+        x.add_incoming(one, origin)
+        builder.cbranch(builder.icmp_signed("<", index, size), exp_body, log_test)
+        builder.position_at_end(exp_body)
+        builder.store(x, builder.gep(exp_data, [builder.sext(index, i64)]), align=4)
+        doubled = builder.mul(x, two)
+        builder.cbranch(builder.icmp_signed(">=", doubled, size), exp_mask, exp_next)
+        builder.position_at_end(exp_mask)
+        reduced = builder.and_(builder.xor(doubled, primitive), limit)
+        builder.branch(exp_next)
+        builder.position_at_end(exp_next)
+        value = builder.phi(i32)
+        value.add_incoming(doubled, exp_body)
+        value.add_incoming(reduced, exp_mask)
+        next_index = builder.add(index, one)
+        builder.branch(exp_test)
+        index.add_incoming(next_index, exp_next)
+        x.add_incoming(value, exp_next)
+        builder.position_at_end(log_test)
+        log_index = builder.phi(i32)
+        log_index.add_incoming(zero, exp_test)
+        builder.cbranch(builder.icmp_signed("<", log_index, limit), log_body, done)
+        builder.position_at_end(log_body)
+        slot = builder.load(builder.gep(exp_data, [builder.sext(log_index, i64)]), align=4)
+        builder.store(log_index, builder.gep(log_data, [builder.sext(slot, i64)]), align=4)
+        new_log_index = builder.add(log_index, one)
+        builder.branch(log_test)
+        log_index.add_incoming(new_log_index, log_body)
+        builder.position_at_end(done)
+        self.drop(log)
+        self.drop(exp)
 
     def child_scratch(self):
         lower = self.lowerer
