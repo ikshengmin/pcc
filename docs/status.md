@@ -8187,9 +8187,25 @@ in the relevant section or issue and removes the entry.
    frontend's actual now-active pass on the full workload; no gate or
    CI change. Release scope.
 
+   2026-12-01 x64 finalizer structural liveness replay: HOLD, no source
+   change. Real class_gen worker capture, 729 functions: frame CPU 3.434s,
+   copy CPU 3.799s out of 46.354s wall; eight largest real copy inputs
+   464389 lines, exact output hashes. Worklist ~1.02M line visits plus
+   464K final scan. Candidate recorded per-instruction dead decisions on
+   worklist visits, skipped unchanged live-out revisits and removed final
+   scan. Host slice 1.268 -> 1.179s (5/5); strict native frozen 95817
+   same-binary five alternating pairs, ten unchanged decode/hash controls:
+   copy median 4.100179 -> 4.099443s (-0.018%, 3/5), total CPU
+   5.694395 -> 5.652281s (-0.74%, 3/5), wall 5.706732 -> 5.668043s,
+   peak RSS 127780 -> 127776 KiB, control CPU 1.544128s. All exact
+   per-function outputs. No meaningful native benefit, no whole stage
+   benefit claimed. Next: structural arena metadata access / function
+   emission allocation on real same-source worker, quantify repeated
+   record access owners and native cost; do not repeat this micro-candidate.
+   Release scope.
+
    Claims:
    - Stage2 complementary same-IR container/TLS backend static attribution: Codex, Linux, 2026-11-27T01:41Z, area selfhost-cross-backend
-   - Stage1/Stage2 x64 finalizer frame/register-copy repeated text analysis, exact real worker capture and structural replay: Codex, Linux, 2026-11-30T21:53Z, area backend-x64-finalizer
 9. **Then: review this mechanism.** Maintainer decision of 2026-11-22: once
    pcc's kernel is stable, the "推进" mechanism in AGENTS.md and this work
    order are reviewed again. The trigger is the fixed point meeting its
