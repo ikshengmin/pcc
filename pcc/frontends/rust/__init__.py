@@ -194,11 +194,8 @@ def _check_and_lower(parsed, *, rustc_check, source, target, overflow_checks, mo
                       module_resolution=parsed.resolution, crate_policy=parsed.crate_policy)
     checker.traits.require_checked_context(rustc_check, source, target.triple, overflow_checks)
     checker.check()
-    # A syntactic macro expansion is not an implementation of std::io. Check
-    # even uninstantiated/unused functions before issuing an owned compilation.
-    for expansion in parsed.macro_expansions:
-        if expansion.name in {'println', 'eprintln'}:
-            raise expansion.missing_runtime()
+    # println!/eprintln! lower through the owned std output writer
+    # (std_output.py): integer, bool and &str Display captures only.
     if rustc_check is None:
         from .reference_admission import reject_unowned_reference_shapes
         reject_unowned_reference_shapes(checker)

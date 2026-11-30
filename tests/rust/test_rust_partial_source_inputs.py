@@ -85,8 +85,8 @@ def test_build_script_style_active_target_cfg_and_static_version_parse_with_miss
     print_plan,version,err_plan=p.macro_expansions
     assert print_plan.literal_pieces==('target={enabled}\n',)
     assert version.value=='1.0.2' and err_plan.captures==('build_version',)
-    with pytest.raises(RustError,match='requires the owned std::io::_print'):
-        compile_rust(s,edition=2024,cfg=TargetPlatformFacts(),env=env,target_triple=GNU)
+    # The &'static str capture is owned Display output now.
+    assert '__pcc_rust_std_write_all' in compile_rust(s,edition=2024,cfg=TargetPlatformFacts(),env=env,target_triple=GNU).ir_text
     with pytest.raises(RustError,match='explicit OwnedRustConfiguration'):
         compile_rust(s,edition=2024,env=env,target_triple=GNU)
 

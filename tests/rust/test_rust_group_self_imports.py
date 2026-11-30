@@ -116,8 +116,9 @@ def test_type_only_alias_cannot_shadow_a_macro_of_the_same_name():
     parser=Parser(src)
     parser.parse()
     assert [(x.name,x.callee) for x in parser.macro_expansions]==[('println',('std','io','_print'))]
-    with pytest.raises(RustError,match=r'owned std::io'):
-        compile_rust(src)
+    # The type-only alias leaves the std macro selected: it lowers to the
+    # owned std output writer.
+    assert '__pcc_rust_std_write_all' in compile_rust(src).ir_text
     # An ordinary alias still cannot prove a macro binding is absent.
     with pytest.raises(RustError,match='same-name import'):
         Parser(src.replace('m::{self as println}','m as println')).parse()

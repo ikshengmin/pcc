@@ -29,8 +29,13 @@ def test_output_plan_is_source_bound_ordered_and_not_a_python_or_c_write(call, c
     assert s[slice(*e.source_span)] == call
     assert e.token.source_path == 'original.rs' and e.token.line == 2
     assert e.value is None
-    with pytest.raises(RustError,match='stream locking and write-error panic'):
-        compile_rust(s)
+    # Owned std output (pcc/frontends/rust/std_output.py): the plan lowers to
+    # its writer; an uncaptured name is an ordinary unknown local.
+    if captures:
+        with pytest.raises(RustError,match='unknown local'):
+            compile_rust(s)
+    else:
+        assert '__pcc_rust_std_write_all' in compile_rust(s).ir_text
 
 
 @pytest.mark.parametrize('call,message', [
@@ -78,8 +83,17 @@ def test_a_macro_rules_println_in_textual_scope_shadows_the_std_macro():
     'fn f(){ if false { println!("would not execute"); } }',
     'mod nested { fn unused(){eprintln!("x");} } fn f(){}',
 ])
-def test_no_codegen_even_in_an_unused_generic_a_dead_branch_or_an_inline_module(s):
-    with pytest.raises(RustError,match='requires the owned std::io::'):
+def test_std_output_in_an_unused_generic_a_dead_branch_or_an_inline_module_is_checked_and_compiles(s):
+    compile_rust(s)
+
+
+@pytest.mark.parametrize('s', [
+    "fn unused<T>(){ let c='c'; println!(\"{c}\"); } fn f(){}",
+    "fn f(){ if false { let c=1.5f64; println!(\"{c}\"); } }",
+    "mod nested { fn unused(){ let c=(1u32,2u32); eprintln!(\"{c}\"); } } fn f(){}",
+])
+def test_unimplemented_display_types_are_rejected_even_where_unreachable(s):
+    with pytest.raises(RustError):
         compile_rust(s)
 
 

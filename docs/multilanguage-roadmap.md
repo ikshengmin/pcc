@@ -140,6 +140,15 @@ recorded separately, and a ledger entry:
    owned `_print` provider for the expanded format plan of integer, bool
    and `&str` Display captures (stdout, then `eprintln!` to stderr), under
    the existing owned admission (no rustc).
+   Done on the host (Claude, 2026-11-30, local Mac, host pcc0): `pcc
+   FILE.rs -o OUT` compiles a crate root with `fn main()` through
+   `pcc/driver/cli_rust_program.py`; println!/eprintln! lower through
+   `pcc/frontends/rust/std_output.py` (integers up to 64 bits, bool, &str;
+   libSystem on Apple arm64, raw system calls on Linux; a failed write exits
+   101 without std's panic text). Six programs match rustc 1.92.0 (exit
+   status, stdout, stderr). Not yet: other Display types, format
+   specifications, panics with std's message, `u64::MAX`-style associated
+   constants, and native pcc1 (the Rust frontend is not in its closure).
 5. Java `public static void main(String[] args)`: startup with an empty
    managed `String[]`, class initialization in JLS 12.4 order, and an owned
    minimal `System.out.println` for `int`, `long`, `boolean` and `String`

@@ -9,7 +9,7 @@ from .iteration import OwnedArrayIteration, StandardIterator
 from .semantics import Binding, Checker, NEVER
 from .syntax import Expr, Function
 from .targets import RustTarget
-from .types import RUST_CHAR
+from .types import RUST_CHAR, RUST_U8
 from .types import STATIC_STR, is_borrowed_str, FixedArrayType, SharedReference, TupleType, integer_bits
 
 
@@ -247,6 +247,46 @@ class Lowerer:
         for child in operands:
             self.allocate_locals(child)
 
+    def std_output(self, expr: Expr):
+        """Write println!/eprintln!'s literal pieces and captures in order."""
+        from .std_output import StdOutput
+        plan = expr.value
+        values = [self.expression(child) for child in expr.children]
+        if self.builder.block.is_terminated:
+            return None
+        writer = self.__dict__.setdefault('std_writer', StdOutput(self.module))
+        fd = ir.Constant(ir.IntType(32), 1 if plan.name == 'println' else 2)
+        for index, piece in enumerate(plan.literal_pieces):
+            if piece:
+                text = self.static_str(piece)
+                self.builder.call(writer.write_helper(), [
+                    fd, self.builder.extract_value(text, 0),
+                    self.builder.zext(self.builder.extract_value(text, 1), ir.IntType(64))
+                    if self.target.pointer_bits < 64 else self.builder.extract_value(text, 1)])
+            if index < len(values):
+                self.std_display(writer, fd, values[index], expr.children[index].ty)
+        return None
+
+    def std_display(self, writer, fd, value, ty):
+        b = self.builder
+        if ty == STATIC_STR or is_borrowed_str(ty):
+            b.call(writer.write_helper(), [fd, b.extract_value(value, 0), b.extract_value(value, 1)])
+        elif ty == "bool":
+            true, false = self.static_str("true"), self.static_str("false")
+            b.call(writer.write_helper(), [
+                fd, b.select(value, b.extract_value(true, 0), b.extract_value(false, 0)),
+                b.select(value, b.extract_value(true, 1), b.extract_value(false, 1))])
+        else:
+            from .semantics import resolve
+            ty = resolve(ty)
+            signed = not (ty == RUST_U8 or str(ty).startswith("u"))
+            width = value.type.width
+            if width > 64:
+                raise RuntimeError("Display of integers wider than 64 bits is not implemented")
+            if width < 64:
+                value = (b.sext if signed else b.zext)(value, ir.IntType(64))
+            b.call(writer.integer_helper(), [fd, value, ir.Constant(ir.IntType(1), int(signed))])
+
     def expression(self, expr: Expr):
         if self.builder.block.is_terminated:
             return None
@@ -327,6 +367,8 @@ class Lowerer:
             return self.builder.load(storage)
         if kind in {"integer", "variant"}:
             return ir.Constant(self.type(expr.ty), expr.value)
+        if kind == "std_output":
+            return self.std_output(expr)
         if kind == "character":
             return ir.Constant(ir.IntType(32), expr.value)
         if kind == "bool":
