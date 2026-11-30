@@ -191,15 +191,6 @@ def test_gc0_adoption_preserves_owner_pin_and_pending_exception(adopt, prior_pin
 
 
 @pytest.mark.parametrize("adopt", ["_special_adopt", "_named_adopt"])
-@pytest.mark.parametrize("settings", [{"initialized": 0}, {"probe": 1}, {"logging": 1}])
-def test_gc0_adoption_keeps_configuration_probe_and_logging_protocols(adopt, settings):
-    model = ProtocolModel(**settings)
-    model.store(_RESULT_SLOT, 0, _OBJECT)
-    assert model.ns[adopt](_SLOTS, _TOKENS, _INDEX) == 0
-    assert [event[0] for event in model.events] == ["acquire", "lock", "barrier", "unlock"]
-
-
-@pytest.mark.parametrize("adopt", ["_special_adopt", "_named_adopt"])
 @pytest.mark.parametrize("status", [-1, -2, -3])
 def test_checked_adoption_failure_never_publishes_or_overwrites_an_exception(adopt, status):
     model = ProtocolModel(probe=1)

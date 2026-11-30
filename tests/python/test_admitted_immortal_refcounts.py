@@ -100,7 +100,8 @@ def test_mutable_nonterminal_counts_still_use_atomic_updates(operation):
 def test_provenance_mode_rejects_before_any_unmanaged_header_load(operation):
     model = RefcountModel(probe=2, managed=False)
     model.ns[operation]('object')
-    assert model.events == ['backend', 'provenance', 'unmanaged']
+    # The runtime no longer reads the selected collector (item 2 (d)).
+    assert model.events == ['provenance', 'unmanaged']
     assert model.count == 17
 
 
@@ -108,14 +109,14 @@ def test_provenance_mode_rejects_before_any_unmanaged_header_load(operation):
 def test_logging_keeps_the_existing_slow_path(operation):
     model = RefcountModel(logging=True)
     model.ns[operation]('object')
-    assert model.events == ['backend']
+    assert model.events == []
 
 
 @pytest.mark.parametrize('operation', ['py_incref', 'py_decref'])
 def test_extension_tags_still_require_their_type_validation(operation):
     model = RefcountModel(tag=abi.PY_TYPE_CEXT_TAG_BASE + 1)
     model.ns[operation]('object')
-    assert model.events == ['backend', 'cext']
+    assert model.events == ['cext']
 
 
 PROBE = r'''

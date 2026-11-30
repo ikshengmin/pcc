@@ -265,9 +265,10 @@ def test_gc0_items_are_one_reservation_and_one_transaction_per_entry():
     # One snapshot of the entry count plus one transaction per used entry,
     # each under the receiver's own lock.
     assert heap.calls.count(("table_lock",)) == 1 + 4 and ("lock",) not in heap.calls
-    # Only the pair holding a container is tracked; every pair is published.
+    # Only the pair holding a container is tracked. The one collector has no
+    # separate initialized-object publication (item 2 (d)).
     assert [call[1] for call in heap.calls if call[0] == "track"] == [pairs[1]]
-    assert [call[1] for call in heap.calls if call[0] == "publish"] == pairs
+    assert not [call for call in heap.calls if call[0] == "publish"]
     for child in keys + values:
         assert heap.refs[child] == before[child] + 1
     heap.decref(out)
@@ -311,7 +312,6 @@ def test_gc0_keys_and_values_retain_selected_children_only(kind):
 @pytest.mark.parametrize("flag,value", [
     ("pcc_gc_refcount_atomic", 0),
     ("pcc_diagnostics_runtime_log_fast_state", 1),
-    ("pcc_gc_backend_selected", 3),
 ])
 def test_other_configurations_take_the_general_protocol(flag, value):
     heap = Heap()
@@ -329,15 +329,6 @@ def test_refused_reservation_takes_the_general_protocol():
     heap.reserve_result = -1
     assert run(receiver, "items") == (0, 0)
     assert heap.calls == [("reserve", 5)]
-
-
-def test_switch_completed_before_the_reservation_releases_it():
-    heap = Heap()
-    run = _materializer(heap)
-    receiver, _, _ = _sample(heap)
-    heap.after_reserve = lambda: heap.flags.update(pcc_gc_backend_selected=4)
-    assert run(receiver, "items") == (0, 0)
-    assert heap.calls == [("reserve", 5), ("release", 5)]
 
 
 @pytest.mark.parametrize("kind", ["items", "values"])

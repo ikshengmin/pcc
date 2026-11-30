@@ -119,18 +119,6 @@ def test_gc0_pins_without_the_lock_and_reports_the_prior_pin(prior):
     assert words.events == [("pin", "object")]
 
 
-@pytest.mark.parametrize("backend, count_free", ((1, False), (2, False), (3, False),
-                                                 (4, False), (3, True), (4, True)))
-def test_collectors_that_may_move_it_pin_the_current_object_inside_the_transaction(
-        backend, count_free):
-    # Counted collectors, and a count-free GC3/GC4 root outside the stack.
-    words = Words(backend=backend, count_free=count_free)
-    words.memory[("slot", 0)] = "object"
-    words.memory[("object", 12)] = PINNED
-    assert words.namespace()("slot", 0) == PINNED
-    assert words.events == ["lock", "load", ("pin", "object"), "unlock"]
-
-
 def test_uninitialized_configuration_takes_the_transaction():
     words = Words(backend=0, initialized=0)
     words.memory[("slot", 0)] = "object"

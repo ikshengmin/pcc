@@ -50,26 +50,6 @@ def test_gc0_published_owner_needs_no_address_transaction():
     assert publish(0) == -1
 
 
-@pytest.mark.parametrize("settings", [{"initialized": 0}, {"logging": 1}])
-def test_gc0_configuration_and_diagnostics_keep_full_protocol(settings):
-    publish, _, events = publication(0, **settings)
-    assert publish(100) == 0
-    assert [event[0] for event in events] == ["acquire", "barrier", "release"]
-
-
-@pytest.mark.parametrize("status", [-1, -2, -3, -4])
-def test_acquisition_failure_never_uses_an_unleased_address(status):
-    publish, _, events = publication(4, acquire=status)
-    assert publish(100) == status
-    assert events == [("acquire", 100)]
-
-
-def test_release_failure_is_reported_after_publication_barrier():
-    publish, _, events = publication(3, release=-3)
-    assert publish(100) == -3
-    assert events[-2:] == [("barrier", 0, 100, 2000), ("release", 100, 2)]
-
-
 def test_native_fresh_results_preserve_identity_exceptions_and_finalizers(tmp_path, pcc_runtime_archive):
     from pcc.frontends.python.pipeline import compile_python
 

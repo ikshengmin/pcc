@@ -60,20 +60,6 @@ def global_source(key, consume):
         assert "@pcc_gc_foreign_lease_acquire(" not in body
 
 
-@pytest.mark.parametrize("backend", (0,))
-def test_private_copy_native_owners_and_mode_transitions(
-    tmp_path, threaded_pcc_runtime_archive, backend,
-):
-    binary = tmp_path / "private_root_copy"
-    compile_owned_c_with_runtime(
-        ROOT / "tests/fixtures/native/private_root_copy.c", binary,
-        runtime_archive=Path(threaded_pcc_runtime_archive),
-    )
-    run = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30,
-                         env=dict(os.environ, PATH="/nonexistent", PCC_GC_BACKEND=str(backend)))
-    assert (run.returncode, run.stdout, run.stderr) == (0, "PRIVATE_ROOT_COPY_OK\n", "")
-
-
 PROGRAM = '''import gc
 import weakref
 events = []
@@ -201,42 +187,3 @@ entry:
   ret i64 0
 }
 '''
-
-
-def test_private_copy_native_borrowed_forwarding_gc3_gc4(
-    tmp_path, threaded_pcc_runtime_archive,
-):
-    from pcc.backend.owned_object_emit import emit_owned_object
-    from pcc.frontends.python.pipeline import compile_python
-    from pcc.frontends.python.pipeline_targets import host_target_triple
-    from tests.python.test_threaded_root_slot_handoff import HANDOFF_IR
-
-    target = host_target_triple()
-    helper = tmp_path / "borrowed_movement.o"
-    helper.write_bytes(emit_owned_object(
-        'target triple = "' + target + '"\n'
-        '@__pcc_owned_gc_short_paths_v1 = internal constant i8 1\n'
-        + HANDOFF_IR + BORROWED_MOVEMENT_IR,
-        target,
-    ))
-    source = tmp_path / "borrowed_movement.py"
-    source.write_text('''from pcc.extern import extern, c_int64
-probe = extern("test_private_copy_borrowed_movement", (), c_int64)
-def main():
-    assert probe() == 0
-    print("PRIVATE_COPY_MOVEMENT_OK")
-main()
-''')
-    binary = tmp_path / "borrowed_movement"
-    compile_python(str(source), str(binary), backend="self",
-                   ir_scaffold_mode="on", runtime_archive=str(threaded_pcc_runtime_archive),
-                   object_inputs=(str(helper),))
-    for backend in (3, 4):
-        run = subprocess.run(
-            [str(binary)], capture_output=True, text=True, timeout=30,
-            env=dict(os.environ, PATH="/nonexistent", PCC_GC_BACKEND=str(backend),
-                     PCC_GC_MINOR_ALLOC_MAX="4096"),
-        )
-        assert (run.returncode, run.stdout, run.stderr) == (
-            0, "PRIVATE_COPY_MOVEMENT_OK\n", "",
-        ), backend
