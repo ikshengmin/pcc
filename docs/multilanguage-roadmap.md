@@ -68,6 +68,58 @@ Rust-owned Box/Vec/Rc memory uses ordinary allocation and language Drop rules. G
 
 Use rustc run-pass/UI subsets and unmodified crate projects. Keep arithmetic profile and panic strategy explicit. Research such as Flow Typing can suggest analysis invariants and counterexamples; it is not a replacement for Rust semantics or borrow checking.
 
+## Command-line entry: plan (the user, 2026-11-30: "Plan CLI support first")
+
+Goal: `pcc FILE -o OUT` (and `python -m pcc`, `pcc1`, with one command
+semantics) compiles one C++, Go, Rust or Java source file that has its
+language's program entry and prints, and OUT runs. The README gets a
+"Compile <language>" example only after that language's CLI test passes on
+the named platform.
+
+Where things stand (local Mac, host pcc0, 2026-11-30, `ad2c61db7`):
+- C++: the CLI already dispatches `.cc/.cpp/.cxx/.c++` (`_native_source_language`
+  in `pcc/driver/cli_bootstrap.py`); a `main` that calls a declared
+  `extern "C" int puts(const char *)` compiles, links and prints. `<cstdio>`
+  stops at the owned preprocessor's `#error owned C++ va_list currently
+  requires the Linux x86_64 ABI`.
+- Rust, Java and Go: the CLI does not know `.rs`, `.java` or `.go`; such a
+  file is parsed as C and fails with a C syntax error. The frontends are
+  library entries only (`compile_rust`, `compile_go_packages`,
+  `compile_source`); native tests compile a scalar function and call it
+  from an assembled observer `main` that writes its 8-byte result.
+- Output: Go's checker admits the `print`/`println` builtins; Rust's
+  `println!` expands (`pcc/frontends/rust/print_macros.py`) to std's
+  `_print` with no owned I/O behind it; Java has no `System.out` and its
+  `compile_source` export is a static method, not `main(String[])` startup.
+
+Milestones, in order; each is one unit with focused tests, an executed
+program and a labeled reference comparison, host pcc0 and native pcc1
+recorded separately, and a ledger entry:
+1. Dispatch. Host and native CLIs recognize `.rs`, `.java` and `.go` and
+   route them to their frontend; until a language's entry exists, the CLI
+   fails with an explicit diagnostic that names the language and its
+   missing entry (never a C parse error). One test per extension, run
+   through `pcc`, `python -m pcc` and `pcc1`.
+2. C++ `<cstdio>` on arm64 Darwin and Linux aarch64: the owned C++
+   `va_list` for those ABIs (AAPCS64; Darwin's char-pointer va_list), so a
+   `printf` hello world compiles on the Mac; then the README's
+   "Compile C++" example.
+3. Go `package main`: process startup that runs package initialization and
+   calls `main.main`, exit status 0, and the `print`/`println` builtins
+   lowered to an owned write to stderr (Go's builtin destination) for
+   integers, bools and strings; `fmt.Println` follows the pinned `fmt`
+   closure (interfaces, slices, `defer`), not this milestone.
+4. Rust `fn main()`: a crate-root entry wrapper and exit status, and an
+   owned `_print` provider for the expanded format plan of integer, bool
+   and `&str` Display captures (stdout, then `eprintln!` to stderr), under
+   the existing owned admission (no rustc).
+5. Java `public static void main(String[] args)`: startup with an empty
+   managed `String[]`, class initialization in JLS 12.4 order, and an owned
+   minimal `System.out.println` for `int`, `long`, `boolean` and `String`
+   on the shared managed runtime.
+6. README: one "Compile <language>" section per language that passed its
+   CLI test, naming the platforms it ran on.
+
 ## Immediate source dependencies
 
 The current published/candidate boundary and exact tests live in the fixed
