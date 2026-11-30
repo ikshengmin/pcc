@@ -4269,12 +4269,218 @@ def _py_bound_method(o, operation: int):
     return _bound_method_finish(borrowed, slots, tokens, status)
 
 
+def _unbound_type_name(tag: int):
+    if tag == PY_TYPE_LIST:
+        return cstr("list")
+    if tag == PY_TYPE_SET:
+        return cstr("set")
+    if tag == PY_TYPE_BYTEARRAY:
+        return cstr("bytearray")
+    return cstr("bytes")
+
+
+def _raise_unbound_method_error(tag: int, operation: int, receiver) -> None:
+    """CPython's method-descriptor TypeErrors: no receiver, or a receiver of
+    another type ("descriptor 'intersection' for 'set' objects doesn't apply
+    to a 'list' object")."""
+    type_name = _unbound_type_name(tag)
+    method_name = _bound_method_name(operation)
+    other = cstr("")
+    if ptr_is_null(receiver) == 0:
+        other = _obj_type_name_cstr(receiver)
+    buf = malloc(strlen(type_name) + strlen(method_name) + strlen(other) + 80)
+    if ptr_is_null(buf) != 0:
+        py_raise_owned(py_exc_new(3, cstr("unbound method called with a wrong receiver")))
+        return
+    pos: int = 0
+    if ptr_is_null(receiver) != 0:
+        pos = _cstr_append(buf, pos, cstr("unbound method "))
+        pos = _cstr_append(buf, pos, type_name)
+        pos = _cstr_append(buf, pos, cstr("."))
+        pos = _cstr_append(buf, pos, method_name)
+        pos = _cstr_append(buf, pos, cstr("() needs an argument"))
+    else:
+        pos = _cstr_append(buf, pos, cstr("descriptor '"))
+        pos = _cstr_append(buf, pos, method_name)
+        pos = _cstr_append(buf, pos, cstr("' for '"))
+        pos = _cstr_append(buf, pos, type_name)
+        pos = _cstr_append(buf, pos, cstr("' objects doesn't apply to a '"))
+        pos = _cstr_append(buf, pos, other)
+        pos = _cstr_append(buf, pos, cstr("' object"))
+    store_i8(buf, pos, 0)
+    py_raise_owned(py_exc_new(3, buf))
+    free(buf)
+
+
+def _py_unbound_method_entry(captures, args):
+    # ``set.intersection(a, *rest)``: the builtin type's method descriptor.
+    # The first argument must be an instance of exactly that builtin type;
+    # its bound method is then called with the remaining arguments.
+    tag: int = py_int_value_i64(py_tuple_get(captures, 0))
+    operation: int = py_int_value_i64(py_tuple_get(captures, 1))
+    count: int = py_tuple_len(args)
+    if count <= 0:
+        _raise_unbound_method_error(tag, operation, null())
+        return null()
+    receiver = py_tuple_get(args, 0)
+    if ptr_is_null(receiver) != 0:
+        return null()
+    receiver_tag: int = -1
+    if is_tagged_int(receiver) == 0:
+        receiver_tag = load_i32(receiver, 8)  # the header type tag
+    if receiver_tag != tag:
+        _raise_unbound_method_error(tag, operation, receiver)
+        py_decref(receiver)
+        return null()
+    bound = _py_bound_method(receiver, operation)
+    py_decref(receiver)
+    if ptr_is_null(bound) != 0:
+        return null()
+    rest = py_tuple_new(count - 1)
+    if ptr_is_null(rest) != 0:
+        py_decref(bound)
+        return null()
+    index: int = 1
+    while index < count:
+        item = py_tuple_get(args, index)
+        py_tuple_set_item(rest, index - 1, item)
+        py_decref(item)
+        index = index + 1
+    result = py_obj_call(bound, rest, null())
+    py_decref(rest)
+    py_decref(bound)
+    return result
+
+
+def _builtin_type_unbound_method(cls, name):
+    """A builtin container type's method is its unbound descriptor
+    (``set.intersection``), for the methods its instances bind; NULL
+    without an error otherwise."""
+    # dict serves its methods from its own native namespace (py_class_getattr).
+    builtin_tag: int = py_builtin_type_class_tag(cls)
+    if (builtin_tag != PY_TYPE_LIST and builtin_tag != PY_TYPE_SET
+            and builtin_tag != PY_TYPE_BYTES and builtin_tag != PY_TYPE_BYTEARRAY):
+        return null()
+    operation: int = _bound_method_operation(builtin_tag, name)
+    if operation == 0:
+        return null()
+    return _py_unbound_method(builtin_tag, operation)
+
+
+def _py_unbound_method(tag: int, operation: int):
+    captures = py_tuple_new(2)
+    if ptr_is_null(captures) != 0:
+        return null()
+    py_tuple_set_item(captures, 0, py_int_from_i64(tag))
+    py_tuple_set_item(captures, 1, py_int_from_i64(operation))
+    result = py_func_new_bound(
+        _py_unbound_method_entry, captures, _bound_method_name(operation), null(),
+    )
+    py_decref(captures)
+    return result
+
+
 def _py_set_pop_bound(o):
     captures = py_tuple_new(1)
     if ptr_is_null(captures) != 0:
         return null()
     py_tuple_set_item(captures, 0, o)
     fn = py_func_new_bound(_py_set_pop_bound_entry, captures, cstr("pop"), o)
+    py_decref(captures)
+    return fn
+
+
+def _shifted_int(value: int, shift: int):
+    """The int VALUE << SHIFT as a new arbitrary-precision int object."""
+    base = py_int_from_i64(value)
+    if ptr_is_null(base) != 0 or shift == 0:
+        return base
+    count = py_int_from_i64(shift)
+    if ptr_is_null(count) != 0:
+        py_decref(base)
+        return null()
+    result = py_obj_lshift(base, count)
+    py_decref(count)
+    py_decref(base)
+    return result
+
+
+def _float_bits_integer_ratio(bits: int):
+    """float.as_integer_ratio() of the IEEE-754 binary64 BITS.
+
+    The exact value m * 2**e as (numerator, denominator) in lowest terms with
+    a positive denominator: the significand's trailing zero bits cancel a
+    negative exponent's powers of two. Infinity raises OverflowError and NaN
+    ValueError, as CPython does; both zeros give (0, 1).
+    """
+    exponent_bits: int = (bits >> 52) & 0x7ff
+    significand: int = bits & 0xfffffffffffff
+    if exponent_bits == 0x7ff:
+        if significand != 0:
+            py_raise_owned(py_exc_new(2, cstr("cannot convert NaN to integer ratio")))
+        else:
+            py_raise_owned(py_exc_new(15, cstr("cannot convert Infinity to integer ratio")))
+        return null()
+    exponent: int = -1074
+    if exponent_bits != 0:
+        significand = significand | 0x10000000000000
+        exponent = exponent_bits - 1075
+    if significand == 0:
+        exponent = 0
+    while exponent < 0 and (significand & 1) == 0:
+        significand = significand >> 1
+        exponent = exponent + 1
+    if bits < 0:
+        significand = 0 - significand
+    numerator_shift: int = 0
+    denominator_shift: int = 0
+    if exponent > 0:
+        numerator_shift = exponent
+    else:
+        denominator_shift = 0 - exponent
+    numerator = _shifted_int(significand, numerator_shift)
+    if ptr_is_null(numerator) != 0:
+        return null()
+    denominator = _shifted_int(1, denominator_shift)
+    if ptr_is_null(denominator) != 0:
+        py_decref(numerator)
+        return null()
+    result = py_tuple_new(2)
+    if ptr_is_null(result) == 0:
+        py_tuple_set_item(result, 0, numerator)
+        py_tuple_set_item(result, 1, denominator)
+    py_decref(denominator)
+    py_decref(numerator)
+    return result
+
+
+def _py_float_as_integer_ratio_entry(captures, args):
+    if ptr_is_null(args) == 0 and is_tagged_int(args) == 0 and load_i32(args, 8) == PY_TYPE_TUPLE:
+        given: int = py_tuple_len(args)
+        if given != 0:
+            message = stack_alloc(96)
+            at: int = _cstr_append(message, 0, cstr("float.as_integer_ratio() takes no arguments ("))
+            at = _bound_method_decimal(message, at, given)
+            at = _cstr_append(message, at, cstr(" given)"))
+            store_i8(message, at, 0)
+            py_raise_owned(py_exc_new(3, message))
+            return null()
+    value = py_tuple_get(captures, 0)
+    if ptr_is_null(value) != 0:
+        return null()
+    bits: int = load_i64(value, 16)  # the binary64 payload
+    py_decref(value)
+    return _float_bits_integer_ratio(bits)
+
+
+def _py_float_as_integer_ratio_bound(o):
+    captures = py_tuple_new(1)
+    if ptr_is_null(captures) != 0:
+        return null()
+    py_tuple_set_item(captures, 0, o)
+    fn = py_func_new_bound(
+        _py_float_as_integer_ratio_entry, captures, cstr("as_integer_ratio"), o,
+    )
     py_decref(captures)
     return fn
 
@@ -4432,6 +4638,8 @@ def py_obj_getattr(o, name):
             return sync_method
     if tag == PY_TYPE_LIST and strcmp(name, cstr("append")) == 0:
         return _py_list_append_bound(o)
+    if tag == PY_TYPE_FLOAT and strcmp(name, cstr("as_integer_ratio")) == 0:
+        return _py_float_as_integer_ratio_bound(o)
     if _cstr_is_pop(name) != 0:
         if tag == PY_TYPE_LIST:  # PY_TYPE_LIST
             return _py_list_pop_bound(o)
@@ -4464,6 +4672,9 @@ def py_obj_getattr(o, name):
             return result
         return _raise_attribute_error(o, name)
     if tag == PY_TYPE_CLASS:  # PY_TYPE_CLASS
+        unbound = _builtin_type_unbound_method(o, name)
+        if ptr_is_null(unbound) == 0 or py_err_occurred() != 0:
+            return unbound
         result = py_class_getattr(o, name)
         if ptr_is_null(result) == 0:
             return result
@@ -4670,6 +4881,9 @@ def py_obj_getattr_default(o, name):
             return result
         return _raise_attribute_error(o, name)
     if tag == PY_TYPE_CLASS:  # PY_TYPE_CLASS
+        unbound = _builtin_type_unbound_method(o, name)
+        if ptr_is_null(unbound) == 0 or py_err_occurred() != 0:
+            return unbound
         result = py_class_getattr(o, name)
         if ptr_is_null(result) == 0:
             return result

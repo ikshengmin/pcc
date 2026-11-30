@@ -248,6 +248,40 @@ def test_function_ctor_with_name_kwarg():
     assert "@user_pcc_ir_ir_Function___init___named" in ir_text
 
 
+def test_function_ctor_with_positional_name():
+    # Function(module, ftype, name): the Go and Java frontends and
+    # platform_output pass the symbol name positionally.
+    program = textwrap.dedent(
+        """
+        from pcc.ir import ir
+
+        def use_fn(module, fn_ty, name):
+            return ir.Function(module, fn_ty, name)
+        """
+    )
+    ir_text = _compile_to_ll(program, "sym_function_positional_name", mode="on")
+    match = re.search(r"^define [^\n]*@user_sym_function_positional_name_use_fn\(.*?^}",
+                      ir_text, re.M | re.S)
+    assert match is not None
+    assert re.search(r"@user_pcc_ir_ir_Function___init___named\(ptr %module\S*, ptr %fn_ty\S*, "
+                     r"ptr %name\S*\)", match.group(0))
+
+
+def test_function_ctor_rejects_name_given_twice():
+    from pcc.frontends.python.codegen.ir_scaffold_lowering import ScaffoldUnsupportedError
+
+    program = textwrap.dedent(
+        """
+        from pcc.ir import ir
+
+        def use_fn(module, fn_ty, name):
+            return ir.Function(module, fn_ty, name, name=name)
+        """
+    )
+    with pytest.raises(ScaffoldUnsupportedError, match="multiple values for argument 'name'"):
+        _compile_to_ll(program, "sym_function_name_twice", mode="on")
+
+
 def test_function_type_ctor():
     program = textwrap.dedent(
         """

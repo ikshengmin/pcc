@@ -8,8 +8,7 @@ panic exits 2 from inside the program, as Go does). Output is Go's
 print/println builtins, written to standard error as in Go.
 
 Hosts: arm64 Darwin (Mach-O, libSystem) and x86_64 Linux (static ELF, raw
-system calls). The CLI imports this module lazily: the Go frontend is not in
-native pcc1's closure yet.
+system calls). cli_core imports this module on use; native pcc1 contains it.
 """
 import os
 

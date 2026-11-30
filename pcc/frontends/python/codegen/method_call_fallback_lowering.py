@@ -786,6 +786,15 @@ class MethodCallFallbackLoweringMixin:
                 [obj],
                 name=self._fresh("int.bit_count"),
             )
+        if (
+            isinstance(obj_ty, FloatType)
+            and attr.name == "as_integer_ratio"
+            and not self._expr_looks_cpython(attr.obj)
+        ):
+            # The native float object answers as_integer_ratio (py_obj_getattr):
+            # call the actual bound method, which also raises CPython's
+            # TypeError for arguments, and publish its new tuple.
+            return self._emit_slot_call_object(expr, label="float.as_integer_ratio")
         if isinstance(obj_ty, (IntType, FloatType, BoolType)):
             # Numeric method call (``int.to_bytes``, ``float.is_integer``,
             # ``bool.conjugate``, etc.) — box to a CPython object and

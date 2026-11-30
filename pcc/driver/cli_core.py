@@ -144,7 +144,7 @@ def _seed_package_site_for_python_entry(src_path: str) -> None:
 # (AUD-P2-CLI-SHARED-HELPER-DUPLICATION).
 from pcc.driver.cli_shared_paths import _fnv1a_update_bytes_u64, _fnv1a_update_u64, _iter_py_sources_under
 from pcc.driver.cli_language_entry import (
-    frontend_unavailable_message, go_unavailable_message, is_go_program, is_java_program, is_rust_program,
+    is_go_program, is_java_program, is_rust_program,
     pending_language_message,
 )
 
@@ -1552,33 +1552,17 @@ def _cli_main_impl(argv=None) -> int:
     if pending_entry:
         _write_text(pending_entry, err=True)
         return 1
+    # The Go, Rust and Java program routes are imported on use, like the C++
+    # route, and are part of native pcc1's closure.
     if is_go_program(path):
-        # Lazy: the Go frontend is not in native pcc1's static closure yet.
-        try:
-            import importlib
-            go_program = importlib.import_module("pcc.driver.cli_go_program")
-        except Exception:
-            _write_text(go_unavailable_message(path), err=True)
-            return 1
-        return go_program.compile_go_program(path, output_path, lambda text: _write_text(text, err=True))
+        from pcc.driver.cli_go_program import compile_go_program
+        return compile_go_program(path, output_path, lambda text: _write_text(text, err=True))
     if is_rust_program(path):
-        # Lazy: the Rust frontend is not in native pcc1's static closure yet.
-        try:
-            import importlib
-            rust_program = importlib.import_module("pcc.driver.cli_rust_program")
-        except Exception:
-            _write_text(frontend_unavailable_message("Rust", path), err=True)
-            return 1
-        return rust_program.compile_rust_program(path, output_path, lambda text: _write_text(text, err=True))
+        from pcc.driver.cli_rust_program import compile_rust_program
+        return compile_rust_program(path, output_path, lambda text: _write_text(text, err=True))
     if is_java_program(path):
-        # Lazy: the Java frontend is not in native pcc1's static closure yet.
-        try:
-            import importlib
-            java_program = importlib.import_module("pcc.driver.cli_java_program")
-        except Exception:
-            _write_text(frontend_unavailable_message("Java", path), err=True)
-            return 1
-        return java_program.compile_java_program(path, output_path, lambda text: _write_text(text, err=True))
+        from pcc.driver.cli_java_program import compile_java_program
+        return compile_java_program(path, output_path, lambda text: _write_text(text, err=True))
     if path.endswith(".py"):
         if freestanding_libc_raw:
             _write_text(

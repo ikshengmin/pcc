@@ -4912,11 +4912,23 @@ def _class_fields_from_def(
                     init_stmt.targets if isinstance(init_stmt, Assign)
                     else (init_stmt.target,)
                 )
-                pending_targets = list(reversed(init_targets))
+                # Each target is paired with the value it receives. Unpacking
+                # a literal tuple or list of the same length pairs element
+                # with element (`self.a, self.b = [], []`); any other value
+                # leaves the element's value unknown, never the whole tuple.
+                pending_targets = [(target, init_stmt.value) for target in reversed(init_targets)]
                 while pending_targets:
-                    target = pending_targets.pop()
+                    target, target_value = pending_targets.pop()
                     if isinstance(target, (TupleExpr, ListExpr)):
-                        pending_targets.extend(reversed(target.elems))
+                        values = getattr(target_value, "elems", None)
+                        if (isinstance(target_value, (TupleExpr, ListExpr))
+                                and len(values) == len(target.elems)
+                                and not any(isinstance(item, Call) and isinstance(item.func, Name)
+                                            and item.func.ident in ("*", "**") for item in values)):
+                            pairs = list(zip(target.elems, values))
+                        else:
+                            pairs = [(item, None) for item in target.elems]
+                        pending_targets.extend(reversed(pairs))
                         continue
                     if (
                         not isinstance(target, Attr)
@@ -4927,7 +4939,7 @@ def _class_fields_from_def(
                     if trace_fields:
                         print("FIELD target", body_stmt.name, target.name, file=sys.stderr)
                     if body_stmt.name == "__init__":
-                        if isinstance(init_stmt.value, NoneLit):
+                        if isinstance(target_value, NoneLit):
                             constructor_none_fields.add(target.name)
                         else:
                             constructor_value_fields.add(target.name)
@@ -4963,11 +4975,11 @@ def _class_fields_from_def(
                             continue
                         widen_from_none = field_known
                     field_ty = explicit_ty
-                    if field_ty is None and isinstance(init_stmt.value, Name):
-                        field_ty = arg_types.get(_name_ident(init_stmt.value))
-                    if field_ty is None:
+                    if field_ty is None and isinstance(target_value, Name):
+                        field_ty = arg_types.get(_name_ident(target_value))
+                    if field_ty is None and target_value is not None:
                         field_ty = _init_field_rhs_type(
-                            ctx, init_scope, init_stmt.value
+                            ctx, init_scope, target_value
                         )
                     if field_ty is None:
                         # An unrecognized RHS (such as an if-expression or

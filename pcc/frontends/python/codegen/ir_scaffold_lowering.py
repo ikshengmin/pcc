@@ -2315,18 +2315,22 @@ class IrScaffoldLoweringMixin:
         )
 
     def _emit_scaffold_function_ctor(self, expr: Call) -> ir.Value:
-        """``ir.Function(module, fn_ty, name=...)`` — 2 positional args
-        plus an optional ``name`` kwarg that is meaningful here (it's
-        the LLVM symbol name, not just an SSA hint). Map name kwarg to
-        a third extern argument when present.
+        """``ir.Function(module, fn_ty, name)`` — the constructor's
+        signature, with ``name`` passed positionally or by keyword. The
+        name is meaningful here (it's the LLVM symbol name, not just an
+        SSA hint); when present it becomes a third extern argument.
         """
-        if len(expr.args) != 2:
+        if len(expr.args) not in (2, 3):
             raise ScaffoldUnsupportedError(
-                f"ir.Function expects (module, fn_ty); got " f"{len(expr.args)}"
+                f"ir.Function expects (module, fn_ty[, name]); got " f"{len(expr.args)}"
             )
-        name_arg = None
+        name_arg = expr.args[2] if len(expr.args) == 3 else None
         for key, val in expr.kwargs:
             if key == "name":
+                if name_arg is not None:
+                    raise ScaffoldUnsupportedError(
+                        "ir.Function(...) got multiple values for argument 'name'"
+                    )
                 name_arg = val
             else:
                 raise ScaffoldUnsupportedError(

@@ -99,16 +99,25 @@ class DynMethodGuardMixin:
                 attr.name,
                 expr,
             )
-        if native_result.type == _I1:
-            # Predicates (issubset, issuperset, isdisjoint) answer a native
-            # bit; generic dispatch answers the bool object. Join as objects:
-            # py_bool_from_bit returns an immortal singleton.
-            native_result = self.builder.call(
-                self.runtime["py_bool_from_bit"],
-                [self.builder.zext(native_result, _I32,
-                                   name=self._fresh(f"{label}.bit"))],
-                name=self._fresh(f"{label}.bool"),
-            )
+        else:
+            if native_result.type == _I1:
+                # Predicates (issubset, issuperset, isdisjoint) answer a
+                # native bit; generic dispatch answers the bool object. Join
+                # as objects: py_bool_from_bit returns an immortal singleton.
+                native_result = self.builder.call(
+                    self.runtime["py_bool_from_bit"],
+                    [self.builder.zext(native_result, _I32,
+                                       name=self._fresh(f"{label}.bit"))],
+                    name=self._fresh(f"{label}.bool"),
+                )
+            # The join carries one owner on both edges: generic dispatch
+            # returns py_obj_call's new reference, so a borrowed native
+            # result (set.add's None, a predicate's bool) takes its own
+            # reference here, before a temporary receiver is released.
+            if not self._owned_release_needed(native_result, expr):
+                native_result = self._gc_retain(
+                    native_result, name=self._fresh(f"{label}.native.owned"),
+                )
         native_exit = self.builder.block
         self._gc_release_if_owned(recv, attr.obj)
         self.builder.branch(done_bb)
@@ -127,4 +136,7 @@ class DynMethodGuardMixin:
         result = self.builder.phi(_CSTR, name=self._fresh(f"{label}.result"))
         result.add_incoming(native_result, native_exit)
         result.add_incoming(generic_result, generic_exit)
+        # Consumers transfer or release this owner; the call expression's
+        # shape cannot tell them which edge produced it.
+        self._note_owned_object_value(result)
         return result

@@ -65,8 +65,25 @@ NATIVE_DICT_NAMESPACE_MEMBERS = frozenset((
     "values", "items", "pop", "popitem", "setdefault", "update", "clear",
     "copy",
 ))
+# The unbound method descriptors the runtime gives the native list, set and
+# bytes types (_builtin_type_unbound_method in py_obj_ops_dispatch): the
+# methods their instances bind through _bound_method_operation.
+NATIVE_LIST_UNBOUND_MEMBERS = frozenset((
+    "extend", "insert", "remove", "index", "count", "reverse", "copy", "clear",
+))
+NATIVE_SET_UNBOUND_MEMBERS = frozenset((
+    "add", "remove", "discard", "clear", "copy", "issubset", "issuperset",
+    "isdisjoint", "__contains__", "union", "intersection", "difference",
+    "update", "intersection_update", "difference_update",
+    "symmetric_difference", "symmetric_difference_update",
+))
+NATIVE_BYTES_UNBOUND_MEMBERS = frozenset(("find",))
 _NATIVE_BUILTIN_TYPE_MEMBERS = {
     "dict": NATIVE_DICT_NAMESPACE_MEMBERS,
+    "list": NATIVE_LIST_UNBOUND_MEMBERS,
+    "set": NATIVE_SET_UNBOUND_MEMBERS,
+    "bytes": NATIVE_BYTES_UNBOUND_MEMBERS,
+    "bytearray": NATIVE_BYTES_UNBOUND_MEMBERS | {"pop"},
     "BaseException": NATIVE_EXCEPTION_NAMESPACE_MEMBERS,
     "Exception": NATIVE_EXCEPTION_NAMESPACE_MEMBERS,
 }

@@ -1910,6 +1910,21 @@ class AttrLoadLoweringMixin:
                     return field_value
 
         obj = self._emit_expr(expr.obj)
+        if (isinstance(expr.obj.ty, (IntType, FloatType, BoolType))
+                and not isinstance(obj.type, ir.PointerType)):
+            # A receiver lowered as a native scalar (``(0.375).hex``) is read
+            # through its object. The box is this read's own: a fresh float
+            # or int is released after the read, while a literal's static
+            # float and the bool singletons are immortal, so the release is
+            # a no-op for them. A bound method keeps its own reference.
+            boxed = marshal.marshal_to_object(
+                self.builder, self.module, self.runtime, obj, expr.obj.ty,
+            )
+            read_releases_box = self._owned_release_needed(boxed, expr.obj)
+            result = self._emit_runtime_attr_read(expr, boxed, runtime_attr_name)
+            if not read_releases_box:
+                self._gc_release(boxed, self._release_context_label("attr.scalar.receiver"))
+            return result
         return self._emit_runtime_attr_read(expr, obj, runtime_attr_name)
 
     def _emit_runtime_attr_read(self, expr: Attr, obj: ir.Value, runtime_attr_name: str) -> ir.Value:
