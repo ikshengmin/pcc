@@ -26,6 +26,7 @@ from pcc.extern import (
 )
 from pcc.runtime.py.py_abi_constants import (
     PY_FLAG_CLASS_ATTRS_EXPOSED,
+    PY_FLAG_CLASS_BUILTIN_CONTAINER_SUBCLASS,
     PY_FLAG_CLASS_DICT_SUBCLASS,
     PY_FLAG_CLASS_SLOTS_ONLY,
     PY_FLAG_FUNC_BUILTIN,
@@ -87,6 +88,7 @@ from pcc.runtime.py.py_abi_constants import (
     PY_TYPE_INT,
     PY_TYPE_LIST,
     PY_TYPE_PROPERTY,
+    PY_TYPE_SET,
     PY_TYPE_STATICMETHOD,
     PY_TYPE_STR,
     PY_TYPE_TUPLE,
@@ -150,10 +152,12 @@ define_global_i64("pcc_object_new_cache_mutex_bits", 0)
 define_global_ptr_null("pcc_object_namespace")
 define_global_i32("pcc_object_namespace_registered", 0)
 define_global_i64("pcc_object_namespace_mutex_bits", 0)
-# The builtin bases' native namespaces (BaseException, KeyError, dict).
+# The builtin bases' native namespaces (BaseException, KeyError, dict, list, set).
 define_global_ptr_null("pcc_exception_namespace")
 define_global_ptr_null("pcc_keyerror_namespace")
 define_global_ptr_null("pcc_dict_namespace")
+define_global_ptr_null("pcc_list_namespace")
+define_global_ptr_null("pcc_set_namespace")
 define_global_i32("pcc_builtin_namespaces_registered", 0)
 define_global_i32("pcc_class_construct_owned_frame_map", 5)
 define_global_i32("pcc_class_construct_borrowed_frame_map", -2)
@@ -563,10 +567,19 @@ def _class_lookup_in_mro(cls, name):
     name_length: int = load_i32(signature, 4)
     n_mro_i32: int = load_i32(cls, PYCLASSOBJECT_N_MRO_OFFSET)
     mro = load_ptr(cls, PYCLASSOBJECT_MRO_OFFSET)
+    # A list or set subclass: that builtin's MRO entry answers from its
+    # native namespace, after every class before it.
+    container: int = load_i32(cls, PYOBJECTHEADER_FLAGS_OFFSET) & PY_FLAG_CLASS_BUILTIN_CONTAINER_SUBCLASS
     i: int = 0
     while i < n_mro_i32:
         m = pcc_gc_load_ptr(cls, ptr_add(mro, i * 8))
-        if ptr_is_null(m) == 0:
+        if ptr_is_null(m) == 0 and container != 0 and _container_namespace_index(m) >= 0:
+            member = _builtin_namespace_get(_container_namespace_index(m), name)
+            if ptr_is_null(member) == 0:
+                # The published namespace keeps its members alive.
+                py_decref(member)
+                return member
+        elif ptr_is_null(m) == 0:
             n_methods_i32: int = load_i32(m, PYCLASSOBJECT_N_METHODS_OFFSET)
             methods = load_ptr(m, PYCLASSOBJECT_METHODS_OFFSET)
             j: int = 0
@@ -4257,6 +4270,10 @@ def _builtin_type_names(tag: int):
         return cstr(' __add__ __class_getitem__ __contains__ __doc__ __eq__ __ge__ __getitem__ __getnewargs__ __gt__ __hash__ __iter__ __le__ __len__ __lt__ __mul__ __ne__ __new__ __repr__ __rmul__ count index ')
     if tag == PY_TYPE_DICT:
         return cstr(' __class_getitem__ __contains__ __delitem__ __doc__ __eq__ __ge__ __getitem__ __gt__ __hash__ __init__ __ior__ __iter__ __le__ __len__ __lt__ __ne__ __new__ __or__ __repr__ __reversed__ __ror__ __setitem__ __sizeof__ clear copy fromkeys get items keys pop popitem setdefault update values ')
+    if tag == PY_TYPE_LIST:
+        return cstr(' __add__ __class_getitem__ __contains__ __delitem__ __doc__ __eq__ __ge__ __getitem__ __gt__ __hash__ __iadd__ __imul__ __init__ __iter__ __le__ __len__ __lt__ __mul__ __ne__ __new__ __repr__ __reversed__ __rmul__ __setitem__ __sizeof__ append clear copy count extend index insert pop remove reverse sort ')
+    if tag == PY_TYPE_SET:
+        return cstr(' __and__ __class_getitem__ __contains__ __doc__ __eq__ __ge__ __gt__ __hash__ __iand__ __init__ __ior__ __isub__ __iter__ __ixor__ __le__ __len__ __lt__ __ne__ __new__ __or__ __rand__ __reduce__ __repr__ __ror__ __rsub__ __rxor__ __sizeof__ __sub__ __xor__ add clear copy difference difference_update discard intersection intersection_update isdisjoint issubset issuperset pop remove symmetric_difference symmetric_difference_update union update ')
     return null()
 
 
@@ -4377,6 +4394,10 @@ def _builtin_namespace_names(index: int):
         return cstr(' __init__ __str__ __repr__ add_note ')
     if index == 1:
         return cstr(' __str__ ')
+    if index == 3:
+        return cstr(' __init__ __repr__ __hash__ __lt__ __le__ __eq__ __ne__ __gt__ __ge__ __iter__ __len__ __getitem__ __setitem__ __delitem__ __add__ __mul__ __rmul__ __contains__ __iadd__ __imul__ __reversed__ append clear copy count extend index insert pop remove reverse sort ')
+    if index == 4:
+        return cstr(' __init__ __repr__ __hash__ __lt__ __le__ __eq__ __ne__ __gt__ __ge__ __iter__ __len__ __contains__ __sub__ __rsub__ __and__ __rand__ __xor__ __rxor__ __or__ __ror__ __isub__ __iand__ __ixor__ __ior__ add clear copy discard difference difference_update intersection intersection_update isdisjoint issubset issuperset pop remove symmetric_difference symmetric_difference_update union update ')
     return cstr(' __init__ __getitem__ __setitem__ __delitem__ __contains__ __len__ __iter__ __repr__ __eq__ __ne__ __lt__ __le__ __gt__ __ge__ __or__ __ror__ __ior__ get keys values items pop popitem setdefault update clear copy ')
 
 
@@ -4385,6 +4406,10 @@ def _builtin_namespace_slot(index: int):
         return global_addr("pcc_exception_namespace")
     if index == 1:
         return global_addr("pcc_keyerror_namespace")
+    if index == 3:
+        return global_addr("pcc_list_namespace")
+    if index == 4:
+        return global_addr("pcc_set_namespace")
     return global_addr("pcc_dict_namespace")
 
 
@@ -4396,6 +4421,17 @@ def _builtin_namespace_index(m) -> int:
         return 1
     if ptr_eq(m, global_load_ptr("pcc_type_cls_dict")) != 0:
         return 2
+    return _container_namespace_index(m)
+
+
+def _container_namespace_index(m) -> int:
+    """3 for the builtin list type object, 4 for set, else -1."""
+    if ptr_is_null(m) != 0:
+        return -1
+    if ptr_eq(m, global_load_ptr("pcc_type_cls_list")) != 0:
+        return 3
+    if ptr_eq(m, global_load_ptr("pcc_type_cls_set")) != 0:
+        return 4
     return -1
 
 
@@ -5221,6 +5257,8 @@ def _builtin_namespace_build(index: int):
             status = status | _object_namespace_add(namespace, cstr("add_note"), py_func_new_bound(_exception_add_note_entry, captures, cstr("add_note"), null()), 0)
         elif index == 1:
             status = status | _object_namespace_add(namespace, cstr("__str__"), py_func_new_bound(_keyerror_str_entry, captures, cstr("__str__"), null()), 0)
+        elif index == 3 or index == 4:
+            status = status | _container_namespace_fill(namespace, index, captures)
         else:
             status = status | _object_namespace_add(namespace, cstr("__init__"), py_func_new_bound(_dict_init_entry, captures, cstr("__init__"), null()), 0)
             status = status | _object_namespace_add(namespace, cstr("__getitem__"), py_func_new_bound(_dict_getitem_entry, captures, cstr("__getitem__"), null()), 0)
@@ -5276,6 +5314,10 @@ def _builtin_namespace(index: int):
         bit = 2
     elif index == 2:
         bit = 4
+    elif index == 3:
+        bit = 8
+    elif index == 4:
+        bit = 16
     registered: int = load_i32(global_addr("pcc_builtin_namespaces_registered"), 0)
     if (registered & bit) == 0:
         handle = pcc_gc_scheduler_root_register_handle(slot)
@@ -5350,6 +5392,572 @@ def py_dict_namespace_member(name):
     if ptr_is_null(name) != 0:
         return null()
     return _builtin_namespace_get(2, name)
+
+
+# ---- list and set subclasses ---------------------------------------------
+# A class deriving from the builtin list or set keeps that type object in its
+# MRO (PY_FLAG_CLASS_BUILTIN_CONTAINER_SUBCLASS). _class_lookup_in_mro answers
+# its entry from the native namespaces built here, so user definitions earlier
+# in the MRO win, and super(), the class call's __init__, attribute access and
+# every special-method protocol find list's and set's own members. An instance
+# keeps its container in the reserved hidden slot's environment, as a dict
+# subclass keeps its items. A member acts on an exact list or set receiver as
+# well; anything else gets CPython's descriptor TypeError.
+
+
+def _container_type_name(tag: int):
+    if tag == PY_TYPE_LIST:
+        return cstr("list")
+    return cstr("set")
+
+
+def _class_has_container_base(cls, tag: int) -> int:
+    """Whether ``cls``'s MRO holds the builtin list (``tag`` LIST) or set."""
+    if ptr_is_null(cls) != 0:
+        return 0
+    if (load_i32(cls, PYOBJECTHEADER_FLAGS_OFFSET) & PY_FLAG_CLASS_BUILTIN_CONTAINER_SUBCLASS) == 0:
+        return 0
+    wanted: int = 3 if tag == PY_TYPE_LIST else 4
+    n_mro: int = load_i32(cls, PYCLASSOBJECT_N_MRO_OFFSET)
+    mro = load_ptr(cls, PYCLASSOBJECT_MRO_OFFSET)
+    found: int = 0
+    index: int = 0
+    while found == 0 and index < n_mro:
+        if _container_namespace_index(pcc_gc_load_ptr(cls, ptr_add(mro, index * C_POINTER_SIZE))) == wanted:
+            found = 1
+        index = index + 1
+    return found
+
+
+def _container_storage(inst, tag: int, create: int):
+    """The list or set (borrowed) a container subclass instance holds, made
+    empty on first use when ``create``; NULL otherwise."""
+    cls = _object_receiver_class(inst)
+    if ptr_is_null(cls) != 0:
+        return null()
+    n_fields: int = load_i32(cls, PYCLASSOBJECT_N_FIELDS_OFFSET)
+    if n_fields < 0:
+        n_fields = 0
+    slot = ptr_add(inst, PYINSTANCEOBJECT_FIELDS_OFFSET + n_fields * C_POINTER_SIZE)
+    env = pcc_gc_load_ptr(inst, slot)
+    if ptr_is_null(env) != 0:
+        if create == 0:
+            return null()
+        env = py_dict_new()
+        if ptr_is_null(env) != 0:
+            return null()
+        pcc_gc_store_ptr(inst, slot, env)
+        py_decref(env)
+        env = pcc_gc_load_ptr(inst, slot)
+    key = py_str_new(cstr("\x00pcc.container"), 14)
+    if ptr_is_null(key) != 0:
+        return null()
+    storage = py_dict_get(env, key)
+    if ptr_is_null(storage) != 0 and create != 0 and py_err_occurred() == 0:
+        if tag == PY_TYPE_LIST:
+            storage = py_list_new(0)
+        else:
+            storage = py_set_new()
+        if ptr_is_null(storage) == 0:
+            py_dict_set(env, key, storage)
+    py_decref(key)
+    if ptr_is_null(storage) != 0:
+        return null()
+    # The environment keeps the container; return it borrowed.
+    py_decref(storage)
+    if py_err_occurred() != 0:
+        return null()
+    return storage
+
+
+@c_abi_export("py_container_subclass_storage")
+def py_container_subclass_storage(value, tag: int):
+    """The list or set (borrowed) behind an instance of a subclass of the
+    builtin with ``tag``, created on first use; NULL for anything else."""
+    if _ptr_is_instance(value) and _class_has_container_base(_object_receiver_class(value), tag) != 0:
+        return _container_storage(value, tag, 1)
+    return null()
+
+
+def _container_like(value, tag: int):
+    """``value`` itself when it is an exact list/set (``tag``), the storage of
+    a subclass instance, else NULL without an exception."""
+    if _member_tag(value) == tag:
+        return value
+    return py_container_subclass_storage(value, tag)
+
+
+def _container_member_storage(receiver, tag: int, owner, name):
+    """The container a member acts on (borrowed); NULL after CPython's
+    descriptor TypeError for any other receiver."""
+    storage = _container_like(receiver, tag)
+    if ptr_is_null(storage) == 0 or py_err_occurred() != 0:
+        return storage
+    _member_receiver_error(1, owner, name, receiver)
+    return null()
+
+
+def _container_not_implemented():
+    result = global_load_ptr("py_NotImplemented")
+    py_incref(result)
+    return result
+
+
+def _container_bool(value: int):
+    if value < 0:
+        return null()
+    return py_bool_from_bit(1 if value != 0 else 0)
+
+
+def _container_compare(storage, other, tag: int, op: int):
+    """list/set rich comparison: NotImplemented for another kind of operand."""
+    other_storage = _container_like(other, tag)
+    if ptr_is_null(other_storage) != 0:
+        if py_err_occurred() != 0:
+            return null()
+        return _container_not_implemented()
+    if op == 0:
+        return _container_bool(py_obj_lt(storage, other_storage))
+    if op == 1:
+        return _container_bool(py_obj_le(storage, other_storage))
+    if op == 2:
+        return _container_bool(py_obj_eq(storage, other_storage))
+    if op == 3:
+        equal: int = py_obj_eq(storage, other_storage)
+        if equal < 0:
+            return null()
+        return py_bool_from_bit(1 if equal == 0 else 0)
+    if op == 4:
+        return _container_bool(py_obj_gt(storage, other_storage))
+    return _container_bool(py_obj_ge(storage, other_storage))
+
+
+def _container_set_binary(storage, other, op: int, reflected: int):
+    """set's | & - ^ with another set or frozenset; NotImplemented otherwise."""
+    other_storage = _container_like(other, PY_TYPE_SET)
+    if ptr_is_null(other_storage) != 0:
+        if py_err_occurred() != 0:
+            return null()
+        return _container_not_implemented()
+    left = storage
+    right = other_storage
+    if reflected != 0:
+        left = other_storage
+        right = storage
+    if op == 6:
+        return py_obj_or(left, right)
+    if op == 7:
+        return py_obj_and(left, right)
+    if op == 1:
+        return py_obj_sub(left, right)
+    return py_obj_xor(left, right)
+
+
+def _container_set_repr(receiver, storage):
+    """set_repr for a subclass: ``Name({...})``, or ``Name()`` when empty."""
+    shown = py_obj_type_name(receiver)
+    if ptr_is_null(shown) != 0:
+        return null()
+    inner = null()
+    inner_len: int = 0
+    if py_obj_len(storage) != 0:
+        inner = py_obj_repr(storage)
+        if ptr_is_null(inner) != 0:
+            py_decref(shown)
+            return null()
+        inner_len = load_i64(inner, PYSTROBJECT_BYTE_LEN_OFFSET)
+    shown_len: int = load_i64(shown, PYSTROBJECT_BYTE_LEN_OFFSET)
+    total: int = shown_len + inner_len + 2
+    buf = malloc(total + 1)
+    result = null()
+    if ptr_is_null(buf) != 0:
+        py_raise_owned(py_exc_new(9, cstr("set repr allocation failed")))
+    else:
+        memcpy(buf, py_str_utf8(shown), shown_len)
+        store_i8(buf, shown_len, 40)  # (
+        if inner_len > 0:
+            memcpy(ptr_add(buf, shown_len + 1), py_str_utf8(inner), inner_len)
+        store_i8(buf, shown_len + 1 + inner_len, 41)  # )
+        store_i8(buf, total, 0)
+        result = py_str_new(buf, total)
+        free(buf)
+    if ptr_is_null(inner) == 0:
+        py_decref(inner)
+    py_decref(shown)
+    return result
+
+
+def _container_delegate(storage, name, slots):
+    """``storage.name(*args, **kwargs)`` through the container's own method."""
+    if _strs_eq(name, cstr("sort")) != 0:
+        return _list_sort_call_abi(storage, load_ptr(slots, C_POINTER_SIZE),
+                                   load_ptr(slots, 2 * C_POINTER_SIZE))
+    method = py_obj_getattr(storage, name)
+    if ptr_is_null(method) != 0:
+        return null()
+    kwargs = load_ptr(slots, 2 * C_POINTER_SIZE)
+    if ptr_is_null(kwargs) == 0 and py_dict_len(kwargs) == 0:
+        kwargs = null()
+    result = py_obj_call(method, load_ptr(slots, C_POINTER_SIZE), kwargs)
+    py_decref(method)
+    return result
+
+
+def _container_reversed(storage):
+    """list.__reversed__: an iterator over the items, last first."""
+    copy_method = py_obj_getattr(storage, cstr("copy"))
+    if ptr_is_null(copy_method) != 0:
+        return null()
+    empty = py_tuple_new(0)
+    copied = null()
+    if ptr_is_null(empty) == 0:
+        copied = py_obj_call(copy_method, empty, null())
+    py_decref(copy_method)
+    result = null()
+    if ptr_is_null(copied) == 0:
+        reverse_method = py_obj_getattr(copied, cstr("reverse"))
+        if ptr_is_null(reverse_method) == 0:
+            done = py_obj_call(reverse_method, empty, null())
+            py_decref(reverse_method)
+            if ptr_is_null(done) == 0:
+                py_decref(done)
+                result = py_obj_iter(copied)
+        py_decref(copied)
+    if ptr_is_null(empty) == 0:
+        py_decref(empty)
+    return result
+
+
+def _container_init(storage, tag: int, owner, slots):
+    """list.__init__ / set.__init__: clear, then take an optional iterable."""
+    if _member_call_keywords(slots) != 0:
+        parts = stack_alloc(2 * C_POINTER_SIZE)
+        store_ptr(parts, 0, owner)
+        store_ptr(parts, C_POINTER_SIZE, cstr("() takes no keyword arguments"))
+        return _super_raise_message(3, parts, 2)
+    given: int = _member_call_given(slots)
+    if given > 1:
+        parts = stack_alloc(4 * C_POINTER_SIZE)
+        store_ptr(parts, 0, owner)
+        store_ptr(parts, C_POINTER_SIZE, cstr(" expected at most 1 argument, got "))
+        number = stack_alloc(24)
+        store_ptr(parts, 2 * C_POINTER_SIZE, _member_decimal(number, given))
+        return _super_raise_message(3, parts, 3)
+    if tag == PY_TYPE_LIST:
+        py_list_clear(storage)
+    else:
+        py_set_clear(storage)
+    if py_err_occurred() != 0:
+        return null()
+    if given == 1:
+        source = _object_call_arg(slots, 0)
+        method = py_obj_getattr(storage, cstr("extend") if tag == PY_TYPE_LIST else cstr("update"))
+        done = null()
+        if ptr_is_null(method) == 0:
+            call_args = py_tuple_new(1)
+            if ptr_is_null(call_args) == 0:
+                py_tuple_set_item(call_args, 0, source)
+                done = py_obj_call(method, call_args, null())
+                py_decref(call_args)
+            py_decref(method)
+        py_decref(source)
+        if ptr_is_null(done) != 0:
+            return null()
+        py_decref(done)
+    result = global_load_ptr("py_None")
+    py_incref(result)
+    return result
+
+
+def _container_member_apply(slots, receiver, storage, tag: int, owner, name):
+    if _strs_eq(name, cstr("__init__")) != 0:
+        return _container_init(storage, tag, owner, slots)
+    is_dunder: int = 1 if load_i8(name, 0) == 95 and load_i8(name, 1) == 95 else 0
+    if is_dunder == 0:
+        return _container_delegate(storage, name, slots)
+    expected: int = 1
+    if (_strs_eq(name, cstr("__len__")) != 0 or _strs_eq(name, cstr("__iter__")) != 0
+            or _strs_eq(name, cstr("__repr__")) != 0 or _strs_eq(name, cstr("__reversed__")) != 0):
+        expected = 0
+    elif _strs_eq(name, cstr("__setitem__")) != 0:
+        expected = 2
+    if _member_call_check(slots, owner, name, 0, expected) != 0:
+        return null()
+    if expected == 0:
+        if _strs_eq(name, cstr("__len__")) != 0:
+            return py_int_from_i64(py_obj_len(storage))
+        if _strs_eq(name, cstr("__iter__")) != 0:
+            return py_obj_iter(storage)
+        if _strs_eq(name, cstr("__reversed__")) != 0:
+            return _container_reversed(storage)
+        if tag == PY_TYPE_SET:
+            return _container_set_repr(receiver, storage)
+        return py_obj_repr(storage)
+    first = _object_call_arg(slots, 0)
+    result = null()
+    if expected == 2:
+        second = _object_call_arg(slots, 1)
+        if py_obj_setitem(storage, first, second) == 0 and py_err_occurred() == 0:
+            result = global_load_ptr("py_None")
+            py_incref(result)
+        py_decref(second)
+    elif _strs_eq(name, cstr("__contains__")) != 0:
+        result = _container_bool(py_obj_contains(storage, first))
+    elif _strs_eq(name, cstr("__getitem__")) != 0:
+        result = py_obj_getitem(storage, first)
+    elif _strs_eq(name, cstr("__delitem__")) != 0:
+        if py_obj_delitem(storage, first) == 0 and py_err_occurred() == 0:
+            result = global_load_ptr("py_None")
+            py_incref(result)
+    elif _strs_eq(name, cstr("__lt__")) != 0:
+        result = _container_compare(storage, first, tag, 0)
+    elif _strs_eq(name, cstr("__le__")) != 0:
+        result = _container_compare(storage, first, tag, 1)
+    elif _strs_eq(name, cstr("__eq__")) != 0:
+        result = _container_compare(storage, first, tag, 2)
+    elif _strs_eq(name, cstr("__ne__")) != 0:
+        result = _container_compare(storage, first, tag, 3)
+    elif _strs_eq(name, cstr("__gt__")) != 0:
+        result = _container_compare(storage, first, tag, 4)
+    elif _strs_eq(name, cstr("__ge__")) != 0:
+        result = _container_compare(storage, first, tag, 5)
+    elif tag == PY_TYPE_LIST:
+        if _strs_eq(name, cstr("__add__")) != 0:
+            other_storage = _container_like(first, PY_TYPE_LIST)
+            if ptr_is_null(other_storage) == 0:
+                result = py_obj_add(storage, other_storage)
+            elif py_err_occurred() == 0:
+                # list_concat: 'can only concatenate list (not "int") to list'
+                shown = py_obj_type_name(first)
+                if ptr_is_null(shown) == 0:
+                    parts = stack_alloc(3 * C_POINTER_SIZE)
+                    store_ptr(parts, 0, cstr("can only concatenate list (not \""))
+                    store_ptr(parts, C_POINTER_SIZE, py_str_utf8(shown))
+                    store_ptr(parts, 2 * C_POINTER_SIZE, cstr("\") to list"))
+                    _super_raise_message(3, parts, 3)
+                    py_decref(shown)
+        elif _strs_eq(name, cstr("__mul__")) != 0 or _strs_eq(name, cstr("__rmul__")) != 0:
+            result = py_obj_mul(storage, first)
+        else:
+            # __iadd__ extends with any iterable, __imul__ repeats in place;
+            # both answer the receiver itself.
+            done = null()
+            if _strs_eq(name, cstr("__iadd__")) != 0:
+                method = py_obj_getattr(storage, cstr("extend"))
+                if ptr_is_null(method) == 0:
+                    call_args = py_tuple_new(1)
+                    if ptr_is_null(call_args) == 0:
+                        py_tuple_set_item(call_args, 0, first)
+                        done = py_obj_call(method, call_args, null())
+                        py_decref(call_args)
+                    py_decref(method)
+            else:
+                done = py_obj_inplace_op(storage, first, 2)
+            if ptr_is_null(done) == 0:
+                py_decref(done)
+                result = receiver
+                py_incref(result)
+    else:
+        op: int = -1
+        reflected: int = 0
+        inplace: int = 0
+        if _strs_eq(name, cstr("__or__")) != 0:
+            op = 6
+        elif _strs_eq(name, cstr("__ror__")) != 0:
+            op = 6
+            reflected = 1
+        elif _strs_eq(name, cstr("__ior__")) != 0:
+            op = 6
+            inplace = 1
+        elif _strs_eq(name, cstr("__and__")) != 0:
+            op = 7
+        elif _strs_eq(name, cstr("__rand__")) != 0:
+            op = 7
+            reflected = 1
+        elif _strs_eq(name, cstr("__iand__")) != 0:
+            op = 7
+            inplace = 1
+        elif _strs_eq(name, cstr("__sub__")) != 0:
+            op = 1
+        elif _strs_eq(name, cstr("__rsub__")) != 0:
+            op = 1
+            reflected = 1
+        elif _strs_eq(name, cstr("__isub__")) != 0:
+            op = 1
+            inplace = 1
+        elif _strs_eq(name, cstr("__xor__")) != 0:
+            op = 8
+        elif _strs_eq(name, cstr("__rxor__")) != 0:
+            op = 8
+            reflected = 1
+        elif _strs_eq(name, cstr("__ixor__")) != 0:
+            op = 8
+            inplace = 1
+        if op < 0:
+            result = _container_delegate(storage, name, slots)
+        elif inplace == 0:
+            result = _container_set_binary(storage, first, op, reflected)
+        else:
+            other_storage = _container_like(first, PY_TYPE_SET)
+            if ptr_is_null(other_storage) != 0:
+                if py_err_occurred() == 0:
+                    result = _container_not_implemented()
+            else:
+                done = py_obj_inplace_op(storage, other_storage, op)
+                if ptr_is_null(done) == 0:
+                    py_decref(done)
+                    result = receiver
+                    py_incref(result)
+    py_decref(first)
+    return result
+
+
+def _container_member_entry(captures: c_ptr, args: c_ptr) -> c_ptr:
+    """One list or set member; ``captures`` holds its name and owner tag."""
+    slots = stack_alloc(3 * C_POINTER_SIZE)
+    _object_call_args(args, slots)
+    name_obj = py_tuple_get(captures, 0)
+    tag_obj = py_tuple_get(captures, 1)
+    result = null()
+    if ptr_is_null(name_obj) == 0 and ptr_is_null(tag_obj) == 0:
+        tag: int = py_int_value_i64(tag_obj)
+        name = py_str_utf8(name_obj)
+        owner = _container_type_name(tag)
+        receiver = load_ptr(slots, 0)
+        storage = _container_member_storage(receiver, tag, owner, name)
+        if ptr_is_null(storage) == 0:
+            result = _container_member_apply(slots, receiver, storage, tag, owner, name)
+    if ptr_is_null(tag_obj) == 0:
+        py_decref(tag_obj)
+    if ptr_is_null(name_obj) == 0:
+        py_decref(name_obj)
+    _object_call_release(slots)
+    return result
+
+
+def _container_member_add(namespace, signature_captures, tag: int, name) -> int:
+    """Register ``name`` (a static cstr) as a list/set member."""
+    inner = py_tuple_new(2)
+    wrapper = py_tuple_new(2)
+    status: int = -1
+    if ptr_is_null(inner) == 0 and ptr_is_null(wrapper) == 0:
+        key = py_str_new(name, strlen(name))
+        tag_obj = py_int_from_i64(tag)
+        signature = py_tuple_get(signature_captures, 1)
+        if ptr_is_null(key) == 0 and ptr_is_null(tag_obj) == 0 and ptr_is_null(signature) == 0:
+            py_tuple_set_item(inner, 0, key)
+            py_tuple_set_item(inner, 1, tag_obj)
+            py_tuple_set_item(wrapper, 0, inner)
+            py_tuple_set_item(wrapper, 1, signature)
+            status = _object_namespace_add(namespace, name, py_func_new_bound(
+                _container_member_entry, wrapper, name, null()), 0)
+        if ptr_is_null(signature) == 0:
+            py_decref(signature)
+        if ptr_is_null(tag_obj) == 0:
+            py_decref(tag_obj)
+        if ptr_is_null(key) == 0:
+            py_decref(key)
+    if ptr_is_null(wrapper) == 0:
+        py_decref(wrapper)
+    if ptr_is_null(inner) == 0:
+        py_decref(inner)
+    return status
+
+
+def _container_namespace_fill(namespace, index: int, captures) -> int:
+    """list's (``index`` 3) or set's (4) members. Both are unhashable."""
+    none = global_load_ptr("py_None")
+    py_incref(none)
+    status: int = _object_namespace_add(namespace, cstr("__hash__"), none, 0)
+    if index == 3:
+        tag: int = PY_TYPE_LIST
+        status = status | _container_member_add(namespace, captures, tag, cstr("__init__"))
+        status = status | _container_member_add(namespace, captures, tag, cstr("__repr__"))
+        status = status | _container_member_add(namespace, captures, tag, cstr("__lt__"))
+        status = status | _container_member_add(namespace, captures, tag, cstr("__le__"))
+        status = status | _container_member_add(namespace, captures, tag, cstr("__eq__"))
+        status = status | _container_member_add(namespace, captures, tag, cstr("__ne__"))
+        status = status | _container_member_add(namespace, captures, tag, cstr("__gt__"))
+        status = status | _container_member_add(namespace, captures, tag, cstr("__ge__"))
+        status = status | _container_member_add(namespace, captures, tag, cstr("__iter__"))
+        status = status | _container_member_add(namespace, captures, tag, cstr("__len__"))
+        status = status | _container_member_add(namespace, captures, tag, cstr("__getitem__"))
+        status = status | _container_member_add(namespace, captures, tag, cstr("__setitem__"))
+        status = status | _container_member_add(namespace, captures, tag, cstr("__delitem__"))
+        status = status | _container_member_add(namespace, captures, tag, cstr("__add__"))
+        status = status | _container_member_add(namespace, captures, tag, cstr("__mul__"))
+        status = status | _container_member_add(namespace, captures, tag, cstr("__rmul__"))
+        status = status | _container_member_add(namespace, captures, tag, cstr("__contains__"))
+        status = status | _container_member_add(namespace, captures, tag, cstr("__iadd__"))
+        status = status | _container_member_add(namespace, captures, tag, cstr("__imul__"))
+        status = status | _container_member_add(namespace, captures, tag, cstr("__reversed__"))
+        status = status | _container_member_add(namespace, captures, tag, cstr("append"))
+        status = status | _container_member_add(namespace, captures, tag, cstr("clear"))
+        status = status | _container_member_add(namespace, captures, tag, cstr("copy"))
+        status = status | _container_member_add(namespace, captures, tag, cstr("count"))
+        status = status | _container_member_add(namespace, captures, tag, cstr("extend"))
+        status = status | _container_member_add(namespace, captures, tag, cstr("index"))
+        status = status | _container_member_add(namespace, captures, tag, cstr("insert"))
+        status = status | _container_member_add(namespace, captures, tag, cstr("pop"))
+        status = status | _container_member_add(namespace, captures, tag, cstr("remove"))
+        status = status | _container_member_add(namespace, captures, tag, cstr("reverse"))
+        status = status | _container_member_add(namespace, captures, tag, cstr("sort"))
+        return status
+    tag2: int = PY_TYPE_SET
+    status = status | _container_member_add(namespace, captures, tag2, cstr("__init__"))
+    status = status | _container_member_add(namespace, captures, tag2, cstr("__repr__"))
+    status = status | _container_member_add(namespace, captures, tag2, cstr("__lt__"))
+    status = status | _container_member_add(namespace, captures, tag2, cstr("__le__"))
+    status = status | _container_member_add(namespace, captures, tag2, cstr("__eq__"))
+    status = status | _container_member_add(namespace, captures, tag2, cstr("__ne__"))
+    status = status | _container_member_add(namespace, captures, tag2, cstr("__gt__"))
+    status = status | _container_member_add(namespace, captures, tag2, cstr("__ge__"))
+    status = status | _container_member_add(namespace, captures, tag2, cstr("__iter__"))
+    status = status | _container_member_add(namespace, captures, tag2, cstr("__len__"))
+    status = status | _container_member_add(namespace, captures, tag2, cstr("__contains__"))
+    status = status | _container_member_add(namespace, captures, tag2, cstr("__sub__"))
+    status = status | _container_member_add(namespace, captures, tag2, cstr("__rsub__"))
+    status = status | _container_member_add(namespace, captures, tag2, cstr("__and__"))
+    status = status | _container_member_add(namespace, captures, tag2, cstr("__rand__"))
+    status = status | _container_member_add(namespace, captures, tag2, cstr("__xor__"))
+    status = status | _container_member_add(namespace, captures, tag2, cstr("__rxor__"))
+    status = status | _container_member_add(namespace, captures, tag2, cstr("__or__"))
+    status = status | _container_member_add(namespace, captures, tag2, cstr("__ror__"))
+    status = status | _container_member_add(namespace, captures, tag2, cstr("__isub__"))
+    status = status | _container_member_add(namespace, captures, tag2, cstr("__iand__"))
+    status = status | _container_member_add(namespace, captures, tag2, cstr("__ixor__"))
+    status = status | _container_member_add(namespace, captures, tag2, cstr("__ior__"))
+    status = status | _container_member_add(namespace, captures, tag2, cstr("add"))
+    status = status | _container_member_add(namespace, captures, tag2, cstr("clear"))
+    status = status | _container_member_add(namespace, captures, tag2, cstr("copy"))
+    status = status | _container_member_add(namespace, captures, tag2, cstr("discard"))
+    status = status | _container_member_add(namespace, captures, tag2, cstr("difference"))
+    status = status | _container_member_add(namespace, captures, tag2, cstr("difference_update"))
+    status = status | _container_member_add(namespace, captures, tag2, cstr("intersection"))
+    status = status | _container_member_add(namespace, captures, tag2, cstr("intersection_update"))
+    status = status | _container_member_add(namespace, captures, tag2, cstr("isdisjoint"))
+    status = status | _container_member_add(namespace, captures, tag2, cstr("issubset"))
+    status = status | _container_member_add(namespace, captures, tag2, cstr("issuperset"))
+    status = status | _container_member_add(namespace, captures, tag2, cstr("pop"))
+    status = status | _container_member_add(namespace, captures, tag2, cstr("remove"))
+    status = status | _container_member_add(namespace, captures, tag2, cstr("symmetric_difference"))
+    status = status | _container_member_add(namespace, captures, tag2, cstr("symmetric_difference_update"))
+    status = status | _container_member_add(namespace, captures, tag2, cstr("union"))
+    status = status | _container_member_add(namespace, captures, tag2, cstr("update"))
+    return status
+
+
+@c_abi_export("py_class_mark_builtin_container_subclass")
+def py_class_mark_builtin_container_subclass(cls) -> None:
+    """``cls`` derives from the builtin list or set, which its MRO holds."""
+    if ptr_is_null(cls) != 0:
+        return
+    # Special-method lookup reads these namespaces under the graph lock, where
+    # it cannot build them: publish both before any instance exists.
+    _builtin_namespace(3)
+    _builtin_namespace(4)
+    atomic_rmw_i32("or", cls, PYOBJECTHEADER_FLAGS_OFFSET,
+                   PY_FLAG_CLASS_BUILTIN_CONTAINER_SUBCLASS, "relaxed")
 
 
 @c_abi_export("py_builtin_exception_member")
@@ -6684,6 +7292,9 @@ def _special_lookup_locked(cls, name, record, start_index: int = 0):
     # dict is not an MRO entry of its subclasses: its native namespace
     # answers just before the root, as _builtin_mro_member does.
     dict_pending: int = load_i32(cls, PYOBJECTHEADER_FLAGS_OFFSET) & PY_FLAG_CLASS_DICT_SUBCLASS
+    # list and set are MRO entries of their subclasses; their native
+    # namespaces answer at that position.
+    container: int = load_i32(cls, PYOBJECTHEADER_FLAGS_OFFSET) & PY_FLAG_CLASS_BUILTIN_CONTAINER_SUBCLASS
     index: int = start_index
     while index < count:
         owner = pcc_gc_load_ptr(cls, ptr_add(mro, index * C_POINTER_SIZE))
@@ -6693,7 +7304,12 @@ def _special_lookup_locked(cls, name, record, start_index: int = 0):
             if ptr_is_null(dict_slot) == 0:
                 store_i64(record, 0, 1)
                 return dict_slot
-        if ptr_is_null(owner) == 0:
+        if container != 0 and _container_namespace_index(owner) >= 0:
+            container_slot = _namespace_slot_locked(_container_namespace_index(owner), name, length)
+            if ptr_is_null(container_slot) == 0:
+                store_i64(record, 0, 1)
+                return container_slot
+        elif ptr_is_null(owner) == 0:
             attrs = pcc_gc_resolve_root_slot_unlocked(ptr_add(owner, PYCLASSOBJECT_ATTRS_OFFSET), 0)
             if ptr_is_null(attrs) == 0:
                 entries = load_ptr(attrs, PYDICTOBJECT_ENTRIES_OFFSET)
@@ -6738,13 +7354,19 @@ def _special_lookup_locked(cls, name, record, start_index: int = 0):
 
 
 def _dict_namespace_slot_locked(name, length: int):
-    """The entry slot of dict's native member ``name``, or NULL.
+    """The entry slot of dict's native member ``name``, or NULL."""
+    return _namespace_slot_locked(2, name, length)
 
-    Reads only the published namespace (py_class_mark_dict_subclass builds it
-    before any instance exists) and allocates nothing, so it may run under the
-    graph lock. The namespace is never mutated once published.
+
+def _namespace_slot_locked(index: int, name, length: int):
+    """The entry slot of native namespace ``index``'s member ``name``, or NULL.
+
+    Reads only the published namespace (py_class_mark_dict_subclass and
+    py_class_mark_builtin_container_subclass build theirs before any instance
+    exists) and allocates nothing, so it may run under the graph lock. A
+    namespace is never mutated once published.
     """
-    namespace = pcc_gc_load_ptr(null(), _builtin_namespace_slot(2))
+    namespace = pcc_gc_load_ptr(null(), _builtin_namespace_slot(index))
     if ptr_is_null(namespace) != 0:
         return null()
     entries = load_ptr(namespace, PYDICTOBJECT_ENTRIES_OFFSET)
@@ -8189,6 +8811,19 @@ py_obj_lt = extern("py_obj_lt", (c_ptr, c_ptr), c_int64)
 py_obj_le = extern("py_obj_le", (c_ptr, c_ptr), c_int64)
 py_obj_gt = extern("py_obj_gt", (c_ptr, c_ptr), c_int64)
 py_obj_ge = extern("py_obj_ge", (c_ptr, c_ptr), c_int64)
+py_obj_setitem = extern("py_obj_setitem", (c_ptr, c_ptr, c_ptr), c_int64)
+py_obj_delitem = extern("py_obj_delitem", (c_ptr, c_ptr), c_int64)
+py_obj_add = extern("py_obj_add", (c_ptr, c_ptr), c_ptr)
+py_obj_mul = extern("py_obj_mul", (c_ptr, c_ptr), c_ptr)
+py_obj_or = extern("py_obj_or", (c_ptr, c_ptr), c_ptr)
+py_obj_and = extern("py_obj_and", (c_ptr, c_ptr), c_ptr)
+py_obj_sub = extern("py_obj_sub", (c_ptr, c_ptr), c_ptr)
+py_obj_xor = extern("py_obj_xor", (c_ptr, c_ptr), c_ptr)
+py_obj_inplace_op = extern("py_obj_inplace_op", (c_ptr, c_ptr, c_int64), c_ptr)
+py_set_new = extern("py_set_new", (), c_ptr)
+py_set_clear = extern("py_set_clear", (c_ptr,), c_void)
+# list.sort through a method object (defined below), called with raw slots.
+_list_sort_call_abi = extern("py_list_sort_call", (c_ptr, c_ptr, c_ptr), c_ptr)
 py_int_value_i64 = extern("py_int_value_i64", (c_ptr,), c_int64)
 py_tuple_getitem = extern("py_tuple_getitem", (c_ptr, c_int64), c_ptr)
 py_tuple_slice = extern("py_tuple_slice", (c_ptr, c_ptr, c_ptr, c_ptr), c_ptr)

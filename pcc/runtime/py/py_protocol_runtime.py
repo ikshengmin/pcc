@@ -78,6 +78,8 @@ from pcc.unsafe import (
 
 
 py_class_lookup = extern("py_class_lookup", (c_ptr, c_ptr), c_ptr)
+py_container_subclass_storage = extern("py_container_subclass_storage", (c_ptr, c_int64), c_ptr)
+py_builtin_generic_alias = extern("py_builtin_generic_alias", (c_ptr, c_ptr), c_ptr)
 py_tuple_new = extern("py_tuple_new", (c_int64,), c_ptr)
 py_tuple_len = extern("py_tuple_len", (c_ptr,), c_int64)
 py_tuple_get = extern("py_tuple_get", (c_ptr, c_int64), c_ptr)
@@ -866,7 +868,8 @@ def py_user_getitem_dispatch(obj, key):
         return result
     if _class_is_dict_subclass(obj) != 0:
         return py_dict_subclass_getitem(obj, key)
-    return null()
+    # A subscripted builtin list, tuple, dict, set or type is a generic alias.
+    return py_builtin_generic_alias(obj, key)
 
 
 @c_abi_export("py_user_matmul_dispatch")
@@ -1259,8 +1262,11 @@ def _builtin_inplace(a, b, op_code: int, handled):
     if at == PY_TYPE_LIST and (op_code == 0 or op_code == 2):
         return _sequence_inplace(a, b, op_code, handled)
     if at == PY_TYPE_SET and (op_code == 1 or op_code == 6 or op_code == 7 or op_code == 8):
-        # A set takes only another set; anything else is NotImplemented and
-        # reaches the binary operator, which raises or reflects.
+        # A set takes only another set (a set subclass instance through its
+        # storage); anything else is NotImplemented and reaches the binary
+        # operator, which raises or reflects.
+        if ptr_is_null(b) == 0 and is_tagged_int(b) == 0 and _type_of(b) != PY_TYPE_SET:
+            b = py_container_subclass_storage(b, PY_TYPE_SET)
         if ptr_is_null(b) != 0 or is_tagged_int(b) != 0 or _type_of(b) != PY_TYPE_SET:
             return null()
         store_i64(handled, 0, 1)

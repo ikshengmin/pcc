@@ -269,16 +269,20 @@ def test_method_allocations_keep_legacy_provenance_and_initialization_order():
     from pcc.frontends.python.codegen import class_gen
 
     tree = ast.parse(Path(class_gen.__file__).read_text(encoding="utf-8"))
-    method = next(node for node in ast.walk(tree)
-                  if isinstance(node, ast.FunctionDef) and node.name == "_emit_method_body")
+    # d6c3dea6a moved the captured-parameter cell binding out of the method
+    # body into _classgen_bind_method_arg; both bind method parameters.
+    methods = [node for node in ast.walk(tree)
+               if isinstance(node, ast.FunctionDef)
+               and node.name in ("_emit_method_body", "_classgen_bind_method_arg")]
+    assert sorted(node.name for node in methods) == ["_classgen_bind_method_arg", "_emit_method_body"]
     assert not any(isinstance(node, ast.ImportFrom)
                    and any(alias.name == "record_private_root_address" for alias in node.names)
                    for node in ast.walk(tree))
     assert not any(isinstance(node, ast.Call)
                    and ast.unparse(node.func).rsplit(".", 1)[-1] == "record_private_root_address"
-                   for node in ast.walk(method))
+                   for method in methods for node in ast.walk(method))
     records = []
-    for owner in ast.walk(method):
+    for owner in (node for method in methods for node in ast.walk(method)):
         for _field, statements in ast.iter_fields(owner):
             if not isinstance(statements, list):
                 continue

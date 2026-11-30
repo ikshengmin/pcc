@@ -656,7 +656,7 @@ class OwnershipLoweringMixin:
             and isinstance(expr.obj, Name)
             and expr.obj.ident == "self"
         ):
-            field_idx = self.class_lowering.lookup_field_index(current_class, expr.name)
+            field_idx = self.class_lowering.declared_field_index(current_class, expr.name)
             if field_idx is not None:
                 field_ty = getattr(current_class, "field_types", {}).get(
                     self.class_lowering.private_field_key(expr.name)
@@ -676,7 +676,7 @@ class OwnershipLoweringMixin:
                 class_info = self.class_lowering.classes.get(hint)
                 if (
                     class_info is not None
-                    and self.class_lowering.lookup_field_index(class_info, expr.name)
+                    and self.class_lowering.declared_field_index(class_info, expr.name)
                     is not None
                 ):
                     field_ty = getattr(class_info, "field_types", {}).get(

@@ -312,12 +312,24 @@ def test_dict_super_owned_ir(name):
     assert "name '**' is not defined" not in text
 
 
-def test_unknown_foreign_super_initializer_fails_explicitly():
+@pytest.mark.parametrize("base", ["float", "property"])
+def test_unknown_foreign_super_initializer_fails_explicitly(base):
     with pytest.raises(L1CodegenError, match="no implemented initializer"):
-        _emit("""class Bag(list):
+        _emit("class Bag(" + base + """):
     def __init__(self, values):
         super().__init__(*values)
 """)
+
+
+def test_list_super_initializer_runs_in_the_native_mro():
+    # list is an MRO entry with a native namespace (py_class.py), so its
+    # initializer is no longer an unimplemented foreign one.
+    text = _emit("""class Bag(list):
+    def __init__(self, values):
+        super().__init__(*values)
+""")
+    assert re.search(r"call void \(ptr\) @py_class_mark_builtin_container_subclass\(", text)
+    assert "no implemented initializer" not in text
 
 
 @pytest.mark.integration

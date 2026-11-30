@@ -184,6 +184,7 @@ L1_CODEGEN_HOST_ATTRS = (
     "_native_symbol_funcdefs",
     "_manual_pointer_abi_functions",
     "_native_function_object_exports",
+    "_own_class_descendant_facts",
     "_native_boxed_int_functions",
     "_native_module_object_aliases",
     "_native_re_compile_aliases",

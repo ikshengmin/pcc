@@ -1733,7 +1733,7 @@ class AttrLoadLoweringMixin:
                     class_info = self.class_lowering.classes.get(hint)
                 if (
                     class_info is not None
-                    and self.class_lowering.lookup_field_index(
+                    and self.class_lowering.declared_field_index(
                         class_info,
                         expr.name,
                     )
@@ -1886,7 +1886,7 @@ class AttrLoadLoweringMixin:
                 class_info = self.class_lowering.classes.get(hint)
                 if (
                     class_info is not None
-                    and self.class_lowering.lookup_field_index(
+                    and self.class_lowering.declared_field_index(
                         class_info,
                         expr.name,
                     )

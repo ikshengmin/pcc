@@ -461,6 +461,20 @@ def sync_file(fd: int) -> int:
     _trap("sync_file")
 
 
+def fstat_fields(fd: int, fields: Any) -> int:
+    """Fill signed i64 slots at FIELDS (room for 20) from fstat(fd).
+
+    The slots, in order: st_mode, st_ino, st_dev, st_nlink, st_uid, st_gid,
+    st_size, the access, modification and change times as (seconds,
+    nanoseconds) pairs, st_blksize, st_blocks and st_rdev; Darwin also fills
+    st_flags, st_gen and the birth time (seconds, nanoseconds). Narrow fields
+    are sign- or zero-extended as their C type is signed or unsigned; 64-bit
+    fields keep their bits. Returns zero, or a negative errno with FIELDS
+    untouched.
+    """
+    _trap("fstat_fields")
+
+
 def socket_open(family: int, socket_type: int, protocol: int) -> int:
     _trap("socket_open")
 
@@ -1349,6 +1363,7 @@ __all__ = [
     "chmod_file",
     "utime_file",
     "sync_file",
+    "fstat_fields",
     "socket_open",
     "socket_connect",
     "socket_bind",

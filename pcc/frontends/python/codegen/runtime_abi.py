@@ -1500,6 +1500,7 @@ def _runtime_signatures_part_36():
     'pcc_gc_frame_leave_lifo_local': (_VOID, [_PTR], False),
     'pcc_gc_frame_enter_lifo_local_mapped': (_VOID, [_PTR, _PTR], False),
     'pcc_gc_frame_leave_lifo_local_mapped': (_VOID, [_PTR], False),
+    'py_class_mark_builtin_container_subclass': (_VOID, [_PYOBJ], False),
     }
 
 

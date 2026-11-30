@@ -2622,14 +2622,20 @@ class AssignmentStatementLoweringMixin:
                 return
 
             # Dynamic/object attribute augmented assignment keeps Python's
-            # get/in-place-op/set protocol (including descriptors).
+            # get/in-place-op/set protocol (including descriptors). A
+            # private name is the class body's mangled spelling (Language
+            # Reference 6.2.1), and a failed read or write raises its own
+            # error instead of passing NULL on to the operator.
             obj_val = self._emit_expr(target.obj)
-            name_ptr = self._attr_name_ptr(target.name)
+            name_ptr = self._attr_name_ptr(
+                self.class_lowering.private_field_key(target.name)
+            )
             cur_obj = self.builder.call(
                 self.runtime["py_obj_getattr"],
                 [obj_val, name_ptr],
                 name=self._fresh("augassign.attr.cur"),
             )
+            self._emit_attribute_error_if_null(cur_obj, target.name, target.span)
             rhs = self._emit_expr(stmt.value)
             rhs_obj = marshal.marshal_to_object(
                 self.builder,
@@ -2666,9 +2672,15 @@ class AssignmentStatementLoweringMixin:
                     result_raw,
                     IntType(name="int"),
                 )
-            self.builder.call(
+            status = self.builder.call(
                 self.runtime["py_obj_setattr"],
                 [obj_val, name_ptr, result_raw],
+                name=self._fresh("augassign.setattr.rc"),
+            )
+            self._emit_attribute_error_if_status_failed(
+                status,
+                target.name,
+                target.span,
             )
             return
         raise NotImplementedError(

@@ -2053,6 +2053,13 @@ def _write_native_exports_wire(
     contextual_modules=(),
     contextual_host_exports=None,
 ) -> None:
+    from pcc.frontends.python.codegen.class_override_index import (
+        annotate_descendant_class_facts,
+    )
+
+    # A module's compile reads only its dependencies' exports; subclasses
+    # defined downstream reach it through these facts on its own classes.
+    annotate_descendant_class_facts(native_exports)
     if module_dependencies is not None:
         _write_indexed_native_exports_wire(
             path,

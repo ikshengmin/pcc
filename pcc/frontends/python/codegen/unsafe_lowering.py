@@ -109,6 +109,7 @@ UNSAFE_INTRINSICS = frozenset(
         "chmod_file",
         "utime_file",
         "sync_file",
+        "fstat_fields",
         "socket_open",
         "socket_connect",
         "socket_bind",
@@ -347,6 +348,7 @@ _UNSAFE_INTRINSIC_FAMILIES = (
         'chmod_file',
         'utime_file',
         'sync_file',
+        'fstat_fields',
     ),
     (
         'socket_open',
@@ -468,6 +470,36 @@ _UNSAFE_INTRINSIC_FAMILIES = (
         'thread_safepoint',
         'gc_backend_current',
     ),
+)
+
+
+# fstat_fields output slots: (struct stat byte offset, bit width, signed)
+# per target, in the order the intrinsic documents (mode, ino, dev,
+# nlink, uid, gid, size, atime s/ns, mtime s/ns, ctime s/ns, blksize,
+# blocks, rdev; Darwin adds flags, gen and birth time s/ns). Darwin is the
+# arm64 64-bit-inode stat; Linux x86-64 and AArch64 are the kernel's struct
+# stat layouts.
+_FSTAT_FIELDS_DARWIN = (
+    (4, 16, False), (8, 64, False), (0, 32, True), (6, 16, False),
+    (16, 32, False), (20, 32, False), (96, 64, True),
+    (32, 64, True), (40, 64, True), (48, 64, True), (56, 64, True),
+    (64, 64, True), (72, 64, True), (112, 32, True), (104, 64, True),
+    (24, 32, True), (116, 32, False), (120, 32, False), (80, 64, True),
+    (88, 64, True),
+)
+_FSTAT_FIELDS_LINUX_X86_64 = (
+    (24, 32, False), (8, 64, False), (0, 64, False), (16, 64, False),
+    (28, 32, False), (32, 32, False), (48, 64, True),
+    (72, 64, True), (80, 64, True), (88, 64, True), (96, 64, True),
+    (104, 64, True), (112, 64, True), (56, 64, True), (64, 64, True),
+    (40, 64, False),
+)
+_FSTAT_FIELDS_LINUX_AARCH64 = (
+    (16, 32, False), (8, 64, False), (0, 64, False), (20, 32, False),
+    (24, 32, False), (28, 32, False), (48, 64, True),
+    (72, 64, True), (80, 64, True), (88, 64, True), (96, 64, True),
+    (104, 64, True), (112, 64, True), (56, 32, True), (64, 64, True),
+    (32, 64, False),
 )
 
 
@@ -3365,9 +3397,67 @@ class UnsafeIntrinsicMixin:
             raise NotImplementedError(
                 "pcc.unsafe.sync_file supports Darwin libSystem and Linux x86_64 raw syscalls"
             )
+        if intrinsic == "fstat_fields":
+            return self._emit_unsafe_fstat_fields(expr)
         raise NotImplementedError(
             "pcc.unsafe internal intrinsic family mismatch"
         )
+
+    def _emit_unsafe_fstat_fields(self, expr: Call) -> ir.Value:
+        """fstat(fd) into the documented i64 slots; 0 or a negative errno.
+
+        A failed call leaves the output untouched: the record is read only
+        on the success edge.
+        """
+        self._unsafe_expect_arity("fstat_fields", expr, 2)
+        fd = self._unsafe_i32_arg(expr.args[0])
+        out = self._unsafe_ptr_arg(expr.args[1])
+        platform_name = self._target_sys_platform_text()
+        machine = self._target_machine_text()
+        if platform_name == "darwin":
+            fields = _FSTAT_FIELDS_DARWIN
+        elif platform_name == "linux" and machine == "x86_64":
+            fields = _FSTAT_FIELDS_LINUX_X86_64
+        elif platform_name == "linux" and machine in ("aarch64", "arm64"):
+            fields = _FSTAT_FIELDS_LINUX_AARCH64
+        else:
+            # No owned provider: ENOSYS, never a guessed record.
+            return ir.Constant(_I64, -38)
+        size, _mode_off, _mtime_sec_off, _mtime_nsec_off = self._stat_layout()
+        slot = self.builder.alloca(ir.ArrayType(_I8, size), name=self._fresh("unsafe.fstat.buf"))
+        zero = ir.Constant(_I64, 0)
+        buffer = self.builder.gep(slot, [zero, zero], inbounds=True,
+                                  name=self._fresh("unsafe.fstat.ptr"))
+        if platform_name == "darwin":
+            fstat_fn = self._declare_external_function("fstat", _I32, [_I32, _CSTR])
+            raw = self.builder.call(fstat_fn, [fd, buffer], name=self._fresh("unsafe.fstat.rc"))
+            status = self._unsafe_darwin_errno_result(raw, "fstat_fields")
+        else:
+            status = self._unsafe_linux_syscall6(
+                ir.Constant(_I64, 5),
+                self.builder.sext(fd, _I64),
+                self.builder.ptrtoint(buffer, _I64),
+                zero, zero, zero, zero,
+                name=self._fresh("unsafe.fstat.syscall"),
+            )
+        success = self.current_function.append_basic_block(self._fresh("unsafe.fstat.success"))
+        done = self.current_function.append_basic_block(self._fresh("unsafe.fstat.done"))
+        self.builder.cbranch(self.builder.icmp_signed("==", status, zero), success, done)
+        self.builder.position_at_end(success)
+        index = 0
+        for offset, width, signed in fields:
+            field_type = ir.IntType(width)
+            address = self._unsafe_typed_addr(buffer, ir.Constant(_I64, offset), field_type)
+            value = self.builder.load(address, align=1)
+            if width < 64:
+                value = (self.builder.sext(value, _I64) if signed
+                         else self.builder.zext(value, _I64))
+            target = self._unsafe_typed_addr(out, ir.Constant(_I64, index * 8), _I64)
+            self.builder.store(value, target, align=1)
+            index += 1
+        self.builder.branch(done)
+        self.builder.position_at_end(done)
+        return status
 
     def _emit_unsafe_socket_control(
         self,

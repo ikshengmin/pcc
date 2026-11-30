@@ -56,7 +56,6 @@ from pcc.frontends.python.codegen.static_object_operands import (
 from pcc.frontends.python.codegen.errors import CPythonValueRequired, L1CodegenError
 from pcc.frontends.python.codegen.local_bound_lowering import check_local_bound
 from pcc.frontends.python.codegen.cpy_import_state import (
-    live_import_expr_binding,
     live_import_name_slot,
 )
 from pcc.frontends.python.codegen.runtime_abi import declare_runtime_global
@@ -2537,10 +2536,12 @@ class CallObjectLoweringMixin:
         return None
 
     def _slot_attribute_runtime_name(self, expr):
-        name = expr.name
-        if live_import_expr_binding(self, expr.obj):
-            name = self.class_lowering.private_field_key(name)
-        return name
+        # Language Reference 6.2.1: inside a class body every ``x.__name``
+        # reference is mangled with that class, whatever the receiver. A read
+        # of a field without a fixed slot reaches this by-name lookup, so the
+        # private spelling must be the lexical one; outside a class body and
+        # for an already mangled name the key is the name itself.
+        return self.class_lowering.private_field_key(expr.name)
 
     def _emit_slot_call_attribute(self, expr, label):
         projected = self._emit_slot_attribute_projection(expr, label)

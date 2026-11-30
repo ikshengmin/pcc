@@ -6,6 +6,7 @@ import os
 import sys
 import time
 
+from pcc.frontends.python.codegen.class_override_index import own_class_descendant_facts
 from pcc.frontends.python.pipeline_closed_world import _closed_world_boxed_int_functions
 from pcc.frontends.python.worker_resource_plan import publish_worker_resource
 
@@ -820,6 +821,9 @@ def run_codegen_worker(
                     if owner_name != module_name:
                         codegen_exports[owner_name] = exports
                 codegen._native_module_exports = codegen_exports
+                codegen._own_class_descendant_facts = own_class_descendant_facts(
+                    native_exports.get(module_name)
+                )
                 codegen._native_function_object_exports = (
                     closed_world_function_object_exports(
                         native_exports,

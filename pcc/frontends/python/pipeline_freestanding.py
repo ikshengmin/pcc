@@ -189,6 +189,7 @@ def freestanding_allowed_external_symbols(source: str) -> set[str]:
         "chmod_file": ("chmod", "__error"),
         "utime_file": ("utime",),
         "sync_file": ("fsync", "__error"),
+        "fstat_fields": ("fstat", "__error"),
         "socket_open": ("socket", "__error"),
         "socket_connect": ("connect", "__error"),
         "socket_bind": ("bind", "__error"),

@@ -739,6 +739,7 @@ _UNSAFE_INTRINSIC_RETURN_TYPES: dict[str, Type] = {
     "chmod_file": TYPE_INT,
     "utime_file": TYPE_INT,
     "sync_file": TYPE_INT,
+    "fstat_fields": TYPE_INT,
     "socket_open": TYPE_INT,
     "socket_connect": TYPE_INT,
     "socket_bind": TYPE_INT,
@@ -3744,6 +3745,12 @@ def _infer_stmt(ctx: _InferCtx, scope: _Scope, stmt: Stmt) -> Stmt:
                     # ``self.X`` resolves against the derived class's full
                     # field schema. The mixin's IR still lives in the mixin
                     # module — only the type used for resolution changes.
+                    # That is sound only when the derived layout extends this
+                    # class's own: a class with its own fields that is also
+                    # instantiated directly (SourceProject builds the Java
+                    # SourceAnalyzer from a class parameter, ClassAnalyzer
+                    # puts its mixins' fields first) would have its own
+                    # instances read and written at the derived class's slots.
                     derived_entry = ctx.derived_class_map.get(stmt.name)
                     if derived_entry is not None:
                         derived_mod, derived_name = derived_entry
@@ -3752,7 +3759,9 @@ def _infer_stmt(ctx: _InferCtx, scope: _Scope, stmt: Stmt) -> Stmt:
                         )
                         if derived_ty is None:
                             derived_ty = ctx.class_types.get(derived_name)
-                        if derived_ty is not None:
+                        if derived_ty is not None and _derived_layout_extends(
+                            ctx, stmt.name, self_ty, derived_mod, derived_name, derived_ty,
+                        ):
                             self_ty = derived_ty
                     if (
                         self_ty is not None
@@ -4844,6 +4853,41 @@ def _init_field_rhs_type(ctx: _InferCtx, scope: _Scope, value: Expr) -> Optional
         ):
             return ctx.resolve_type_refs(_infer_expr(ctx, scope, value).ty)
     return None
+
+
+def _class_layout_field_names(ctx: _InferCtx, module_name: str, class_name: str, cls_ty) -> tuple:
+    """A class's instance layout: its bases' layouts in order, then its own.
+
+    The closed-world export records the complete layout; a local ClassType
+    carries only the class's own fields, so it is completed from its bases.
+    """
+    exports = ctx.external_exports.get(module_name, {}) if ctx.external_exports else {}
+    exported = exports.get(class_name)
+    if (isinstance(exported, dict) and exported.get("kind") == "class"
+            and exported.get("owning_module", module_name) == module_name):
+        return tuple(exported.get("field_names", ()))
+    names: list = []
+    if isinstance(cls_ty, ClassType):
+        _append_class_layout_names(cls_ty, names)
+    return tuple(names)
+
+
+def _append_class_layout_names(cls_ty, names: list) -> None:
+    for base in cls_ty.bases:
+        if isinstance(base, ClassType):
+            _append_class_layout_names(base, names)
+    for field_name, _field_ty in cls_ty.fields:
+        if field_name not in names:
+            names.append(field_name)
+
+
+def _derived_layout_extends(
+    ctx: _InferCtx, class_name: str, cls_ty, derived_module: str, derived_name: str, derived_ty,
+) -> bool:
+    """True when the derived class keeps every field of ``class_name`` in place."""
+    own = _class_layout_field_names(ctx, _ctx_module_name(ctx), class_name, cls_ty)
+    derived = _class_layout_field_names(ctx, derived_module, derived_name, derived_ty)
+    return derived[:len(own)] == own
 
 
 def _class_fields_from_def(

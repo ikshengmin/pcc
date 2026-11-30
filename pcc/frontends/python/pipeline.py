@@ -37,6 +37,7 @@ from pcc.backend.self_backend_target_match import is_aarch64_darwin_triple as _i
 from pcc.frontends.python.export_meta import encode_type
 from pcc.frontends.python.compile_cache import acquire_python_frontend_ir_cache, load_python_frontend_ir_cache, plan_python_frontend_ir_cache, publish_python_frontend_ir_cache, release_python_frontend_ir_cache, wait_python_frontend_ir_cache
 from pcc.frontends.python.codegen.host_contract import L1_CODEGEN_HOST_ATTRS, L1_CODEGEN_HOST_CLASS, L1_CODEGEN_HOST_METHODS, PROBE_POLICY_CLOSED_WORLD, PROBE_POLICY_CONTEXTUAL_MIXIN, PROBE_POLICY_STANDALONE, contextual_host_for_module, contextual_per_module_modules, l1_codegen_lowering_host_contract, per_module_probe_policy
+from pcc.frontends.python.codegen.class_override_index import own_class_descendant_facts
 from pcc.frontends.python.codegen.layer1_support import _default_native_module_exports
 from pcc.frontends.python.codegen.port_abi_exports import PORT_ABI_NATIVE_EXPORTS
 from pcc.driver import paths as _pipeline_paths
@@ -4256,6 +4257,9 @@ def compile_python_multi(
                         codegen_exports[k] = v
                 prep_step = "store_exports"
                 codegen._native_module_exports = codegen_exports
+                codegen._own_class_descendant_facts = own_class_descendant_facts(
+                    native_exports.get(mod_name)
+                )
                 codegen._native_function_object_exports = (
                     _closed_world_function_object_exports(native_exports, mod_name)
                 )

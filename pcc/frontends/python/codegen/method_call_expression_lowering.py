@@ -2492,10 +2492,10 @@ class MethodCallExpressionLoweringMixin:
     def _super_mro_is_runtime_complete(self, info):
         """Whether every base of ``info`` is an entry of its run-time MRO.
 
-        User classes, ``object``, ``str``, ``tuple`` and the builtin
-        exceptions are MRO entries; another builtin base (``list``, ``set``,
-        ...) is dropped from the native class, so a super() lookup would skip
-        its namespace.
+        User classes, ``object``, ``str``, ``tuple``, ``list``, ``set`` and
+        the builtin exceptions are MRO entries (list and set answer from their
+        native namespaces); another builtin base is not, so a super() lookup
+        would skip its namespace.
         """
         if info is None:
             return False
@@ -2514,7 +2514,8 @@ class MethodCallExpressionLoweringMixin:
                 parent = self.class_lowering.classes.get(name)
                 if parent is not None:
                     pending.append(parent)
-                elif name not in ("object", "str", "tuple") and builtin_exc_tag_or_missing(name) < 0:
+                elif (name not in ("object", "str", "tuple", "list", "set")
+                        and builtin_exc_tag_or_missing(name) < 0):
                     return False
         return True
 

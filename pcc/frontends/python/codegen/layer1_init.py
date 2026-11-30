@@ -314,6 +314,9 @@ class Layer1InitMixin:
             module.name
         )
         self._native_function_object_exports: dict[str, bool] = {}
+        # This module's own class records carry the descendant facts
+        # (class_override_index); the export view omits the module itself.
+        self._own_class_descendant_facts: dict = {}
         self._native_boxed_int_functions: dict[str, bool] = {}
         self._native_module_aliases: dict[str, str] = {}
         self._native_module_constant_bindings: dict[str, dict] = {}

@@ -11,6 +11,10 @@ import os
 import sys
 from typing import Optional
 
+from pcc.frontends.python.codegen.class_override_index import (
+    annotate_descendant_class_facts,
+    own_class_descendant_facts,
+)
 from pcc.frontends.python.codegen.host_contract import L1_CODEGEN_HOST_ATTRS
 from pcc.frontends.python.codegen.typed_int_bounded_proof import compute_bounded_int_abi_function_names
 from pcc.frontends.python.codegen.layer1_support import _default_native_module_exports
@@ -1172,6 +1176,8 @@ def build_closed_world_context(
     )
 
     derived_class_map = _closed_world_derived_class_map(native_exports)
+    if merge_exports:
+        annotate_descendant_class_facts(native_exports)
     return parsed_modules, native_exports, derived_class_map
 
 
@@ -1419,6 +1425,9 @@ def compile_contextual_per_module_fallback_counts(
                 if k != mod_name:
                     codegen_exports[k] = v
             codegen._native_module_exports = codegen_exports
+            codegen._own_class_descendant_facts = own_class_descendant_facts(
+                native_exports.get(mod_name)
+            )
             codegen._native_function_object_exports = (
                 _closed_world_function_object_exports(native_exports, mod_name)
             )

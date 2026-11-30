@@ -60,6 +60,8 @@ from typing import Optional, cast
 
 from pcc.ir.compat import ir
 from pcc.frontends.python.codegen.freestanding_abi_constants import (
+    PY_TYPE_LIST,
+    PY_TYPE_SET,
     PY_TYPE_STR,
     PY_TYPE_TUPLE,
 )
@@ -73,7 +75,11 @@ from pcc.ir.ir import (
 
 from pcc.frontends.python.export_meta import decode_type
 from pcc.frontends.python.codegen.class_override_index import (
+    DESCENDANT_METHODS,
+    DESCENDANT_MOVED_FIELDS,
+    HAS_DESCENDANT,
     build_export_method_overrides,
+    build_export_moved_fields,
     build_export_subclassed_classes,
 )
 from pcc.frontends.python.codegen.ownership_lowering import prepare_rebound_object_parameters
@@ -1517,6 +1523,9 @@ def _classgen_recover_attr_value(
             info = _classgen_local_assignment_class_info(classgen, parent, obj_ident)
     if info is not None:
         idx = _classgen_direct_field_index(classgen, info, attr_name)
+        if idx is not None and not classgen.field_slot_is_stable(
+                info, classgen.private_field_key(attr_name), idx):
+            idx = None
         if idx is None:
             idx = classgen.lookup_field_index(info, attr_name)
         if idx is not None:
@@ -1946,6 +1955,29 @@ def _classgen_emit_discarded_call(
         )
 
 
+# The members the runtime serves to list and set subclasses from those
+# builtins' native namespaces (py_class.py _container_namespace_fill).
+_CONTAINER_SUBCLASS_RUNTIME_MEMBERS = {
+    "list": frozenset((
+        "append", "clear", "copy", "count", "extend", "index", "insert", "pop",
+        "remove", "reverse", "sort", "__iter__", "__len__", "__getitem__",
+        "__setitem__", "__delitem__", "__contains__", "__add__", "__mul__",
+        "__rmul__", "__iadd__", "__imul__", "__reversed__", "__repr__", "__eq__",
+        "__ne__", "__lt__", "__le__", "__gt__", "__ge__", "__init__",
+    )),
+    "set": frozenset((
+        "add", "clear", "copy", "discard", "difference", "difference_update",
+        "intersection", "intersection_update", "isdisjoint", "issubset",
+        "issuperset", "pop", "remove", "symmetric_difference",
+        "symmetric_difference_update", "union", "update", "__iter__", "__len__",
+        "__contains__", "__or__", "__ror__", "__ior__", "__and__", "__rand__",
+        "__iand__", "__sub__", "__rsub__", "__isub__", "__xor__", "__rxor__",
+        "__ixor__", "__repr__", "__eq__", "__ne__", "__lt__", "__le__", "__gt__",
+        "__ge__", "__init__",
+    )),
+}
+
+
 class ClassLoweringError(Exception):
     """Raised when a ClassDef shape is malformed or unsupported."""
 
@@ -2143,6 +2175,9 @@ class ClassLowering:
         self._dataclass_generated_init = {}
         self._external_method_overrides = None
         self._external_subclassed = None
+        self._external_moved_fields = None
+        # (class identity, field) -> whether every subclass keeps the slot.
+        self._field_slot_stability: dict[tuple[str, str], bool] = {}
         self._assigned_attribute_names = None
 
     # ------------------------------------------------------ declaration
@@ -3099,18 +3134,28 @@ class ClassLowering:
             new_body.append(synthetic_init)
         existing_methods = {s.name for s in new_body if _is_ast_node(s, FuncDef)}
         insert_at = 1 if not user_has_init else 0
-        if "__repr__" not in existing_methods:
+        # CPython's dataclass options: repr=False and eq=False add no method
+        # (eq=False keeps the inherited identity __eq__ and __hash__);
+        # __hash__ is synthesized for unsafe_hash=True or eq and frozen,
+        # unless the class body sets __hash__ itself.
+        explicit_hash = "__hash__" in existing_methods
+        for body_stmt in remaining_body:
+            if _is_ast_node(body_stmt, Assign):
+                for target in body_stmt.targets:
+                    if _is_name_node(target) and target.ident == "__hash__":
+                        explicit_hash = True
+        if bool(options.get("repr", True)) and "__repr__" not in existing_methods:
             new_body.insert(insert_at, self._dataclass_synthetic_repr(cd, field_names))
             insert_at += 1
-        if "__eq__" not in existing_methods:
+        if bool(options.get("eq", True)) and "__eq__" not in existing_methods:
             new_body.insert(
                 insert_at,
                 self._dataclass_synthetic_compare(cd, field_names, "__eq__", "=="),
             )
             insert_at += 1
-        if (
-            bool(options.get("frozen", False))
-            and "__hash__" not in existing_methods
+        if not explicit_hash and (
+            bool(options.get("unsafe_hash", False))
+            or (bool(options.get("frozen", False)) and bool(options.get("eq", True)))
         ):
             # frozen + (default) eq: CPython synthesizes __hash__ rather
             # than clearing it; see _dataclass_synthetic_hash.
@@ -5713,6 +5758,27 @@ class ClassLowering:
                 raise ClassLoweringError(
                     "native class base 'tuple' is rebound and is not a resolved class"
                 )
+            if (b.ident in ("list", "set")
+                    and not self.parent._iterator_builtin_is_shadowed(b.ident)):
+                # The builtin joins native C3 like str and tuple; the class is
+                # marked below so that MRO entry answers from list's or set's
+                # native namespace and instances keep their own container.
+                base_values.append(builder.call(
+                    runtime["py_builtin_type_for_tag"],
+                    [ir.Constant(_I64, PY_TYPE_LIST if b.ident == "list" else PY_TYPE_SET)],
+                    name=self._fresh(f".base.{b.ident}"),
+                ))
+                continue
+            if (b.ident in ("frozenset", "bytes", "bytearray")
+                    and not self.parent._iterator_builtin_is_shadowed(b.ident)):
+                # An instance would need the container's own storage, which
+                # no native class layout provides; dropping the base like a
+                # foreign one made such instances empty plain objects.
+                raise ClassLoweringError(
+                    "PCC-PY-BUILTIN-CONTAINER-BASE-UNIMPLEMENTED: class "
+                    + repr(cd.name) + " subclasses builtin " + repr(b.ident)
+                    + ", whose native instances have no " + b.ident + " storage"
+                )
             if b.ident in ("str", "tuple"):
                 # Canonical builtin bases participate in native C3 and layout.
                 # User classes with either name were resolved above.
@@ -5866,6 +5932,8 @@ class ClassLowering:
             builder.call(runtime["py_class_mark_slots_only"], [cls_ptr])
         if self._class_subclasses_dict(info):
             builder.call(runtime["py_class_mark_dict_subclass"], [cls_ptr])
+        if self._class_builtin_container_base(info) is not None:
+            builder.call(runtime["py_class_mark_builtin_container_subclass"], [cls_ptr])
         if self._class_subclasses_exception(info):
             builder.call(runtime["py_class_mark_exception_subclass"], [cls_ptr])
         # CPython's class body namespace starts with ``__module__`` and
@@ -8088,13 +8156,79 @@ class ClassLowering:
         return _mangle_private_name(lexical.name, name)
 
     def lookup_field_index(self, info: ClassInfo, name: str) -> Optional[int]:
-        """Return the slot index for ``name`` on the class, or None.
+        """Return the fixed slot index for ``name`` on the class, or None.
 
         Private names are mangled lexically (see ``private_field_key``): in a
         method of ``Base`` the access ``other.__x`` reads ``_Base__x`` even when
         ``other`` is a ``Child``, whose layout also holds ``_Child__x``.
         Mangling with the receiver's class read and wrote the subclass field.
+
+        A declared field that some subclass stores at another slot has no
+        fixed index (see ``field_slot_is_stable``); ``declared_field_index``
+        still answers whether the name is an instance field.
         """
+        idx = self.declared_field_index(info, name)
+        if idx is None:
+            return None
+        if not self.field_slot_is_stable(info, self.private_field_key(name), idx):
+            return None
+        return idx
+
+    def field_slot_is_stable(self, info: ClassInfo, name: str, idx: int) -> bool:
+        """True when every closed-world subclass keeps ``name`` in slot ``idx``.
+
+        Python Language Reference 3.3.2.4 (``__slots__``) shows why one index
+        cannot serve several bases with storage: a subclass lays out its
+        first base's fields, then the next base's. Each layout is still a
+        class's own, and the runtime resolves a field by name against the
+        instance's actual class, so a moved field is accessed by name.
+        """
+        owner = info.owning_module or self.parent.ast_module.name or ""
+        class_key = owner + "." + (info.export_class_name or info.name)
+        cache_key = (class_key, name)
+        cached = self._field_slot_stability.get(cache_key)
+        if cached is not None:
+            return cached
+        stable = True
+        native_exports = self.parent._native_module_exports
+        if native_exports is not None:
+            if self._external_moved_fields is None:
+                self._external_moved_fields = build_export_moved_fields(native_exports)
+            if name in self._external_moved_fields.get(class_key, ()):
+                stable = False
+        if stable:
+            facts = self.own_class_facts(info)
+            if facts is not None:
+                recorded = tuple(facts.get("field_names", ()))
+                if (name in facts.get(DESCENDANT_MOVED_FIELDS, ())
+                        or idx >= len(recorded) or recorded[idx] != name):
+                    stable = False
+        if stable:
+            for other in self.classes.values():
+                if other is info or not self._derives_from(other, info.name):
+                    continue
+                layout = _classgen_effective_field_names(other)
+                if idx >= len(layout) or not _classgen_str_eq(layout[idx], name):
+                    stable = False
+                    break
+        self._field_slot_stability[cache_key] = stable
+        return stable
+
+    def own_class_facts(self, info: ClassInfo) -> Optional[dict]:
+        """The complete-graph descendant facts of one of this module's classes.
+
+        The export view a module compiles against omits the module itself, so
+        subclasses defined in modules it does not import reach it only here.
+        """
+        module_name = self.parent.ast_module.name
+        if info.owning_module is not None and info.owning_module != module_name:
+            return None
+        return self.parent._own_class_descendant_facts.get(
+            info.export_class_name or info.name
+        )
+
+    def declared_field_index(self, info: ClassInfo, name: str) -> Optional[int]:
+        """The slot of ``name`` in the class's own layout, or None."""
         if _classgen_has_dynamic_field_layout(self, info):
             return None
         name = self.private_field_key(name)
@@ -8110,7 +8244,7 @@ class ClassLowering:
                 # Try local module first.
                 base_info = self.classes.get(b.ident)
                 if base_info is not None:
-                    idx = self.lookup_field_index(base_info, name)
+                    idx = self.declared_field_index(base_info, name)
                     if idx is not None:
                         return idx
 
@@ -8201,6 +8335,9 @@ class ClassLowering:
         key = owner + "." + (info.export_class_name or info.name)
         if key not in known or key in subclassed:
             return True
+        facts = self.own_class_facts(info)
+        if facts is not None and facts.get(HAS_DESCENDANT, False):
+            return True
         return self.has_subclass(class_name)
 
     def method_overridden_by_subclass(
@@ -8228,6 +8365,9 @@ class ClassLowering:
                 owner + "." + name, ()
             ):
                 return True
+        facts = self.own_class_facts(info)
+        if facts is not None and method_name in facts.get(DESCENDANT_METHODS, ()):
+            return True
         for other in self.classes.values():
             if other is info:
                 continue
@@ -8300,6 +8440,11 @@ class ClassLowering:
         if name in self._DICT_SUBCLASS_RUNTIME_METHODS and self._class_subclasses_dict(
             info
         ):
+            return (None, DynType(name="dyn"))
+        # list's and set's members likewise come from the runtime, through the
+        # builtin's MRO entry (py_class_mark_builtin_container_subclass).
+        container = self._class_builtin_container_base(info)
+        if container is not None and name in _CONTAINER_SUBCLASS_RUNTIME_MEMBERS[container]:
             return (None, DynType(name="dyn"))
         return None
 
@@ -8404,8 +8549,10 @@ class ClassLowering:
         # A subclass override must win: ``self`` may be a subclass instance
         # even inside a base-class method. Only take the static class-attr
         # load when no subclass redeclares the attribute; otherwise fall
-        # through to the runtime MRO lookup.
-        if not self.class_attr_overridden_by_subclass(info, attr_name):
+        # through to the runtime MRO lookup. An instance field without a
+        # fixed slot shadows any class attribute of that name: read it by name.
+        if (self.declared_field_index(info, attr_name) is None
+                and not self.class_attr_overridden_by_subclass(info, attr_name)):
             class_attr = self.emit_class_attr_load(info, attr_name)
             if class_attr is not None:
                 return class_attr
@@ -8644,6 +8791,15 @@ class ClassLowering:
         classes (AST bases) and extern/cross-module classes (exports registry
         ``base_names``) via :meth:`_class_declared_base_names`."""
         return "dict" in self._class_ancestor_names(info)
+
+    def _class_builtin_container_base(self, info) -> Optional[str]:
+        """``"list"`` or ``"set"`` when ``info`` (transitively) derives from
+        that builtin, else None. A local class of the same name is an ordinary
+        base, not the builtin."""
+        for name in self._class_ancestor_names(info):
+            if name in ("list", "set") and name not in self.classes:
+                return name
+        return None
 
     def _class_subclasses_exception(self, info) -> bool:
         """True if ``info`` (transitively) subclasses a builtin exception
@@ -9243,7 +9399,7 @@ def _class_has_valueclass_decorator(cd: ClassDef) -> bool:
 
 
 def _dataclass_options(cd: ClassDef) -> dict:
-    opts = {"frozen": False, "order": False}
+    opts = {"frozen": False, "order": False, "eq": True, "repr": True, "unsafe_hash": False}
     for dec in cd.decorators:
         if not _is_call_node(dec):
             continue
@@ -9257,6 +9413,12 @@ def _dataclass_options(cd: ClassDef) -> dict:
                 opts[name] = bool(value.value)
             elif _classgen_str_eq(name, "match_args") and _is_ast_node(value, BoolLit):
                 opts["match_args"] = bool(value.value)
+            elif _classgen_str_eq(name, "eq") and _is_ast_node(value, BoolLit):
+                opts["eq"] = bool(value.value)
+            elif _classgen_str_eq(name, "repr") and _is_ast_node(value, BoolLit):
+                opts["repr"] = bool(value.value)
+            elif _classgen_str_eq(name, "unsafe_hash") and _is_ast_node(value, BoolLit):
+                opts["unsafe_hash"] = bool(value.value)
     return opts
 
 

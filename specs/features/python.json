@@ -36,6 +36,11 @@
       "id": "pcc.runtime.fd-waits",
       "title": "PCC native virtual-thread fd-wait contract",
       "url": "https://github.com/ikshengmin/pcc/blob/71fad9093a00824969b47d1c5be4ad0c018848f0/docs/virtual-thread-io.md"
+    },
+    {
+      "id": "compound.class-definitions",
+      "title": "Class definitions",
+      "url": "https://docs.python.org/3.15/reference/compound_stmts.html#class-definitions"
     }
   ],
   "features": [
@@ -147,6 +152,23 @@
       ],
       "diagnostics": [],
       "evidence": []
+    },
+    {
+      "id": "python.classes.builtin-container-bases",
+      "title": "Classes deriving from list, set, frozenset, bytes and bytearray",
+      "chapter_ids": [
+        "compound.class-definitions"
+      ],
+      "scope": "A class whose base is the builtin list, set, frozenset, bytes or bytearray. Native class layouts carry no storage of those types (dict subclasses keep item storage; str and tuple subclasses keep payload views), so lowering rejects the class definition explicitly instead of dropping the base. A user class named like one of them is an ordinary base. No runtime support is claimed.",
+      "status": "explicitly_unimplemented",
+      "tests": [
+        "tests/python/test_builtin_container_bases.py::test_builtin_container_base_is_rejected_explicitly",
+        "tests/python/test_builtin_container_bases.py::test_user_class_named_like_a_container_and_dict_bases_still_lower"
+      ],
+      "diagnostics": [
+        "PCC-PY-BUILTIN-CONTAINER-BASE-UNIMPLEMENTED"
+      ],
+      "evidence": []
     }
   ],
   "diagnostics": {
@@ -167,6 +189,14 @@
         "source": {
           "path": "pcc/frontends/python/py_lift.py",
           "sha256": "5d2254bdcf4f01a8720a22b7fffd64a9c7ec6664876685221f28873f09a5fb0e"
+        }
+      },
+      {
+        "code": "PCC-PY-BUILTIN-CONTAINER-BASE-UNIMPLEMENTED",
+        "feature_id": "python.classes.builtin-container-bases",
+        "source": {
+          "path": "pcc/frontends/python/codegen/class_gen.py",
+          "sha256": "dd724f52347a8aeeb5e752f9cdcad7079e8ac9c7c7503309c892bd0f08f95d9b"
         }
       }
     ],

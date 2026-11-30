@@ -85,11 +85,31 @@ def _iter_source_import_specs(source: str, *, top_level_only: bool) -> list[str]
     return _iter_source_import_specs_with_scope_state(source, top_level_only=top_level_only)
 
 
+def _source_uses_builtin_generic_alias(source: str) -> bool:
+    """Whether ``source`` subscripts a builtin generic type (``tuple[...]``).
+
+    Native ``list[int]``, ``tuple[A | B, ...]`` and unions of types are
+    built by the owned ``types`` module, which the runtime imports on first
+    use (py_builtin_generic_alias); the module must be in the program.
+    """
+    for name in ("list[", "tuple[", "dict[", "set[", "frozenset[", "type["):
+        start = source.find(name)
+        while start >= 0:
+            before = source[start - 1] if start > 0 else " "
+            if not (before.isalnum() or before == "_" or before == "."):
+                return True
+            start = source.find(name, start + 1)
+    return False
+
+
 def _iter_source_import_specs_with_scope_state(
     source: str, *, top_level_only: bool, scope_state=None,
 ) -> list[str]:
-    """Return module names from simple ``import mod[, other]`` lines."""
+    """Return module names from simple ``import mod[, other]`` lines, and
+    ``types`` for a module that builds builtin generic aliases."""
     out: list[str] = []
+    if _source_uses_builtin_generic_alias(source):
+        out.append("types")
     lines = _source_import_lines_with_scope_state(source, top_level_only, scope_state)
     for raw_line, at_module_scope in lines:
         if top_level_only and not at_module_scope:

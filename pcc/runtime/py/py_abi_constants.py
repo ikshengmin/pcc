@@ -191,6 +191,10 @@ PY_FLAG_GC_MALLOC_ALLOC = 262144
 PY_FLAG_GC_DEALLOCATING = 524288
 PY_FLAG_CLASS_SLOTS_ONLY = 2097152
 PY_FLAG_CLASS_DICT_SUBCLASS = 4194304
+# A class deriving from the builtin list or set: that type object is in its
+# MRO and answers from its native namespace (py_class.py). Bit 25 is a
+# generator role (PY_FLAG_GEN_SOURCE) and free on classes.
+PY_FLAG_CLASS_BUILTIN_CONTAINER_SUBCLASS = 33554432
 PY_FLAG_GEN_INLINE_FRAME = 4194304
 PY_FLAG_FUNC_AUTO_PARK = 8388608
 PY_FLAG_FUNC_TRANSPARENT_CALL = 16777216

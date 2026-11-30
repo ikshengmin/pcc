@@ -258,6 +258,8 @@ py_exception_subclass_init_slots = extern(
 )
 py_subs_object_root = extern("py_subs_object_root", (), c_ptr)
 py_class_lookup = extern("py_class_lookup", (c_ptr, c_ptr), c_ptr)
+py_container_subclass_storage = extern("py_container_subclass_storage", (c_ptr, c_int64), c_ptr)
+py_compiled_module_import_by_name = extern("py_compiled_module_import_by_name", (c_ptr,), c_ptr)
 py_class_getattr = extern("py_class_getattr", (c_ptr, c_ptr), c_ptr)
 py_class_metaclass_call = extern("py_class_metaclass_call", (c_ptr, c_ptr, c_ptr), c_ptr)
 py_class_setattr = extern("py_class_setattr", (c_ptr, c_ptr, c_ptr), c_int64)
@@ -440,6 +442,10 @@ pcc_diagnostics_runtime_log_event_code = extern(
 
 
 define_global_ptr_null("pcc_type_cls_none")
+# types.GenericAlias, the | of types and the union class (pcc/stdlib/types.py).
+define_global_ptr_null("pcc_type_alias_ctor")
+define_global_ptr_null("pcc_type_union_ctor")
+define_global_ptr_null("pcc_type_union_class")
 define_global_ptr_null("pcc_type_cls_ellipsis")
 define_global_ptr_null("pcc_type_cls_notimplemented")
 define_global_ptr_null("pcc_type_cls_function")
@@ -999,6 +1005,17 @@ def py_obj_add(a, b):
     # A builtin numeric operand must not consume a user instance before
     # its forward/reflected protocol gets a chance to answer. The
     # numeric helpers below only implement builtin numeric pairs.
+    if (at == PY_TYPE_LIST and (bt == PY_TYPE_INSTANCE or bt >= PY_TYPE_USER_CLASS_START)
+            and pcc_capi_is_cext_type_tag(bt) == 0):
+        # list.__add__ takes a list subclass instance, unless its class
+        # answers the reflected operator itself.
+        right_cls = pcc_gc_load_ptr(b, ptr_add(b, PYINSTANCEOBJECT_CLS_OFFSET))
+        if ptr_is_null(right_cls) == 0 and ptr_is_null(py_class_lookup(right_cls, cstr("__radd__"))) != 0:
+            right_items = py_container_subclass_storage(b, PY_TYPE_LIST)
+            if ptr_is_null(right_items) == 0:
+                return py_list_concat(a, right_items)
+            if py_err_occurred() != 0:
+                return null()
     if (
         at == PY_TYPE_INSTANCE
         or at >= PY_TYPE_USER_CLASS_START
@@ -1639,7 +1656,103 @@ def py_obj_and(a, b):
 
 @c_abi_export("py_obj_or")
 def py_obj_or(a, b):
+    if ptr_is_null(a) == 0 and ptr_is_null(b) == 0 and (_type_of(a) == PY_TYPE_CLASS or _type_of(b) == PY_TYPE_CLASS):
+        # type.__or__ / __ror__: a union of types (types.UnionType); the
+        # types module answers NotImplemented for an operand it rejects.
+        union = py_type_union_or(a, b)
+        if ptr_is_null(union) != 0:
+            if py_err_occurred() != 0:
+                return null()
+        elif ptr_eq(union, global_load_ptr("py_NotImplemented")) != 0:
+            py_decref(union)
+        else:
+            return union
     return _py_obj_bitwise_dispatch(a, b, 1)
+
+
+def _registered_type_ctor(union: int):
+    if union != 0:
+        return global_load_ptr("pcc_type_union_ctor")
+    return global_load_ptr("pcc_type_alias_ctor")
+
+
+def _type_ctor(union: int):
+    """The types module's GenericAlias (``union`` 0) or ``|`` of types (1);
+    the first use imports the compiled ``types`` module, whose initialization
+    registers both. NULL without an exception when the program does not
+    contain that module."""
+    ctor = _registered_type_ctor(union)
+    if ptr_is_null(ctor) == 0:
+        return ctor
+    module = py_compiled_module_import_by_name(cstr("types"))
+    if ptr_is_null(module) != 0:
+        py_clear_exception()
+        return null()
+    py_decref(module)
+    return _registered_type_ctor(union)
+
+
+def _type_ctor_call(ctor, a, b):
+    args = py_tuple_new(2)
+    if ptr_is_null(args) != 0:
+        return null()
+    py_tuple_set_item(args, 0, a)
+    py_tuple_set_item(args, 1, b)
+    result = py_obj_call(ctor, args, null())
+    py_decref(args)
+    return result
+
+
+@c_abi_export("py_register_type_alias_constructors")
+def py_register_type_alias_constructors(alias_ctor, union_ctor, union_class) -> None:
+    """Publish the owned types module's GenericAlias, | of types and union
+    class. Each keeps one permanent reference; the first registration stays."""
+    if (ptr_is_null(alias_ctor) != 0 or ptr_is_null(union_ctor) != 0
+            or ptr_is_null(union_class) != 0):
+        return
+    if ptr_is_null(global_load_ptr("pcc_type_alias_ctor")) == 0:
+        return
+    py_incref(alias_ctor)
+    py_incref(union_ctor)
+    py_incref(union_class)
+    global_store_ptr("pcc_type_union_class", union_class)
+    global_store_ptr("pcc_type_union_ctor", union_ctor)
+    global_store_ptr("pcc_type_alias_ctor", alias_ctor)
+
+
+@c_abi_export("py_builtin_generic_alias")
+def py_builtin_generic_alias(cls, key):
+    """``cls[key]`` for the builtin list, tuple, dict, set and type: a
+    types.GenericAlias (NEW). NULL without an exception for anything else."""
+    tag: int = py_builtin_type_class_tag(cls)
+    if (tag != PY_TYPE_LIST and tag != PY_TYPE_TUPLE and tag != PY_TYPE_DICT
+            and tag != PY_TYPE_SET and tag != PY_TYPE_CLASS):
+        return null()
+    ctor = _type_ctor(0)
+    if ptr_is_null(ctor) != 0:
+        return null()
+    return _type_ctor_call(ctor, cls, key)
+
+
+def py_type_union_or(a, b):
+    """``a | b`` through the types module (NEW, possibly NotImplemented);
+    NULL without an exception before it is registered."""
+    ctor = _type_ctor(1)
+    if ptr_is_null(ctor) != 0:
+        return null()
+    return _type_ctor_call(ctor, a, b)
+
+
+def _type_union_args(value):
+    """The ``__args__`` (NEW) of a union of types, else NULL without an exception."""
+    union_class = global_load_ptr("pcc_type_union_class")
+    if ptr_is_null(union_class) != 0 or ptr_is_null(value) != 0 or is_tagged_int(value) != 0:
+        return null()
+    if _is_instance_tag(_type_of(value)) == 0:
+        return null()
+    if ptr_eq(pcc_gc_load_ptr(value, ptr_add(value, PYINSTANCEOBJECT_CLS_OFFSET)), union_class) == 0:
+        return null()
+    return py_obj_getattr(value, cstr("__args__"))
 
 
 @c_abi_export("py_obj_xor")
@@ -6305,6 +6418,14 @@ def py_obj_isinstance(o, cls) -> int:
             # Keep the existing extension-class path separate from invalid
             # classinfo; native object identity is handled below.
             return 0
+        union_args = _type_union_args(cls)
+        if ptr_is_null(union_args) == 0:
+            # A union of types checks its members (isinstance(x, int | str)).
+            union_matched: int = py_obj_isinstance(o, union_args)
+            py_decref(union_args)
+            return union_matched
+        if py_err_occurred() != 0:
+            return -1
         py_raise_owned(py_exc_new(3, cstr("isinstance() arg 2 must be a type, a tuple of types, or a union")))
         return -1
     # Every Python value, including tagged integers and class objects, is an
@@ -6380,6 +6501,13 @@ def py_obj_issubclass(derived, cls) -> int:
     # An empty tuple has no candidate to validate, even for an invalid first
     # argument. Nonempty/nested tuples validate in their short-circuit order.
     if ptr_is_null(cls) == 0 and is_tagged_int(cls) == 0:
+        union_args = _type_union_args(cls)
+        if ptr_is_null(union_args) == 0:
+            union_matched: int = py_obj_issubclass(derived, union_args)
+            py_decref(union_args)
+            return union_matched
+        if py_err_occurred() != 0:
+            return -1
         if load_i32(cls, 8) == PY_TYPE_TUPLE:
             count: int = py_tuple_len(cls)
             index: int = 0

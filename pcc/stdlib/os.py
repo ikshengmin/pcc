@@ -11,8 +11,10 @@ import os as _native_os
 import sys as _native_sys
 
 from pcc.unsafe import (
-    load_i32, ptr_is_null, stack_alloc, store_i32, strlen, sync_file,
+    fd_control, fstat_fields, load_i32, load_i64, ptr_is_null, stack_alloc,
+    store_i32, strlen, sync_file,
 )
+from pcc.stdlib import _structseq
 
 from pcc.extern import (
     c_int, c_int64, c_obj, c_ptr, c_rawptr, c_str, c_void, extern,
@@ -57,6 +59,8 @@ _os_rmdir = extern("py_os_rmdir", (c_obj,), c_obj)
 _os_replace = extern("py_os_replace", (c_obj, c_obj), c_obj)
 _os_urandom = extern("py_os_urandom", (c_obj,), c_obj)
 _os_putenv = extern("py_os_putenv", (c_obj, c_obj), c_obj)
+_os_open_function = extern("py_os_open_function", (), c_obj)
+_os_mkdir_function = extern("py_os_mkdir_function", (), c_obj)
 _index_value = extern("py_obj_index", (c_obj,), c_obj)
 _errno_get = extern("pcc_errno_get", (), c_int)
 _http_download = extern("py_http_download_to_file", (c_obj, c_obj), c_int64)
@@ -166,6 +170,277 @@ def fsync(fd):
         raise OSError(-status, message)
     return None
 
+
+
+def dup(fd, /):
+    """A new non-inheritable descriptor for the same open file."""
+    if _native_sys.implementation.name != "pcc":
+        return _native_os.dup(fd)
+    number = _native_c_int(fd)
+    if _platform_name == "win32":
+        raise NotImplementedError("native os.dup requires an owned Windows provider")
+    # F_DUPFD_CLOEXEC: the duplicate is non-inheritable, as CPython's is.
+    command = 67 if _platform_name == "darwin" else 1030
+    result = fd_control(number, command, 0)
+    while result == -4:
+        _thread_safepoint()
+        if _error_pending():
+            raise
+        result = fd_control(number, command, 0)
+    if result < 0:
+        _os_error(-result)
+    return result
+
+
+# The fstat_fields record: one signed i64 slot per field (byte offset / 8).
+_STAT_MODE = 0
+_STAT_INO = 1
+_STAT_DEV = 2
+_STAT_NLINK = 3
+_STAT_UID = 4
+_STAT_GID = 5
+_STAT_SIZE = 6
+_STAT_ATIME = 7
+_STAT_ATIME_NS = 8
+_STAT_MTIME = 9
+_STAT_MTIME_NS = 10
+_STAT_CTIME = 11
+_STAT_CTIME_NS = 12
+_STAT_BLKSIZE = 13
+_STAT_BLOCKS = 14
+_STAT_RDEV = 15
+_STAT_FLAGS = 16
+_STAT_GEN = 17
+_STAT_BIRTHTIME = 18
+_STAT_BIRTHTIME_NS = 19
+
+_STAT_SEQUENCE_NAMES = ("st_mode", "st_ino", "st_dev", "st_nlink", "st_uid",
+                        "st_gid", "st_size", "unnamed field", "unnamed field",
+                        "unnamed field")
+# The named fields outside the tuple; Darwin adds st_flags, st_gen and
+# st_birthtime, as CPython's os.stat_result does there.
+_STAT_HIDDEN_NAMES = (("st_atime", "st_mtime", "st_ctime", "st_atime_ns",
+                       "st_mtime_ns", "st_ctime_ns", "st_blksize", "st_blocks",
+                       "st_rdev", "st_flags", "st_gen", "st_birthtime")
+                      if _platform_name == "darwin" else
+                      ("st_atime", "st_mtime", "st_ctime", "st_atime_ns",
+                       "st_mtime_ns", "st_ctime_ns", "st_blksize", "st_blocks",
+                       "st_rdev"))
+_STAT_NAMES = _STAT_SEQUENCE_NAMES + _STAT_HIDDEN_NAMES
+
+
+def _stat_hidden(value, index, name):
+    if index >= len(_STAT_HIDDEN_NAMES):
+        raise AttributeError("'os.stat_result' object has no attribute '" + name + "'")
+    return _structseq.hidden_fields(value)[index]
+
+
+def _stat_time(value, index):
+    # Built from a bare tuple, a float time is the integer item, as in CPython.
+    result = _structseq.hidden_fields(value)[index]
+    if result is None:
+        return value[7 + index]
+    return result
+
+
+class stat_result(tuple):
+    """stat_result: Result from stat, fstat, or lstat."""
+    __slots__ = ()
+    __pcc_struct_sequence__ = True
+    n_fields = 22 if _platform_name == "darwin" else 19
+    n_sequence_fields = 10
+    n_unnamed_fields = 3
+
+    def __new__(cls, sequence, dict={}):
+        return _structseq.new(cls, sequence, dict, _STAT_NAMES, 10, "os.stat_result")
+
+    @property
+    def st_mode(self):
+        return self[0]
+
+    @property
+    def st_ino(self):
+        return self[1]
+
+    @property
+    def st_dev(self):
+        return self[2]
+
+    @property
+    def st_nlink(self):
+        return self[3]
+
+    @property
+    def st_uid(self):
+        return self[4]
+
+    @property
+    def st_gid(self):
+        return self[5]
+
+    @property
+    def st_size(self):
+        return self[6]
+
+    @property
+    def st_atime(self):
+        return _stat_time(self, 0)
+
+    @property
+    def st_mtime(self):
+        return _stat_time(self, 1)
+
+    @property
+    def st_ctime(self):
+        return _stat_time(self, 2)
+
+    @property
+    def st_atime_ns(self):
+        return _stat_hidden(self, 3, "st_atime_ns")
+
+    @property
+    def st_mtime_ns(self):
+        return _stat_hidden(self, 4, "st_mtime_ns")
+
+    @property
+    def st_ctime_ns(self):
+        return _stat_hidden(self, 5, "st_ctime_ns")
+
+    @property
+    def st_blksize(self):
+        return _stat_hidden(self, 6, "st_blksize")
+
+    @property
+    def st_blocks(self):
+        return _stat_hidden(self, 7, "st_blocks")
+
+    @property
+    def st_rdev(self):
+        return _stat_hidden(self, 8, "st_rdev")
+
+    @property
+    def st_flags(self):
+        return _stat_hidden(self, 9, "st_flags")
+
+    @property
+    def st_gen(self):
+        return _stat_hidden(self, 10, "st_gen")
+
+    @property
+    def st_birthtime(self):
+        return _stat_hidden(self, 11, "st_birthtime")
+
+    def __repr__(self):
+        names = ("st_mode", "st_ino", "st_dev", "st_nlink", "st_uid", "st_gid",
+                 "st_size", "st_atime", "st_mtime", "st_ctime")
+        parts = []
+        for index in range(10):
+            parts.append(names[index] + "=" + repr(self[index]))
+        return "os.stat_result(" + ", ".join(parts) + ")"
+
+    def __reduce__(self):
+        hidden = _structseq.hidden_fields(self)
+        fields = {}
+        for index in range(len(_STAT_HIDDEN_NAMES)):
+            fields[_STAT_HIDDEN_NAMES[index]] = hidden[index]
+        return type(self), (tuple(self), fields)
+
+
+def _unsigned_64(value):
+    if value < 0:
+        return value + 18446744073709551616
+    return value
+
+
+def _stat_device(value):
+    # CPython's _PyLong_FromDev: NODEV stays -1, any other value is unsigned.
+    if value == -1:
+        return -1
+    return _unsigned_64(value)
+
+
+def _stat_owner(value):
+    # CPython's _PyLong_FromUid/_PyLong_FromGid: (uid_t)-1 is -1.
+    if value == 4294967295:
+        return -1
+    return value
+
+
+def _stat_slot(record, slot):
+    return load_i64(record, slot * 8)
+
+
+def _stat_result_from_record(record):
+    values = [
+        _stat_slot(record, _STAT_MODE),
+        _unsigned_64(_stat_slot(record, _STAT_INO)),
+        _stat_device(_stat_slot(record, _STAT_DEV)),
+        _stat_slot(record, _STAT_NLINK),
+        _stat_owner(_stat_slot(record, _STAT_UID)),
+        _stat_owner(_stat_slot(record, _STAT_GID)),
+        _stat_slot(record, _STAT_SIZE),
+    ]
+    times = []
+    slot = _STAT_ATIME
+    while slot <= _STAT_CTIME_NS:
+        times.append((_stat_slot(record, slot), _stat_slot(record, slot + 1)))
+        slot = slot + 2
+    for seconds, nanoseconds in times:
+        values.append(seconds)
+    for seconds, nanoseconds in times:
+        values.append(seconds + nanoseconds * 1e-9)
+    for seconds, nanoseconds in times:
+        values.append(seconds * 1000000000 + nanoseconds)
+    values.append(_stat_slot(record, _STAT_BLKSIZE))
+    values.append(_stat_slot(record, _STAT_BLOCKS))
+    values.append(_stat_device(_stat_slot(record, _STAT_RDEV)))
+    if _platform_name == "darwin":
+        values.append(_stat_slot(record, _STAT_FLAGS))
+        values.append(_stat_slot(record, _STAT_GEN))
+        values.append(_stat_slot(record, _STAT_BIRTHTIME)
+                      + _stat_slot(record, _STAT_BIRTHTIME_NS) * 1e-9)
+    return stat_result(values)
+
+
+def fstat(fd):
+    """Perform a stat system call on the given file descriptor."""
+    if _native_sys.implementation.name != "pcc":
+        return _native_os.fstat(fd)
+    number = _native_c_int(fd)
+    if _platform_name == "win32":
+        raise NotImplementedError("native os.fstat requires an owned Windows provider")
+    record = stack_alloc(160)  # twenty i64 fstat_fields slots
+    status = fstat_fields(number, record)
+    while status == -4:
+        _thread_safepoint()
+        if _error_pending():
+            raise
+        status = fstat_fields(number, record)
+    if status < 0:
+        _os_error(-status)
+    return _stat_result_from_record(record)
+
+
+def _native_dir_fd_functions():
+    # The callables os.open and os.mkdir evaluate to; both take dir_fd.
+    if _native_sys.implementation.name != "pcc":
+        return _native_os.supports_dir_fd
+    functions = set()
+    for function in (_os_open_function(), _os_mkdir_function()):
+        if _error_pending():
+            raise
+        functions.add(function)
+    return functions
+
+
+supports_dir_fd = _native_dir_fd_functions()
+# No owned function accepts a descriptor in place of a path, effective ids
+# or follow_symlinks=False (they raise NotImplementedError instead).
+supports_fd = set() if _native_sys.implementation.name == "pcc" else _native_os.supports_fd
+supports_effective_ids = (set() if _native_sys.implementation.name == "pcc"
+                          else _native_os.supports_effective_ids)
+supports_follow_symlinks = (set() if _native_sys.implementation.name == "pcc"
+                            else _native_os.supports_follow_symlinks)
 
 def getenv(key, default=None):
     # LOAD_GLOBAL must observe replacements and deletion in this provider's
