@@ -4139,6 +4139,35 @@ in the relevant section or issue and removes the entry.
        instruction. Next: the `object.__new__` construction as one
        candidate with a Stage1 native compile check and a five-pair
        worker A/B, or the read-count reduction as a design unit.
+       CI triage (Claude, 2026-12-01, run 46343461475 at fbd7012d7; node
+       lists from the per-lane coverage artifacts):
+       - Fixed: tests/rust/test_rust_reference_scheduling.py found two
+         native/rustc callers outside the rust-native-reference xdist group
+         (test_rust_associated_consts upstream capacity values, and the
+         test_rust_cli_program runs).
+       - C++ reference lanes (21 nodes in cpp-integration and
+         cpp-reference): every failure is the reference compiler, g++
+         (PCC_CPP_ORACLE=/usr/bin/g++ from scripts/ci_validation_tools.py),
+         not pcc; the owned binaries pass. g++ rejects valid C++17 (`!n`
+         for std::nullptr_t, a qualified definition inside its own
+         namespace after CWG 482, the CWG 2394 const empty class, aggregate
+         access controls), accepts two invalid originals, and leaves padding
+         nonzero in value-initialization ([dcl.init]/6 zero-initializes
+         padding). Apple clang++ (local Mac, -std=c++17 -pedantic-errors)
+         agrees with every test expectation, including padding zero. Which
+         reference compiler the C++17 lanes use is the maintainer's call.
+       - By design (project first blockers): TinyXML2 (3),
+         fallible-streaming-iterator, go-enry, math/bits, commons-numbers,
+         ZXing.
+       - JDK leniency (6, unchanged from the previous triage): the
+         assignment, unicode-escape, blank-final and static-member cases,
+         plus the two static-demand-import outputs.
+       - pcc1 json whole-string paths: WorkerMemoryError, the 1 GiB guard
+         accounting noted below.
+       - Complete pytest jobs: capacity, not node failures. macOS
+         not-integration stopped at collection (MEMORY_LIMIT, 2.93 GB tree
+         cap, 103 s); Linux not-integration reached 1% before its 2400 s
+         TIMEOUT.
        CI triage for Codex (Claude, 2026-11-30, run 46326189249 at
        938e0cbcf; failing nodes rerun on local Mac at ad2c61db7):
        - Fixed: the AArch64 peephole oracles and mutants that 7f919cd91

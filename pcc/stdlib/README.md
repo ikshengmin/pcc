@@ -24,6 +24,7 @@ not rebuilding all of CPython.
 | `itertools` | skeleton | chain, repeat, islice |
 | `collections` | skeleton | OrderedDict, defaultdict, namedtuple, deque |
 | `decimal` | skeleton | Decimal type identity; construction fails explicitly |
+| `fractions` | port | CPython 3.15 `Fraction`; see `fractions.README.md` |
 | `pathlib` | skeleton | PurePath, Path |
 | `ntpath` | finite port | lexical Windows path operations used by cross-platform build tools |
 | `msvcrt` | platform boundary | compile-owned Windows import; non-Windows import parity and unowned CRT operations fail closed |

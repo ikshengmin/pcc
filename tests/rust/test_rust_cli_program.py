@@ -52,6 +52,7 @@ def run(binary):
     return result.returncode, result.stdout.decode(), result.stderr.decode()
 
 
+@pytest.mark.xdist_group(name='rust-native-reference')
 @pytest.mark.skipif(UNAVAILABLE is not None, reason=str(UNAVAILABLE))
 @pytest.mark.parametrize("name", sorted(PROGRAMS))
 def test_owned_rust_program_runs_with_std_output_semantics(name, tmp_path):
@@ -61,6 +62,7 @@ def test_owned_rust_program_runs_with_std_output_semantics(name, tmp_path):
     assert run(binary) == (status, stdout, stderr)
 
 
+@pytest.mark.xdist_group(name='rust-native-reference')
 @pytest.mark.skipif(UNAVAILABLE is not None or not RUSTC,
                     reason=str(UNAVAILABLE or "reference unrun: no rustc (PCC_RUSTC or rustc)"))
 @pytest.mark.parametrize("name", sorted(PROGRAMS))

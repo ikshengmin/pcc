@@ -88,6 +88,7 @@ def test_reject_unimplemented_or_invalid_associated_constant_before_ir(source, m
 
 
 @pytest.mark.integration
+@pytest.mark.xdist_group(name='rust-native-reference')
 @pytest.mark.pcc_gate(platforms=("linux",), machines=("x86_64", "amd64"))
 def test_upstream_capacity_native_c_abi_values(tmp_path, monkeypatch):
     from pcc.backend.elf_x86_64 import link_static_executable, parse_relocatable
