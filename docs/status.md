@@ -1651,6 +1651,7 @@ in the relevant section or issue and removes the entry.
    #674 still active, [skip ci] only.
 
    Claims:
+   - CI #676 exact Darwin owner inventory and ELF source proof regressions: Codex, Linux, 2026-12-01T06:50Z, area ci-contracts
 
    2026-12-01 CI #673 macOS shared ordinary artifact 15342784900
    (SHA256 d2e9bdfdcc9c3ea6a3f01e184d9688ae4bdfad765751bc08d505376641187e29):
