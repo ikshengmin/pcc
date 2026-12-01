@@ -1696,6 +1696,57 @@ def _atan_positive(value: float) -> float:
     return high - ((correction - low) - transformed)
 
 
+@c_abi_export("atan")
+def pcc_atan(value: float) -> float:
+    # Share the existing fdlibm positive-argument kernel. A signed zero
+    # must survive unchanged; NaN arithmetic keeps its payload/invalid flag.
+    if _is_nan(value):
+        return _nan_result(value)
+    if value == 0.0:
+        return value
+    angle: float = _atan_positive(_absolute(value))
+    return pcc_copysign(angle, value)
+
+
+@c_abi_export("asin")
+def pcc_asin(value: float) -> float:
+    if _is_nan(value):
+        return _nan_result(value)
+    magnitude: float = _absolute(value)
+    if magnitude > 1.0:
+        return _math_invalid(value)
+    if value == 0.0:
+        return value
+    if magnitude == 1.0:
+        return pcc_copysign(1.5707963267948966, value)
+    # Factoring 1-x*x retains the small factor near both endpoints.
+    # The finite ratio is bounded even at the nearest in-domain binary64.
+    root: float = pcc_sqrt((1.0 - magnitude) * (1.0 + magnitude))
+    angle: float = _atan_positive(f64_div(magnitude, root))
+    return pcc_copysign(angle, value)
+
+
+@c_abi_export("acos")
+def pcc_acos(value: float) -> float:
+    if _is_nan(value):
+        return _nan_result(value)
+    if _absolute(value) > 1.0:
+        return _math_invalid(value)
+    if value == 1.0:
+        return 0.0
+    if value == -1.0:
+        return 3.141592653589793
+    if value == 0.0:
+        return 1.5707963267948966
+    # Half-angle forms avoid subtracting nearly equal angles near +1
+    # and avoid atan2(y,x)'s overflowing ratio when x is tiny.
+    if value > 0.0:
+        root: float = pcc_sqrt(f64_div(1.0 - value, 1.0 + value))
+        return 2.0 * _atan_positive(root)
+    root = pcc_sqrt(f64_div(1.0 + value, 1.0 - value))
+    return 3.141592653589793 - 2.0 * _atan_positive(root)
+
+
 @c_abi_export("atan2")
 def pcc_atan2(y_value: float, x_value: float) -> float:
     if _is_nan(x_value) or _is_nan(y_value):

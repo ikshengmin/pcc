@@ -69,3 +69,8 @@ double fmod(double x, double y);
 double pow(double x, double y);
 double hypot(double x, double y);
 double atan2(double y, double x);
+
+/* Shared owned inverse-trigonometric binary64 kernel. */
+double atan(double x);
+double asin(double x);
+double acos(double x);
