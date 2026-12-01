@@ -8485,8 +8485,32 @@ in the relevant section or issue and removes the entry.
    full local bootstrap without approval); continue broad native Stage2
    sealed handoff and reduce work, plus remaining CI. No new CI; release.
 
+   2026-12-01 sealed native handoff provider prerequisite: current
+   codegen23e8c824, fresh owned runtime194 exact members, 172.677s/
+   331554816B, same archive SHAe5fd24f9..., new provenance076358db...
+   (not stale). Actual host pcc0 compile of explicit provider/codec/
+   ParsedModule/_float_bits closure157.858s/458891264B emits native ELF.
+   PATH empty, no libpython/host fallback; complete native seal, prepare,
+   validate, decode, result receipt and retirement pass for empty global
+   and actual nonempty kernel. Wrong frontend token, seal digest and
+   backend token refused; wrong retirement retains original payload.
+   Actual old class_gen 729-function87811693B PIDX re-encoded by current
+   native probe, exact SHA42401c8b0dacea9fd1739996f7fe5bac7efe5707ff1cd6d1759c3f36f54b3d66,
+   actual complete54.466s/456302592B; proper retirement removed original
+   private sidecar/seal, receipt retained. PCO bytes synthetic protocol
+   test only, not native backend or direct coordinator qualification.
+   New reproducible Linux x64 integration test uses actual parser/codec
+   one-function1591B fixture and empty case, exact test body executed
+   against source-matched archive160.566s/484560896B PASS (no fixture
+   provisioning). Production native worker guard unchanged. Next prove
+   sealed native process pool and opt-in oversized frontend/backend split
+   in direct supervised pcc1 coordinator (do not switch the qualification
+   gate to the separate existing deferred route). Need urgent #675
+   worker-prior inventory count repair after this release: #674 vs #675
+   exact ARM collected node sets differ by solely newly added Mach-O
+   test, no removals. No new full CI; #675 active, release.
+
    Claims:
-   - Stage2 sealed native split full provider ownership prerequisite: Codex, Linux, 2026-12-01T03:43Z, area selfhost-native-handoff
    - Stage2 complementary same-IR container/TLS backend static attribution: Codex, Linux, 2026-11-27T01:41Z, area selfhost-cross-backend
 9. **Then: review this mechanism.** Maintainer decision of 2026-11-22: once
    pcc's kernel is stable, the "推进" mechanism in AGENTS.md and this work
