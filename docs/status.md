@@ -8511,6 +8511,7 @@ in the relevant section or issue and removes the entry.
    test, no removals. No new full CI; #675 active, release.
 
    Claims:
+   - #675 ARM strict Mach-O test inventory regression: Codex, Linux, 2026-12-01T03:56Z, area selfhost-ci-inventory
    - Stage2 complementary same-IR container/TLS backend static attribution: Codex, Linux, 2026-11-27T01:41Z, area selfhost-cross-backend
 9. **Then: review this mechanism.** Maintainer decision of 2026-11-22: once
    pcc's kernel is stable, the "推进" mechanism in AGENTS.md and this work
