@@ -8823,7 +8823,6 @@ in the relevant section or issue and removes the entry.
    - Stage2 complementary same-IR container/TLS backend static attribution: Codex, Linux, 2026-11-27T01:41Z, area selfhost-cross-backend
    - x86 function-emission typed dataflow attribution: Codex, Linux, 2026-12-01T19:51Z, area backend-x86-text
    - Stage2 #680 actual native same-input stackmap and runtime qualification: Codex, Linux, 2026-12-01T20:24Z, area selfhost-native-perf
-   - Stage2 worker-local immutable class occurrence preload index (type_infer.py, preload_delta_worker.py, test_preload_delta_workers.py; preserve root-local resolution/order): Codex, Linux, 2026-12-01T20:33Z, area selfhost-preload
 9. **Then: review this mechanism.** Maintainer decision of 2026-11-22: once
    pcc's kernel is stable, the "推进" mechanism in AGENTS.md and this work
    order are reviewed again. The trigger is the fixed point meeting its
