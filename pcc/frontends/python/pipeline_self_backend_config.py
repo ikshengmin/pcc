@@ -9,6 +9,7 @@ from pcc.frontends.python.pipeline_frontend_workers import (
     WORKER_TREE_BUDGET_ENV,
     FrontendWorkerContractError,
     compiled_native_worker_budget,
+    native_backend_emit_broker_enabled,
     worker_tree_budget_bytes,
 )
 from pcc.frontends.python.pipeline_ir_split import split_self_backend_ir_module_for_object_shards
@@ -119,6 +120,11 @@ def compiled_native_safe_jobs(selected: int) -> int:
     """
     budget = worker_tree_budget_bytes(os.environ.get(WORKER_TREE_BUDGET_ENV, ""))
     if budget <= 0:
+        return min(selected, COMPILED_NATIVE_SAFE_JOBS)
+    # The guarded owned PCO worker pool now admits each actual input against
+    # live whole-tree RSS and completed worker measurements. Keep the old
+    # fixed reservation when that observation transport is absent.
+    if native_backend_emit_broker_enabled():
         return min(selected, COMPILED_NATIVE_SAFE_JOBS)
     available = compiled_native_worker_budget(budget, WORKER_COORDINATOR_RESERVE_BYTES)
     by_memory = available // COMPILED_EMIT_SAFE_WORKER_PEAK_BYTES

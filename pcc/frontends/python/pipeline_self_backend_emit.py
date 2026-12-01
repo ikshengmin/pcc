@@ -417,6 +417,12 @@ def run_emit_batch_worker(
             raise SelfBackendEmitError(
                 "self backend emit batch has invalid item fields"
             )
+        # Legacy nested workers inherit environment vectors. Only publish
+        # to this manifest's own admitted report, never to the parent task.
+        report_enabled = os.environ.get("PCC_WORKER_RESOURCE_REPORT", "") == manifest_path + ".rss"
+        if report_enabled:
+            from pcc.frontends.python.worker_resource_plan import publish_worker_resource
+            publish_worker_resource("manifest")
         index = 0
         while index < len(payload):
             status = emit_worker(
@@ -428,6 +434,8 @@ def run_emit_batch_worker(
             if status != 0:
                 return status
             index += 4
+        if report_enabled:
+            publish_worker_resource("complete")
         return 0
     except Exception as exc:
         sys.stderr.write(

@@ -998,6 +998,80 @@ def _artifact_size(path: str) -> int:
         return int(stream.tell())
 
 
+def native_backend_emit_broker_enabled() -> bool:
+    """Only the owned native compiler under a process-tree guard."""
+    return (
+        sys.implementation.name == "pcc"
+        and worker_tree_budget_bytes(os.environ.get(WORKER_TREE_BUDGET_ENV, "")) > 0
+        and bool(os.environ.get("PCC_WORKER_TREE_STATE_PATH", ""))
+        # A resource-owned child may carry its parent's live shared-pool
+        # lease. Do not recursively acquire that lease while the owner waits.
+        and not os.environ.get("PCC_WORKER_RESOURCE_REPORT", "")
+        and bool(own_worker_prefixes())
+    )
+
+
+def _native_backend_emit_tasks(commands, own_prefixes):
+    """Describe private, one-item, sub-threshold owned PCO emit workers."""
+    from pcc.frontends.python.pipeline_stage1_checkpoint import file_sha256
+    import shlex
+
+    flag = "--pcc-self-backend-emit-batch-worker"
+    version = "pcc.self_backend.emit_batch.v1"
+    tasks = []
+    paths = set()
+    oversized_count = 0
+    for command in commands:
+        argv = shlex.split(command)
+        if len(argv) < 3 or argv[-2] != flag:
+            raise FrontendWorkerContractError("mixed native emit inventory")
+        path = argv[-1]
+        if argv not in [prefix + [flag, path] for prefix in own_prefixes]:
+            raise FrontendWorkerContractError("native emit worker owner mismatch")
+        with open(path, "r", encoding="utf-8") as stream:
+            lines = stream.read().splitlines()
+        if len(lines) != 5 or lines[0] != version:
+            raise FrontendWorkerContractError("native emit requires one manifest item")
+        ir_path, result_path, obj_path, cc = lines[1:]
+        directory = os.path.dirname(path)
+        basename = os.path.basename(path)
+        if basename.startswith("self_backend_emit_oversized_"):
+            oversized_count += 1
+        elif not any(basename.startswith("self_backend_emit_" + lane + "_")
+                     for lane in ("small", "medium", "huge")):
+            raise FrontendWorkerContractError("native emit manifest lane is unknown")
+        if (not os.path.isabs(path) or cc or not obj_path.endswith(".pco")
+                or not all(os.path.dirname(item) == directory
+                           for item in (ir_path, result_path, obj_path))
+                or len({path, ir_path, result_path, obj_path}) != 4
+                or any(item in paths for item in (path, ir_path, result_path, obj_path))):
+            raise FrontendWorkerContractError("native emit manifest is not private owned PCO")
+        paths.update((path, ir_path, result_path, obj_path))
+        size = _artifact_size(ir_path)
+        tasks.append({
+            "class": directory + "|" + " ".join(argv[:-2]) + "|native-backend-emit|"
+                     + str(_ONE_COLLECTOR),
+            "inputs": [size],
+            "estimate_bytes": 0,
+            "report_path": path + ".rss",
+            "observation_owner": directory,
+            "diagnostic_phase": "backend-emit",
+            "diagnostic_modules": [os.path.basename(ir_path)],
+            "diagnostic_indices": [],
+            "restartable": True,
+            "source_identity": file_sha256(path) + "|" + file_sha256(ir_path),
+        })
+    # The oversized lane retains its existing separate admission policy.
+    if oversized_count:
+        if oversized_count != len(tasks):
+            raise FrontendWorkerContractError("mixed native emit size lanes")
+        return None
+    if tasks:
+        largest = max(range(len(tasks)), key=lambda index: tasks[index]["inputs"][0])
+        tasks[largest]["calibrate_before_peers"] = True
+    return tasks
+
+
 def resource_tasks_for_commands(commands):
     """Describe the actual worker inputs without changing their export view.
 
@@ -1013,6 +1087,10 @@ def resource_tasks_for_commands(commands):
     worker_arg = "--pcc-python-multi-codegen-worker"
     preload_arg = "--pcc-preload-delta-worker"
     own_prefixes = own_worker_prefixes()
+    if native_backend_emit_broker_enabled():
+        emit_arg = "--pcc-self-backend-emit-batch-worker"
+        if any(emit_arg in shlex.split(command) for command in commands):
+            return _native_backend_emit_tasks(commands, own_prefixes)
     tasks = []
     input_hashes = {}
     for command in commands:
