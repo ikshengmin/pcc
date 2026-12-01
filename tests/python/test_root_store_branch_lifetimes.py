@@ -66,6 +66,14 @@ def test_root_replacement_finalizers_and_resurrection_all_gc(tmp_path, pcc_runti
                                     env=dict(os.environ, PATH="/nonexistent", PCC_GC_BACKEND=str(gc),
                                              PCC_GC_REFCOUNT_PROVENANCE_PROBE=probe))
             assert (result.returncode, result.stdout, result.stderr) == (0, reference.stdout, ""), (gc, probe)
+    # The outlined cold store must still retain the validating plan facade.
+    # Use the runtime default provenance policy, independent of the probes above.
+    debug_env = dict(os.environ, PATH="/nonexistent", PCC_DEBUG_RUNTIME="1")
+    debug_env.pop("PCC_GC_REFCOUNT_PROVENANCE_PROBE", None)
+    debug_env.pop("PCC_GC_BACKEND", None)
+    debug = subprocess.run([str(output)], capture_output=True, text=True,
+                           timeout=20, env=debug_env)
+    assert (debug.returncode, debug.stdout, debug.stderr) == (0, reference.stdout, "")
 
 
 FIELD_PROGRAM = '''import gc

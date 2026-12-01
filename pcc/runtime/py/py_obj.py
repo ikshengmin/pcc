@@ -1067,6 +1067,10 @@ def pcc_gc_store_root(slot, value) -> None:
             if released == 0:
                 py_decref(fast_old)
         return
+    _pcc_gc_store_root_slow(slot, value)
+
+
+def _pcc_gc_store_root_slow(slot, value) -> None:
     backend: int = _gc_backend_fast()
     # PCC_DEBUG_RUNTIME validates both values in the store plan, which
     # publishes nothing it refuses; the direct path below cannot refuse.
