@@ -18,6 +18,8 @@ unchanged.
 
 ## Work order
 
+**2026-12-01 20:31 +0800, maintainer-directed Mac priority.** #677 Stage1 748 backend receipts total 6363.13 worker seconds, finalization 2615.62 (41.1%), emission 2111.86 (33.2%), stackmap planning 417.02 (6.6%). Finalization preparation alone 2222.64; pairing 318.43, publication 317.46, validation 257.28, trampoline threading 255.02, stack forward 239.80. Prior x64 frozen class_gen profile completed output byte exact; x64 stack map plan 27.702/133.919 profile seconds, no source change. Defer that separate claim in favor of the Mac owner; cross-target evidence must not be represented as Mac runtime evidence.
+
 **Integrated validation, 2026-12-01 20:29 +0800.** Run #677 (46615417315, source `dec2863b`) ended all 54 jobs with 28 failures. All five repository queue states were checked empty; the preceding empty-tree checkpoint `47970401` created no workflow because push paths require a changed file. This single cumulative validation records that correction and includes prior guarded native Stage2 admission and Source/C++ test fixes. No additional dispatch, rerun or non-skip push while any workflow is active or pending.
 
 
@@ -1673,7 +1675,7 @@ in the relevant section or issue and removes the entry.
    Stage1 speed claim, no candidate source included in this checkpoint.
 
    Claims:
-   - Shared Stage1/Stage2 indexed backend stackmap plan hot owner: Codex, Linux, 2026-12-01T11:55Z, area indexed-stackmap-planning
+   - Mac ARM64 indexed backend finalization repeated record scans: Codex, Linux cross-target, 2026-12-01T12:31Z, area aarch64-finalize
    2026-12-01 #677 C++ reference artifact15470197660 SHA256
    7dc13dcbb003221a9285bc9e9f08f1cea6e481bcca78f96b81de99d4c3422ca1:
    exact batch000 29 arithmetic-cast nodes all unrecorded after 6.603s,
