@@ -1747,6 +1747,65 @@ def pcc_acos(value: float) -> float:
     return 3.141592653589793 - 2.0 * _atan_positive(root)
 
 
+@c_abi_export("pcc_numeric_acosh_log")
+def _acosh_log(value: float) -> float:
+    # Private positive normal log kernel for acosh. Normalize as in log,
+    # but Horner evaluation avoids forming tiny z**31 intermediates and
+    # reduces repeated rounding of the leading full-magnitude sum.
+    mantissa: float = value
+    exponent: i64 = 0
+    while mantissa >= 1.4142135623730951:
+        mantissa = mantissa * 0.5
+        exponent = exponent + 1
+    while mantissa < 0.7071067811865476:
+        mantissa = mantissa * 2.0
+        exponent = exponent - 1
+    z: float = f64_div(mantissa - 1.0, mantissa + 1.0)
+    z_squared: float = z * z
+    series: float = f64_div(1.0, 31.0)
+    divisor: i64 = 29
+    while divisor >= 3:
+        series = f64_div(1.0, i64_to_float(divisor)) + z_squared * series
+        divisor = divisor - 2
+    reduced: float = (2.0 * z) * (1.0 + z_squared * series)
+    exponent_float: float = i64_to_float(exponent)
+    return exponent_float * 0.6931471803691238 + (
+        reduced + exponent_float * 1.9082149292705877e-10
+    )
+
+
+@c_abi_export("acosh")
+def pcc_acosh(value: float) -> float:
+    if _is_nan(value):
+        return _nan_result(value)
+    if value < 1.0:
+        return _math_invalid(value)
+    if value == 1.0:
+        return 0.0
+    if _is_infinite(value):
+        return value
+
+    if value < 2.0:
+        # The difference is exact here (Sterbenz); avoid cancellation in
+        # log(1+t) by computing its odd atanh series directly, where
+        # t=(x-1)+sqrt((x-1)*(x+1)), and 0<z=t/(2+t)<0.578.
+        delta: float = value - 1.0
+        t: float = delta + pcc_sqrt(delta * (value + 1.0))
+        z: float = f64_div(t, 2.0 + t)
+        z_squared: float = z * z
+        series: float = f64_div(1.0, 63.0)
+        divisor: i64 = 61
+        while divisor >= 3:
+            series = f64_div(1.0, i64_to_float(divisor)) + z_squared * series
+            divisor = divisor - 2
+        return (2.0 * z) * (1.0 + z_squared * series)
+    if value < 268435456.0:
+        return _acosh_log(value + pcc_sqrt((value - 1.0) * (value + 1.0)))
+    # The omitted correction is O(x**-2), already <2**-57 at this threshold.
+    # Avoid overflow of either the product or the sum.
+    return (_acosh_log(value) + 0.6931471803691238) + 1.9082149292705877e-10
+
+
 @c_abi_export("cbrt")
 def pcc_cbrt(value: float) -> float:
     if _is_nan(value):
