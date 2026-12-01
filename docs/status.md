@@ -1727,7 +1727,6 @@ in the relevant section or issue and removes the entry.
 
    Claims:
    - Mac ARM64 indexed backend finalization repeated record scans: Codex, Linux cross-target, 2026-12-01T16:20Z, area aarch64-finalize
-   - Readline missing owned POSIX fnmatch header: Codex, Linux, 2026-12-01T16:33Z, area ci-readline-header (fnmatch.h and test_fnmatch_header.py only)
 
    2026-12-01 #678 CI-contracts integration: artifact15494382703 SHA256
    cdc907a624e88cad108a50f06ec71eb0ab6774d5c84f20f79533bbbb83cd8752
@@ -1755,6 +1754,27 @@ in the relevant section or issue and removes the entry.
    fixture failures and bootstrap deadlines if present. Release claim;
    no full CI started.
 
+
+   2026-12-02 00:33 +0800 #678 Readline owned header blocker: actual
+   Linux x64 and Linux ARM Complete pytest ordinary artifacts15504849176
+   and15504542110 fail test_readline_runtime_with_self_backend_system_link_depends_on
+   with "owned preprocessor: header not found: fnmatch.h". The unchanged
+   configured Readline histsearch.c enables HAVE_FNMATCH and has three
+   actual external libc fnmatch calls, all flags0; source SHA256
+   0bef1d5cb9e7ad71c6258225373789244f98d61ad1e4fd585b3014adcb584fb4.
+   Add a guarded owned POSIX declaration (no fake implementation or
+   vendor-feature suppression), with Linux and Darwin distinct pathname/
+   noescape flag ABI, shared period and no-match values. New owned parser
+   and preprocessor regression checks the exact real vendor guarded include,
+   repeated inclusion, pointer signature, constants and external call for
+   Linux x64/ARM and Darwin. Six actual static tests pass 0.64s
+   (1.018s shell wall), subprocess preprocessor forbidden, exact vendor
+   source from current master. Header SHA256 ad88cd5e74ad694ecd9ae14abf66410c40d4cee6c02788094530a8b186ddf551,
+   test SHA256 3435860378693a92c5837988cd1e88b84d24583f2b5098ef5404209c5e196c90.
+   This qualifies the precise missing-header blocker only; unchanged
+   full Readline self/system-link build and hosted test remain unrun.
+   No new full CI, gate, timeout, test selection or resource limit change.
+   Release claim.
 
    2026-12-02 00:31 +0800 #678 Source shared ordinary/integration memory
    contention: actual ordinary artifact15496685016 batch022 reaches
