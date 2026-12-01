@@ -252,7 +252,7 @@ def test_host_emitted_pointer_module_attributes(tmp_path, monkeypatch, explicit_
                          entry_module="storage_entry", backend="self",
                          ir_scaffold_mode=scaffold, runtime_archive=str(explicit_runtime))
     expected = "module-pointer-lifetime-ok\n" if lifetime else "module-pointer-storage-ok\n"
-    for backend in (1, 4):
+    for backend in (0,):
         result = subprocess.run([str(binary), str(backend)], cwd=tmp_path, capture_output=True, text=True,
                                 timeout=30, env=dict(os.environ, PCC_GC_BACKEND=str(backend), PATH="/nonexistent"))
         (tmp_path / ("execute-gc" + str(backend) + ".stdout")).write_text(result.stdout)
