@@ -1676,6 +1676,7 @@ in the relevant section or issue and removes the entry.
 
    Claims:
    - Mac ARM64 indexed backend finalization repeated record scans: Codex, Linux cross-target, 2026-12-01T16:20Z, area aarch64-finalize
+   - Complete pytest observer real-child fixture isolation: Codex, Linux, 2026-12-01T16:28Z, area ci-observer-fixture (test_worker_resource_plan.py only)
 
    2026-12-01 #678 Worker prior and native-wheel host fixtures: the four
    worker preflight artifacts 15487584060 (Linux x64), 15488451135 (Linux
