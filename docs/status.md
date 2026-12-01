@@ -1675,7 +1675,7 @@ in the relevant section or issue and removes the entry.
    Stage1 speed claim, no candidate source included in this checkpoint.
 
    Claims:
-   - Mac ARM64 indexed backend finalization repeated record scans: Codex, Linux cross-target, 2026-12-01T12:31Z, area aarch64-finalize
+   - Mac ARM64 indexed backend finalization repeated record scans: Codex, Linux cross-target, 2026-12-01T14:20Z, area aarch64-finalize
    2026-12-01 #677 C++ reference artifact15470197660 SHA256
    7dc13dcbb003221a9285bc9e9f08f1cea6e481bcca78f96b81de99d4c3422ca1:
    exact batch000 29 arithmetic-cast nodes all unrecorded after 6.603s,
