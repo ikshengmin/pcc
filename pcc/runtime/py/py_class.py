@@ -612,6 +612,9 @@ def _lookup_field_index(cls, name):
     field_names = load_ptr(cls, PYCLASSOBJECT_FIELD_NAMES_OFFSET)
     if ptr_is_null(field_names) != 0:
         return -1
+    # Only the large immutable layouts have a private appended index.
+    if 64 <= n_fields_i32 and n_fields_i32 <= 0x1FFFFFFF:
+        return _indexed_field_lookup(field_names, n_fields_i32, name)
     i: int = 0
     while i < n_fields_i32:
         fn = load_ptr(field_names, i * C_POINTER_SIZE)
@@ -6628,13 +6631,18 @@ def py_class_new(name, bases, n_bases: int, field_names, n_fields: int):
         store_ptr(c, PYCLASSOBJECT_BASES_OFFSET, copied)
         pcc_py_gc_minor_graph_unlock()
     if n_fields > 0 and ptr_is_null(field_names) == 0:
-        copied_fields = malloc(n_fields * C_POINTER_SIZE)
-        if ptr_is_null(copied_fields):
-            return _class_construct_finish(roots, borrowed, 0)
-        index = 0
-        while index < n_fields:
-            store_ptr(copied_fields, index * C_POINTER_SIZE, load_ptr(field_names, index * C_POINTER_SIZE))
-            index = index + 1
+        if 64 <= n_fields and n_fields <= 0x1FFFFFFF:
+            copied_fields = _allocate_indexed_field_names(field_names, n_fields)
+            if ptr_is_null(copied_fields):
+                return _class_construct_finish(roots, borrowed, 0)
+        else:
+            copied_fields = malloc(n_fields * C_POINTER_SIZE)
+            if ptr_is_null(copied_fields):
+                return _class_construct_finish(roots, borrowed, 0)
+            index = 0
+            while index < n_fields:
+                store_ptr(copied_fields, index * C_POINTER_SIZE, load_ptr(field_names, index * C_POINTER_SIZE))
+                index = index + 1
         c = pcc_gc_load_ptr(null(), roots)
         store_ptr(c, PYCLASSOBJECT_FIELD_NAMES_OFFSET, copied_fields)
     user_tag: int = _alloc_user_tag()
@@ -10261,3 +10269,59 @@ def py_class_mark_structseq(cls) -> None:
 @c_abi_export("py_structseq_dict_storage")
 def py_structseq_dict_storage(mapping):
     return _structseq_c_object(mapping, null(), null(), 2)
+
+
+
+def _allocate_indexed_field_names(field_names, n_fields: int):
+    # The public field_names pointer still owns its original pointer prefix.
+    # An immutable open-addressed index follows that prefix in the same
+    # malloc block. Empty buckets use ordinal+1 == 0. The signed count bound
+    # at the caller keeps all masks and ordinals in i32 range.
+    capacity: int = 1
+    while capacity < n_fields * 2:
+        capacity = capacity * 2
+    pointer_bytes: int = n_fields * C_POINTER_SIZE
+    copied = malloc(pointer_bytes + 8 + capacity * 8)
+    if ptr_is_null(copied):
+        return null()
+    memcpy(copied, field_names, pointer_bytes)
+    metadata = ptr_add(copied, pointer_bytes)
+    mask: int = capacity - 1
+    store_i32(metadata, 0, mask)
+    table = ptr_add(metadata, 8)
+    memset(table, 0, capacity * 8)
+    signature_out = stack_alloc(8)
+    index: int = 0
+    while index < n_fields:
+        name = load_ptr(copied, index * C_POINTER_SIZE)
+        if ptr_is_null(name) == 0:
+            _method_name_signature(name, signature_out)
+            signature: int = load_i32(signature_out, 0) & 0xFFFFFFFF
+            bucket: int = signature & mask
+            while load_i32(table, bucket * 8 + 4) != 0:
+                bucket = (bucket + 1) & mask
+            store_i32(table, bucket * 8, signature)
+            store_i32(table, bucket * 8 + 4, index + 1)
+        index = index + 1
+    return copied
+
+
+def _indexed_field_lookup(field_names, n_fields: int, name) -> int:
+    metadata = ptr_add(field_names, n_fields * C_POINTER_SIZE)
+    mask: int = load_i32(metadata, 0)
+    table = ptr_add(metadata, 8)
+    signature_out = stack_alloc(8)
+    _method_name_signature(name, signature_out)
+    signature: int = load_i32(signature_out, 0) & 0xFFFFFFFF
+    bucket: int = signature & mask
+    while True:
+        ordinal: int = load_i32(table, bucket * 8 + 4)
+        if ordinal == 0:
+            return -1
+        stored_hash: int = load_i32(table, bucket * 8) & 0xFFFFFFFF
+        if signature == stored_hash:
+            # Ascending insertion preserves the original first-match rule.
+            candidate = load_ptr(field_names, (ordinal - 1) * C_POINTER_SIZE)
+            if _strs_eq(candidate, name) != 0:
+                return ordinal - 1
+        bucket = (bucket + 1) & mask
