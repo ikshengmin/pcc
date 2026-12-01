@@ -36,6 +36,10 @@ JAVA_MANAGED_ABI_INPUTS = frozenset({
 })
 GO_MANAGED_ABI_INPUTS = frozenset({
     "pcc/frontends/go/scalar_slice_group.py",
+    "pcc/frontends/go/sema.py",
+    "pcc/frontends/go/slice_proof.py",
+    "pcc/frontends/go/syntax.py",
+    "tests/go/test_go_ordinary_managed_slice.py",
     "tests/go/test_scalar_slice_owner_group.py",
 })
 CI_FILES = ("scripts/ci_validation", "scripts/data/ci_validation", ".github/workflows/")

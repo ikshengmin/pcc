@@ -843,3 +843,74 @@ def closed_bounded_byte_string_entry(program, request):
             return None
         rows.append(tuple(row))
     return BoundedByteStringEntryProof(fn, helper, span, summary, tuple(rows))
+
+@dataclass(frozen=True)
+class ScalarSliceConsumerProof:
+    """One immutable, function-scope owner acquired by a direct package call."""
+    owner: str
+    acquisition: object = field(repr=False, compare=False)
+
+
+def scalar_slice_consumer(function):
+    # First subset has no arbitrary calls/control escapes or stores after
+    # acquisition. Typed checking still decides the call's actual identity.
+    if (function.receiver is not None or function.type_parameters or function.variadic
+            or function.declaration_only or not function.body
+            or any(t is not None for t in function.result_names)):
+        return None
+    declaration = function.body[0]
+    if (declaration.kind != ":=" or len(declaration.names) != 1
+            or len(declaration.exprs) != 1):
+        return None
+    owner = declaration.names[0].text
+    acquire = declaration.exprs[0]
+    if (owner == "_" or owner in {"len", "cap", "uintptr", "int"}
+            or acquire.kind != "call" or acquire.qualifier is None
+            or acquire.spread is not None
+            or any(t is not None and t.text == owner for t, _ in function.params)):
+        return None
+
+    def scalar(expr, *, reading=True):
+        if _name(expr, owner) or expr.kind == "func_literal":
+            return False
+        if expr.kind == "call":
+            if (reading and any(_builtin_call(expr, name) for name in ("len", "cap"))
+                    and len(expr.args) == 1 and _name(expr.args[0], owner)):
+                return True
+            # Only integer conversions; no effectful calls while an owner is
+            # live (including aliases via local function values).
+            if expr.qualifier is not None or expr.value not in {
+                "int", "int8", "int16", "int32", "int64", "uint", "uint8",
+                "uint16", "uint32", "uint64", "uintptr",
+            } or not _builtin_call(expr, expr.value):
+                return False
+            return len(expr.args) == 1 and scalar(expr.args[0], reading=reading)
+        if (reading and expr.kind == "index" and len(expr.args) == 2
+                and _name(expr.args[0], owner)):
+            return scalar(expr.args[1])
+        if expr.kind == "binary":
+            # Division, shifts and address-taking have additional failure or
+            # escape paths. The initial owner subset does not admit them.
+            if expr.value not in {"+", "-", "*", "&", "|", "^", "&^", "==", "!=",
+                                  "<", "<=", ">", ">=", "&&", "||"}:
+                return False
+        elif expr.kind == "unary":
+            if expr.value not in {"+", "-", "^", "!"}:
+                return False
+        elif expr.kind not in {"name", "number", "integer", "bool"}:
+            return False
+        return all(scalar(child, reading=reading) for child in _expression_children(expr))
+
+    def statement(stmt):
+        if stmt.kind not in {"if", "block", "return", "empty"} or stmt.label is not None:
+            return False
+        if stmt.init is not None or stmt.post is not None or stmt.targets or stmt.names:
+            return False
+        return (all(scalar(expr) for expr in stmt.exprs)
+                and all(statement(child) for child in stmt.body + (stmt.otherwise or [])))
+
+    if not all(scalar(expr, reading=False) for expr in acquire.args):
+        return None
+    if not all(statement(stmt) for stmt in function.body[1:]):
+        return None
+    return ScalarSliceConsumerProof(owner, acquire)

@@ -6839,8 +6839,62 @@ in the relevant section or issue and removes the entry.
 
    **2026-12-01 Rust inherent method cfg selection, original orjson dependency frontier.** #681 exact locked `find-msvc-tools0.1.14` archive SHA256 `aedcfb3409746eddb02b9e19ebda1c3394f759a152e48ee875a0844d1b955484`, original `src/find_tools.rs` SHA `62862c642802e52167a1d916538cfd165e088bda9bce851522da4405af3b2d4b`, no build script and actual resolver-3 Linux host unit features=[]; real unchanged 11-file 97,492B source closure previously fails line52:5 `expected fn found #` at inherent method `#[cfg(windows)]`. Narrow parser owner interleaves original cfg/docs/inline metadata using existing `OwnedRustConfiguration` or genuinely source/options-bound `CheckedRustSource` (no forged context), full existing method grammar always parsed; retain original tokens/cfg spans, retire disabled declarations/visibility/other item effects before names/sema/IR; no disabled syntax fallback, active malformed/semantic/duplicate errors and unsupported trait/associated type/const remain explicit. Test-first 7 RED/3 controls, final15 focused PASS0.32s, exact selected source IR/ELF byte equivalence, exact authenticated original method metadata and active/inactive/malformed/missing-configuration controls. Adjacent exact original inline42 PASS/28 deselected and cfg24 PASS/67 deselected, no existing gate change. Actual unchanged full original closure advances to next line65:3 unsupported `#[non_exhaustive]`; not complete dependency qualification. Tiny actual owned Linux x64 executable checks selected return41/42, nice+19 UTC21:51:57–57 0.46s functional only; possible overlap with protected B feasibility arm recorded, no paired timing inference. No local rustc installed; actual external checked route not rerun, existing owner unchanged. Exact syntax preimage2a3bf701 candidate6d738a76/blobbc274957, test7a1a63b6/bloba90182b0. No original orjson build.rs execution, PyO3 ABI/cfg output, Cargo/std/alloc, required extension or CI acceptance. No new CI; release scope.
 
+   **2026-12-02 06:45 +0800, ordinary Go managed scalar slice owner component.**
+   Actual #681 Go integration artifact15544640997 first whole math/bits imported
+   CPU production-source slice blocker at exact original
+   src/internal/cpu/datacache_x86.go15:23 (`DataCacheSizes() []uintptr`, SHA256
+   bbd50f64070d9497f062de27710a17d1aead867054d7dd9143bf063cdcd4fbea).
+   Do not enable source-only proof as acceptance. Add explicitly separate ordinary
+   typed managed component route: full existing exclusive producer proof, checked
+   normal package import/one first-statement exclusive acquisition, private
+   producer status+disjoint owning-handle/length output, live backing capacity,
+   unsigned bounds including dynamic negative, evaluate scalar results while owned,
+   drop on all normal returns and checked status/bounds terminal edges. Only
+   zero-origin scalar `[]uintptr` subset, no alias/reassignment/mutation/subslice/
+   escape/arbitrary effects, no raw variadic or default CLI/startup changes.
+   Ordinary authored Go callers consume actual pinned producer/CPUID; C observer
+   consumes only scalar values, not foreign slice handles. Runtime-owned import
+   paths fail closed. Original foreign producer ABI IR remains exact byte parity
+   (cache ccf62cd8; generic5d1ab83e; CPUID object9622ab52).
+   32 focused+previous source controls PASS, exact previous ABI and source
+   selection retained. Shared ABI group file inventory35→36, whole shared289→290,
+   all old ordered files and other policy unchanged, new native owner required
+   and exact changed Go source inputs select shared.
+
+   Actual older exact-carrier compatibility 1PASS2.91s/guard3.626s/106242048B
+   (archive0767bdf2, companion9c3fdb23, old codegencf584159), explicitly not
+   current. Rebuilt exact combined source: published344103d3+pending independent
+   Go/effect owners, committed ARM diagnostic exact bytes, all1665 source files
+   verified receipt a2f0f602 and published equivalence ffdfc72c; codegen913c5ffe,
+   bootstrap12e203f8. Current owned runtime194 exact source/config records
+   (refcount atomic/threads true, sole collector; no host CC), runtime161.220s/
+   349855744B guard480s/1GiB+2GiB reserve, archive f645c8cd, companion1.045s/
+   61108224B SHA2bab7813, same-codegen receipt92ca4e43. Current actual native
+   ordinary Go fixture 1PASS2.81s guard3.603s/113229824B under unchanged90s/1GiB+
+   2GiB reserve; actual 0/77 length, nil capacity0, 77→128 growth, same-call
+   len+cap+index, every scalar value, genuine pinned DataCacheSizes/CPUID
+   reference, repeated actual GC between ordinary calls and root restoration.
+   Normal status0; dynamic negative/high/nil bounds actual status2 and exact
+   diagnostics. No fake GC hook or C slice consumer. Current executable238aaef2,
+   observation d91a53ed, guardc4b0190d. Both native arms identical Go generic/cache
+   object bytes (b051bbd7/68496523) and pinned CPUID9622ab52. Actual private carrier
+   startup, not pcc1 CLI managed admission.
+
+   Exact current ordinary canonical strict singleton syntax4833.862s/159830016B
+   IR e706512a, sema6169.732s/330915840B IR931bcf65, proof6743.344s/157130752B
+   IR957880fd; independent real scalar_slice_group.py entry closure520 modules,
+   capture109.382s/260001792B, original selected index0 strict2.143s/124772352B,
+   IR2d9943b7, strict receipt37cdf506. All 4 OK/0/0, zero strict stubs, zero Py/py_cpy bridge calls,
+   all21 exact required definitions. Original main canonical closure excludes
+   independent component; no artificial imports. All source-context strict
+   guards180s/1GiB+2GiB kept (direct capture300s/1GiB).
+   Current codegen/runtime proof is exact combined candidate source on host PCC
+   frontend + self object/link, not freshly built pcc1 native CLI or full
+   upstream math/bits/internal/cpu closure. The actual CLI managed startup and
+   remaining []option/interface/runtime closure are separate pending work, no
+   source-only/guard/fake hosted pass or extra CI. Release scope.
+
    Claims:
-   - Go ordinary managed scalar slice producer/consumer proof and private owned ABI (only pcc/frontends/go/sema.py, slice_proof.py, syntax.py, scalar_slice_group.py and new tests/go/test_go_ordinary_managed_slice.py, tests/runtime_shared/test_go_ordinary_managed_slice.py, fixtures/go_ordinary_managed_slice.c; plus only shared ABI registration and managed Go source selection in scripts/data/ci_validation_shared.json and scripts/ci_validation_plan.py; exact original datacache/CPUID and ordinary Go scalar caller, no raw variadic/default source-only path or CLI change): Codex, Linux, 2026-12-01T22:03Z, area frontend-go-managed-slice
    - Frontends into native pcc1 (the user, 2026-11-30: "Frontends into pcc1"): C++ done for the README example (cold Stage1 of 311c323d1, local Mac, exit 0: pcc1 compiles hello.cpp, the binary prints 42 like the host build; C still prints 42). Fixes: 3d84a5e5b (a None-typed native receiver takes the slot method call: CppParser.parse was a strict stub) and 311c323d1 (bytearray += bytes keeps the bytearray). Go, Rust and Java: cli_core now imports their program routes directly, so the Stage1 closure holds the three frontends (747 modules with fractions, numbers and decimal). Closed-world strict compile (local Mac) of the 101 new modules, fractions, numbers, decimal and every edited compiler module: all compile; the only stubs left are pcc.frontends.go.source_plan._read_original and load_go_source_plan (os.dup, os.open(dir_fd=), os.fdopen, os.fstat and os.supports_dir_fd have no owned provider; no CLI route calls them). Fixed for that: tuple-unpacked instance fields, builtin list/set/bytes unbound methods, the owned fractions port, float.as_integer_ratio, ir.Function's positional name, the tag-guarded dynamic container method result owner, and attribute reads on scalar receivers. Then bbc0ef72b: the owned os.fstat/os.dup/os.stat_result/os.supports_dir_fd the Go source plan needed, classes deriving from list and set, dataclass eq/repr/unsafe_hash, builtin generic aliases and X | Y unions (types.py), and base-class fields kept at their slots under multiple inheritance (a cold Stage1 pcc1 of the os revision failed Main.java with "'SourceAnalyzer' object has no attribute 'program'"); host pcc0 native programs match CPython (local Mac). Next: a cold Stage1 of bbc0ef72b (running) and pcc1 on hello.go, hello.rs, Main.java, hello.cpp and C. Open: frozenset/bytes/bytearray bases (explicit PCC-PY-BUILTIN-CONTAINER-BASE-UNIMPLEMENTED), dataclass init=False fields, a dynamic bytearray.append needs a growable bytearray layout, an in-place operator TypeError says "+" for "+=": Claude, macOS, 2026-11-30T20:41Z, area frontends-pcc1
    - 2026-11-30 accepted Java native fresh singleton int[] LAST same-class named static call argument: exact original GenericGF new int[]{0/1} source tokens, authored ordinary callers, earlier scalar evaluation order and exact selected overload/typed AST revalidation; existing fresh owner allocation→borrowed call→drop, returned borrowed owner cloned by existing result ABI, allocation fatal boundary unchanged. Actual RED→23PASS1deselected (15 negatives/7 stale AST), 605adjacentPASS41deselected incl same47 diagnostic ledger, actual independent JDK1PASS. Both old archives refused stale, fresh current194 jobs2 archive e6dd8ad7 independently rebuilt same bytes codegen5a9c5f18 provenancef1c1b7c2 companioneeff5706 new receiptc01ea754, guard125.908s/316MB. Actual native7 PASS15.077s/113MB incl four distinct singleton owners/full signed values, scalar order12, scalar+void retirement, 8GC root restoration, prior6 controls. Exact8-file patchf0d21354; full Poly cycle/arbitrary new/this/constructor/JDK external binding remains HOLD. Release scope.
    - 2026-11-30 accepted C++ ordinary class-head contextual final and canonical inheritance enforcement: authentic NumPy2.4.4 half.hpp SHA26269db1 exact class Half final head/private uint16_t field, authored bounded body explicitly not original complete header/config. Canonical flag retained through forward/redecl/alias; direct/alias/namespace/nested/ordinary template base rejects final before layout, contextual class name and valid final derived/union unchanged ABI. Actual baseline RED at final→13 focused PASS2deselected, 320 adjacentPASS117deselected; independent real G++14.2 C++17 and owned static native2 PASS, all five exact positive programs raw2a000000 rc0 match incl union, eight invalid exact sources G++ rejects and PCC before emission. Exact4-file patch497983ea, no runtime/whole Half/NumPy/template-head/virtual qualification. Release scope.

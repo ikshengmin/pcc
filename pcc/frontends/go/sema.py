@@ -435,7 +435,7 @@ def require_value_type(dtype, token, *, declaration=False):
             require_value_type(field.type, token)
 
 
-def validate_value_types(program, *, source_only=False):
+def validate_value_types(program, *, source_only=False, managed_scalar_execution=False):
     """Last semantic boundary over emitted carriers, excluding type declarations."""
     seen = set()
     scalar_owner = None
@@ -482,7 +482,9 @@ def validate_value_types(program, *, source_only=False):
     for function in program.functions:
         if source_only and function.byte_append_summary is not None:
             continue  # The proved helper carries no admitted slice value.
-        scalar_owner = function.scalar_slice_owner_proof if source_only else None
+        scalar_owner = (function.scalar_slice_owner_proof if source_only else
+                        (function.scalar_slice_owner_proof or function.scalar_slice_consumer_proof)
+                        if managed_scalar_execution else None)
         byte_owner = function.bounded_byte_proof if source_only else None
         for i, (_, dtype) in enumerate(function.params):
             if function.variadic and i == len(function.params)-1:
@@ -541,7 +543,7 @@ def validate_containment_cycles(declarations):
 class Analyzer:
     def __init__(self, program, *, imports=None, require_main=True, package_path=None, generics=None,
                  source_only=False, native_functions=None, prove_scalar_slice_owners=False,
-                 static_option_catalogs=(), bounded_byte_callers=()):
+                 static_option_catalogs=(), bounded_byte_callers=(), managed_scalar_execution=False):
         self.program = program
         self.imports = imports or {}
         self.dot_imports = {}
@@ -549,6 +551,10 @@ class Analyzer:
         self.package_path = package_path
         self.generics = generics if generics is not None else GenericSession()
         self.source_only = source_only
+        if source_only and managed_scalar_execution:
+            raise ValueError("managed scalar execution is not a source-only probe")
+        self.managed_scalar_execution = managed_scalar_execution
+        self.scalar_slice_consumers = {}
         self.scalar_slice_owners = {}
         self.bounded_byte_callers = {}
         if bounded_byte_callers and not source_only:
@@ -587,9 +593,16 @@ class Analyzer:
                     self.static_option_catalogs[request.slot] = proof
                     self.static_catalog_writes.update({id(site.statement): (request.slot, site)
                                                        for site in proof.writes})
-        if source_only and prove_scalar_slice_owners:
+        if (source_only and prove_scalar_slice_owners) or managed_scalar_execution:
             from pcc.frontends.go.slice_proof import scalar_slice_owner_group
             self.scalar_slice_owners = scalar_slice_owner_group(program) or {}
+        if managed_scalar_execution:
+            from pcc.frontends.go.slice_proof import scalar_slice_consumer
+            for function in program.functions:
+                if function.token.text not in self.scalar_slice_owners:
+                    proof = scalar_slice_consumer(function)
+                    if proof is not None:
+                        self.scalar_slice_consumers[function.token.text] = proof
         self.linkname_exports = {}
         self.native_functions = native_functions or {}
         self.bound_native_functions = {}
@@ -690,7 +703,8 @@ class Analyzer:
         for function in self.program.functions:
             owner = None
             if function.declaration_only:
-                owner = self.native_functions.get(function.token.text) if self.source_only else None
+                owner = (self.native_functions.get(function.token.text)
+                         if self.source_only or self.managed_scalar_execution else None)
                 if type(owner) is not NativeFunctionBinding or function.receiver is not None:
                     raise UnsupportedGo(function.token, 'go.unsupported.external-function-owner',
                                         "bodyless function requires an owned implementation and ABI binding")
@@ -723,6 +737,7 @@ class Analyzer:
             function.params = [(token, self.resolve_type(dtype, signature=(function.variadic and i == len(function.params)-1)))
                                for i, (token, dtype) in enumerate(function.params)]
             function.scalar_slice_owner_proof = self.scalar_slice_owners.get(function.token.text)
+            function.scalar_slice_consumer_proof = self.scalar_slice_consumers.get(function.token.text)
             function.bounded_byte_proof = self.bounded_byte_callers.get(function.token.text)
             function.result = self.resolve_type(function.result, signature=function.scalar_slice_owner_proof is not None)
             if owner is not None:
@@ -1356,7 +1371,10 @@ class Analyzer:
 
     def scalar_owner_local(self, name):
         proof = getattr(self.function, "scalar_slice_owner_proof", None)
-        return self.source_only and proof is not None and proof.owner == name
+        consumer = getattr(self.function, "scalar_slice_consumer_proof", None)
+        return ((self.source_only or self.managed_scalar_execution) and proof is not None
+                and proof.owner == name or self.managed_scalar_execution and consumer is not None
+                and consumer.owner == name)
 
     def bounded_byte_local(self, name):
         proof = getattr(self.function, "bounded_byte_proof", None)
@@ -2152,6 +2170,16 @@ class Analyzer:
                 # expression even when both operands happen to be constant.
                 expr.type = "uint8"
                 return
+            if (base.type == SliceType("uintptr") and self.managed_scalar_execution
+                    and self.function.scalar_slice_consumer_proof is not None
+                    and self.scalar_owner_local(base.token.text)):
+                if not is_integer(index.type):
+                    raise GoDiagnostic(index.token, "managed scalar index must be an integer")
+                if index.constant is not None and not 0 <= index.constant <= integer_bounds("int")[1]:
+                    raise GoDiagnostic(index.token, "managed scalar index must be nonnegative and representable as int")
+                coerce(index, default_type(index.type))
+                expr.kind, expr.type = "managed_scalar_index", "uintptr"
+                return
             if base.type == SliceType("uint8") and self.bounded_byte_local(base.token.text):
                 if not is_integer(index.type):
                     raise GoDiagnostic(index.token, "bounded byte index must be an integer")
@@ -2451,8 +2479,10 @@ class Analyzer:
                     dtype = underlying(dtype.element)
                 expr.type = "int"  # Both builtins are typed int, including constants.
                 if isinstance(dtype, SliceType):
-                    if name == "len" and dtype == SliceType("uintptr") and self.scalar_owner_local(arg.token.text):
-                        expr.kind = "managed_scalar_len"
+                    if (dtype == SliceType("uintptr") and self.scalar_owner_local(arg.token.text)
+                            and (name == "len" or self.managed_scalar_execution
+                                 and self.function.scalar_slice_consumer_proof is not None)):
+                        expr.kind = "managed_scalar_" + name
                     elif name == "len" and dtype == SliceType("uint8") and self.bounded_byte_local(arg.token.text):
                         expr.kind = "bounded_byte_len"
                     else:
@@ -2798,9 +2828,13 @@ class Analyzer:
 
     def call(self, expr, function, *, receiver=None, pointer_receiver_type=None):
         self.require_copied_result_boundary(expr, function)
-        if (function.scalar_slice_owner_proof is not None and
-                (not self.source_only or getattr(self.function, "scalar_slice_owner_proof", None) is None
-                 or self.functions.get(function.token.text) is not function)):
+        consumer = getattr(self.function, "scalar_slice_consumer_proof", None)
+        producer_call = ((self.source_only or self.managed_scalar_execution)
+                         and getattr(self.function, "scalar_slice_owner_proof", None) is not None
+                         and self.functions.get(function.token.text) is function)
+        consumer_call = (self.managed_scalar_execution and consumer is not None
+                         and consumer.acquisition is expr and receiver is None)
+        if function.scalar_slice_owner_proof is not None and not (producer_call or consumer_call):
             raise UnsupportedGo(expr.token, 'go.unsupported.slice-storage',
                                 "scalar slice result outside a proved scalar slice owner")
         if getattr(function, "byte_append_summary", None) is not None:
