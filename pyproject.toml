@@ -100,6 +100,7 @@ files = [
     "tests/python/test_cross_module_none_return_abi.py",
     "tests/python/test_freestanding_gc_frame_registry.py",
     "tests/python/test_indexed_handoff_closed_world.py",
+    "tests/python/test_native_sealed_pool.py",
     "tests/python/test_pcc_json_whole_string_paths.py",
 ]
 
