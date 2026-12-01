@@ -734,7 +734,8 @@ class SourceParser:
                 constructor = self.take()
                 if mods - {"public", "private", "protected"}:
                     constructor.error("invalid constructor modifier")
-                parameters, parameter_types, parameter_final = self.parameters(constructor, receiver=True, native_constructor=not self.class_model)
+                parameters, parameter_types, parameter_final = self.parameters(constructor, receiver=True, native_constructor=not self.class_model,
+                    nominal_constructor="final" in program.modifiers and program.enclosing_name is None)
                 self.throws_boundary()
                 # Keep the original constructor separate from ordinary
                 # methods. Native sema admits only private, no-argument,
@@ -759,10 +760,15 @@ class SourceParser:
             if not self.class_model and "static" not in mods:
                 # Bounded constructor payload field declarations, never
                 # instance methods, arbitrary types or mutable fields.
-                if not (mods == {"private", "final"} and self.peek().text == "int"
-                        and (self.peek(2).text in {";", ",", "="}
-                             or (self.peek(1).text == "[" and self.peek(2).text == "]"
-                                 and self.peek(4).text in {";", ",", "="}))):
+                if not (mods == {"private", "final"}
+                        and ((self.peek().text == "int"
+                              and (self.peek(2).text in {";", ",", "="}
+                                   or (self.peek(1).text == "[" and self.peek(2).text == "]"
+                                       and self.peek(4).text in {";", ",", "="})))
+                             or ("final" in program.modifiers and program.enclosing_name is None
+                                 and self.peek().text not in DECLARED | KEYWORDS | {"String"}
+                                 and re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", self.peek().text)
+                                 and self.peek(2).text in {";", ","}))):
                     self.peek().error("only ordinary static source methods are implemented", code="java.unsupported.instance-methods")
             if self.peek().text == "<":
                 self.peek().error("source method results require boolean, integral primitives or void",
@@ -786,7 +792,8 @@ class SourceParser:
                 if (not self.class_model and isinstance(result_type, NamedType) and
                         not (len(result_type.tokens) == 1
                              and not result_type.arguments and not result_type.diamond
-                             and {"static", "final"} <= mods)):
+                             and ({"static", "final"} <= mods
+                                  or mods == {"private", "final"} and result.text != "String"))):
                     result.error("reference fields require shared Java storage and class initialization",
                                  code="java.unsupported.declared-result-type")
                 common_type = result_type
@@ -881,7 +888,7 @@ class SourceParser:
             self.take()
         return name
 
-    def parameters(self, token, *, receiver=False, native_constructor=False, startup=False):
+    def parameters(self, token, *, receiver=False, native_constructor=False, nominal_constructor=False, startup=False):
         self.expect("(")
         parameters, types, finals = [], [], []
         self.last_startup_arguments = None
@@ -897,7 +904,10 @@ class SourceParser:
                 if self.peek().text == "final":
                     self.peek().error("duplicate final parameter modifier")
                 dtype = self.take()
-                if native_constructor and dtype.text not in DECLARED:
+                if native_constructor and dtype.text not in DECLARED and not (
+                        nominal_constructor and dtype.text not in KEYWORDS | {"String"}
+                        and re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", dtype.text)
+                        and re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", self.peek().text)):
                     self.type_boundary(dtype, "source parameters require boolean or integral primitives",
                                        code="java.unsupported.declared-parameter-type")
                 parameter_type = self.array_suffix(self.declaration_type(dtype), signature=not native_constructor)

@@ -511,3 +511,65 @@ def test_fresh_singleton_array_arguments_native_owner_and_gc(tmp_path, monkeypat
     result=subprocess.run([str(executable)],capture_output=True,timeout=8)
     assert (result.returncode,result.stdout,result.stderr)==(0,b"",b"")
     assert object_identity(ROOT,selected.parent)==identity
+
+
+@pytest.mark.integration
+@pytest.mark.xdist_group(name="java-managed-reference")
+@pytest.mark.pcc_gate(probe=lambda: bool(os.environ.get("PCC_RUNTIME_ARCHIVE")) and
+                      (os.environ.get("PCC_CI_REQUIRE_JAVA_MANAGED_INPUT")=="1" or bool(os.environ.get("PCC_JAVA_MANAGED_OBJECT"))) and sys.platform=="linux"
+                      and platform.machine()=="x86_64")
+def test_nominal_final_fields_native_child_edges_survive_collection(tmp_path, monkeypatch):
+    import resource
+    from pcc.driver.project import TranslationUnit
+    from pcc.frontends.c.evaluator.c_evaluator import CEvaluator
+    from scripts.ci_validation_java_managed import object_identity
+    from tests.owned_runtime_c_fixture import admitted_runtime
+    from tests.java.test_source_frontend import forbid_bytecode_or_external_owner
+    from tests.java.test_source_managed_reference_calls import NOMINAL_FIELD_SOURCES
+
+    archive = admitted_runtime()
+    selected = Path(os.environ["PCC_JAVA_MANAGED_OBJECT"]).resolve(strict=True)
+    assert selected.name == "py_shared_managed.o"
+    identity = object_identity(ROOT, selected.parent)
+    payload = selected.read_bytes()
+    assert hashlib.sha256(payload).hexdigest() == identity["sha256"]
+    local = tmp_path / selected.name
+    local.write_bytes(payload)
+    with monkeypatch.context() as patch:
+        forbid_bytecode_or_external_owner(patch)
+        compilation = compile_sources(NOMINAL_FIELD_SOURCES, entry_class="Box", target=TARGET)
+        assert compilation.managed_runtime
+        adapter = tmp_path / "java-nominal-fields.o"
+        adapter.write_bytes(compilation.emit_object())
+        fixture = Path(__file__).with_name("fixtures") / "java_nominal_final_fields.c"
+        evaluator = CEvaluator(backend="self", target_triple=TARGET)
+        units = evaluator.compile_translation_units(
+            [TranslationUnit(fixture.name, str(fixture), fixture.read_text())],
+            use_system_cpp=False, use_compile_cache=False,
+            cpp_args=["-DNOMINAL_RUN=" + compilation.entry_symbol,
+                      "-DNOMINAL_LEAF=" + method_symbol("Leaf", "make", "(I)LLeaf;"),
+                      "-DNOMINAL_FRESH=" + method_symbol("Cross", "fresh", "()LCross;"),
+                      "-DNOMINAL_ALIAS=" + method_symbol("Cross", "make", "(LLeaf;)LCross;")],
+            include_dirs=[str(ROOT/"pcc/runtime/include"), str(ROOT/"utils/fake_libc_include")])
+        executable = tmp_path / "observe-nominal-fields"
+        evaluator.emit_executable(units, str(executable), link_args=[str(adapter), str(local), str(archive)])
+    def limit():
+        resource.setrlimit(resource.RLIMIT_AS, (64*1024*1024,64*1024*1024))
+    result = subprocess.run([str(executable)], capture_output=True, timeout=8, preexec_fn=limit,
+                            env={**os.environ, "PCC_GC_BACKEND": "0"})
+    assert object_identity(ROOT, selected.parent) == identity
+    assert hashlib.sha256(local.read_bytes()).hexdigest() == identity["sha256"]
+    (tmp_path / "observed.stdout.bin").write_bytes(result.stdout)
+    (tmp_path / "observed.stderr.bin").write_bytes(result.stderr)
+    (tmp_path / "observation.json").write_text(json.dumps({
+        "exit_code": result.returncode,
+        "stdout_hex": result.stdout.hex(),
+        "stderr_hex": result.stderr.hex(),
+        "original_source_sha256": {name: hashlib.sha256(source.encode()).hexdigest()
+                                     for name, source in NOMINAL_FIELD_SOURCES.items()},
+        "object_sha256": hashlib.sha256(adapter.read_bytes()).hexdigest(),
+        "executable_sha256": hashlib.sha256(executable.read_bytes()).hexdigest(),
+        "runtime_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
+        "companion": identity,
+    }, indent=2))
+    assert (result.returncode, result.stdout, result.stderr) == (0,b"",b"")

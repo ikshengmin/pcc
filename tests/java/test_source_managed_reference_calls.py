@@ -764,3 +764,145 @@ def test_zxing_paired_loop_identical_source_selected_jdk(tmp_path):
         expected.extend(("true", str(a), str(b)))
     assert actual == (0, ("\n".join(expected)+"\n").encode(), b"")
     assert source.read_bytes() == TABLE_LOOP_CONSTRUCTOR.encode() and tool_identity(java) == before
+
+
+# Closed original projects: shared descriptor/trace edges, not full ZXing.
+NOMINAL_FIELD_SOURCES = {
+    "Leaf.java": """final class Leaf {
+ private final int n;
+ private Leaf(int n) { this.n = n; }
+ static Leaf make(int n) { return new Leaf(n); }
+}""",
+    "Box.java": """final class Box {
+ private final int value;
+ private final Box child;
+ private Box(int value, Box child) { this.value = value; this.child = child; }
+ static final Box BASE = new Box(7,null);
+ static final Box ROOT = new Box(42,BASE);
+ static Box make(Box value) { return new Box(10,value); }
+ static Box get() { return ROOT.child; }
+ public static int run() {
+    Box a = get();
+    Box b = make(a);
+    if (a != BASE || b == a || BASE.child != null || ROOT.value != 42) return 0;
+    return 42;
+ }
+}""",
+    "Cross.java": """final class Cross {
+ private final Leaf first;
+ private final Leaf second;
+ private Cross(Leaf first, Leaf second) { this.first = first; this.second = second; }
+ static Cross make(Leaf x) { return new Cross(x,x); }
+ static Cross fresh() { return new Cross(Leaf.make(42),null); }
+}""",
+}
+
+
+def test_nominal_final_fields_use_traced_slots_and_own_arguments(monkeypatch):
+    from pcc.frontends.java.artifact import method_symbol
+    forbid_bytecode_or_external_owner(monkeypatch)
+    compiled = compile_sources(NOMINAL_FIELD_SOURCES, entry_class="Box")
+    assert compiled.managed_runtime
+    text = str(compiled.module)
+    assert "[i64 1, i64 4, i64 0, i64 4, i64 1, i64 0]" in text
+    assert "[i64 1, i64 0, i64 0, i64 1, i64 2, i64 0]" in text
+    fresh = compiled.module.globals[method_symbol("Cross", "fresh", "()LCross;")].render()
+    assert fresh.index("@pcc_rt_managed_alloc") < fresh.index(method_symbol("Leaf", "make", "(I)LLeaf;")) < fresh.index("@pcc_rt_managed_ref_store")
+    stores = [line for line in fresh.splitlines() if "call" in line and "@pcc_rt_managed_ref_store" in line]
+    assert len(stores) == 2 and "i64 0" in stores[0] and "i64 1" in stores[1]
+    assert "@pcc_rt_managed_data" not in fresh
+    owner = "Box".encode().hex()
+    init = compiled.module.globals["__pcc_java_static_" + owner + "_initialize"].render()
+    assert init.count("@pcc_rt_managed_ref_store") == 2
+    for block in init.split("\n\n"):
+        if block.startswith("java_object_reference_store_failed"):
+            assert block.count("@pcc_rt_managed_drop") == 2
+            assert "@pcc_rt_java_class_publish" in block and "i32 0)" in block
+            assert "unreachable" in block
+    read = compiled.module.globals[method_symbol("Box", "get", "()LBox;")].render()
+    assert "@pcc_rt_managed_ref_load" in read
+    assert "@pcc_rt_managed_data" not in read
+    assert "java_object_reference_load_failed" in read
+    run = compiled.module.globals[compiled.entry_symbol].render()
+    assert "@pcc_rt_managed_identity_equal" in run and "@pcc_rt_managed_drop" in run
+    assert compiled.emit_object().startswith(b"\x7fELF")
+
+
+@pytest.mark.parametrize("old,new", (
+    ("final class Box", "class Box"),
+    ("private final Box child;", "private Box child;"),
+    ("this.child = child;", "this.child = child; this.child = child;"),
+    ("this.child = child;", "child = child;"),
+    ("this.child = child;", "this.child = null;"),
+    ("Box child) {", "Leaf child) {"),
+    ("private final Box child;", "private final Missing child;"),
+    ("private final Box child;", "private final Box<Box> child;"),
+    ("return ROOT.child;", "return BASE.child.child;"),
+    ("return ROOT.child;", "Box x=null; return x.child;"),
+))
+def test_nominal_final_fields_reject_unproved_shapes_before_ir(old, new, monkeypatch):
+    from pcc.frontends.java.source_lowering import SourceLowerer
+    sources = dict(NOMINAL_FIELD_SOURCES)
+    assert old in sources["Box.java"]
+    sources["Box.java"] = sources["Box.java"].replace(old, new, 1)
+    monkeypatch.setattr(SourceLowerer, "lower", lambda *_: pytest.fail("unproved nominal field reached IR"))
+    with pytest.raises(JavaError):
+        compile_sources(sources, entry_class="Box")
+
+
+@pytest.mark.integration
+@pytest.mark.xdist_group(name="java-raw-reference")
+@pytest.mark.pcc_gate(unavailable=None if os.environ.get("PCC_JAVA_RAW_REFERENCE") else
+                      "select an existing development JDK with PCC_JAVA_RAW_REFERENCE")
+def test_nominal_final_fields_identical_sources_selected_jdk(tmp_path):
+    from pathlib import Path
+    from tests.java.test_source_raw_reference import JVM_LIMITS, record_process, tool_identity
+    java = Path(os.environ["PCC_JAVA_RAW_REFERENCE"]).resolve(strict=True)
+    before = tool_identity(java)
+    originals = dict(NOMINAL_FIELD_SOURCES)
+    originals["PccNominalObserve.java"] = """class PccNominalObserve {
+ public static void main(String[] args) throws Exception {
+   if (Box.run() != 42) throw new AssertionError();
+   Cross x = Cross.fresh();
+   var first = Cross.class.getDeclaredField("first"); first.setAccessible(true);
+   var second = Cross.class.getDeclaredField("second"); second.setAccessible(true);
+   if (first.get(x) == null || second.get(x) != null) throw new AssertionError();
+   Leaf leaf = Leaf.make(42);
+   Cross alias = Cross.make(leaf);
+   if (first.get(alias) != leaf || second.get(alias) != leaf) throw new AssertionError();
+   System.out.print(Box.run());
+ }
+}"""
+    for name, source in originals.items():
+        (tmp_path / name).write_bytes(source.encode())
+    command = (str(java), *JVM_LIMITS, "-m", "jdk.compiler/com.sun.tools.javac.Main",
+               "-proc:none", "-encoding", "UTF-8", "-source", "21", "-target", "21",
+               "-classpath", str(tmp_path), "-d", str(tmp_path),
+               *(str(tmp_path / name) for name in originals))
+    assert record_process(command, tmp_path, "compile", 20)[0] == 0
+    assert record_process((str(java), *JVM_LIMITS, "-cp", str(tmp_path), "PccNominalObserve"),
+                          tmp_path, "execute", 20) == (0, b"42", b"")
+    assert all((tmp_path / name).read_bytes() == source.encode() for name, source in originals.items())
+    assert tool_identity(java) == before
+
+
+@pytest.mark.parametrize("mutation", ("field-binding", "parameter-binding", "argument-type", "null-lineage"))
+def test_nominal_final_fields_recheck_actual_bound_source(mutation):
+    from pcc.frontends.java.source_lowering import SourceLowerer
+    from pcc.frontends.java.source_project import SourceProject
+    from pcc.frontends.java.source_syntax import Node, SourceParser
+    from pcc.frontends.java.source_types import ClassType
+    program = SourceParser(NOMINAL_FIELD_SOURCES["Box.java"], "Box.java").parse()
+    project = SourceProject([program]).analyze()
+    constructor = program.constructors[0]
+    root = next(field for field in program.fields if field.token.text == "ROOT")
+    if mutation == "field-binding":
+        constructor.body.children[1].symbol = constructor.body.children[0].symbol
+    elif mutation == "parameter-binding":
+        constructor.body.children[1].children[0].symbol = constructor.parameters[0]
+    elif mutation == "argument-type":
+        root.initializer.children[1].dtype = ClassType("Unrelated")
+    else:
+        root.initializer = Node("null", root.initializer.token, dtype="null")
+    with pytest.raises(UnsupportedJava):
+        SourceLowerer(program, "x86_64-unknown-linux-gnu", project.programs).lower(("run", "()I"))

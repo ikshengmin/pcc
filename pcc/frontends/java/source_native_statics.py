@@ -173,7 +173,7 @@ def analyze_nominal_field(analyzer, field, assigned):
         field.native_storage = StaticBinding(field, "nominal-null")
         return
     if (term.kind == "class_new" and term.dtype == field.dtype
-            and all(read_only_initializer(arg) for arg in term.children)):
+            and all(ungroup(arg).kind == "null" or read_only_initializer(arg) for arg in term.children)):
         field.native_storage = StaticBinding(field, "nominal-construction")
         return
     if (term.kind == "name" and isinstance(term.symbol, StaticBinding)

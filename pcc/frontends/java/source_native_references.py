@@ -9,7 +9,7 @@ virtual dispatch or erasure is inferred.
 """
 from pcc.ir.compat import ir
 
-from .source_types import ArrayType, ClassType, NamedType
+from .source_types import ArrayType, ClassType, NamedType, widening
 
 
 def reference(dtype):
@@ -120,6 +120,10 @@ class NativeReferenceLowering:
                 or node.value.arguments or node.value.diamond):
             node.token.error("unproven empty constructor binding",
                              code="java.unsupported.constructor-execution")
+        if any(not widening(arg.dtype, dtype) for arg, dtype in zip(node.children, program.constructors[0].parameter_types)
+               if isinstance(dtype, ClassType)):
+            node.token.error("unproven nominal constructor argument binding",
+                             code="java.unsupported.constructor-execution")
         check_constructor_array_arguments(plan, node)
         lower.statics.trigger(owner)
         scalar_count = sum(1 for field, _, _ in plan or () if field.dtype == "int")
@@ -164,16 +168,31 @@ class NativeReferenceLowering:
         # user argument (which may itself allocate or reach a safepoint).
         result = builder.load(self.allocation_output)
         if plan is not None:
-            arguments = [lower.coerce(lower.expression(arg), "int") for arg in node.children]
+            arguments, owners = [], []
+            for arg, dtype in zip(node.children, program.constructors[0].parameter_types):
+                if isinstance(dtype, ClassType):
+                    value = self.own(arg)
+                    owners.append(value)
+                else:
+                    value = lower.coerce(lower.expression(arg), "int")
+                arguments.append(value)
             # Resolve the payload only after all possible argument callbacks.
-            payload = self.external("pcc_rt_managed_data", self.pointer, [self.pointer])
-            base = builder.call(payload, [result])
+            if scalar_count:
+                payload = self.external("pcc_rt_managed_data", self.pointer, [self.pointer])
+                base = builder.call(payload, [result])
             for field, offset, index in plan:
                 if field.dtype == "int":
                     place = builder.gep(base, [ir.Constant(ir.IntType(64), offset)])
                     builder.store(arguments[index], builder.bitcast(place, lower.i32.as_pointer()), align=4)
+                elif isinstance(field.dtype, ClassType):
+                    store = self.external("pcc_rt_managed_ref_store", lower.i32,
+                                          [self.pointer, ir.IntType(64), self.pointer])
+                    status = builder.call(store, [result, ir.Constant(ir.IntType(64), offset), arguments[index]])
+                    self.child_failure(status, "java_object_reference_store", [*reversed(owners), result])
                 else:
                     self.construct_array_field(node, result, offset, arguments[index])
+            for handle in reversed(owners):
+                self.drop(handle)
             table = native_constructor_table_plan(program, program.constructors[0], plan)
             if table is not None:
                 exp_slot, log_slot, size_index, primitive_index = table
@@ -317,6 +336,34 @@ class NativeReferenceLowering:
         self.drop(child)
         return builder.trunc(length, lower.i32)
 
+    def read_reference_field(self, node):
+        lower = self.lowerer
+        builder = lower.builder
+        binding, field = node.symbol
+        from .source_native_statics import known_nonnull_nominal
+        from .source_static_constructors import native_constructor_plan
+        program = next(p for p in lower.programs if p.name == lower.method.owner)
+        qualifier, member = node.value.split(".")
+        if len(program.constructors) != 1:
+            node.token.error("unproven native reference field constructor", code="java.unsupported.constructor-execution")
+        plan = native_constructor_plan(program, program.constructors[0])
+        indices = [index for f, index, _ in plan or () if f is field]
+        if (len(indices) != 1 or not isinstance(field.dtype, ClassType)
+                or node.dtype != field.dtype or field.token.text != member
+                or binding.field.token.text != qualifier or binding.field.owner != program.name
+                or binding.field.native_storage is not binding or not known_nonnull_nominal(binding)
+                or binding.dtype != ClassType(program.name)):
+            node.token.error("unproven native reference field read", code="java.unsupported.instance-methods")
+        parent = builder.load(lower.statics.slot(binding))
+        output = self.child_scratch()
+        i64 = ir.IntType(64)
+        load = self.external("pcc_rt_managed_ref_load", lower.i32,
+                             [self.pointer, i64, self.pointer.as_pointer()])
+        status = builder.call(load, [parent, ir.Constant(i64, indices[0]), output])
+        self.child_failure(status, "java_object_reference_load", [])
+        # ref_load acquires a separate owner, including the permitted null result.
+        return builder.load(output)
+
     def read_scalar_field(self, node):
         lower = self.lowerer
         builder = lower.builder
@@ -405,6 +452,8 @@ class NativeReferenceLowering:
             return ir.Constant(self.pointer, None), False
         if node.kind == "name":
             return lower.builder.load(lower.statics.slot(node.symbol)), False
+        if node.kind == "native_instance_reference":
+            return self.read_reference_field(node), True
         if node.kind == "call":
             return self.call(node), True
         if node.kind == "class_new":

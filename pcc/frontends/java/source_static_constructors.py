@@ -1,7 +1,7 @@
 """Checked native empty and scalar-final constructor declarations.
 
 The source declarations remain separate from ordinary native methods.
-Only empty construction and exact straight-line private final int/int[] field
+Only empty construction and exact straight-line private final int/int[] or nominal field
 initialization have a managed allocation/payload owner. No general receiver
 ABI, default constructor, delegated or callback construction is inferred.
 
@@ -11,30 +11,34 @@ The richer nonlowering class model has its own constructor semantic owner.
 """
 
 
-from .source_types import ArrayType
+from .source_types import ArrayType, ClassType
 
 
 def native_constructor_plan(program, constructor, *, bind=False):
     """Exact declaration-order i32 payload offsets/reference slots and source-order stores.
 
     Each blank field is assigned once, from its bound int parameter or
-    a fresh int array of the bound parameter length.
+    a fresh int array of the bound parameter length, or an exact nominal parameter.
     Recompute and check the actual source identities before native lowering.
     """
     fields = tuple(field for field in program.fields if "static" not in field.modifiers)
     if not fields:
         return None
     def gap(token):
-        token.error("native constructor requires exact private final int/int[] parameter assignments",
+        token.error("native constructor requires exact private final int/int[] or nominal parameter assignments",
                     code="java.unsupported.constructor-execution")
+    nominal = any(isinstance(field.dtype, ClassType) for field in fields)
+    if (nominal and ("final" not in program.modifiers
+                     or any(isinstance(field.dtype, ArrayType) for field in fields))):
+        gap(constructor.token)
     if (program.enclosing_name is not None or program.superclass is not None or program.interfaces
             or len(program.constructors) != 1 or constructor.modifiers not in ({"private"}, {"public"})
             or not constructor.parameters or len(constructor.parameters) != len(constructor.parameter_types)
             or len(constructor.parameters) != len(constructor.parameter_final)
             or any(type(value) is not bool for value in constructor.parameter_final)
-            or any(dtype != "int" for dtype in constructor.parameter_types)
-            or not any(field.dtype == "int" for field in fields)
-            or any(field.modifiers != {"private", "final"} or field.dtype not in ("int", ArrayType("int"))
+            or any(dtype != "int" and not (nominal and isinstance(dtype, ClassType)) for dtype in constructor.parameter_types)
+            or not nominal and not any(field.dtype == "int" for field in fields)
+            or any(field.modifiers != {"private", "final"} or (field.dtype not in ("int", ArrayType("int")) and not isinstance(field.dtype, ClassType))
                    or field.initializer is not None or field.owner != program.name for field in fields)):
         gap(constructor.token)
     by_name = {}
@@ -66,6 +70,11 @@ def native_constructor_plan(program, constructor, *, bind=False):
             if node.kind != "field_assign" or array_phase:
                 gap(node.token)
             parameter_node = rhs
+        elif isinstance(field.dtype, ClassType):
+            if node.kind not in {"assign", "field_assign"} or node.kind == "assign" and node.token.text in parameters:
+                gap(node.token)
+            parameter_node = rhs
+            array_phase = True
         else:
             # The original source's unqualified field assignment must not
             # resolve to a formal parameter shadowing that field.
@@ -80,17 +89,22 @@ def native_constructor_plan(program, constructor, *, bind=False):
                 or parameter_node.value not in parameters or parameter_node.children):
             gap(node.token)
         parameter, index = parameters[parameter_node.value]
+        parameter_type = field.dtype if isinstance(field.dtype, ClassType) else "int"
+        if constructor.parameter_types[index] != parameter_type:
+            gap(node.token)
         if bind:
-            node.symbol, parameter_node.symbol, parameter_node.dtype = field, parameter, "int"
+            node.symbol, parameter_node.symbol, parameter_node.dtype = field, parameter, parameter_type
             rhs.dtype = field.dtype
         elif (node.symbol is not field or parameter_node.symbol is not parameter
-                or parameter_node.dtype != "int" or rhs.dtype != field.dtype):
+                or parameter_node.dtype != parameter_type or rhs.dtype != field.dtype):
             gap(node.token)
         assigned.add(field.token.text)
         stores.append((field, offset, index))
     if len(assigned) != len(fields):
         gap(constructor.token)
     if len(statements) != len(stores):
+        if nominal:
+            gap(constructor.token)
         native_constructor_table_plan(program, constructor, tuple(stores), bind=bind)
     return tuple(stores)
 
@@ -217,7 +231,7 @@ def check_constructor_array_arguments(plan, node):
     from .source_native_arrays import MAX_INITIALIZER_COMPONENTS
     from .source_sema import integer_literal
     for field, _, parameter in plan:
-        if field.dtype == "int":
+        if field.dtype != ArrayType("int"):
             continue
         argument = node.children[parameter]
         if (argument.kind != "integer" or argument.value != argument.token.text

@@ -198,6 +198,8 @@ class SourceProject(StaticMemberTypes):
             # spelling and shadowing checks; do not materialize String objects.
             if isinstance(field.dtype, NamedType) and field.dtype.tokens[0].text != "String":
                 field.dtype = resolve_named(self, program, field.dtype)
+        for constructor in program.constructors:
+            constructor.parameter_types = tuple(resolve_named(self, program, dtype) for dtype in constructor.parameter_types)
         for method in program.methods:
             method.result = resolve_named(self, program, method.result)
             method.parameter_types = tuple(resolve_named(self, program, dtype) for dtype in method.parameter_types)
