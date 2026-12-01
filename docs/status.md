@@ -1703,6 +1703,7 @@ in the relevant section or issue and removes the entry.
 
    Claims:
    - Mac ARM64 indexed backend finalization repeated record scans: Codex, Linux cross-target, 2026-12-01T16:20Z, area aarch64-finalize
+   - Source shared observed nested compiler memory scheduling: Codex, Linux, 2026-12-01T16:31Z, area ci-shared-scheduling (pyproject.toml only)
 
    2026-12-02 00:28 +0800 #678 Complete pytest real-child observer fixture:
    actual Linux x64/ARM and Windows ordinary JUnit artifacts 15504849176,
