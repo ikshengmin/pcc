@@ -1730,6 +1730,7 @@ in the relevant section or issue and removes the entry.
    actual borrowed/trait/generic consumers. Release claim.
 
    Claims:
+   - C++ integration compiler-owner resource width (exact 80 source files): Codex, Linux x86-64, 2026-12-01T18:08Z, area ci-cpp-integration-resource
 
    2026-12-01 #678 CI-contracts integration: artifact15494382703 SHA256
    cdc907a624e88cad108a50f06ec71eb0ab6774d5c84f20f79533bbbb83cd8752
