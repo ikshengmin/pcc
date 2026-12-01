@@ -6863,7 +6863,7 @@ in the relevant section or issue and removes the entry.
    into the locked source or convert the existing host failure to UNRUN.
 
    Claims:
-   - none
+   - NumPy mandatory real math inverse-trig providers atan/asin/acos and exact stock link witnesses only: Codex, Linux, 2026-12-01T20:58Z, area runtime-math-inverse-trig
 6. **Maintainer-selected branches**, after the items above unless the
    maintainer names one:
    - Local-model mode and GPU
