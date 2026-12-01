@@ -6886,7 +6886,7 @@ in the relevant section or issue and removes the entry.
    into the locked source or convert the existing host failure to UNRUN.
 
    Claims:
-   - none
+   - NumPy mandatory real binary64 exp2 provider (freestanding_libc_numeric.py, utils/fake_libc_include/math.h, new tests/python/test_freestanding_exp2.py only; independent rounding/errno policy first, actual owned stock link/ABI, no fake config): Codex, Linux, 2026-12-01T22:02Z, area numpy-math
 6. **Maintainer-selected branches**, after the items above unless the
    maintainer names one:
    - Local-model mode and GPU
