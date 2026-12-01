@@ -1670,7 +1670,22 @@ in the relevant section or issue and removes the entry.
    Stage1 speed claim, no candidate source included in this checkpoint.
 
    Claims:
-   - Source C++ reference compile-worker admission: Codex, Linux, 2026-12-01T11:24Z, area cpp-reference-budget
+   2026-12-01 #677 C++ reference artifact15470197660 SHA256
+   7dc13dcbb003221a9285bc9e9f08f1cea6e481bcca78f96b81de99d4c3422ca1:
+   exact batch000 29 arithmetic-cast nodes all unrecorded after 6.603s,
+   six-worker tree MEMORY_LIMIT 1360973824B versus 1073741824B cap. All
+   1426 selected reference obligations across 80 files inspected at current
+   source: each uses actual PCC/explicit oracle compile helpers, including
+   direct, row-pair and project compiler adapters; 76 not covered by existing
+   two-worker declaration. Extend same explicit compile-worker file policy,
+   no guard, timeout, coverage, ownership or test body change. Replayed exact
+   frozen selected inventory and original batch plan: 1426 exact disjoint
+   IDs, 68 batches unchanged in number, previously 66 width6/2 width2,
+   now 68 width2, arithmetic29/6 -> 29/2. Existing policy tests 2 passed.
+   Actual local GCC oracle (not hosted clang), same 29 test bodies and
+   1GiB guard, two workers: 29 passed in 2.46s, guard3.095s peak163004416B.
+   Hosted full lane remains unqualified. Release claim. [skip ci].
+
    2026-12-01 #677 Source ci-contracts ordinary: artifact15469987964
    SHA256 cbb15cbecb35808c4ad6315e8cd09d94901a4bf81dd5b2c7f83417400a31c8e7,
    3362 passed, 3 actual failures. All three reproduced before edit on
