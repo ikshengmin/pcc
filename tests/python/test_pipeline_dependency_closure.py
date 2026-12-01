@@ -48,3 +48,70 @@ def test_import_classification_uses_shared_policy_tables():
         _classify_python_import("myapp.worker", native_modules={"myapp.worker"})
         == "native_user_module"
     )
+
+
+def test_owned_full_body_bulk_mask_is_exact_on_source_line_boundaries():
+    from pcc.frontends.python import pipeline_dependency_closure as closure
+
+    def legacy(masked):
+        return "".join(line.replace(":", "\n").replace(";", "\n") + "\n"
+                       for line in masked.splitlines())
+
+    cases = ["", "\n", "\n\n", "import a", "import a\n", "import a\r\n",
+             "import a\rfrom b import c", "if True: import a; import b",
+             "def f():\n    import hidden\nclass C:\n    import eager",
+             "text = \"colon:semicolon;import ghost\" # import comment",
+             "text = '''unterminated\nimport ghost", "from pkg import (a,\n b",
+             "bad = \"unterminated", "from p import a;# comment:ignored"]
+    for sep in ("\r", "\r\n", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"):
+        cases.append("if True: import a" + sep + "from b import c;" + sep)
+    for source in cases:
+        masked = closure._source_import_discovery_text(
+            closure._without_inactive_runtime_imports(source))
+        assert not masked or masked.endswith("\n")
+        assert closure._absolute_import_scan_source(masked, True, True) == legacy(masked)
+        assert closure._absolute_import_scan_source(masked, True, False) == legacy(masked)
+
+
+def test_absolute_discovery_bulk_only_owned_full_body_and_observers_keep_order(monkeypatch):
+    from pcc.frontends.python import pipeline_dependency_closure as closure
+
+    calls = []
+    original_scan = closure._absolute_import_scan_source
+    original_direct = closure._iter_source_import_specs
+    original_from = closure._iter_source_import_from_specs
+
+    def scan(masked, include_bodies, canonical):
+        calls.append(("scan", include_bodies, canonical))
+        return original_scan(masked, include_bodies, canonical)
+
+    def direct(source, *, top_level_only):
+        calls.append(("direct", source, top_level_only))
+        return original_direct(source, top_level_only=top_level_only)
+
+    def from_specs(source, *, top_level_only):
+        calls.append(("from", source, top_level_only))
+        return original_from(source, top_level_only=top_level_only)
+
+    monkeypatch.setattr(closure, "_absolute_import_scan_source", scan)
+    monkeypatch.setattr(closure, "_iter_source_import_specs", direct)
+    monkeypatch.setattr(closure, "_iter_source_import_from_specs", from_specs)
+    source = "import first; from package import child\ndef f():\n    import deferred\n"
+    eager, lazy = closure._source_absolute_import_discovery_pair(source)
+    assert eager == ["first", "package", "package.child"]
+    assert lazy == ["first", "deferred", "package", "package.child"]
+    assert [call[0] for call in calls] == ["scan", "direct", "from", "scan", "direct", "from"]
+    assert calls[0] == ("scan", False, False)
+    assert calls[3] == ("scan", True, True)
+    assert calls[1][1:] == calls[2][1:] and calls[4][1:] == calls[5][1:]
+    calls.clear()
+
+    # A substituted mask may contain noncanonical line endings or no final LF.
+    # Preserve the actual historical scan text and reader order in that case.
+    custom_mask = "import custom\r\nfrom changed import x;import last"
+    monkeypatch.setattr(closure, "_source_import_discovery_text", lambda source: custom_mask)
+    got = closure._source_absolute_imports_for_discovery(source, include_function_bodies=True)
+    old_scan = "".join(line.replace(":", "\n").replace(";", "\n") + "\n"
+                       for line in custom_mask.splitlines())
+    assert got == ["custom", "last", "changed", "changed.x"]
+    assert calls == [("scan", True, False), ("direct", old_scan, False), ("from", old_scan, False)]

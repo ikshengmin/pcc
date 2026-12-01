@@ -1227,19 +1227,12 @@ def _sources_use_native_stdlib(src_paths: list[str]) -> bool:
 
 
 
-def _source_absolute_imports_for_discovery_with_field_state(
-    source: str,
-    *,
-    include_function_bodies: bool = True,
-    field_state=None,
-) -> list[str]:
-    """Return absolute import module names without constructing an AST.
-
-    Class bodies remain part of module initialization.  Function bodies are
-    included only for the narrower pcc-owned-provider decision.
-    """
-    source = _without_inactive_runtime_imports(source)
-    masked_source = _source_import_discovery_text(source)
+def _absolute_import_scan_source(masked_source, include_function_bodies, canonical):
+    # The owned mask emits one LF after every source.splitlines() row.
+    # The full-body legacy transform emits exactly that same LF sequence.
+    # Preserve the original row scan for custom readers and the eager path.
+    if include_function_bodies and canonical:
+        return masked_source.replace(":", "\n").replace(";", "\n")
     if include_function_bodies:
         lines = [(line, True) for line in masked_source.splitlines()]
     else:
@@ -1256,7 +1249,38 @@ def _source_absolute_imports_for_discovery_with_field_state(
             # marked inactive above.
             scan_parts.append(raw_line.replace(":", "\n").replace(";", "\n"))
         scan_parts.append("\n")
-    scan_source = "".join(scan_parts)
+    return "".join(scan_parts)
+
+
+def _source_absolute_imports_for_discovery_with_field_state(
+    source: str,
+    *,
+    include_function_bodies: bool = True,
+    field_state=None,
+) -> list[str]:
+    """Return absolute import module names without constructing an AST.
+
+    Class bodies remain part of module initialization.  Function bodies are
+    included only for the narrower pcc-owned-provider decision.
+    """
+    ordinary_source = type(source) is str
+    source = _without_inactive_runtime_imports(source)
+    masked_source = _source_import_discovery_text(source)
+    canonical = False
+    if include_function_bodies and ordinary_source and type(masked_source) is str:
+        try:
+            canonical = (
+                _pipeline_import_scan is _OWNED_IMPORT_SCAN_MODULE
+                and _without_inactive_runtime_imports is _OWNED_RUNTIME_MASK_READER
+                and _source_import_discovery_text is _OWNED_DISCOVERY_MASK_READER
+                and _pipeline_import_scan._owned_attribute_mask_noop_available("")
+                and (not masked_source or masked_source.endswith("\n"))
+            )
+        except NameError:
+            pass
+    scan_source = _absolute_import_scan_source(
+        masked_source, include_function_bodies, canonical,
+    )
     out: list[str] = []
     seen: set[str] = set()
     for mod_name in _iter_source_import_specs(scan_source, top_level_only=False):
