@@ -85,12 +85,15 @@ go-reference = "resource-exclusion-only"
 [tool.pcc-ci.compile_worker_batches]
 workers = 2
 files = [
+    "tests/c/test_self_backend.py",
+    "tests/c/test_self_backend_aarch64_callee_saved.py",
     "tests/python/test_aarch64_noop_span_snapshot.py",
     "tests/python/test_aarch64_stackmap_batch_cleanup_native.py",
     "tests/python/test_ci_weakset_owners.py",
     "tests/python/test_cross_module_int_abi_slots.py",
     "tests/python/test_cross_module_none_return_abi.py",
     "tests/python/test_freestanding_gc_frame_registry.py",
+    "tests/python/test_indexed_handoff_closed_world.py",
     "tests/python/test_pcc_json_whole_string_paths.py",
 ]
 

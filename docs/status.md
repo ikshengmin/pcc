@@ -1573,7 +1573,21 @@ in the relevant section or issue and removes the entry.
    - 2026-11-29 consolidated CI checkpoint: #661 run46163685586 head852d50c5 all54 terminal (22 success,28 failure,2 cancelled,2 skipped); whole repo in_progress/queued/pending/waiting/requested all zero. Real Stage1 x64/ARM/Windows/Mac internal1157.362/1691.731/1327.716/4735.242s; x64/ARM/Mac admitted, Windows canary passed but stats missing start; x64/ARM native prior, bound find and actual wheel installation/execution pass. Stage2 all completed lanes timeout; exact ARM closure100.431->9.984s and Mac84.356->9.449s vs prior run, x64 parameter binding19.039->4.120s same498 methods, body138.821 vs host23.448. Cumulative Windows path compatibility dc63eee, private preprocessing05399b2, evidence capture47b3b98, strict imported table oracle51097f6; all locally qualified but not covered by #661. Current backend static runtime MIR9195->6849 vs ARM opt5370 instructions; actual ownership MIR CPU+20.85%/static stack+6%, no default change. Exact raw root-home generation candidate held (39–48% static hotspot stack reduction, formal compile +3.09% vs control, no dynamic evidence); stackmap event-plane prototype held (screen −4.48% planner, HWM+1.47%, insufficient). No unverified candidates included. One ordinary cumulative validation only, preserve resource and correctness gates, do not queue another run.
    Claims:
 
-   - CI #673 macOS shared ordinary actual 1 GiB tree-limit failure, exact compile-module batch policy extension: Codex, Linux, 2026-12-01T00:33Z, area ci-shared-compile-batches
+   2026-12-01 CI #673 macOS shared ordinary artifact 15342784900
+   (SHA256 d2e9bdfdcc9c3ea6a3f01e184d9688ae4bdfad765751bc08d505376641187e29):
+   actual aggregate tree MEMORY_LIMIT, 1082687488B vs 1073741824B,
+   11.798s, 35/55 PASS and 20 UNRUN, no reported assertion failures.
+   All three selected modules compile or execute generated programs.
+   Extend the already approved compile-worker two-worker batch file policy
+   to test_self_backend.py, test_self_backend_aarch64_callee_saved.py and
+   test_indexed_handoff_closed_world.py. Exact current runner plan functions
+   replayed the real raw inventory and selected 55 node IDs: one batch
+   55/6 becomes one batch 55/2, exact disjoint node union preserved;
+   unrelated ordinary control remains six. No timeout, RSS or coverage
+   changes. This is offline plan correctness, not hosted test execution;
+   verify the actual new macOS lane in next single cumulative CI.
+   Release scope.
+
   - 2026-11-30 offline admission observability: test-first 2 intended RED/18 PASS, candidate 20 PASS. Actual #671/#672 compact verified receipt-linked observed indexed timelines 3725.233/4054.643s, 1270 attempts each; occupancy one worker 1501.341/1692.925s. No causal replay readiness: absent live reservation growth, synchronized RSS, launch/poll/seal/cleanup and decision state. Existing frozen sensitivity model maintained; no production scheduler or gate changes. Release scope. [skip ci]
    - Dedicated unsafe store_volatile_f64 observable write prerequisite for real NumPy math FP evaluation; exact unsafe/__init__.py, unsafe_lowering.py, type_infer.py, ir.py, new test_unsafe_volatile_f64_store.py only, ordinary store path unchanged and existing indexed volatile flag; no provider/config/stock probe claim. Old broad runtime-codegen claim stale under maintainer resting instruction, exact disjoint narrow hunk: Codex, Linux, 2026-11-30T01:41Z, area frontend-unsafe-fp.
    - 2026-11-30 AArch64 oversized legacy text finalizer actual historical Darwin ownership PIDX452dcac7 16.146MB 190 functions/57915 IR, ordinary/profile raw ASM both98928103 exact22.826MB, ordinary CPU10.482s finalize4.470s. Actual four original CFG pass observer output same raw/boundaries, thread.414/cond1.004/fallthrough.041/empty.144 CPU, cond zero edits306501 lines,1415 proof edges/33180 labels/45,949,295 repeated proof-list iterations. No native timing claim. New coherent private first-match proof ordinal index investigation below; release diagnostic scope.
