@@ -8407,6 +8407,7 @@ in the relevant section or issue and removes the entry.
    ledger_retained459137760, no OS OOM. No new full CI; release.
 
    Claims:
+   - Mac Stage1 detached merge metadata ownership bound: Codex, Linux, 2026-12-01T03:29Z, area selfhost-macho-link
    - Stage2 complementary same-IR container/TLS backend static attribution: Codex, Linux, 2026-11-27T01:41Z, area selfhost-cross-backend
 9. **Then: review this mechanism.** Maintainer decision of 2026-11-22: once
    pcc's kernel is stable, the "推进" mechanism in AGENTS.md and this work
