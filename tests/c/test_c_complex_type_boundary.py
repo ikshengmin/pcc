@@ -173,3 +173,59 @@ int main(void) {
     (tmp_path / "reference.stdout").write_bytes(run.stdout)
     (tmp_path / "reference.stderr").write_bytes(run.stderr)
     assert (run.returncode, run.stdout, run.stderr) == (0, b"8 4 16 8 32 16\n", b"")
+
+
+def test_original_numpy_meson_has_type_probe_uses_owned_c_complex_header(tmp_path, monkeypatch):
+    import ast
+    import hashlib
+
+    from pcc.backend.owned_object_emit import emit_owned_object
+    from pcc.frontends.c.evaluator.c_evaluator import _compile_preprocessed_translation_unit_artifact
+    from pcc.frontends.c.preprocessor import preprocess
+
+    root = Path(__file__).resolve().parents[2]
+    mixin = root / "projects/numpy-2.4.4/vendored-meson/meson/mesonbuild/compilers/mixins/clike.py"
+    raw = mixin.read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == "98edd10882878b80fc1ee2430be5d7dcac014771de2cf86e1cdfcf2d87164748"
+    # Reconstruct the exact pinned Meson f-string from its AST without
+    # importing Meson or replacing its probe with a weaker C fragment.
+    tree = ast.parse(raw)
+    candidates = [node for node in ast.walk(tree)
+                  if isinstance(node, ast.FunctionDef) and node.name == "has_type"]
+    assert len(candidates) == 1
+    templates = [node.value for node in candidates[0].body
+                 if isinstance(node, ast.Assign) and isinstance(node.value, ast.JoinedStr)]
+    assert len(templates) == 1
+    template = templates[0]
+    def stock_probe(typename):
+        fields = {"prefix": "#include <complex.h>", "typename": typename}
+        source = []
+        for part in template.values:
+            if isinstance(part, ast.Constant):
+                assert isinstance(part.value, str)
+                source.append(part.value)
+            else:
+                assert isinstance(part, ast.FormattedValue)
+                assert part.conversion == -1 and part.format_spec is None
+                assert isinstance(part.value, ast.Name)
+                source.append(fields.pop(part.value.id))
+        assert not fields
+        return "".join(source)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("owned C type query invoked an external compiler")
+    monkeypatch.setattr(subprocess, "Popen", forbidden)
+    for index, typename in enumerate(("complex float", "complex double", "complex long double")):
+        source = stock_probe(typename)
+        processed = preprocess(source, target_triple=TARGET)
+        assert "_Complex" in processed and " complex " not in processed
+        artifact = _compile_preprocessed_translation_unit_artifact(
+            "stock_meson_has_type", processed, target_triple=TARGET)
+        payload = emit_owned_object(artifact["ir_text"], TARGET)
+        assert payload.startswith(b"\x7fELF")
+        (tmp_path / f"stock_has_type_{index}.c").write_text(source)
+        (tmp_path / f"stock_has_type_{index}.o").write_bytes(payload)
+    source = preprocess("#include <complex.h>\ncomplex float value;\n", target_triple=TARGET)
+    with pytest.raises(CodegenError, match=GAP):
+        _compile_preprocessed_translation_unit_artifact(
+            "unsupported_complex_value", source, target_triple=TARGET)
