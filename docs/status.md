@@ -8335,8 +8335,28 @@ in the relevant section or issue and removes the entry.
    Urgent #674 Stage1 os signed-bit to unsigned integer regression
    takes priority; release scope; no claim that projection is whole-stage.
 
+   2026-12-01 x64 same frozen class_gen PIDX and shared packed copy facts:
+   actual old matched native compiler debug replay COMPLETE307.086s/
+   660754432B, same full assembly SHA cb32f67e...; decode timestamp
+   .359->20.259s, publish306.107s, backend+publication285.849s versus
+   host same input46.838s. Old source backend tree equal, not latest Stage2.
+   Actual whole-host 741-function text pass census (exact output): initial
+   1656301 lines; frame register 1570373 input/6.257s CPU, copy forwarding
+   1476273 lines/5.651s, branch/compare/retire others2.575s; about90% line
+   identities retained across major passes. Largest 8 actual copy inputs
+   495868 lines, SHA c756920b..., all original output digests retained.
+   Scratch candidate combines read/write/drop and dead marking in one
+   37-bit tagged plane (four lists to one), exhaustive28162 comparisons
+   exact, but 5 alternating whole-copy replay host1.475->1.559s (1/5),
+   native actual standalone same recovered compiler/runtime source
+   7.035->6.902s (2/5), unchanged native control .06182s, all exact 8
+   function outputs each arm. Native compile161.138s/438001664B; runtime
+   77.686s. No meaningful gain and host adverse; HOLD, no source change.
+   Next quantify actual native direct worker major phases and allocation
+   distribution, avoid another isolated text-plane micro-candidate.
+   Independent #674 Mac closure-gate regression has priority; release.
+
    Claims:
-   - x64 shared packed effect records for copy forwarding and liveness: Codex, Linux, 2026-12-01T02:22Z, area backend-x64-copy-effects
    - Stage2 complementary same-IR container/TLS backend static attribution: Codex, Linux, 2026-11-27T01:41Z, area selfhost-cross-backend
 9. **Then: review this mechanism.** Maintainer decision of 2026-11-22: once
    pcc's kernel is stable, the "推进" mechanism in AGENTS.md and this work
