@@ -1754,6 +1754,7 @@ in the relevant section or issue and removes the entry.
    **2026-12-01 #680 Linux exec-image RSS fixture race.** Complete pytest x64 nonintegration artifact15541912916, actual single-page reversed independent VmHWM samples before19279872/report19275776/after19275776, inherited raw114171904; old monotonic bracket spuriously failed while image measurement otherwise correct. Keep original real 96MiB touched parent/fork+exec child and Linux marker; three independent image reads before and after, min/max bracket without page tolerance; require real parent and inherited raw each at least resident bytes and inherited raw exceeds image maximum by at least half the 96MiB allocation. This distinguishes the actual intended ownership from inherited raw; no production sampler, memory cap, timeout, or test ID change. Actual extracted exact fixture with Python3.15 and #680 source PASS; actual wrong inherited getrusage provider rejected (raw114188288 vs image~16.9MB); exact archived one-page reversal replay PASS and wrong inherited reporter rejected. Nice+19, UTC21:35:50–51, 0.64s; no hosted rerun/overall pass claimed. Source preimage f0e01955, candidate e6e17b17 (Git blob4924e37b). Release scope.
 
    Claims:
+   - #680 Windows zlib owned io.h declaration ABI: Codex, Linux, 2026-12-01T21:44Z, area CI Windows C header
 
    2026-12-01 #678 CI-contracts integration: artifact15494382703 SHA256
    cdc907a624e88cad108a50f06ec71eb0ab6774d5c84f20f79533bbbb83cd8752
