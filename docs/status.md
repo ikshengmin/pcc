@@ -8204,9 +8204,27 @@ in the relevant section or issue and removes the entry.
    record access owners and native cost; do not repeat this micro-candidate.
    Release scope.
 
+   2026-12-01 direct packed scalar x64 call emission: HOLD, no source
+   change. Frozen 95817 real class_gen covered 192660/193015 calls and
+   full raw assembly SHA256 9f27d4243107f6f56b2ce3f7bacda36a1c33285aa86c20539f12581ba1fb35e6
+   matched; one host worker 44.132s CPU, 46.320s guard wall, peak797818880B.
+   Independent retained real unsafe_lowering module404 host call emission
+   five alternating pairs 126662 calls, 126556 eligible, identical output
+   ff10c3d5020fe07e982782d1104b3cb1b3e6c328182f35813fadbe2e600f52ad:
+   median 1.265503 -> .903302s (-28.62%, 5/5), unchanged traversal .220560s.
+   Strict native full emitter+parser compile hit 600s deadline at
+   2183598080B; reduced TypeDesc-import projection compile hit 400s deadline
+   at 1057480704B. 25293 actual calls in 39 functions captured for smaller
+   scalar-projection/ABI diagnostic, exact host 90530 output lines. Final
+   native diagnostic launched but execution environment was replaced before
+   its receipt could be retrieved; neither result nor prior frozen native
+   binary remains available. No verified native improvement or whole-stage
+   improvement, no relaxed timeout or repeated bootstrap. Next: restore a
+   current source checkout and prioritize measurable full worker structural
+   changes, preserve compact receipts in durable storage. Release scope.
+
    Claims:
    - Stage2 complementary same-IR container/TLS backend static attribution: Codex, Linux, 2026-11-27T01:41Z, area selfhost-cross-backend
-   - Stage1/Stage2 shared arena metadata record access cost and emission allocation structural attribution: Codex, Linux, 2026-11-30T23:55Z, area backend-arena-metadata
 9. **Then: review this mechanism.** Maintainer decision of 2026-11-22: once
    pcc's kernel is stable, the "推进" mechanism in AGENTS.md and this work
    order are reviewed again. The trigger is the fixed point meeting its
