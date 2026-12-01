@@ -326,21 +326,51 @@ CI_CONTRACT_INTEGRATION_SINGLETON_NODES = (
 )
 
 
-def campaign_batches(rows, domain, lane, *, resource_groups=(), compile_files=()):
-    """Schedule only the explicitly independent CI integration nodes separately."""
+# #679 shared: one native C parse driver timed out beside unrelated tests;
+# four simultaneous native compiler processes in the six-worker integration
+# batch exceeded the unchanged 1-GiB process tree cap. These independent,
+# ungrouped witnesses compile into their own tmp_path and require no shared
+# fixture state; preserve all other module/group components.
+SHARED_SINGLETON_NODES = {
+    "ordinary": (
+        "tests/python/test_native_c_parse_driver.py::test_compiled_driver_builds_and_calls_native_action_table",
+    ),
+    "integration": (
+        "tests/python/test_native_object_fastpath.py::test_large_string_table_executes_natively[pcc1]",
+        "tests/python/test_native_object_fastpath.py::test_private_link_plan_retires_graph_before_image_allocation_natively[pcc1]",
+        "tests/python/test_native_object_fastpath.py::test_fixed_relocation_reads_execute_natively_under_all_collectors[pcc1]",
+        "tests/python/test_native_object_fastpath.py::test_packed_relocation_native_link_executes_under_all_collectors[pcc0]",
+        "tests/python/test_native_object_fastpath.py::test_packed_relocation_native_link_executes_under_all_collectors[pcc1]",
+        "tests/python/test_native_open_errno.py::test_open_errno_native_five_gc[pcc0]",
+        "tests/python/test_native_open_errno.py::test_open_errno_native_five_gc[pcc1]",
+    ),
+}
+
+
+def campaign_batches(rows, domain, lane, *, resource_groups=(), compile_files=(), platform=None):
+    """Schedule only explicitly independent native compiler witnesses separately."""
     plan = batches(rows, lane, resource_groups=resource_groups, compile_files=compile_files)
-    if domain != "ci-contracts" or lane != "integration":
+    if domain == "shared" and platform == "linux-x86_64" and lane in SHARED_SINGLETON_NODES:
+        singleton_ids = set(SHARED_SINGLETON_NODES[lane])
+        singleton_files = {node.split("::", 1)[0] for node in singleton_ids}
+        witnesses = [row for row in rows if row["lane"] == lane and row["file"] in singleton_files]
+        if (len(witnesses) != len(singleton_ids) or
+                {row["canonical_nodeid"] for row in witnesses} != singleton_ids or
+                any(row["groups"] for row in witnesses)):
+            raise ValueError("shared singleton owner inventory changed")
+    elif domain == "ci-contracts" and lane == "integration":
+        singleton_ids = set(CI_CONTRACT_INTEGRATION_SINGLETON_NODES)
+        singleton_files = {node.split("::", 1)[0] for node in singleton_ids}
+        witnesses = [
+            row for row in rows if row["lane"] == lane and
+            (row["file"] in singleton_files or CI_CONTRACT_INTEGRATION_RESOURCE_GROUP in row["groups"])
+        ]
+        if (len(witnesses) != len(singleton_ids) or
+                {row["canonical_nodeid"] for row in witnesses} != singleton_ids or
+                any(row["groups"] != [CI_CONTRACT_INTEGRATION_RESOURCE_GROUP] for row in witnesses)):
+            raise ValueError("CI integration singleton owner inventory changed")
+    else:
         return plan
-    singleton_ids = set(CI_CONTRACT_INTEGRATION_SINGLETON_NODES)
-    singleton_files = {node.split("::", 1)[0] for node in singleton_ids}
-    witnesses = [
-        row for row in rows if row["lane"] == lane and
-        (row["file"] in singleton_files or CI_CONTRACT_INTEGRATION_RESOURCE_GROUP in row["groups"])
-    ]
-    if (len(witnesses) != len(singleton_ids) or
-            {row["canonical_nodeid"] for row in witnesses} != singleton_ids or
-            any(row["groups"] != [CI_CONTRACT_INTEGRATION_RESOURCE_GROUP] for row in witnesses)):
-        raise ValueError("CI integration singleton owner inventory changed")
     result = []
     for batch in plan:
         residual = []
@@ -361,7 +391,12 @@ def campaign_batches(rows, domain, lane, *, resource_groups=(), compile_files=()
     return result
 
 
-def campaign_batch_workers(batch, domain, lane, compile_files, compile_workers):
+def campaign_batch_workers(batch, domain, lane, compile_files, compile_workers, *, platform=None):
+    if (domain == "shared" and platform == "linux-x86_64" and len(batch) == 1 and
+            batch[0]["canonical_nodeid"] in SHARED_SINGLETON_NODES.get(lane, ())):
+        if not 1 <= compile_workers < DEFAULT_WORKERS:
+            raise ValueError("shared singleton requires compile-worker policy")
+        return compile_workers
     if (domain == "ci-contracts" and lane == "integration" and len(batch) == 1 and
             batch[0]["canonical_nodeid"] in CI_CONTRACT_INTEGRATION_SINGLETON_NODES):
         # The former shared group had the declared compile-worker width,
@@ -739,7 +774,7 @@ def run(args):
         receipt["unrun"] = [dict(row, status="UNRUN_PREREQUISITE") for row in rows
                             if row["canonical_nodeid"] in local_ids and not row["selected_by_repository"]]
         plan = campaign_batches(planner_rows, args.domain, args.lane,
-                                resource_groups=resources, compile_files=compile_files)
+                                resource_groups=resources, compile_files=compile_files, platform=platform)
         receipt["unattempted"] = [row["canonical_nodeid"] for batch in plan for row in batch]
         save(args.out / "batch-plan.json", [[row["canonical_nodeid"] for row in batch] for batch in plan])
         for index, batch in enumerate(plan):
@@ -747,7 +782,7 @@ def run(args):
             directory.mkdir()
             expected = [row["canonical_nodeid"] for row in batch]
             save(directory / "selection.json", expected)
-            workers = campaign_batch_workers(batch, args.domain, args.lane, compile_files, compile_workers)
+            workers = campaign_batch_workers(batch, args.domain, args.lane, compile_files, compile_workers, platform=platform)
             env.update(PCC_VALIDATION_SELECTION=str(directory / "selection.json"),
                        PCC_VALIDATION_INVENTORY=str(directory / "inventory"),
                        PCC_VALIDATION_WORKERS=str(workers),
