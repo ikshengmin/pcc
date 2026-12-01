@@ -1657,6 +1657,7 @@ in the relevant section or issue and removes the entry.
    **Integration worker memory scheduling, 2026-12-01 15:19 +0800:** Exact #675 C++ integration artifact15455606834 `test_cpp_aggregate_destructor_access_execution` six concurrent setup/compile, tree1,168,072,704B>1GiB; shared integration15454279936 actual `attribute_error_import_filter_native` and `aarch64_stackmap_scratch_cleanup_native` refused live worker memory beside six pytest workers; separate batch active `c_abi_export_application_semantics`, `c_abi_export_module_finalizers`, `cli_multilanguage_extern` hit1,079,603,200B>1GiB. Add precisely these six observed files to already approved guarded two-worker policy, not default pytest; no memory/deadline/obligation change. Current runner replay exact original raw inventory/recorded plans (C++1745 and shared271 node IDs, disjoint unchanged), candidate C++ affected28 nodes 6→2 (75 batches unchanged vs current), shared affected compiler components 14 nodes in2-worker batches vs4 prior, ordinary uninvolved nodes retain six. Hosted actual execution unqualified; #676 C++ ordinary prior policy already green. Next reproduce exact native JSON and weakset hardcoded1GiB coordinator reserve under unchanged cap, then function emit/definition facts. #676 active; [skip ci].
 
    Claims:
+   - Native JSON/weakset guarded 1GiB emit admission floor: Codex, Linux, 2026-12-01T07:21Z, area backend-worker-admission
 
    2026-12-01 CI #673 macOS shared ordinary artifact 15342784900
    (SHA256 d2e9bdfdcc9c3ea6a3f01e184d9688ae4bdfad765751bc08d505376641187e29):
