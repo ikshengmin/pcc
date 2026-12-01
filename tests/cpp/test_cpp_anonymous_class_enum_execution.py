@@ -75,4 +75,35 @@ def test_original_empty_enum_sources_are_rejected_by_owned_and_genuine_cpp17(nam
         unit.with_suffix('.stderr.bin').write_bytes(result.stderr)
         unit.with_suffix('.reference.json').write_text(json.dumps({'command':command, 'returncode':result.returncode}))
         assert result.returncode != 0
-        assert b'empty unnamed enum' in result.stderr
+        # GCC names the invalid empty unnamed enum; Clang diagnoses the
+        # same declaration with -Wmissing-declarations promoted by the
+        # unchanged pedantic-errors mode. Do not accept an arbitrary error.
+        assert _empty_enum_reference_diagnostic(result.stderr, source)
+
+
+def _empty_enum_reference_diagnostic(stderr, source):
+    if b'empty unnamed enum' in stderr:
+        return True
+    offset = source.index('enum{};')
+    line = source.count('\n', 0, offset) + 1
+    column = offset - source.rfind('\n', 0, offset)
+    location = f':{line}:{column}: error:'.encode()
+    return (location in stderr
+            and b'declaration does not declare anything' in stderr
+            and b'[-Werror,-Wmissing-declarations]' in stderr
+            and b'enum{};' in stderr)
+
+
+def test_empty_enum_reference_diagnostics_distinguish_unrelated_errors():
+    source = 'struct S{enum{};};'
+    assert _empty_enum_reference_diagnostic(b'error: empty unnamed enum', source)
+    assert _empty_enum_reference_diagnostic(
+        b'original.cpp:1:10: error: declaration does not declare anything [-Werror,-Wmissing-declarations]\n'
+        b' 1 | struct S{enum{};};\n', source)
+    assert not _empty_enum_reference_diagnostic(
+        b'original.cpp:1:5: error: declaration does not declare anything [-Werror,-Wmissing-declarations]\n'
+        b' 1 | struct S{enum{};};\n', source)
+    assert not _empty_enum_reference_diagnostic(
+        b'original.cpp:1:10: error: declaration does not declare anything [-Werror,-Wmissing-declarations]\n'
+        b' 1 | struct S{int;};\n', source)
+    assert not _empty_enum_reference_diagnostic(b'error: unrelated failure enum{};', source)
