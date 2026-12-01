@@ -36,7 +36,7 @@ class RefcountModel:
             '_gc_backend_fast': lambda: self.event('backend', self.backend),
             '_refcount_provenance_probe_enabled': lambda: self.probe,
             '_ptr_can_have_header': lambda p: self.event('provenance', self.managed),
-            '_note_unmanaged_refcount_op': lambda: self.event('unmanaged', None),
+            '_note_unmanaged_refcount_op': lambda operation: self.event('unmanaged', None),
             'pcc_capi_is_cext_type_tag': lambda tag: self.event('cext', 1),
             'pcc_gc_object_is_known': lambda p: self.event('index', 0),
             'stack_alloc': lambda size: 'prepared',

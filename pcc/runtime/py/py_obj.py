@@ -316,7 +316,7 @@ def _refcount_provenance_probe_enabled() -> int:
     return load_i32(global_addr("pcc_gc_refcount_provenance_probe"), 0)
 
 
-def _note_unmanaged_refcount_op() -> None:
+def _note_unmanaged_refcount_op(operation: int) -> None:
     """Count one refcount operation that missed provenance.
 
     PCC_GC_COUNTER_UNMANAGED_REFCOUNT_OPS (116).  Read the enum comment in
@@ -334,6 +334,14 @@ def _note_unmanaged_refcount_op() -> None:
                 cstr("pcc runtime: refcount operation on an unmanaged pointer (PCC_GC_REFCOUNT_PROVENANCE_PROBE=2)\n"),
                 93,
             )
+            if operation == 1:
+                pcc_platform_write(2, cstr("pcc runtime: refcount provenance operation=incref_prepare\n"), 58)
+            elif operation == 2:
+                pcc_platform_write(2, cstr("pcc runtime: refcount provenance operation=incref_checked_tail\n"), 63)
+            elif operation == 3:
+                pcc_platform_write(2, cstr("pcc runtime: refcount provenance operation=decref_prepare\n"), 58)
+            elif operation == 4:
+                pcc_platform_write(2, cstr("pcc runtime: refcount provenance operation=decref_checked_tail\n"), 63)
             if mode == 3:
                 pcc_platform_abort()
 
@@ -2144,7 +2152,7 @@ def _py_incref_prepare(o, prepared) -> None:
     else:
         backend = load_i32(global_addr("pcc_gc_backend_selected"), 0)
     if _refcount_provenance_probe_enabled() != 0 and not _ptr_can_have_header(o):
-        _note_unmanaged_refcount_op()
+        _note_unmanaged_refcount_op(1)
         return
     if _debug_refuses_unmanaged(o, prepared) != 0:
         return
@@ -2271,7 +2279,7 @@ def _py_incref_checked_tail(o) -> None:
     # Standalone GC0 operations need no prepare record on the nonterminal
     # path. Keep provenance/type checks and share terminal finish with plans.
     if _refcount_provenance_probe_enabled() != 0 and not _ptr_can_have_header(o):
-        _note_unmanaged_refcount_op()
+        _note_unmanaged_refcount_op(2)
         return
     tag: int = load_i32(o, PYOBJECTHEADER_TYPE_TAG_OFFSET)
     if tag < PY_TYPE_NONE or (tag > PY_TYPE_DESCRIBED_LAYOUT and tag < PY_TYPE_USER) or (tag >= (PY_TYPE_CEXT_TAG_BASE) and pcc_capi_is_cext_type_tag(tag) == 0):
@@ -2300,7 +2308,7 @@ def _py_decref_prepare(o, prepared) -> None:
     else:
         backend = load_i32(global_addr("pcc_gc_backend_selected"), 0)
     if _refcount_provenance_probe_enabled() != 0 and not _ptr_can_have_header(o):
-        _note_unmanaged_refcount_op()
+        _note_unmanaged_refcount_op(3)
         return
     if _debug_refuses_unmanaged(o, prepared) != 0:
         return
@@ -2479,7 +2487,7 @@ def _py_decref_checked_tail(o) -> None:
     # Standalone GC0 operations need no prepare record on the nonterminal
     # path. Keep provenance/type checks and share terminal finish with plans.
     if _refcount_provenance_probe_enabled() != 0 and not _ptr_can_have_header(o):
-        _note_unmanaged_refcount_op()
+        _note_unmanaged_refcount_op(4)
         return
     tag: int = load_i32(o, PYOBJECTHEADER_TYPE_TAG_OFFSET)
     if tag < PY_TYPE_NONE or (tag > PY_TYPE_DESCRIBED_LAYOUT and tag < PY_TYPE_USER) or (tag >= (PY_TYPE_CEXT_TAG_BASE) and pcc_capi_is_cext_type_tag(tag) == 0):

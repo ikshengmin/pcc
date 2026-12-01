@@ -491,6 +491,78 @@ _OWNERSHIP_FAULT_MESSAGES = (
 )
 
 
+# A failure-only, bounded projection of the existing stderr. Do not expose
+# arbitrary worker text, paths, pointer values or the whole compiler log.
+_SMOKE_PROBE_OPERATIONS = (
+    "incref_prepare", "incref_checked_tail", "decref_prepare", "decref_checked_tail",
+)
+
+
+def _smoke_phase_label(line: str) -> str:
+    if line.startswith("pcc coarse phase "):
+        prefix, fields = "coarse", ("scope", "phase", "event")
+    elif line.startswith("pcc pipeline phase "):
+        prefix, fields = "pipeline", ("name",)
+    else:
+        return ""
+    # Reject arbitrary/unbounded values, and project only the expected keys.
+    values = {}
+    for word in line.split():
+        key, sep, value = word.partition("=")
+        if sep and key in fields:
+            if key in values or not value or len(value) > 80 or not all(
+                ch in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_" for ch in value
+            ):
+                return ""
+            values[key] = value
+    if len(values) != len(fields):
+        return ""
+    return prefix + " " + " ".join(key + "=" + values[key] for key in fields)
+
+
+def _smoke_ownership_context(stderr_text: str) -> list[str]:
+    before = []
+    after = []
+    fault = ""
+    operation = ""
+    pending_operation = False
+    operations = {"pcc runtime: refcount provenance operation=" + name: name for name in _SMOKE_PROBE_OPERATIONS}
+    for line in stderr_text.splitlines():
+        if not fault:
+            for message in _OWNERSHIP_FAULT_MESSAGES:
+                if message in line:
+                    fault = message
+                    break
+            if fault:
+                pending_operation = (fault == _OWNERSHIP_FAULT_MESSAGES[0]
+                                     and line.startswith("pcc runtime: "))
+                continue
+            label = _smoke_phase_label(line)
+            if label:
+                before.append(label)
+                if len(before) > 3:
+                    before.pop(0)
+        else:
+            if pending_operation:
+                # Only bind the immediately adjacent fixed label to the
+                # first refcount report; never borrow a later worker hit.
+                operation = operations.get(line, "")
+                pending_operation = False
+            label = _smoke_phase_label(line)
+            if label:
+                after.append(label)
+                if len(after) == 3:
+                    break
+    if not fault:
+        return []
+    result = ["  ownership context before: " + label for label in before]
+    result.append("  ownership context first fault: " + fault)
+    if operation:
+        result.append("  ownership context operation: " + operation)
+    result.extend("  ownership context after: " + label for label in after)
+    return result
+
+
 def audit_rerun_returncode(
     returncode: int, stderr_text: str, *, audit: str = "1"
 ) -> int:
@@ -625,6 +697,12 @@ def stage_exec_barrier(out_exe: Path, stage: int, options: Options) -> int:
                 )
                 for line in audit_lines:
                     print(line, file=sys.stderr)
+                try:
+                    for line in _smoke_ownership_context(stderr_text):
+                        print(line, file=sys.stderr)
+                except BaseException:
+                    # Extra diagnostics must never replace the original gate result.
+                    pass
                 failing_command = out_exe if phase == "compile" else smoke_out
                 print(
                     f"  rerun {failing_command} with PCC_GC_REFCOUNT_PROVENANCE_PROBE=3 "
