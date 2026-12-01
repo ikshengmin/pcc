@@ -1747,6 +1747,47 @@ def pcc_acos(value: float) -> float:
     return 3.141592653589793 - 2.0 * _atan_positive(root)
 
 
+@c_abi_export("cbrt")
+def pcc_cbrt(value: float) -> float:
+    if _is_nan(value):
+        return _nan_result(value)
+    if value == 0.0 or _is_infinite(value):
+        return value
+
+    # Normalize the magnitude into [1, 8), with a binary exponent divisible
+    # by three. Subnormal input is normalized using an exact power-of-two
+    # scale; the output for every finite nonzero binary64 is normal.
+    magnitude: float = _absolute(value)
+    bits: i64 = f64_bits(magnitude)
+    biased: i64 = logical_shift_right_i64(bits, 52) & 2047
+    exponent: i64 = biased - 1023
+    if biased == 0:
+        magnitude = magnitude * 18014398509481984.0
+        bits = f64_bits(magnitude)
+        biased = logical_shift_right_i64(bits, 52) & 2047
+        exponent = biased - 1077
+    quotient: i64 = _floor_div_positive(exponent, 3)
+    remainder: i64 = exponent - 3 * quotient
+    normalized: float = _float_from_bits(
+        (bits & 4503599627370495) | ((1023 + remainder) << 52)
+    )
+    if normalized == 1.0:
+        return pcc_copysign(pcc_ldexp(1.0, quotient), value)
+
+    # Newton's cube-root iteration on the bounded interval. The initial
+    # estimate is an upper bound by the arithmetic-geometric mean
+    # inequality; eight steps are enough to reach binary64 precision in
+    # this interval, without overflow/underflow in the intermediates.
+    estimate: float = f64_div(normalized + 2.0, 3.0)
+    iteration: i64 = 0
+    while iteration < 8:
+        estimate = f64_div(
+            2.0 * estimate + f64_div(normalized, estimate * estimate), 3.0
+        )
+        iteration = iteration + 1
+    return pcc_copysign(pcc_ldexp(estimate, quotient), value)
+
+
 @c_abi_export("atan2")
 def pcc_atan2(y_value: float, x_value: float) -> float:
     if _is_nan(x_value) or _is_nan(y_value):

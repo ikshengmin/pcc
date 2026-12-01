@@ -74,3 +74,6 @@ double atan2(double y, double x);
 double atan(double x);
 double asin(double x);
 double acos(double x);
+
+/* Owned normalized binary64 cube root. */
+double cbrt(double x);
