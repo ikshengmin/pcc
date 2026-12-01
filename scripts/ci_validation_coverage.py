@@ -217,7 +217,7 @@ def campaign(artifact, item, manifest, manifest_sha, current, source, root):
     local = set(partition['local_nodeids'])
     selection = [dict(row, selected_by_repository=row['selected_by_repository'] and row['canonical_nodeid'] in local)
                  for row in rows]
-    batches = runner.batches(selection, lane, resource_groups=resources, compile_files=compile_files)
+    batches = runner.campaign_batches(selection, domain, lane, resource_groups=resources, compile_files=compile_files)
     plan = [[row['canonical_nodeid'] for row in batch] for batch in batches]
     require(read(directory / 'batch-plan.json') == plan, 'batch plan differs')
     require(sorted(path.name for path in directory.glob('batch-*') if path.is_dir())
@@ -229,7 +229,7 @@ def campaign(artifact, item, manifest, manifest_sha, current, source, root):
         live_host(path, HOSTS[platform])
         code = guard(path, (0, 1))
         files = {row['file'] for row in batch}
-        workers = runner.batch_workers(batch, compile_files, compile_workers)
+        workers = runner.campaign_batch_workers(batch, domain, lane, compile_files, compile_workers)
         require(sorted(item.name for item in (path / 'inventory').glob('*.json'))
                 == sorted(f'gw{worker}.json' for worker in range(workers)), 'exact worker inventories required')
         summary = runner.summarize_batch(path, expected, [row for row in rows if row['file'] in files],

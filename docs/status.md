@@ -1703,7 +1703,33 @@ in the relevant section or issue and removes the entry.
 
    Claims:
    - Mac ARM64 indexed backend finalization repeated record scans: Codex, Linux cross-target, 2026-12-01T16:20Z, area aarch64-finalize
-   - #678 CI-contracts independent native-owner integration guard batching: Codex, Linux, 2026-12-01T16:31Z, area checkpoint
+
+   2026-12-01 #678 CI-contracts integration: artifact15494382703 SHA256
+   cdc907a624e88cad108a50f06ec71eb0ab6774d5c84f20f79533bbbb83cd8752
+   retained one PASS (weakset_order-pcc0, compile24.408s); next
+   weakset_order-pcc1 completed compile59.227s and both semantic runs,
+   but its terminal report and the remaining four nodes were unrecorded
+   when the shared 90s guard stopped at90.232s, peak684048384B <1GiB.
+   Six independent owner fixtures each use their own tmp_path, compiler
+   artifacts and receipts; the sole worker_resource_fixtures marker is
+   retained for exclusion. Only in this exact source integration campaign,
+   run the six explicit nodes in separate guarded serial batches; producer
+   and aggregate verifier use the same planner/worker policy. Fail closed
+   for changed group/module owner inventory, preserve the exact ordered
+   union, every prerequisite, original 2 workers per batch, 90s, 1GiB,
+   lock and ordinary/shared/default schedules. Actual coverage artifact
+   15496005410 SHA256 c9c654e5bf5b6441002c007e290420e81d46508dac9225a664c5e591a4b70e2c
+   replayed 3380 raw rows and six selected IDs with latest master policy:
+   original one 6-node/2-worker batch, candidate six 1-node/2-worker
+   batches, exact same identities/order. Seven new model tests and 54
+   existing coverage tests PASS (61 in1.41s). No native rerun or hosted
+   green claim. Aggregate #678 artifact15495842279 has nine failed
+   producer campaigns and three cancelled Mac Go/Java/Rust producers,
+   20 unresolved rows; no aggregator logic defect. Next for CI-contracts:
+   hosted per-node requalification, then actual remaining native resource
+   fixture failures and bootstrap deadlines if present. Release claim;
+   no full CI started.
+
 
    2026-12-02 00:31 +0800 #678 Source shared ordinary/integration memory
    contention: actual ordinary artifact15496685016 batch022 reaches

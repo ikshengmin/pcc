@@ -291,6 +291,69 @@ def batches(rows, lane, *, resource_groups=(), compile_files=()):
     return result
 
 
+# These six native-owner witnesses each compile into their own tmp_path and
+# retain distinct receipts.  The xdist marker is resource exclusion, not a
+# shared fixture dependency.  #678 ran the six serially in one 90s guard:
+# host weakset compile 24.41s + native 59.23s exhausted the batch with the
+# second node's body still unreported.  Keep the original scheduler outside
+# this exact integration campaign, and fail closed if its owner set changes.
+CI_CONTRACT_INTEGRATION_RESOURCE_GROUP = "worker_resource_fixtures"
+CI_CONTRACT_INTEGRATION_SINGLETON_NODES = (
+    "tests/python/test_ci_weakset_owners.py::test_ci_weakset_explicit_owners[weakset_order-pcc0]",
+    "tests/python/test_ci_weakset_owners.py::test_ci_weakset_explicit_owners[weakset_order-pcc1]",
+    "tests/python/test_ci_weakset_owners.py::test_ci_weakset_explicit_owners[dynamic_set-pcc0]",
+    "tests/python/test_ci_weakset_owners.py::test_ci_weakset_explicit_owners[dynamic_set-pcc1]",
+    "tests/python/test_worker_resource_plan.py::test_resource_acceptance_driver_native_five_collectors[pcc0]",
+    "tests/python/test_worker_resource_plan.py::test_resource_acceptance_driver_native_five_collectors[pcc1]",
+)
+
+
+def campaign_batches(rows, domain, lane, *, resource_groups=(), compile_files=()):
+    """Schedule only the explicitly independent CI integration nodes separately."""
+    plan = batches(rows, lane, resource_groups=resource_groups, compile_files=compile_files)
+    if domain != "ci-contracts" or lane != "integration":
+        return plan
+    singleton_ids = set(CI_CONTRACT_INTEGRATION_SINGLETON_NODES)
+    singleton_files = {node.split("::", 1)[0] for node in singleton_ids}
+    witnesses = [
+        row for row in rows if row["lane"] == lane and
+        (row["file"] in singleton_files or CI_CONTRACT_INTEGRATION_RESOURCE_GROUP in row["groups"])
+    ]
+    if (len(witnesses) != len(singleton_ids) or
+            {row["canonical_nodeid"] for row in witnesses} != singleton_ids or
+            any(row["groups"] != [CI_CONTRACT_INTEGRATION_RESOURCE_GROUP] for row in witnesses)):
+        raise ValueError("CI integration singleton owner inventory changed")
+    result = []
+    for batch in plan:
+        residual = []
+        for row in batch:
+            if row["canonical_nodeid"] in singleton_ids:
+                if residual:
+                    result.append(residual)
+                    residual = []
+                result.append([row])
+            else:
+                residual.append(row)
+        if residual:
+            result.append(residual)
+    # The original planner already proves selected identities.  Keep the
+    # exact ordered union and do not change any row or prerequisite.
+    if [row for batch in result for row in batch] != [row for batch in plan for row in batch]:
+        raise ValueError("CI integration singleton batch union changed")
+    return result
+
+
+def campaign_batch_workers(batch, domain, lane, compile_files, compile_workers):
+    if (domain == "ci-contracts" and lane == "integration" and len(batch) == 1 and
+            batch[0]["canonical_nodeid"] in CI_CONTRACT_INTEGRATION_SINGLETON_NODES):
+        # The former shared group had the declared compile-worker width,
+        # including its resource-driver members; retain it after splitting.
+        if not 1 <= compile_workers < DEFAULT_WORKERS:
+            raise ValueError("CI integration singleton requires compile-worker policy")
+        return compile_workers
+    return batch_workers(batch, compile_files, compile_workers)
+
+
 def guarded_command(directory, command):
     # Equal admission floor/ceiling keeps the original exact cap. The shared
     # selector observes Linux MemAvailable/cgroup headroom or Darwin's existing
@@ -657,7 +720,8 @@ def run(args):
                 resources = tuple(group for group in resources if any(group in row["groups"] for row in rows))
         receipt["unrun"] = [dict(row, status="UNRUN_PREREQUISITE") for row in rows
                             if row["canonical_nodeid"] in local_ids and not row["selected_by_repository"]]
-        plan = batches(planner_rows, args.lane, resource_groups=resources, compile_files=compile_files)
+        plan = campaign_batches(planner_rows, args.domain, args.lane,
+                                resource_groups=resources, compile_files=compile_files)
         receipt["unattempted"] = [row["canonical_nodeid"] for batch in plan for row in batch]
         save(args.out / "batch-plan.json", [[row["canonical_nodeid"] for row in batch] for batch in plan])
         for index, batch in enumerate(plan):
@@ -665,7 +729,7 @@ def run(args):
             directory.mkdir()
             expected = [row["canonical_nodeid"] for row in batch]
             save(directory / "selection.json", expected)
-            workers = batch_workers(batch, compile_files, compile_workers)
+            workers = campaign_batch_workers(batch, args.domain, args.lane, compile_files, compile_workers)
             env.update(PCC_VALIDATION_SELECTION=str(directory / "selection.json"),
                        PCC_VALIDATION_INVENTORY=str(directory / "inventory"),
                        PCC_VALIDATION_WORKERS=str(workers),
