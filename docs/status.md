@@ -8802,6 +8802,7 @@ in the relevant section or issue and removes the entry.
    Claims:
    - Stage2 complementary same-IR container/TLS backend static attribution: Codex, Linux, 2026-11-27T01:41Z, area selfhost-cross-backend
    - Stage2 pcc1 actual function emit and frontend call-owner bottleneck attribution: Codex, Linux, 2026-12-01T18:51Z, area selfhost-native-perf
+   - Single-collector native generator frame and pointer module fixture migration: Codex, Linux, 2026-12-01T19:22Z, area ci-shared-native
    - Stackmap native packed shared facts for x86 indexed emission: Codex, Linux, 2026-12-01T19:21Z, area backend-stackmap
 9. **Then: review this mechanism.** Maintainer decision of 2026-11-22: once
    pcc's kernel is stable, the "推进" mechanism in AGENTS.md and this work
