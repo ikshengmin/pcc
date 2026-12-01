@@ -203,9 +203,6 @@ DATA_PLANE_CLASS_CONTRACT = {
     "self_backend_precise_stackmaps.py:PackedRootStatePlane": "native_arena",
     "self_backend_precise_stackmaps.py:PackedManagedOrigins": "native_arena",
     "self_backend_precise_stackmaps.py:PackedReloadScratch": "native_arena",
-    # One x86 function's packed call/protocol/registration facts own five
-    # scalar CompilerIntArena columns, all closed at the same lifetime edge.
-    "self_backend_precise_stackmaps.py:_PackedIndexedCallFacts": "native_arena",
     "self_backend_precise_stackmaps.py:FunctionStackMapPlan": "phase_shell",
     "self_backend_precise_stackmaps.py:_PointerOrigin": "diagnostic_projection",
     "self_backend_precise_stackmaps.py:_RootGroup": "diagnostic_projection",

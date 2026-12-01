@@ -3077,71 +3077,11 @@ def _locations(
     return tuple(locations)
 
 
-class _PackedIndexedCallFacts:
-    """One immutable per-function scan for all x86 stack-map call consumers.
-
-    Keep instruction ordinals (not CFG order), call IDs and original flags.
-    Root state uses only protocol calls; root registration only enters; final
-    safepoint planning uses all calls and the original instruction ordinal.
-    This plane never interprets roots, changes the kernel, or owns IR objects.
-    """
-
-    __slots__ = ("call_rows", "call_spans", "protocol_ids",
-                 "protocol_spans", "enter_ids")
-
-    def __init__(self) -> None:
-        self.call_rows = CompilerIntArena()
-        self.call_spans = CompilerIntArena()
-        self.protocol_ids = CompilerIntArena()
-        self.protocol_spans = CompilerIntArena()
-        self.enter_ids = CompilerIntArena()
-
-    def build(self, kernel: IndexedFunctionKernel) -> None:
-        block_id = 0
-        while block_id < len(kernel.block_names):
-            call_start = len(self.call_rows) // 3
-            protocol_start = len(self.protocol_ids)
-            block: CompilerInt4 = kernel.block_fact(block_id)
-            instruction_index = 0
-            while instruction_index < block.second:
-                # The owned indexed metadata already contains these
-                # scalar lanes. Do not allocate a four-field record for
-                # every instruction just to read the call kind and ID.
-                metadata_offset = (block.first + instruction_index) * 4
-                kind_id = kernel.instruction_metadata.get_unchecked(metadata_offset)
-                if kind_id == PARSED_INSTRUCTION_KIND_CALL:
-                    call_id = kernel.instruction_metadata.get_unchecked(
-                        metadata_offset + 1
-                    )
-                    flags = kernel.call_flags(call_id)
-                    self.call_rows.append3(instruction_index, call_id, flags)
-                    if flags & CALL_FLAG_FRAME_PROTOCOL:
-                        self.protocol_ids.append(call_id)
-                    if flags & CALL_FLAG_FRAME_ENTER:
-                        self.enter_ids.append(call_id)
-                instruction_index += 1
-            self.call_spans.append2(
-                call_start, len(self.call_rows) // 3 - call_start,
-            )
-            self.protocol_spans.append2(
-                protocol_start, len(self.protocol_ids) - protocol_start,
-            )
-            block_id += 1
-
-    def close(self) -> None:
-        self.call_rows.close()
-        self.call_spans.close()
-        self.protocol_ids.close()
-        self.protocol_spans.close()
-        self.enter_ids.close()
-
-
 def _block_entry_states(
     func: ParsedFunction,
     globals_by_name: dict[str, GlobalDef],
     aliases: dict[int, list[tuple[str, _PointerOrigin]]],
     protocol_facts: dict | None = None,
-    call_plane: _PackedIndexedCallFacts | None = None,
 ) -> list[tuple[_RootGroup, ...] | None]:
     kernel = get_indexed_function_kernel(func)
     block_count = len(kernel.block_names)
@@ -3159,44 +3099,31 @@ def _block_entry_states(
         if entry_state is None:
             _fail(func, f"missing CFG entry state for {block_name!r}")
         active = None
-        if call_plane is None:
-            block_fact: CompilerInt4 = kernel.block_fact(block_index)
-            span_start = block_fact.first
-            span_count = block_fact.second
-        else:
-            protocol_span: CompilerInt2 = call_plane.protocol_spans.get2_unchecked(block_index)
-            span_start = protocol_span.first
-            span_count = protocol_span.second
-        scan_index = 0
-        while scan_index < span_count:
-            if call_plane is None:
-                metadata: CompilerInt4 = kernel.instruction_metadata_by_id(
-                    span_start + scan_index
-                )
-                scan_index += 1
-                if metadata.first != PARSED_INSTRUCTION_KIND_CALL:
-                    continue
-                call_id = metadata.second
-                call_header: CompilerInt4 = kernel.call_header(call_id)
-                if not call_header.third & CALL_FLAG_FRAME_PROTOCOL:
-                    continue
-            else:
-                call_id = call_plane.protocol_ids.get_unchecked(span_start + scan_index)
-                scan_index += 1
-            if active is None:
-                active = {
-                    group.key: group for group in entry_state
-                }
-            if protocol_facts is None:
-                _apply_frame_protocol_indexed(
-                    func, globals_by_name, aliases, active, kernel,
-                    call_id,
-                )
-            else:
-                _apply_frame_protocol_indexed(
-                    func, globals_by_name, aliases, active, kernel,
-                    call_id, protocol_facts,
-                )
+        block_fact: CompilerInt4 = kernel.block_fact(block_index)
+        instruction_index = 0
+        while instruction_index < block_fact.second:
+            instruction_id = block_fact.first + instruction_index
+            metadata: CompilerInt4 = kernel.instruction_metadata_by_id(
+                instruction_id
+            )
+            if metadata.first == PARSED_INSTRUCTION_KIND_CALL:
+                call_header: CompilerInt4 = kernel.call_header(metadata.second)
+                if call_header.third & CALL_FLAG_FRAME_PROTOCOL:
+                    if active is None:
+                        active = {
+                            group.key: group for group in entry_state
+                        }
+                    if protocol_facts is None:
+                        _apply_frame_protocol_indexed(
+                            func, globals_by_name, aliases, active, kernel,
+                            metadata.second,
+                        )
+                    else:
+                        _apply_frame_protocol_indexed(
+                            func, globals_by_name, aliases, active, kernel,
+                            metadata.second, protocol_facts,
+                        )
+            instruction_index += 1
         # `_state` sorts every active key (string compares) and builds a fresh
         # tuple, per block edge -- yet in the huge shard functions thousands
         # of interior blocks contain no frame enter/leave at all, so `active`
@@ -3234,42 +3161,28 @@ def _registered_stack_root_offsets(
     globals_by_name: dict[str, GlobalDef],
     aliases: dict[int, list[tuple[str, _PointerOrigin]]],
     protocol_facts: dict | None = None,
-    call_plane: _PackedIndexedCallFacts | None = None,
 ) -> dict[tuple[str, int], int]:
     """Map each explicitly registered stack slot to its final FP offset."""
 
     kernel = get_indexed_function_kernel(func)
     roots: dict[tuple[str, int], int] = {}
-    scan_blocks = len(kernel.block_names) if call_plane is None else 1
-    for block_id in range(scan_blocks):
-        if call_plane is None:
-            block_fact: CompilerInt4 = kernel.block_fact(block_id)
-            scan_start = block_fact.first
-            scan_count = block_fact.second
-        else:
-            # The plane's enter IDs already have canonical block/ordinal
-            # order, so no per-block traversal is needed for registration.
-            scan_start = 0
-            scan_count = len(call_plane.enter_ids)
-        scan_index = 0
-        while scan_index < scan_count:
-            if call_plane is None:
-                metadata: CompilerInt4 = kernel.instruction_metadata_by_id(
-                    scan_start + scan_index
-                )
-                scan_index += 1
-                if metadata.first != PARSED_INSTRUCTION_KIND_CALL:
-                    continue
-                call_id = metadata.second
-                header: CompilerInt4 = kernel.call_header(call_id)
-                span: CompilerInt4 = kernel.call_span(call_id)
-                if not header.third & CALL_FLAG_FRAME_ENTER:
-                    continue
-            else:
-                call_id = call_plane.enter_ids.get_unchecked(scan_index)
-                scan_index += 1
-                header: CompilerInt4 = kernel.call_header(call_id)
-                span: CompilerInt4 = kernel.call_span(call_id)
+    for block_id in range(len(kernel.block_names)):
+        block_fact: CompilerInt4 = kernel.block_fact(block_id)
+        instruction_index = 0
+        while instruction_index < block_fact.second:
+            instruction_id = block_fact.first + instruction_index
+            metadata: CompilerInt4 = kernel.instruction_metadata_by_id(
+                instruction_id
+            )
+            if metadata.first != PARSED_INSTRUCTION_KIND_CALL:
+                instruction_index += 1
+                continue
+            call_id = metadata.second
+            header: CompilerInt4 = kernel.call_header(call_id)
+            span: CompilerInt4 = kernel.call_span(call_id)
+            instruction_index += 1
+            if not header.third & CALL_FLAG_FRAME_ENTER:
+                continue
             callee = kernel.call_texts[header.second]
             if span.first != 2:
                 _fail(func, f"{callee} has the wrong argument count")
@@ -3354,16 +3267,11 @@ def _managed_value_origins(
     globals_by_name: dict[str, GlobalDef],
     aliases: dict[int, list[tuple[str, _PointerOrigin]]],
     protocol_facts: dict | None = None,
-    call_plane: _PackedIndexedCallFacts | None = None,
 ) -> tuple[dict[int, _ManagedValueOrigin], frozenset[int]]:
     """Classify root-derived pointer SSA without treating every ``ptr`` as GC."""
 
     kernel = get_indexed_function_kernel(func)
-    if call_plane is not None:
-        registered = _registered_stack_root_offsets(
-            func, globals_by_name, aliases, protocol_facts, call_plane,
-        )
-    elif protocol_facts is None:
+    if protocol_facts is None:
         registered = _registered_stack_root_offsets(func, globals_by_name, aliases)
     else:
         registered = _registered_stack_root_offsets(
@@ -5606,31 +5514,6 @@ def _build_x86_plan_with_owned_protocol_facts(
         protocol_facts.clear()
 
 
-def _build_x86_plan_with_owned_call_plane(
-    func, globals_, target, identity_name, globals_index, protocol_facts,
-    kernel,
-):
-    call_plane = _PackedIndexedCallFacts()
-    try:
-        call_plane.build(kernel)
-        result = build_function_stack_map_plan(
-            func, globals_, target=target, identity_name=identity_name,
-            _protocol_facts=protocol_facts, _globals_index=globals_index,
-            _call_plane=call_plane,
-        )
-    except BaseException:
-        # Keep the planner's original error if releasing its private arenas
-        # also encounters a failure.
-        try:
-            call_plane.close()
-        except BaseException:
-            pass
-        raise
-    else:
-        call_plane.close()
-        return result
-
-
 def build_function_stack_map_plan(
     func: ParsedFunction,
     globals_: list[GlobalDef],
@@ -5639,7 +5522,6 @@ def build_function_stack_map_plan(
     identity_name: str = "",
     _protocol_facts: dict | None = None,
     _globals_index: list[dict[str, GlobalDef]] | None = None,
-    _call_plane: _PackedIndexedCallFacts | None = None,
 ) -> FunctionStackMapPlan:
     if target not in ("aarch64-darwin", "x86_64-linux"):
         _fail(func, f"unsupported stack-map target {target!r}")
@@ -5651,32 +5533,7 @@ def build_function_stack_map_plan(
         )
     kernel = get_indexed_function_kernel(func)
     protocol_facts = _protocol_facts
-    # The owned x86 emission loop supplies its private globals index only
-    # after its stable-observer proof. Direct/public calls, legacy blocks,
-    # and host/custom arena views keep the independent diagnostic traversals.
-    if (_call_plane is None and type(_globals_index) is list
-            and type(func) is ParsedFunction
-            and type(func.blocks) is list and not func.blocks
-            and type(func.block_map) is dict
-            and type(kernel) is IndexedFunctionKernel
-            and type(kernel.instruction_metadata) is CompilerIntArena
-            and kernel.instruction_metadata._address != 0
-            and not kernel.instruction_metadata._closed
-            and len(kernel.instruction_metadata) % 4 == 0
-            and type(kernel.block_facts) is CompilerIntArena
-            and kernel.block_facts._address != 0
-            and not kernel.block_facts._closed
-            and len(kernel.block_facts) == len(kernel.block_names) * 4
-            and type(kernel.call_scalars) is CompilerIntArena
-            and kernel.call_scalars._address != 0
-            and not kernel.call_scalars._closed
-            and len(kernel.call_scalars) % 8 == 0
-            and type(globals_) is list):
-        return _build_x86_plan_with_owned_call_plane(
-            func, globals_, target, identity_name, _globals_index,
-            protocol_facts, kernel,
-        )
-    if protocol_facts is None and _call_plane is None:
+    if protocol_facts is None:
         protocol_facts = _x86_protocol_facts(func, kernel, globals_)
         if protocol_facts is not None:
             return _build_x86_plan_with_owned_protocol_facts(
@@ -5701,14 +5558,7 @@ def build_function_stack_map_plan(
         if shareable:
             _globals_index.append(globals_by_name)
     aliases = _pointer_aliases(func)
-    if _call_plane is not None:
-        entries = _block_entry_states(
-            func, globals_by_name, aliases, protocol_facts, _call_plane,
-        )
-        managed_origins, ambiguous_managed = _managed_value_origins(
-            func, globals_by_name, aliases, protocol_facts, _call_plane,
-        )
-    elif protocol_facts is None:
+    if protocol_facts is None:
         entries = _block_entry_states(func, globals_by_name, aliases)
         managed_origins, ambiguous_managed = _managed_value_origins(
             func, globals_by_name, aliases,
@@ -5944,35 +5794,20 @@ def build_function_stack_map_plan(
                 block_labels.append((block_name, entry_label))
         last_instruction_has_record = False
         block_fact: CompilerInt4 = kernel.block_fact(block_index)
+        instruction_index = 0
         instruction_count = block_fact.second
-        scan_index = 0
-        if _call_plane is None:
-            scan_start = block_fact.first
-            scan_count = instruction_count
-        else:
-            call_span: CompilerInt2 = _call_plane.call_spans.get2_unchecked(block_index)
-            scan_start = call_span.first
-            scan_count = call_span.second
-        while scan_index < scan_count:
-            if _call_plane is None:
-                instruction_index = scan_index
-                metadata: CompilerInt4 = kernel.instruction_metadata_by_id(
-                    scan_start + scan_index
-                )
-                scan_index += 1
-                if metadata.first != PARSED_INSTRUCTION_KIND_CALL:
-                    last_instruction_has_record = False
-                    continue
-                call_id = metadata.second
-                call_header: CompilerInt4 = kernel.call_header(call_id)
-                call_flags = call_header.third
-            else:
-                call_row: CompilerInt3 = _call_plane.call_rows.get3_unchecked(scan_start + scan_index)
-                scan_index += 1
-                instruction_index = call_row.first
-                call_id = call_row.second
-                call_flags = call_row.third
-            if call_flags & CALL_FLAG_FRAME_PROTOCOL:
+        while instruction_index < instruction_count:
+            instruction_id = block_fact.first + instruction_index
+            metadata: CompilerInt4 = kernel.instruction_metadata_by_id(
+                instruction_id
+            )
+            if metadata.first != PARSED_INSTRUCTION_KIND_CALL:
+                last_instruction_has_record = False
+                instruction_index += 1
+                continue
+            call_id = metadata.second
+            call_header: CompilerInt4 = kernel.call_header(call_id)
+            if call_header.third & CALL_FLAG_FRAME_PROTOCOL:
                 if active is None:
                     active = {
                         group.key: group for group in active_groups
@@ -5990,6 +5825,7 @@ def build_function_stack_map_plan(
                     active_groups_dirty = True
                     active_version += 1
                     last_instruction_has_record = False
+                    instruction_index += 1
                     continue
             kind_info = _record_kind_indexed(
                 func,
@@ -6000,6 +5836,7 @@ def build_function_stack_map_plan(
             )
             if kind_info is None:
                 last_instruction_has_record = False
+                instruction_index += 1
                 continue
             kind, exceptional, flags, continuation, live_state_id = kind_info
             if active_groups_dirty:
@@ -6077,6 +5914,7 @@ def build_function_stack_map_plan(
                     (block_name, instruction_index, record_label)
                 )
             last_instruction_has_record = instruction_index == instruction_count - 1
+            instruction_index += 1
         is_backedge = False
         successor_position = 0
         while successor_position < kernel.terminator_successor_count(
