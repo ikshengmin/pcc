@@ -8534,6 +8534,7 @@ in the relevant section or issue and removes the entry.
    - 2026-12-01 Source #675 C++ reference batch011 and Go ordinary batch004 hit strict 1GiB tree guard; actual archived raw inventories and current source planner exactly reproduced original plans. Add only five compiler-heavy files to existing two-worker policy: C++ climits/cmath/complex, Go cli_program/statements. C++6 of1426 nodes and Go23 of2518 switch worker count6 to2; every other node retains worker count, selected union exact/disjoint, C++68 batches unchanged, Go12 to13. No memory/deadline/gate change or hosted pass claim. Release claim.
 
    Claims:
+   - Source CI exact import scan closure contract: Codex, Linux, 2026-12-01T04:21Z, area ci-import-scan
    - Stage2 complementary same-IR container/TLS backend static attribution: Codex, Linux, 2026-11-27T01:41Z, area selfhost-cross-backend
 9. **Then: review this mechanism.** Maintainer decision of 2026-11-22: once
    pcc's kernel is stable, the "推进" mechanism in AGENTS.md and this work
