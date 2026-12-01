@@ -16,7 +16,16 @@ def test_explicit_inline_member_originals_match_cpp17(name, units, tmp_path, mon
 @pytest.mark.integration
 @pytest.mark.parametrize('name,source,code', INVALID, ids=[row[0] for row in INVALID])
 def test_invalid_explicit_inline_members_are_rejected_by_reference(name, source, code, tmp_path):
-    assert syntax_reference(tmp_path, name, source).returncode != 0
+    # Clang diagnoses duplicate decl-specifiers as warnings even under
+    # -pedantic-errors. Strengthen only these ill-formed originals, and
+    # require the semantic diagnostic rather than any nonzero driver exit.
+    duplicate = name.startswith("duplicate-")
+    result = syntax_reference(tmp_path, name, source,
+                              extra_options=("-Werror",) if duplicate else ())
+    assert result.returncode != 0
+    if duplicate:
+        diagnostic = result.stderr.lower()
+        assert b"duplicate" in diagnostic and b"inline" in diagnostic, result.stderr
 
 
 @pytest.mark.integration

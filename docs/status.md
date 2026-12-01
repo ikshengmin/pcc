@@ -1674,9 +1674,35 @@ in the relevant section or issue and removes the entry.
    only; repeat A/B and unchanged control still required, no full Stage2 or
    Stage1 speed claim, no candidate source included in this checkpoint.
 
+   **CI #678 C++ reference and integration, 2026-12-02 00:30 +0800:** Actual
+   source reference artifact15489715976 has five failing nodes: strict
+   Clang18 accepts four duplicate inline/virtual original declarations
+   with warnings; require a nonzero result and the actual duplicate
+   diagnostic using `-Werror` only on those ill-formed witnesses. The
+   original unscoped enum E{Answer=42} to unsigned-char aggregate
+   list-initialization is accepted by GCC14.2 but Clang18 diagnoses
+   narrowing. Preserve exact original in owned deterministic compilation
+   and newly execute it twice plus raw receipt under the no-external-
+   compiler assertion. Add fixed unsigned-char underlying enum as a
+   portable nonconstant list-init owned/reference witness, not a
+   substituted tool, omitted source, or relaxed normative Clang flags.
+   All six changed functions locally executed, four exact duplicate
+   diagnostic tests PASS with GCC14.2, original owned and fixed owned/
+   reference exact rc42 stdout2a000000 stderr empty; no local Clang
+   available, hosted reference not yet qualified. Integration artifact
+   15495141368 batch000 failed at1399005184B under 1GiB with six pytest
+   workers on anonymous class enums; add only this file to existing
+   two-worker policy (test contract updated). Replay actual #678 raw
+   inventory with same runner source c6c0fffa: 76 batches, exact
+   disjoint 1745 selected node IDs unchanged, all13 affected nodes move
+   batch0 to71, worker count6 to2, 1GiB cap and default6 unchanged.
+   No hosted pass, no production change and no new CI. Next: exact Rust
+   stale build-script println fixture versus owned execution; Go/Java
+   project and NumPy/orjson real frontend/package prerequisites remain
+   open, preserve normative reference obligations. Release claim.
+
    Claims:
    - Mac ARM64 indexed backend finalization repeated record scans: Codex, Linux cross-target, 2026-12-01T16:20Z, area aarch64-finalize
-   - #678 C++ Source reference oracle and anonymous enum worker batch: Codex, Linux, 2026-12-01T16:29Z, area frontend-cpp
 
    2026-12-02 00:28 +0800 #678 Complete pytest real-child observer fixture:
    actual Linux x64/ARM and Windows ordinary JUnit artifacts 15504849176,

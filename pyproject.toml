@@ -89,6 +89,7 @@ files = [
     "tests/c/test_self_backend_aarch64_callee_saved.py",
     "tests/cpp/test_cpp_aggregate_destructor_access_execution.py",
     "tests/cpp/test_cpp_aggregate_initialization.py",
+    "tests/cpp/test_cpp_anonymous_class_enum_execution.py",
     "tests/cpp/test_cpp_arithmetic_casts.py",
     "tests/cpp/test_cpp_c_object_linkage.py",
     "tests/cpp/test_cpp_c_pointer_linkage.py",

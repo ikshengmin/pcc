@@ -6,12 +6,16 @@ PCC compilation uses its owned frontend/backend; G++ is an independent test
 reference only, never a compiler fallback or final runtime dependency.
 """
 
+import struct
+
 import pytest
 
 from pcc.frontends.cpp import CppDiagnostic, CppParser
 from pcc.frontends.cpp.enums import EnumType
-from tests.cpp.owned_execution import compile_host_cpp
-from tests.cpp.test_cpp_class_execution import execute_and_record
+from tests.cpp.owned_execution import (
+    Execution, assert_exact, compile_host_cpp, run_executable, write_host_executable,
+)
+from tests.cpp.test_cpp_class_execution import execute_and_record, record_execution
 
 
 ENUM_CASES = (
@@ -71,8 +75,8 @@ ENUM_CASES = (
     ("const-fixed-int-enum-proves-integral-narrowing-exception",
      "enum E:int{Answer=42};struct S{unsigned char value;};"
      "int cpp_test_entry(){const E e=Answer;S s{e};return s.value;}", 42),
-    ("unfixed-range-contained-conversion-needs-no-constant-read",
-     "enum E{Answer=42};struct S{unsigned char value;};"
+    ("fixed-range-contained-conversion-needs-no-constant-read",
+     "enum E:unsigned char{Answer=42};struct S{unsigned char value;};"
      "int cpp_test_entry(){E e=Answer;S s{e};return s.value;}", 42),
     ("enum-functional-value-initialization-produces-zero",
      "enum class E:int{Nonzero=7};int cpp_test_entry(){E e=E();return int(e)+42;}", 42),
@@ -109,6 +113,22 @@ ENUM_CASES = (
      "enum class E:int{Nonzero=7};struct S{int answer;E e;};"
      "int cpp_test_entry(){S s{42};return s.answer+int(s.e);}", 42),
 )
+
+
+# N4659 [dcl.enum] defines a non-fixed enum's values by its minimal-width
+# range, independently of its storage type; [dcl.init.list] considers the
+# representable values of the original type when classifying narrowing.
+# GCC 14 accepts the exact original below, but the selected strict Clang
+# reference diagnoses narrowing to unsigned char (CI #678). Retain that
+# original as an explicit owned executable witness, while the fixed narrow
+# underlying type in ENUM_CASES independently compares equivalent nonconstant
+# list-initialization against the unchanged normative reference command.
+UNFIXED_RANGE_CASE = (
+    "unfixed-range-contained-conversion-needs-no-constant-read",
+    "enum E{Answer=42};struct S{unsigned char value;};"
+    "int cpp_test_entry(){E e=Answer;S s{e};return s.value;}", 42,
+)
+OWNED_ENUM_CASES = ENUM_CASES + (UNFIXED_RANGE_CASE,)
 
 
 INVALID_ENUM_CASES = (
@@ -201,13 +221,35 @@ UNIMPLEMENTED_ENUM_CASES = (
 )
 
 
-@pytest.mark.parametrize("name,source,value", ENUM_CASES, ids=[case[0] for case in ENUM_CASES])
+@pytest.mark.parametrize("name,source,value", OWNED_ENUM_CASES, ids=[case[0] for case in OWNED_ENUM_CASES])
 def test_namespace_enum_compilation_is_deterministic_and_owned(name, source, value):
     units = ((name + ".cpp", source),)
     first, second = compile_host_cpp(units), compile_host_cpp(units)
     assert first == second
     assert first.owner == "host-python/pcc-cpp/pcc-self/pcc-elf"
     assert first.executable[:4] == b"\x7fELF"
+
+
+@pytest.mark.integration
+def test_unfixed_enum_range_original_executes_owned(tmp_path, monkeypatch):
+    name, source, value = UNFIXED_RANGE_CASE
+    # No reference substitution and no external process during PCC emission.
+    import subprocess
+
+    with monkeypatch.context() as guard:
+        def forbidden(*args, **kwargs):
+            raise AssertionError("owned C++ enum compile launched an external process")
+
+        guard.setattr(subprocess, "Popen", forbidden)
+        artifact = compile_host_cpp(((name + ".cpp", source),))
+    assert artifact.owner == "host-python/pcc-cpp/pcc-self/pcc-elf"
+    binary = tmp_path / "owned"
+    write_host_executable(artifact, binary)
+    expected = Execution(value & 255, struct.pack("<i", value), b"")
+    actual = run_executable(binary)
+    assert_exact(actual, expected)
+    assert_exact(run_executable(binary), expected)
+    record_execution(tmp_path / "owned", actual)
 
 
 def _reject_before_emission(name, source, monkeypatch, code=None):

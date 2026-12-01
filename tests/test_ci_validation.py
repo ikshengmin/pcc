@@ -2050,10 +2050,12 @@ def test_compile_worker_modules_run_in_their_own_smaller_batches(tmp_path, monke
     workers, files = run.compile_worker_policy(config)
     assert 1 <= workers < 6 and files
     assert all((ROOT / path).is_file() for path in files)
-    # #677 C++ reference batch 000 exceeded the unchanged 1-GiB guard
-    # when six independent PCC/oracle compilation pairs ran concurrently.
+    # #677 C++ reference and #678 C++ integration batch 000 exceeded the
+    # unchanged 1-GiB guard when six independent PCC/oracle compilations ran
+    # concurrently (including anonymous-class enum execution in #678).
     assert workers == 2
-    assert {"tests/cpp/test_cpp_arithmetic_casts.py",
+    assert {"tests/cpp/test_cpp_anonymous_class_enum_execution.py",
+            "tests/cpp/test_cpp_arithmetic_casts.py",
             "tests/cpp/test_cpp_class_execution.py",
             "tests/cpp/test_cpp_pointer_execution.py"} <= set(files)
     assert config["tool"]["pytest"]["ini_options"]["addopts"].startswith("-n 6 ")

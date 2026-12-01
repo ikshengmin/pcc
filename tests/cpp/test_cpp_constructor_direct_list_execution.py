@@ -16,12 +16,12 @@ def test_direct_list_constructor_originals_match_cpp17(name, units, tmp_path, mo
     execute_row_pair(tmp_path, monkeypatch, units)
 
 
-def syntax_reference(tmp_path, name, source):
+def syntax_reference(tmp_path, name, source, *, extra_options=()):
     compiler = shutil.which(os.environ.get("PCC_CPP_ORACLE", "clang++"))
     assert compiler, "explicit C++17 reference is required"
     unit = tmp_path / (name + ".cpp")
     unit.write_text(source)
-    result = subprocess.run([compiler, "-std=c++17", "-pedantic-errors", "-fsyntax-only", str(unit)],
+    result = subprocess.run([compiler, "-std=c++17", "-pedantic-errors", *extra_options, "-fsyntax-only", str(unit)],
                             capture_output=True, timeout=20)
     (tmp_path / "reference.stdout.bin").write_bytes(result.stdout)
     (tmp_path / "reference.stderr.bin").write_bytes(result.stderr)
