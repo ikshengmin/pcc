@@ -20,6 +20,7 @@ Supported slice today:
 Unsupported shapes still raise ``BackendUnavailable`` instead of guessing.
 """
 from . import BackendUnavailable
+from .indexed_phase_timing import begin_aarch64_prepare_progress, complete_aarch64_prepare_progress
 from . import worker_phase_observer as _worker_phase_observer
 from .arm64_asm_driver import (
     AArch64ModuleBuilder,
@@ -507,6 +508,8 @@ class _NativeAArch64Emission:
         raise BackendUnavailable("optimized native instruction lacks typed producer provenance")
 
     def finish_optimized_instructions(self, metadata_labels, cold_fallthrough_edges, phase_timing=None) -> None:
+        if phase_timing is not None:
+            prepare_progress = begin_aarch64_prepare_progress(phase_timing, "typed_prepare")
         from .self_backend_aarch64_typed_peepholes import _run_aarch64_typed_peepholes, run_aarch64_typed_peepholes, _owned_timer_is_canonical, _observe_peephole_boundary_permission, _retire_owned_peephole_span
         from .self_backend_aarch64_typed_cfg import run_aarch64_typed_cfg_passes
         from .self_backend_aarch64_window_mask import NecessaryWindowMask
@@ -521,6 +524,7 @@ class _NativeAArch64Emission:
             if self._span_owner_transfer is not None and not _owned_timer_is_canonical(phase_timing):
                 self._span_owner_transfer.revoke()
             if phase_timing is not None:
+                complete_aarch64_prepare_progress(phase_timing, "typed_prepare", prepare_progress)
                 _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
                 started = phase_timing.begin_backend_finalize("typed_validate")
                 _observe_peephole_boundary_permission(boundary_retirement, phase_timing)
@@ -1344,6 +1348,7 @@ def _emit_prepared_aarch64_darwin_lines_active(
         phase_start = phase_timing.start()
         if native_sink is not None:
             finalize_phase_start = phase_timing.begin_backend_finalize("prepare")
+            prepare_progress = begin_aarch64_prepare_progress(phase_timing, "retire_emission")
     # All function bodies and native captures have finished. Retire only the
     # private plans' emission storage before final layout/metadata allocate.
     # Keep the eager planning and callback order: callbacks or repeated names
@@ -1353,12 +1358,16 @@ def _emit_prepared_aarch64_darwin_lines_active(
         if plan.packed_records is not None:
             plan.packed_records.retire_emission_state()
     if native_sink is not None:
+        if phase_timing is not None:
+            complete_aarch64_prepare_progress(phase_timing, "retire_emission", prepare_progress)
         if (
             structured_sections is None or structured_counts is None
             or native_undefined is None or native_fallback_lines is None
         ):
             raise BackendUnavailable("native text emission sinks are incomplete")
         if optimize:
+            if phase_timing is not None:
+                prepare_progress = begin_aarch64_prepare_progress(phase_timing, "metadata_labels")
             metadata_labels: set[str] = set()
             for func in functions:
                 plan = stack_map_plans[func.name]
@@ -1370,6 +1379,8 @@ def _emit_prepared_aarch64_darwin_lines_active(
                 for exceptional_block in exceptional_blocks:
                     if exceptional_block:
                         metadata_labels.add(_block_label(func.name, exceptional_block))
+            if phase_timing is not None:
+                complete_aarch64_prepare_progress(phase_timing, "metadata_labels", prepare_progress)
             native_sink.finish_optimized_instructions(
                 metadata_labels, cold_fallthrough_edges, phase_timing=phase_timing,
             )

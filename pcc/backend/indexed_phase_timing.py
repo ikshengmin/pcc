@@ -474,6 +474,49 @@ def complete_x86_backend_progress(timer, phase: str, started: int) -> None:
         pass
 
 
+# Additional private worker-only boundaries for the ARM64 finalization prepare
+# gap. No public timer method or aggregate slot is changed. A diagnostic clock
+# failure must not mutate the existing timer's failure state.
+_AARCH64_PREPARE_PROGRESS_PHASES = ("retire_emission", "metadata_labels", "typed_prepare")
+
+
+def begin_aarch64_prepare_progress(timer, phase: str) -> int:
+    try:
+        if (type(timer) is not ModulePhaseTiming
+                or getattr(timer, "_worker_owned_finalize", False) is not True
+                or phase not in _AARCH64_PREPARE_PROGRESS_PHASES):
+            return 0
+        started = 0
+        try:
+            started = time.perf_counter_ns()
+        except BaseException:
+            pass
+        _write_event("aarch64_prepare", phase, "prepare", "begin",
+                     started > 0, 0, _bounded_module_name(timer.module_name))
+        return started
+    except BaseException:
+        return 0
+
+
+def complete_aarch64_prepare_progress(timer, phase: str, started: int) -> None:
+    try:
+        if (type(timer) is not ModulePhaseTiming
+                or getattr(timer, "_worker_owned_finalize", False) is not True
+                or phase not in _AARCH64_PREPARE_PROGRESS_PHASES):
+            return
+        elapsed = -1
+        if started > 0:
+            try:
+                elapsed = time.perf_counter_ns() - started
+            except BaseException:
+                pass
+        _write_event("aarch64_prepare", phase, "prepare", "complete",
+                     started > 0 and elapsed >= 0, elapsed,
+                     _bounded_module_name(timer.module_name))
+    except BaseException:
+        pass
+
+
 class CoarsePhaseTiming:
     """Fixed coordinator boundary labels in the direct build path.
 

@@ -288,9 +288,13 @@ def test_receipt_erasure_restores_exact_legacy_tail_and_never_times_loops():
     with pytest.raises(AssertionError):
         erase(changed)
     calls = [node for stmt in body for node in ast.walk(stmt) if _receipt_call(node)]
-    assert sorted((node.args[0].value, node.func.attr) for node in calls) == sorted(
+    assert sorted((node.args[0].value, node.func.attr) for node in calls if isinstance(node.func, ast.Attribute)) == sorted(
         (phase, method) for phase in PHASES
         for method in ("begin_backend_finalize", "complete_backend_finalize")
+    )
+    assert sorted((node.args[1].value, node.func.id) for node in calls if isinstance(node.func, ast.Name)) == sorted(
+        (phase, method) for phase in ("retire_emission", "metadata_labels")
+        for method in ("begin_aarch64_prepare_progress", "complete_aarch64_prepare_progress")
     )
     for stmt in body:
         for node in ast.walk(stmt):
@@ -302,9 +306,12 @@ def test_receipt_erasure_restores_exact_legacy_tail_and_never_times_loops():
 
 
 def _receipt_call(node):
-    return (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-            and isinstance(node.func.value, ast.Name) and node.func.value.id == "phase_timing"
-            and node.func.attr in ("begin_backend_finalize", "complete_backend_finalize"))
+    return (isinstance(node, ast.Call) and (
+        (isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name)
+         and node.func.value.id == "phase_timing"
+         and node.func.attr in ("begin_backend_finalize", "complete_backend_finalize"))
+        or (isinstance(node.func, ast.Name) and node.func.id in (
+            "begin_aarch64_prepare_progress", "complete_aarch64_prepare_progress"))))
 
 
 def _mock_tail(monkeypatch, *, enabled=True, linux=False, optimize=True, tables=True,
@@ -319,7 +326,7 @@ def _mock_tail(monkeypatch, *, enabled=True, linux=False, optimize=True, tables=
             raise DiagnosticAbort("diagnostic clock")
         return len(reads) * 10
 
-    monkeypatch.setattr(timing, "sys", types.SimpleNamespace(stderr=sink))
+    monkeypatch.setattr(timing, "sys", types.SimpleNamespace(stderr=sink, implementation=sys.implementation))
     monkeypatch.setattr(timing.time, "perf_counter_ns", clock)
     timer = timing.ModulePhaseTiming("fixture.finalize") if enabled else None
 
@@ -381,6 +388,8 @@ def _mock_tail(monkeypatch, *, enabled=True, linux=False, optimize=True, tables=
         close=lambda: operation("sink_close"),
     )
     namespace = dict(
+        begin_aarch64_prepare_progress=timing.begin_aarch64_prepare_progress,
+        complete_aarch64_prepare_progress=timing.complete_aarch64_prepare_progress,
         phase_timing=timer, native_sink=native_sink, stack_map_plans={} if empty else {"probe": plan},
         structured_sections=sections, structured_counts=counts, native_undefined=native_undefined,
         native_fallback_lines=fallback, optimize=optimize, functions=functions,
@@ -504,6 +513,109 @@ def test_failure_keeps_original_error_cleanup_and_incomplete_receipt(
     assert [(row["phase"], row["event"]) for row in rows] == expected
 
 
+
+def test_worker_prepare_detail_preserves_aggregate_and_original_error(monkeypatch):
+    run = _mock_tail(monkeypatch, failure="retire")
+    timing.mark_worker_owned_finalize_timing(run.timer)
+    with pytest.raises(ValueError) as caught:
+        run.invoke()
+    assert caught.value is run.error
+    rows = _rows("".join(run.sink.lines))
+    assert [(row["scope"], row["phase"], row["event"]) for row in rows] == [
+        ("backend_finalize", "prepare", "begin"),
+        ("aarch64_prepare", "retire_emission", "begin"),
+    ]
+    assert run.timer.totals_ns == [0] * 16
+
+
+
+@pytest.mark.parametrize("fault", (None, "clock", "write", "flush"))
+def test_worker_prepare_detail_faults_never_replace_failure_or_mutate_timer(monkeypatch, fault):
+    timer = timing.ModulePhaseTiming("fixture")
+    timing.mark_worker_owned_finalize_timing(timer)
+    sink = Sink(fault)
+    monkeypatch.setattr(timing, "sys", types.SimpleNamespace(stderr=sink, implementation=sys.implementation))
+    def clock():
+        if fault == "clock":
+            raise DiagnosticAbort("detail clock")
+        return 100
+    monkeypatch.setattr(timing.time, "perf_counter_ns", clock)
+    original = ValueError("original")
+    with pytest.raises(ValueError) as caught:
+        try:
+            raise original
+        finally:
+            started = timing.begin_aarch64_prepare_progress(timer, "typed_prepare")
+            timing.complete_aarch64_prepare_progress(timer, "typed_prepare", started)
+    assert caught.value is original
+    assert not timer.failed and timer.totals_ns == [0] * 16
+
+
+def test_worker_prepare_detail_locates_prevalidation_failure(monkeypatch):
+    from pcc.backend.self_backend_aarch64_darwin import _NativeAArch64Emission
+    timer = timing.ModulePhaseTiming("fixture")
+    timing.mark_worker_owned_finalize_timing(timer)
+    logger = Sink()
+    monkeypatch.setattr(timing, "sys", types.SimpleNamespace(stderr=logger, implementation=sys.implementation))
+    # Actual pre-validation branch, without constructing an unrelated active
+    # module or instruction capture. The original exception is still required.
+    sink = object.__new__(_NativeAArch64Emission)
+    sink.collecting_optimized = False
+    sink._peephole_boundary_retirement = None
+    sink._span_owner_transfer = None
+    with pytest.raises(BackendUnavailable, match="optimized module capture is not active"):
+        sink.finish_optimized_instructions(set(), [], phase_timing=timer)
+    assert [(row["scope"], row["phase"], row["event"]) for row in _rows("".join(logger.lines))] == [
+        ("aarch64_prepare", "typed_prepare", "begin"),
+    ]
+
+
+def test_worker_prepare_detail_rejects_public_timer_and_unknown_phase(monkeypatch):
+    logger = Sink()
+    monkeypatch.setattr(timing, "sys", types.SimpleNamespace(stderr=logger, implementation=sys.implementation))
+    def unexpected_clock():
+        pytest.fail("a non-owner or unknown phase may not read the clock")
+    monkeypatch.setattr(timing.time, "perf_counter_ns", unexpected_clock)
+    ordinary = timing.ModulePhaseTiming("public")
+    owned = timing.ModulePhaseTiming("worker")
+    timing.mark_worker_owned_finalize_timing(owned)
+    class Observer:
+        def __getattribute__(self, name):
+            raise AssertionError("public observer must remain untouched")
+    for timer, phase in ((ordinary, "typed_prepare"), (Observer(), "retire_emission"), (owned, "unknown")):
+        assert timing.begin_aarch64_prepare_progress(timer, phase) == 0
+        timing.complete_aarch64_prepare_progress(timer, phase, 1)
+    assert logger.lines == []
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_worker_prepare_detail_real_transport_bytes_and_receipts(monkeypatch, target):
+    from pcc.backend.self_backend_aarch64_darwin import emit_aarch64_darwin_indexed_transport
+    from pcc.backend.self_backend_parse import parse_self_backend_module
+    from pcc.backend.native_object import encode_native_object_from_sections
+    source = 'target triple = "' + target + '"\n' + _IR
+    sink = Sink()
+    monkeypatch.setattr(timing, "sys", types.SimpleNamespace(stderr=sink, implementation=sys.implementation))
+    outputs = []
+    for owned in (False, True):
+        sink.lines.clear()
+        timer = timing.ModulePhaseTiming("fixture.worker")
+        if owned:
+            timing.mark_worker_owned_finalize_timing(timer)
+        transport = emit_aarch64_darwin_indexed_transport(parse_self_backend_module(source), phase_timing=timer)
+        sections, undefined = transport.assemble_sections()
+        outputs.append(encode_native_object_from_sections(sections, undefined=undefined))
+        rows = _rows("".join(sink.lines))
+        _check_finalization_receipts([row for row in rows if row["scope"] == "backend_finalize"],
+                                     linux=target == TARGETS[1], optimize=True, module="fixture.worker")
+        details = [row for row in rows if row["scope"] == "aarch64_prepare"]
+        assert [(row["phase"], row["event"]) for row in details] == ([
+            (phase, event) for phase in ("retire_emission", "metadata_labels", "typed_prepare")
+            for event in ("begin", "complete")
+        ] if owned else [])
+        assert all(row["parent"] == "prepare" and row["module"] == "fixture.worker" for row in details)
+    assert outputs[0] == outputs[1]
+
 def test_prepare_receipt_begins_before_existing_sink_validation(monkeypatch):
     run = _mock_tail(monkeypatch)
     run.namespace["structured_counts"] = None
@@ -535,7 +647,7 @@ def test_real_transport_timing_preserves_encoded_sections(monkeypatch, target, o
     source = 'target triple = "' + target + '"\n' + ("" if empty else _IR)
     outcomes = []
     sink = Sink()
-    monkeypatch.setattr(timing, "sys", types.SimpleNamespace(stderr=sink))
+    monkeypatch.setattr(timing, "sys", types.SimpleNamespace(stderr=sink, implementation=sys.implementation))
     for enabled in (False, True):
         sink.lines.clear()
         timer = timing.ModulePhaseTiming("fixture.transport") if enabled else None
@@ -667,6 +779,17 @@ def test_native_aarch64_compile_emits_actual_finalization_receipts(
     for module, module_rows in modules.items():
         _check_finalization_receipts(module_rows, linux=sys.platform != "darwin",
                                      optimize=True, module=module)
+    detail_lines = [line for line in captured.splitlines() if line.startswith("pcc coarse phase scope=aarch64_prepare ")]
+    detail_modules = {}
+    for row in _rows("\n".join(detail_lines)):
+        detail_modules.setdefault(row["module"], []).append(row)
+    assert set(detail_modules) == set(modules), "private worker prepare markers missing"
+    for module_rows in detail_modules.values():
+        assert [(row["phase"], row["event"]) for row in module_rows] == [
+            (phase, event) for phase in ("retire_emission", "metadata_labels", "typed_prepare")
+            for event in ("begin", "complete")
+        ]
+        assert all(row["parent"] == "prepare" and row["clock_ok"] == "1" for row in module_rows)
     for backend in (0,):
         ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=20,
                              env=dict(os.environ, PCC_GC_BACKEND=str(backend)))
