@@ -1602,6 +1602,7 @@ in the relevant section or issue and removes the entry.
    #674 still active; [skip ci] only. Release scope.
 
    Claims:
+   - #674 Linux C++ reference aggregate batch memory: Codex, Linux, 2026-12-01T02:14Z, area ci-scheduling
 
    2026-12-01 CI #673 macOS shared ordinary artifact 15342784900
    (SHA256 d2e9bdfdcc9c3ea6a3f01e184d9688ae4bdfad765751bc08d505376641187e29):
