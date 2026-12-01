@@ -149,7 +149,7 @@ class EscapeAnalysisPass(FunctionAnalysisPass):
             # Check for special functions
             if isinstance(node.name, c_ast.ID):
                 callee = node.name.name
-                if callee in ("setjmp", "_setjmp", "sigsetjmp"):
+                if callee in ("setjmp", "_setjmp", "sigsetjmp", "__sigsetjmp"):
                     func_info.has_setjmp = True
                 elif callee == "alloca":
                     func_info.has_alloca_call = True

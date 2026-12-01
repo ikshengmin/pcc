@@ -288,6 +288,8 @@ class CCodeGenerator(
         self.in_global = True
         self._declared_libc = set()
         self._unsigned_bindings = set()  # alloca/global ids with unsigned type
+        self._volatile_local_slots = {}
+        self._admitted_volatile_declarations = {}
         self._unsigned_pointee_bindings = set()
         self._unsigned_return_bindings = set()
         self._vla_bindings = set()
@@ -1580,16 +1582,33 @@ class CCodeGenerator(
             func = ir.Function(self.module, fnty, name=name)
         except Exception:
             func = self.module.globals.get(name)
-        if isinstance(func, ir.Function):
-            try:
-                if name in ("setjmp", "_setjmp"):
-                    func.attributes.add("returns_twice")
-                elif name in ("longjmp", "_longjmp"):
-                    func.attributes.add("noreturn")
-            except Exception:
-                pass
+        self._mark_nonlocal_jump_contract(func, name)
         self.define(name, (fnty, func))
         self._declared_libc.add(name)
+
+    def _mark_nonlocal_jump_contract(self, function, symbol_name):
+        """Preserve the external C ABI contract on both declaration routes.
+
+        A private homonym or mismatched prototype is not a standard jump
+        function. A saved context must return directly to its caller.
+        """
+        if symbol_name not in ("setjmp", "_setjmp", "sigsetjmp", "__sigsetjmp",
+                               "longjmp", "_longjmp", "siglongjmp"):
+            return
+        if not isinstance(function, ir.Function):
+            return
+        fnty = function.ftype
+        args = fnty.args
+        if fnty.var_arg or not args or not isinstance(args[0], ir.PointerType):
+            return
+        if symbol_name in ("setjmp", "_setjmp"):
+            if len(args) == 1 and fnty.return_type == int32_t:
+                function.attributes.add("returns_twice")
+        elif symbol_name in ("sigsetjmp", "__sigsetjmp"):
+            if len(args) == 2 and args[1] == int32_t and fnty.return_type == int32_t:
+                function.attributes.add("returns_twice")
+        elif len(args) == 2 and args[1] == int32_t and isinstance(fnty.return_type, ir.VoidType):
+            function.attributes.add("noreturn")
 
     def _implicit_function_ir_type(self, name, call_arg_count=0):
         future_type = self._future_file_scope_function_ir_types.get(name)
@@ -2218,6 +2237,20 @@ class CCodeGenerator(
         if aggregate_copy is not None:
             return aggregate_copy
 
+        # A plain scalar assignment does not read its volatile left operand.
+        if self._volatile_local_slots and node.op == "=" and isinstance(node.lvalue, c_ast.ID):
+            stored = self.env.get(node.lvalue.name)
+            if isinstance(stored, tuple) and self._is_volatile_local_slot(stored[1]):
+                target_type, addr = stored
+                self._set_expr_ir_type(node.lvalue, target_type)
+                rv, _ = self.codegen(node.rvalue)
+                if rv is None:
+                    raise CodegenError("volatile assignment requires a scalar value")
+                if rv.type != target_type:
+                    rv = self._implicit_convert(rv, target_type,
+                                                target_unsigned=True if self._is_unsigned_binding(addr) else None)
+                self._safe_store(rv, addr)
+                return rv, addr
         lv, lv_addr = self.codegen(node.lvalue)
         rv, _ = self.codegen(node.rvalue)
         if lv is None or rv is None:
@@ -2786,6 +2819,12 @@ class CCodeGenerator(
                 self._tag_unsigned_return(result)
 
         elif node.op == "&":
+            # This bounded direct scalar owner does not claim indirect
+            # pointer-to-volatile access. Reject an actual escaping address.
+            if self._volatile_local_slots and isinstance(node.expr, c_ast.ID):
+                stored = self.env.get(node.expr.name)
+                if isinstance(stored, tuple) and self._is_volatile_local_slot(stored[1]):
+                    raise CodegenError("address of volatile automatic scalar requires indirect qualifier support")
             if isinstance(node.expr, c_ast.StructRef) and self._is_offsetof_like_structref(
                 node.expr
             ):
@@ -3246,12 +3285,18 @@ class CCodeGenerator(
 
         return infos, is_var_arg
 
+    def _is_volatile_local_slot(self, ptr):
+        return (bool(self._volatile_local_slots)
+                and self._volatile_local_slots.get(id(ptr)) is ptr)
+
     def _safe_load(self, ptr, name=""):
         """Load from ptr, guard against non-pointer types."""
         if not isinstance(ptr.type, ir.PointerType):
             return ptr
         if isinstance(ptr.type.pointee, ir.FunctionType):
             return ptr  # function pointers are first-class as pointers
+        if self._volatile_local_slots and self._is_volatile_local_slot(ptr):
+            return self.builder.load_volatile(ptr, name=name)
         try:
             return self.builder.load(ptr, name=name)
         except Exception:
@@ -3323,6 +3368,9 @@ class CCodeGenerator(
                     True if self._is_unsigned_binding(ptr) else None
                 ),
             )
+        if self._volatile_local_slots and self._is_volatile_local_slot(ptr):
+            self.builder.store_volatile(value, ptr)
+            return
         try:
             self.builder.store(value, ptr)
         except (TypeError, Exception):

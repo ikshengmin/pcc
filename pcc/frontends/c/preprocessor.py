@@ -740,6 +740,11 @@ class Preprocessor:
             predefines["__block"] = ""
         elif target_os == "linux":
             predefines["__linux__"] = "1"
+            # Select libc-specific owned declarations only with an explicit
+            # GNU/Linux environment. A musl or unspecified triple is not
+            # evidence of glibc ABI compatibility.
+            if target_triple.lower().endswith("-gnu"):
+                predefines["__PCC_LINUX_GNU__"] = "1"
             if machine in ("aarch64", "arm64"):
                 predefines["__CHAR_UNSIGNED__"] = "1"
         elif target_os == "win32":

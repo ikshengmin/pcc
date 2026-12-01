@@ -191,6 +191,7 @@ class CDeclarationLoweringMixin:
             # Skip if already exists (module globals, libc, or env)
             existing = self.module.globals.get(symbol_name)
             if existing:
+                self._mark_nonlocal_jump_contract(existing, symbol_name)
                 if self._func_decl_returns_unsigned(node.type):
                     self._mark_unsigned_return(existing)
                 self.define(funcname, (None, existing))
@@ -201,6 +202,7 @@ class CDeclarationLoweringMixin:
                     function_type,
                     name=symbol_name,
                 )
+                self._mark_nonlocal_jump_contract(func, symbol_name)
                 if self._func_decl_returns_unsigned(node.type):
                     self._mark_unsigned_return(func)
                 self.define(funcname, (ir_type, func))
@@ -208,6 +210,7 @@ class CDeclarationLoweringMixin:
                 # Already exists (libc or previous decl)
                 existing = self.module.globals.get(symbol_name)
                 if existing:
+                    self._mark_nonlocal_jump_contract(existing, symbol_name)
                     if self._func_decl_returns_unsigned(node.type):
                         self._mark_unsigned_return(existing)
                     self.define(funcname, (ir_type, existing))
@@ -414,6 +417,10 @@ class CDeclarationLoweringMixin:
                     type_str = "int"
                     is_unsigned = False
                     ir_type = self._resolve_ast_type(node.type)
+                volatile_local = (bool(self._admitted_volatile_declarations)
+                                  and self._admitted_volatile_declarations.get(id(node)) is node)
+                if volatile_local and not (isinstance(ir_type, ir.IntType) or self._is_floating_ir_type(ir_type)):
+                    raise CodegenError("volatile automatic object requires a supported direct scalar")
                 if self._is_floating_ir_type(ir_type):
                     init = 0.0
                 else:
@@ -425,13 +432,15 @@ class CDeclarationLoweringMixin:
                     else:
                         # SSA promotion: skip alloca for single-def non-escaping scalars.
                         # Inspired by clang's EmitAutoVarAlloca + Graal's PEA.
-                        _ssa_promote = self._should_ssa_promote(node.name)
+                        _ssa_promote = not volatile_local and self._should_ssa_promote(node.name)
                         if not _ssa_promote:
                             var_addr, var_ir_type = self.create_entry_block_alloca(
                                 node.name, type_str, 1, storage=node.storage
                             )
                             if is_unsigned:
                                 self._mark_unsigned(var_addr)
+                            if volatile_local:
+                                self._volatile_local_slots[id(var_addr)] = var_addr
                         init_val, _ = self.codegen(node.init)
                 else:
                     init_val = self._zero_initializer(ir_type)
@@ -468,6 +477,11 @@ class CDeclarationLoweringMixin:
                             )
                             if is_unsigned:
                                 self._mark_unsigned(var_addr)
+                            if volatile_local:
+                                self._volatile_local_slots[id(var_addr)] = var_addr
+                                # An uninitialized automatic object has no C
+                                # initialization side effect.
+                                return None, var_addr
                         init_val = self._implicit_convert(
                             init_val,
                             ir_type,

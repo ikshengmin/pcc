@@ -886,6 +886,7 @@ def _compile_preprocessed_translation_unit_artifact(
 
     selected_target = c_target_triple(target_triple or (pass_ctx.target_triple if pass_ctx is not None else None))
     from pcc.frontends.cpp.driver import is_cpp_path
+    admitted_volatile = ()
     if is_cpp_path(unit_name):
         from pcc.frontends.cpp import CppParser
         ast = CppParser(target_triple=selected_target).parse(codestr, unit_name)
@@ -898,6 +899,17 @@ def _compile_preprocessed_translation_unit_artifact(
         # Empty-template asm becomes the C it means before any AST pass.
         from pcc.frontends.c.codegen.c_asm import rewrite_empty_templates
         rewrite_empty_templates(ast)
+        # Scan qualified source only; ordinary TUs keep the exact old pass
+        # path. Do not silently override an explicitly supplied pipeline.
+        if "volatile" in codestr and pass_pipeline is None:
+            from pcc.frontends.c.codegen.c_direct_volatile import admit_direct_volatile_unit
+            admitted_volatile = admit_direct_volatile_unit(ast)
+            if admitted_volatile:
+                # The existing AST SSA/constant and DCE passes do not model
+                # observable volatile access. Keep the exact safe analysis
+                # passes and semantic/codegen path, then ordinary owned IR
+                # optimization with real volatile effects.
+                pass_pipeline = PassPipeline.minimal()
 
     # The parsed unit, and later its IR module, live until this unit is
     # done; CPython's cycle collector re-traversed them in every collection
@@ -910,7 +922,7 @@ def _compile_preprocessed_translation_unit_artifact(
     try:
         return _compile_parsed_translation_unit(
             unit_name, ast, selected_target, emit_debug, pass_pipeline, pass_ctx,
-            frontend_opt_level, fsanitize, evaluation_entry, owns_frozen_heap,
+            frontend_opt_level, fsanitize, evaluation_entry, owns_frozen_heap, admitted_volatile,
         )
     finally:
         if owns_frozen_heap:
@@ -919,7 +931,7 @@ def _compile_preprocessed_translation_unit_artifact(
 
 def _compile_parsed_translation_unit(
     unit_name, ast, selected_target, emit_debug, pass_pipeline, pass_ctx,
-    frontend_opt_level, fsanitize, evaluation_entry, owns_frozen_heap,
+    frontend_opt_level, fsanitize, evaluation_entry, owns_frozen_heap, admitted_volatile=(),
 ):
     from pcc.frontends.c.passes import PassContext, PassPipeline
 
@@ -947,6 +959,9 @@ def _compile_parsed_translation_unit(
         pass_ctx=pass_ctx,
     )
     codegen.set_target_text(selected_target, "")
+    if admitted_volatile:
+        codegen._admitted_volatile_declarations = {id(decl): decl for decl in admitted_volatile}
+        codegen._volatile_local_slots = {}
     # SEC-P1-UBSAN: opt-in `-fsanitize=undefined`-style trapping. OFF unless a
     # non-empty check set is threaded down from evaluate()/build().
     if fsanitize:

@@ -2481,6 +2481,37 @@ class IRBuilder:
             )
         return Value(VoidType(), "")
 
+    def load_volatile(self, ptr: Value, name: str = "", align: Optional[int] = None) -> Value:
+        pointee = ptr.type.pointee if isinstance(ptr.type, PointerType) else ptr.type
+        v = self._next(name, pointee)
+        direct_builder = self._direct_builder_plane()
+        if self._direct_indexed_no_text and direct_builder is not None:
+            rec = self._emit_direct("load")
+        else:
+            align_text = ", align " + str(align) if align else ""
+            rec = self._emit(str(v) + " = load volatile " + str(pointee) + ", "
+                             + str(ptr.type) + " " + str(ptr) + align_text)
+        if direct_builder is not None:
+            rec._direct_record_id = DirectIndexedFunctionBuilder.publish_load(
+                direct_builder, v, pointee, ptr.type, ptr, True,
+            )
+        return v
+
+    def store_volatile(self, value: Value, ptr: Value, align: Optional[int] = None) -> Value:
+        stored_ty = ptr.type.pointee if isinstance(ptr.type, PointerType) else value.type
+        direct_builder = self._direct_builder_plane()
+        if self._direct_indexed_no_text and direct_builder is not None:
+            rec = self._emit_direct("store")
+        else:
+            align_text = ", align " + str(align) if align else ""
+            rec = self._emit("store volatile " + str(stored_ty) + " " + str(value)
+                             + ", " + str(ptr.type) + " " + str(ptr) + align_text)
+        if direct_builder is not None:
+            rec._direct_record_id = DirectIndexedFunctionBuilder.publish_store(
+                direct_builder, stored_ty, value, ptr.type, ptr, True,
+            )
+        return Value(VoidType(), "")
+
     def load_atomic(
         self,
         ptr: Value,
