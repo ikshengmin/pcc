@@ -446,6 +446,66 @@ def test_actual_shared_then_reused_gc1_failure_keeps_its_own_identity_and_limits
     assert not (case["out_dir"] / "progress.json").exists()
 
 
+def _assert_failure_json_inventory(out, marker_path):
+    """Admit only this fake canary's independent, complete empty diagnostic."""
+    permitted = {"failure.json", "failure-identity.json"}
+    if marker_path is not None:
+        assert marker_path.name == "progress" and marker_path.parent.parent == out
+        name = marker_path.parent.name
+        prefix = "canary1-worker-progress-"
+        assert name.startswith(prefix) and len(name) > len(prefix)
+        receipt = out / (name + ".json")
+        permitted.add(receipt.name)
+        if receipt.exists() or receipt.is_symlink():
+            assert receipt.is_file() and not receipt.is_symlink()
+            raw = receipt.read_bytes()
+            assert len(raw) <= 4096 and PRIVATE.encode() not in raw
+            value = json.loads(raw)
+            # This modeled child creates no progress marker, so the only
+            # admissible diagnostic is the producer's complete empty receipt.
+            assert value == {
+                "schema": "pcc.canary-worker-progress.v1",
+                "diagnostic_only": True, "qualified": False, "admissible": False,
+                "markers": [], "omitted": 0, "unreadable": 0,
+                "inventory_truncated": False,
+            }
+            assert value["diagnostic_only"] is True
+            assert value["qualified"] is value["admissible"] is value["inventory_truncated"] is False
+            assert type(value["omitted"]) is type(value["unreadable"]) is int
+    assert set(path.name for path in out.glob("*.json")) <= permitted
+
+
+@pytest.mark.parametrize("fault", ["wrong_filename", "wrong_schema", "qualified",
+                                  "extra_field", "unexpected_marker", "partial_json"])
+def test_failure_json_inventory_rejects_wrong_canary_diagnostic(tmp_path, fault):
+    marker = tmp_path / "canary1-worker-progress-owned" / "progress"
+    receipt = tmp_path / (marker.parent.name + ".json")
+    value = {"schema": "pcc.canary-worker-progress.v1",
+             "diagnostic_only": True, "qualified": False, "admissible": False,
+             "markers": [], "omitted": 0, "unreadable": 0, "inventory_truncated": False}
+    # A genuinely absent optional receipt is allowed. The matching complete
+    # empty receipt is allowed, but an arbitrary similarly named JSON is not.
+    _assert_failure_json_inventory(tmp_path, marker)
+    receipt.write_text(json.dumps(value), encoding="utf-8")
+    _assert_failure_json_inventory(tmp_path, marker)
+    if fault == "wrong_filename":
+        receipt = tmp_path / "canary1-worker-progress-unrelated.json"
+    elif fault == "wrong_schema":
+        value["schema"] = "other"
+    elif fault == "qualified":
+        value["qualified"] = True
+    elif fault == "extra_field":
+        value["unexpected"] = True
+    elif fault == "unexpected_marker":
+        value["markers"] = [{"text": PRIVATE}]
+    raw = json.dumps(value)
+    if fault == "partial_json":
+        raw = raw[: len(raw) // 2]
+    receipt.write_text(raw, encoding="utf-8")
+    with pytest.raises((AssertionError, json.JSONDecodeError)):
+        _assert_failure_json_inventory(tmp_path, marker)
+
+
 @pytest.mark.parametrize("fault", ["create", "write", "write_cleanup", "close", "publish", "cleanup_published"])
 def test_output_faults_preserve_original_failure_and_never_publish_partial_json(fixture, monkeypatch, fault):
     case = fixture()
@@ -456,13 +516,19 @@ def test_output_faults_preserve_original_failure_and_never_publish_partial_json(
     monkeypatch.setattr(owned_runtime_build, "ensure_target_runtime", lambda *a, **k: case["runtime_identity"]["path"])
     original_run = producer.run
     original_error = None
+    marker_path = None
     write_failed = False
     published = False
     fault_seen = []
 
     def run(command, **options):
-        nonlocal original_error
+        nonlocal original_error, marker_path
         if Path(options["log_path"]).name == "canary1-compile.log":
+            marker = options["env"].get("PCC_COMPILE_PROGRESS_FILE")
+            if marker is not None:
+                marker_path = Path(marker)
+                assert marker_path.is_absolute()
+                assert marker_path.parent.is_dir()
             original_error = subprocess.CalledProcessError(-6, command, stderr=PRIVATE)
             raise original_error
         result = original_run(command, **options)
@@ -557,7 +623,7 @@ def test_output_faults_preserve_original_failure_and_never_publish_partial_json(
     assert not (out / "receipt.json").exists()
     # Any temporary residue from denied cleanup is outside existing artifact
     # globs. The pre-existing raw failure receipt remains unchanged in scope.
-    assert set(path.name for path in out.glob("*.json")) <= {"failure.json", "failure-identity.json"}
+    _assert_failure_json_inventory(out, marker_path)
 
 
 # The independent review counterexample below retains its original success
