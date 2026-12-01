@@ -5972,6 +5972,380 @@ def _bind_ir_compat_module_alias(
         scope.update(local_name, DynType(name="module:pcc.ir.ir"))
 
 
+def _resolve_preload_type_refs(self, ty: Type, replay_step=None, sparse_state=None) -> Type:
+    """Resolve ``ClassType`` refs inside annotations.
+
+    Both parsers can preserve an unknown annotation name as
+    ``ClassType(name, fields=())`` before inference has seen the
+    corresponding class body. Once the module class table exists,
+    replace those shells with the schema-bearing class type and
+    recurse through container annotations.
+    """
+    if isinstance(ty, ClassType):
+        pointer_ty = resolve_raw_pointer_annotation(ty, self.raw_pointer_annotation_names)
+        if isinstance(pointer_ty, RawPointerType):
+            return pointer_ty
+        ty_module = _class_type_module(ty)
+        ty_fields = _class_type_fields(ty)
+        ty_bases = _class_type_bases(ty)
+        if not ty_module and not ty_fields and not ty_bases:
+            if (
+                ty.name == "L1CodeGen"
+                and _ctx_module_name(self) == "pcc.frontends.python.codegen.class_gen"
+            ):
+                return self.l1_codegen_host_type()
+            if ty.name == "list":
+                return _make_list_type(TYPE_DYN)
+            if ty.name == "dict":
+                return _make_dict_type(TYPE_DYN, TYPE_DYN)
+            if ty.name == "tuple":
+                return _make_tuple_type("tuple_variadic", (TYPE_DYN,))
+            if ty.name == "bytes":
+                return TYPE_BYTES
+            if ty.name == "bytearray":
+                return TYPE_BYTEARRAY
+            if ty.name == "memoryview":
+                return TYPE_MEMORYVIEW
+            if ty.name == "set":
+                return TYPE_SET
+            if ty.name == "frozenset":
+                return TYPE_FROZENSET
+        if ty_module:
+            key = f"{ty_module}.{ty.name}"
+            found = _preload_class_get(self, key, sparse_state)
+            if replay_step is not None:
+                replay_step.read_class(key, found)
+            if found is not None and (
+                _class_type_module(found) == ty_module
+                or ty_module.split(".", 1)[0] in self.annotation_module_bindings
+            ):
+                return found
+        else:
+            # A qualified annotation identifies its owner. A missing
+            # module alias cannot be repaired by an unrelated local or
+            # uniquely preloaded class with the same leaf name.
+            found = _preload_class_get(self, ty.name, sparse_state)
+            if replay_step is not None:
+                replay_step.read_class(ty.name, found)
+            if found is not None:
+                return found
+        if not ty_module and not ty_fields and not ty_bases:
+            alias = self.type_aliases.get(ty.name)
+            if alias is not None and ty.name not in self._alias_resolving:
+                self._alias_resolving.add(ty.name)
+                try:
+                    return _resolve_preload_type_refs(self, alias, replay_step, sparse_state)
+                finally:
+                    self._alias_resolving.discard(ty.name)
+        fields = tuple(
+            (name, _resolve_preload_type_refs(self, field_ty, replay_step, sparse_state)) for name, field_ty in ty_fields
+        )
+        bases = tuple(_resolve_preload_type_refs(self, base, replay_step, sparse_state) for base in ty_bases)
+        if fields == ty_fields and bases == ty_bases:
+            return ty
+        return _make_class_type(ty.name, ty_module, fields, bases)
+    if isinstance(ty, ListType):
+        elem = _resolve_preload_type_refs(self, ty.elem, replay_step, sparse_state)
+        if elem == ty.elem:
+            return ty
+        return _make_list_type(elem)
+    if isinstance(ty, ValueArrayType):
+        elem = _resolve_preload_type_refs(self, ty.elem, replay_step, sparse_state)
+        if elem == ty.elem:
+            return ty
+        return ValueArrayType(name=ty.name, elem=elem, length=ty.length)
+    if isinstance(ty, DictType):
+        key = _resolve_preload_type_refs(self, ty.key, replay_step, sparse_state)
+        value = _resolve_preload_type_refs(self, ty.value, replay_step, sparse_state)
+        if key == ty.key and value == ty.value:
+            return ty
+        return _make_dict_type(key, value)
+    if isinstance(ty, TupleType):
+        elems = tuple(_resolve_preload_type_refs(self, e, replay_step, sparse_state) for e in ty.elems)
+        if elems == ty.elems:
+            return ty
+        return _make_tuple_type(ty.name, elems)
+    if isinstance(ty, FuncType):
+        params = tuple(_resolve_preload_type_refs(self, p, replay_step, sparse_state) for p in ty.params)
+        ret = _resolve_preload_type_refs(self, ty.ret, replay_step, sparse_state)
+        if params == ty.params and ret == ty.ret:
+            return ty
+        return _make_func_type(params, ret)
+    return ty
+
+
+def _preload_resolve_base_export(native_exports, owner: str, name: str, excluded_root: str = ""):
+    """Look up a local/re-exported or canonical qualified class identity."""
+    exported = None if excluded_root and owner == excluded_root else native_exports.get(owner, {}).get(name)
+    if isinstance(exported, dict) and exported.get("kind") == "class":
+        return owner, exported
+    module, separator, leaf = name.rpartition(".")
+    if separator and (not excluded_root or module != excluded_root):
+        exported = native_exports.get(module, {}).get(leaf)
+        if isinstance(exported, dict) and exported.get("kind") == "class":
+            return module, exported
+    return None
+
+
+def _preload_class_type_from_export(
+    ctx: _InferCtx,
+    module_name: str,
+    info: dict,
+    module_exports: dict,
+    memo: dict[tuple[str, str], ClassType],
+    bind_unique_preload_name: bool = False,
+    replay_step=None,
+    sparse_state=None,
+) -> ClassType:
+    class_name = info["class_name"]
+    owning_module = info.get("owning_module", module_name)
+    if not owning_module:
+        owning_module = module_name
+    if replay_step is not None:
+        replay_step.modules.add(module_name)
+        replay_step.modules.add(owning_module)
+    if ctx._record_preload_dependencies:
+        if module_name not in ctx._preload_dependency_modules:
+            ctx._preload_dependency_modules.append(module_name)
+        if owning_module not in ctx._preload_dependency_modules:
+            ctx._preload_dependency_modules.append(owning_module)
+    owner_exports = module_exports
+    if owning_module != module_name:
+        maybe_owner_exports = _preload_external_get(ctx, owning_module, sparse_state)
+        if maybe_owner_exports is not None:
+            owner_exports = maybe_owner_exports
+    key = (owning_module, class_name)
+    cached = memo.get(key) if sparse_state is None else sparse_state.get_memo(key)
+    if replay_step is not None:
+        replay_step.read_memo(key, cached)
+    if cached is not None:
+        if bind_unique_preload_name:
+            if sparse_state is None:
+                ctx.register_class_type(class_name, cached)
+            else:
+                sparse_state.register(class_name, cached)
+            if replay_step is not None:
+                replay_step.register(class_name, cached)
+        return cached
+
+    is_valueclass = bool(info.get("valueclass", False))
+    placeholder = _make_class_type(
+        class_name,
+        owning_module,
+        (),
+        (),
+        valueclass=is_valueclass,
+    )
+    if sparse_state is None:
+        memo[key] = placeholder
+    else:
+        sparse_state.set_memo(key, placeholder)
+    if replay_step is not None:
+        replay_step.write_memo(key, placeholder)
+
+    base_names = _py_ast_static_base_names_for_export(owning_module, class_name)
+    if not base_names:
+        base_names = tuple(info.get("base_names", ()))
+    bases: list[ClassType] = []
+    for base_name in base_names:
+        if replay_step is not None:
+            base_owner, separator, _leaf = base_name.rpartition(".")
+            if separator:
+                replay_step.modules.add(base_owner)
+        excluded_root = "" if sparse_state is None else sparse_state.root
+        resolved_base = _preload_resolve_base_export(ctx.external_exports, owning_module, base_name, excluded_root)
+        if resolved_base is not None:
+            base_module, base_info = resolved_base
+            bases.append(
+                _preload_class_type_from_export(
+                    ctx,
+                    base_module,
+                    base_info,
+                    ctx.external_exports[base_module],
+                    memo,
+                    replay_step=replay_step, sparse_state=sparse_state,
+                )
+            )
+        else:
+            bases.append(_make_class_type(base_name, owning_module, (), ()))
+
+    static_fields = _py_ast_static_fields_for_export(owning_module, class_name)
+    if not static_fields:
+        static_fields = _llvm_ir_static_fields_for_export(
+            owning_module, class_name
+        )
+    if static_fields:
+        field_type_map = {
+            fname: _preload_resolve_export_type_refs(
+                ctx,
+                owning_module,
+                owner_exports,
+                memo,
+                field_ty,
+                replay_step, sparse_state,
+            )
+            for fname, field_ty in static_fields
+        }
+    else:
+        field_type_map = {
+            fname: _preload_resolve_export_type_refs(
+                ctx,
+                owning_module,
+                owner_exports,
+                memo,
+                _annotation_to_type(decode_type(field_ty)),
+                replay_step, sparse_state,
+            )
+            for fname, field_ty in info.get("field_types", ())
+        }
+    field_names = tuple(info.get("field_names", ()))
+    if field_names:
+        fields = tuple(
+            (fname, field_type_map.get(fname, TYPE_DYN)) for fname in field_names
+        )
+    else:
+        fields = tuple(field_type_map.items())
+    cls_ty = _make_class_type(
+        class_name,
+        owning_module,
+        fields,
+        tuple(bases),
+        valueclass=is_valueclass,
+    )
+    if sparse_state is None:
+        memo[key] = cls_ty
+    else:
+        sparse_state.set_memo(key, cls_ty)
+    if replay_step is not None:
+        replay_step.write_memo(key, cls_ty)
+    # Resolving a qualified export does not execute an unqualified import.
+    # Only the unique preload's top-level binding may introduce a bare
+    # name here. It must use register_class_type's bare-then-qualified order
+    # for newly resolved classes, while recursive dependencies stay qualified
+    # and do not overwrite an ambiguous or same-named local class.
+    if bind_unique_preload_name:
+        if sparse_state is None:
+            ctx.register_class_type(class_name, cls_ty)
+        else:
+            sparse_state.register(class_name, cls_ty)
+        if replay_step is not None:
+            replay_step.register(class_name, cls_ty)
+    else:
+        class_key = owning_module + "." + class_name
+        if sparse_state is None:
+            ctx.class_types[class_key] = cls_ty
+        else:
+            sparse_state.set_class(class_key, cls_ty)
+        if replay_step is not None:
+            replay_step.write_class(class_key, cls_ty)
+    return cls_ty
+
+
+def _preload_resolve_export_type_refs(
+    ctx: _InferCtx,
+    module_name: str,
+    module_exports: dict,
+    memo: dict[tuple[str, str], ClassType],
+    ty: Type,
+    replay_step=None,
+    sparse_state=None,
+) -> Type:
+    if isinstance(ty, ClassType):
+        ty_module = _class_type_module(ty)
+        ty_fields = _class_type_fields(ty)
+        ty_bases = _class_type_bases(ty)
+        if ty_module and not ty_fields and not ty_bases:
+            if replay_step is not None:
+                replay_step.modules.add(ty_module)
+            qualified_exports = _preload_external_get(ctx, ty_module, sparse_state)
+            if qualified_exports is not None:
+                ref_info = qualified_exports.get(ty.name)
+                if isinstance(ref_info, dict) and ref_info.get("kind") == "class":
+                    return _preload_class_type_from_export(
+                        ctx, ty_module, ref_info, qualified_exports, memo,
+                        replay_step=replay_step, sparse_state=sparse_state,
+                    )
+        if (
+            (not ty_module or ty_module == module_name)
+            and not ty_fields
+            and not ty_bases
+        ):
+            ref_info = module_exports.get(ty.name)
+            if isinstance(ref_info, dict) and ref_info.get("kind") == "class":
+                return _preload_class_type_from_export(
+                    ctx,
+                    module_name,
+                    ref_info,
+                    module_exports,
+                    memo,
+                    replay_step=replay_step, sparse_state=sparse_state,
+                )
+        # An imported signature belongs to its defining module. Resolve its
+        # lexical class binding before looking at the consumer's type table.
+        if ty_module:
+            class_key = ty_module + "." + ty.name
+            found = _preload_class_get(ctx, class_key, sparse_state)
+            if replay_step is not None:
+                replay_step.read_class(class_key, found)
+            if found is not None and _class_type_module(found) == ty_module:
+                return found
+            # A provider's unresolved prefix is never a consumer import alias.
+            return ty
+        if replay_step is not None:
+            replay_step.safe = False
+        return _resolve_preload_type_refs(ctx, ty, replay_step, sparse_state)
+    if isinstance(ty, ListType):
+        elem = _preload_resolve_export_type_refs(
+            ctx, module_name, module_exports, memo, ty.elem, replay_step, sparse_state
+        )
+        if elem == ty.elem:
+            return ty
+        return _make_list_type(elem)
+    if isinstance(ty, DictType):
+        key = _preload_resolve_export_type_refs(ctx, module_name, module_exports, memo, ty.key, replay_step, sparse_state)
+        value = _preload_resolve_export_type_refs(
+            ctx,
+            module_name,
+            module_exports,
+            memo,
+            ty.value,
+            replay_step, sparse_state,
+        )
+        if key == ty.key and value == ty.value:
+            return ty
+        return _make_dict_type(key, value)
+    if isinstance(ty, TupleType):
+        elems = tuple(
+            _preload_resolve_export_type_refs(ctx, module_name, module_exports, memo, elem, replay_step, sparse_state)
+            for elem in ty.elems
+        )
+        if elems == ty.elems:
+            return ty
+        return _make_tuple_type(ty.name, elems)
+    if isinstance(ty, FuncType):
+        params = tuple(
+            _preload_resolve_export_type_refs(ctx, module_name, module_exports, memo, param, replay_step, sparse_state)
+            for param in ty.params
+        )
+        ret = _preload_resolve_export_type_refs(ctx, module_name, module_exports, memo, ty.ret, replay_step, sparse_state)
+        if params == ty.params and ret == ty.ret:
+            return ty
+        return _make_func_type(params, ret)
+    return ty
+
+
+def _preload_external_get(ctx, key, sparse_state):
+    if sparse_state is not None and key == sparse_state.root:
+        return None
+    return ctx.external_exports.get(key)
+
+
+def _preload_class_get(ctx, key, sparse_state):
+    if sparse_state is not None:
+        return sparse_state.get_class(key)
+    return ctx.class_types.get(key)
+
+
 class _PreloadReplayStep:
     """An exact global top-level resolver action, reusable under checked inputs."""
 
@@ -6022,6 +6396,266 @@ class _PreloadReplayStep:
         for key, value in self.class_writes.items():
             ctx.class_types[key] = value
         return True
+
+
+class _PreloadSparsePlan:
+    """Worker-local immutable baseline history; integer IDs, managed values."""
+    def __init__(self, replay_plan, global_by_key):
+        self.owner = replay_plan["owner"]
+        self.memo_ids = {}
+        self.class_ids = {}
+        self.names = []
+        self.namespaces = []
+        self.histories = []
+        self.readers = []
+        self.actions = {}
+        self.action_keys = {}
+        self.module_steps = {}
+        self.global_order = {}
+        self.end_ordinal: int = 0
+        self.global_by_key = global_by_key
+        self.encoded_types = replay_plan["encoded_types"]
+        self.extras = replay_plan["actions"][1]
+        position = 0
+        for key in global_by_key:
+            self.global_order[key] = position
+            position += 1
+        for extra_rows in self.extras.values():
+            for row in extra_rows:
+                self.end_ordinal = max(self.end_ordinal, row[0] + 1)
+        for row in replay_plan["actions"][0]:
+            index, name, module_name, info, module_exports = row
+            self.end_ordinal = max(self.end_ordinal, index + 1)
+            self.actions[index] = row
+            step = replay_plan["steps"][name]
+            for owner in step.modules:
+                self.module_steps.setdefault(owner, []).append(index)
+            for key in step.memo_reads:
+                self.readers[self.key_id(0, key)].append(index)
+            for key in step.class_reads:
+                self.readers[self.key_id(1, key)].append(index)
+            keys = []
+            pos = 0
+            for key, value in step.memo_writes.items():
+                key_id = self.key_id(0, key)
+                self.histories[key_id].append((index, pos, value))
+                keys.append(key_id)
+                pos += 1
+            pos = 0
+            for key, value in step.class_writes.items():
+                key_id = self.key_id(1, key)
+                self.histories[key_id].append((index, pos, value))
+                keys.append(key_id)
+                pos += 1
+            self.action_keys[index] = keys
+
+    def key_id(self, namespace: int, key) -> int:
+        ids = self.memo_ids if namespace == 0 else self.class_ids
+        found = ids.get(key)
+        if found is not None:
+            return found
+        key_id = len(self.names)
+        ids[key] = key_id
+        self.names.append(key)
+        self.namespaces.append(namespace)
+        self.histories.append([])
+        self.readers.append([])
+        return key_id
+
+
+class _PreloadSparseRun:
+    def __init__(self, plan, root: str):
+        self.plan = plan
+        self.root = root
+        self.current: int = -1
+        self.processed = set()
+        self.queued = set()
+        self.pending: list[int] = []
+        self.changed = {}
+        self.touched = set()
+        self.writes = {}
+        self.positions = {}
+        self.memo_pos: int = 0
+        self.class_pos: int = 0
+
+    def schedule(self, index: int) -> None:
+        if index in self.queued:
+            return
+        self.queued.add(index)
+        # Reverse ordered small worklist; pop the smallest ordinal.
+        lo = 0
+        hi = len(self.pending)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if self.pending[mid] > index:
+                lo = mid + 1
+            else:
+                hi = mid
+        self.pending.insert(lo, index)
+
+    def latest_baseline(self, key_id: int, skip_processed: bool):
+        history = self.plan.histories[key_id]
+        lo = 0
+        hi = len(history)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if history[mid][0] < self.current:
+                lo = mid + 1
+            else:
+                hi = mid
+        pos = lo - 1
+        while pos >= 0:
+            row = history[pos]
+            if not skip_processed or row[0] not in self.processed:
+                return row
+            pos -= 1
+        return None
+
+    def latest(self, key_id: int):
+        baseline = self.latest_baseline(key_id, True)
+        changed = self.changed.get(key_id)
+        if changed and (baseline is None or changed[-1][0] > baseline[0]):
+            return changed[-1][2]
+        if baseline is not None:
+            return baseline[2]
+        return None
+
+    def read(self, namespace: int, key):
+        key_id = self.plan.key_id(namespace, key)
+        value = self.writes.get(key_id)
+        if value is not None:
+            return value
+        return self.latest(key_id)
+
+    def write(self, namespace: int, key, value) -> None:
+        key_id = self.plan.key_id(namespace, key)
+        if key_id not in self.writes:
+            if namespace == 0:
+                self.positions[key_id] = self.memo_pos
+                self.memo_pos += 1
+            else:
+                self.positions[key_id] = self.class_pos
+                self.class_pos += 1
+        self.writes[key_id] = value
+
+    def get_memo(self, key):
+        return self.read(0, key)
+
+    def set_memo(self, key, value) -> None:
+        self.write(0, key, value)
+
+    def get_class(self, key):
+        return self.read(1, key)
+
+    def set_class(self, key, value) -> None:
+        self.write(1, key, value)
+
+    def register(self, key, ty) -> None:
+        self.set_class(key, ty)
+        self.set_class(ty.name, ty)
+        module = _class_type_module(ty)
+        if module:
+            self.set_class(module + "." + ty.name, ty)
+
+    def begin(self, index: int) -> None:
+        self.current = index
+        self.writes = {}
+        self.positions = {}
+        self.memo_pos = 0
+        self.class_pos = 0
+
+    def finish(self) -> None:
+        index = self.current
+        old_keys = self.plan.action_keys.get(index, ())
+        for key_id, value in self.writes.items():
+            self.changed.setdefault(key_id, []).append((index, self.positions[key_id], value))
+        self.processed.add(index)
+        all_keys = set(old_keys)
+        all_keys.update(self.writes)
+        for key_id in all_keys:
+            self.touched.add(key_id)
+            # Compare the action's final old write, not earlier prefix state.
+            old = None
+            history = self.plan.histories[key_id]
+            for row in history:
+                if row[0] == index:
+                    old = row[2]
+                    break
+            new = self.writes.get(key_id)
+            if old is new:
+                continue
+            for reader in self.plan.readers[key_id]:
+                if reader > index:
+                    self.schedule(reader)
+
+    def result(self):
+        self.current = self.plan.end_ordinal
+        drops = []
+        sets = []
+        encode_memo = {}
+        for key_id in self.touched:
+            if self.plan.namespaces[key_id] != 1:
+                continue
+            key = self.plan.names[key_id]
+            value = self.latest(key_id)
+            order = self.plan.global_order.get(key)
+            if value is None:
+                if order is not None:
+                    drops.append((order, key))
+                continue
+            cached = self.plan.encoded_types.get(id(value))
+            if cached is not None and cached[0] is value:
+                descriptor = cached[1]
+            else:
+                descriptor = encode_type_memo(value, encode_memo)
+            if self.plan.global_by_key.get(key) == descriptor:
+                continue
+            first = None
+            for row in self.plan.histories[key_id]:
+                if row[0] not in self.processed:
+                    first = (row[0], row[1])
+                    break
+            added = self.changed.get(key_id)
+            if added:
+                candidate = (added[0][0], added[0][1])
+                if first is None or candidate < first:
+                    first = candidate
+            if first is None:
+                raise ValueError("missing sparse preload insertion position")
+            sets.append((first, key, descriptor))
+        drops.sort()
+        sets.sort()
+        return tuple(row[1] for row in drops), tuple((row[1], row[2]) for row in sets)
+
+
+def _sparse_preload_root_delta(external_exports, root, plan):
+    if plan.owner is not external_exports:
+        return None
+    state = _PreloadSparseRun(plan, root)
+    extra = {}
+    for row in plan.extras.get(root, ()):
+        extra[row[0]] = row
+        state.schedule(row[0])
+    for index in plan.module_steps.get(root, ()):
+        state.schedule(index)
+    if not state.pending:
+        return (), ()
+    ctx = _InferCtx(Module(name="", body=()), external_exports=external_exports)
+    memo = {}
+    while state.pending:
+        index = state.pending.pop()
+        row = extra.get(index)
+        if row is None:
+            row = plan.actions[index]
+        state.begin(index)
+        if row[2] != root:
+            _preload_class_type_from_export(ctx, row[2], row[3], row[4], memo,
+                                    bind_unique_preload_name=True, sparse_state=state)
+        state.finish()
+    if ctx.class_types or memo:
+        # Future unsupported direct mutations must take the existing dense path.
+        return None
+    return state.result()
 
 
 def _preload_replay_actions(external_exports):
@@ -6240,6 +6874,10 @@ def build_unique_external_class_preload(external_exports, replay_plan=None):
         _preload_unique_external_classes(ctx)
     else:
         _preload_unique_external_classes(ctx, replay_steps, True)
+    return _encode_preload_context(ctx, replay_plan)
+
+
+def _encode_preload_context(ctx, replay_plan):
     descriptors = []
     descriptor_ids = {}
     identity_ids = {}
@@ -6272,6 +6910,26 @@ def build_unique_external_class_preload(external_exports, replay_plan=None):
         "keys": tuple(key_rows),
         "dependencies": tuple(sorted(ctx._preload_dependency_modules)),
     }
+
+
+def _build_worker_sparse_preload(external_exports):
+    """Only the owned fresh empty-module worker may use private replay."""
+    ctx = _InferCtx(Module(name="", body=()), external_exports=external_exports)
+    ctx._record_preload_dependencies = True
+    steps = {}
+    actions = _preload_replay_actions(external_exports)
+    replay_plan = {"owner": external_exports, "steps": steps, "actions": actions}
+    memo = {}
+    for row in actions[0]:
+        ordinal, name, module_name, info, module_exports = row
+        step = _PreloadReplayStep(module_name, info)
+        steps[name] = step
+        _preload_class_type_from_export(
+            ctx, module_name, info, module_exports, memo,
+            bind_unique_preload_name=True, replay_step=step,
+        )
+    global_by_key = preload_global_by_key(_encode_preload_context(ctx, replay_plan))
+    return global_by_key, replay_plan, _PreloadSparsePlan(replay_plan, global_by_key)
 
 
 def build_unique_external_class_preload_index(external_exports, root_deltas=None):
