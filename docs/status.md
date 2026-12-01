@@ -8537,8 +8537,9 @@ in the relevant section or issue and removes the entry.
 
    - 2026-12-01 current native observed sealed pool actual regression test body PASS, compile/run guard COMPLETE194.812s peak564535296B. Real one-function owned parsed/encoded PIDX, two exclusive calibration processes followed by two overlapping FE peers (six distinct native PIDs total), exact token/receipt SHA, retire all input sidecars; no host fallback (empty PATH and invalid host executable), no libpython. PCO bytes synthetic; no backend throughput or full bootstrap claim. Add this integration test to existing two-worker compile-heavy batch policy, no gate or resource cap change. Release claim.
 
+   - 2026-12-01 #675 Source ci-contracts ordinary real-child observer fails fixed 512MiB budget due inherited Linux getrusage high water across fork/exec. Local actual parent live220MiB causes child ru_maxrss237932KiB but VmHWM10504KiB; new real regression baseline red child before16838656/reported114003968/after16904192B. Exact former test red at parent222088KiB reservation418490368B vs available175235072B; candidate Linux host own-image VmHWM, fallback old high-water on absent procfs and unchanged Darwin/Windows. Independent guard still accounts pre-exec current tree; no gate/limit relax. Real exact former test green at parent215804KiB, new real regression and ten focused actual bodies/fallback checks PASS, guard COMPLETE3.141s peak220999680B. No full Stage1 speed claim. Release claim.
+
    Claims:
-   - Linux host worker process-image RSS attribution: Codex, Linux, 2026-12-01T04:23Z, area host-resource-rss
    - Stage2 complementary same-IR container/TLS backend static attribution: Codex, Linux, 2026-11-27T01:41Z, area selfhost-cross-backend
 9. **Then: review this mechanism.** Maintainer decision of 2026-11-22: once
    pcc's kernel is stable, the "推进" mechanism in AGENTS.md and this work

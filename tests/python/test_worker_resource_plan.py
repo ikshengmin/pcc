@@ -2516,3 +2516,43 @@ def test_stage1_host_observer_refuses_no_matching_pool_or_truncation(tmp_path, m
                 pool.run_resource_worker_processes(commands, tasks, 1, 512*MIB, observations=[])
         assert state['retired'] == [100, 101]
         assert all(sys.monitoring.get_tool(i) != 'pcc-stage1-admission' for i in range(6))
+
+
+@pytest.mark.pcc_gate(platforms=("linux",))
+def test_host_linux_worker_rss_belongs_to_exec_image(tmp_path):
+    """A child image must not inherit its parent's pre-exec RSS high water."""
+    parent = r'''
+import json
+import subprocess
+import sys
+
+resident = bytearray(96 * 1024 * 1024)
+for index in range(0, len(resident), 4096):
+    resident[index] = 1
+child = """
+import json
+import resource
+from pcc.frontends.python import pipeline_frontend_workers as workers
+
+def image_peak():
+    with open('/proc/self/status', encoding='ascii') as stream:
+        for row in stream:
+            if row.startswith('VmHWM:'):
+                return int(row.split()[1]) * 1024
+    raise AssertionError('Linux image high water unavailable')
+
+before = image_peak()
+reported = workers._worker_peak_rss_bytes()
+after = image_peak()
+print(json.dumps([before, reported, after,
+                  resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024]))
+"""
+result = subprocess.run([sys.executable, "-B", "-c", child], process_group=0,
+                        check=True, text=True, capture_output=True, timeout=10)
+assert resident[0] == 1
+print(result.stdout, end="")
+'''
+    result = subprocess.run([sys.executable, "-B", "-c", parent],
+                            check=True, capture_output=True, text=True, timeout=20)
+    before, reported, after, raw = json.loads(result.stdout)
+    assert 0 < before <= reported <= after, (before, reported, after, raw)
