@@ -915,8 +915,9 @@ def test_execution_inventory_uses_controller_policy_not_worker_local_n0(tmp_path
         tmp_path / "legacy", monkeypatch, platform="macos-arm64", worker="gw0", scoped=False)
     assert witness is None and selected == original
     assert [item.nodeid for item in selected] == [native + "@shared-original", reference + "@shared-original"]
-    # Every real Go consumer retains the legacy mutex when the inventory
-    # plugin is absent. Feed the source markers to the pinned stock xdist hook.
+    # Every grouped Go consumer retains the legacy mutex when the inventory
+    # plugin is absent; the standalone Apple shift node remains ungrouped.
+    # Feed the source markers to the pinned stock xdist hook.
     from tests.test_ci_validation_owners import go_darwin_rows
     from xdist.remote import WorkerInteractor
     go_rows = go_darwin_rows()
@@ -943,16 +944,20 @@ def test_execution_inventory_uses_controller_policy_not_worker_local_n0(tmp_path
                                   getoption=lambda name: False if name == "collectonly" else None)
     WorkerInteractor.pytest_collection_modifyitems(None, stock_config, legacy_items)
     assert [item.nodeid for item in legacy_items] == [
-        entry["canonical_nodeid"] + "@go-darwin-native" for entry in go_rows]
+        entry["canonical_nodeid"] + ("@go-darwin-native" if entry["groups"] else "")
+        for entry in go_rows]
     assert all([mark.kwargs for mark in item.iter_markers("xdist_group")] ==
-               [{"name": "go-darwin-native"}] for item in legacy_items)
+               ([{"name": "go-darwin-native"}] if entry["groups"] else [])
+               for item, entry in zip(legacy_items, go_rows))
     changed = inventory.apply_source_groups(source_items)
     assert len(changed) == 5
     WorkerInteractor.pytest_collection_modifyitems(None, stock_config, source_items)
     assert [item.nodeid for item in source_items] == [
-        entry["canonical_nodeid"] + "@" + entry["groups"][0] for entry in go_rows]
+        entry["canonical_nodeid"] + ("@" + entry["groups"][0] if entry["groups"] else "")
+        for entry in go_rows]
     assert all([mark.kwargs for mark in item.iter_markers("xdist_group")] ==
-               [{"name": "go-darwin-native"}] for item in legacy_items)
+               ([{"name": "go-darwin-native"}] if entry["groups"] else [])
+               for item, entry in zip(legacy_items, go_rows))
 
     for drift in ("marker", "suffix"):
         with pytest.raises(pytest.UsageError, match="source group"):

@@ -1670,7 +1670,18 @@ in the relevant section or issue and removes the entry.
    Stage1 speed claim, no candidate source included in this checkpoint.
 
    Claims:
-   - Source CI-contracts Go standalone owner model: Codex, Linux, 2026-12-01T11:22Z, area ci-contract-model
+   2026-12-01 #677 Source ci-contracts ordinary: artifact15469987964
+   SHA256 cbb15cbecb35808c4ad6315e8cd09d94901a4bf81dd5b2c7f83417400a31c8e7,
+   3362 passed, 3 actual failures. All three reproduced before edit on
+   exact tests and owner source. The standalone Apple shift node is the
+   sixth Mac-owned Go obligation, with no xdist group or pcc_gate; modeled
+   scheduling now retains its canonical node ID, keeps the original five
+   grouped overrides, and models six owner obligations (including negative
+   deselection). No production ownership, gate, test inventory or resource
+   cap change. Three target tests green; entire coverage/owner suites plus
+   stock xdist model 95 passed on Linux. Hosted requalification pending.
+   Release claim. [skip ci].
+
    2026-12-01 guarded native Stage2 codegen admission: completed five
    real same-image two-module A/B pairs on #676 Linux x64 pcc1 (class_gen,
    elf_x86_64, captured real compiler inputs, isolated CPython fixture driver;
