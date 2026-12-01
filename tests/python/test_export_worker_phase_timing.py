@@ -6,7 +6,7 @@ import re
 import pytest
 
 from pcc.frontends.python import pipeline
-from pcc.frontends.python import pipeline_frontend_worker_execution as execution
+from pcc.frontends.python import pipeline_frontend_metadata_worker as execution
 from pcc.frontends.python import pipeline_profile
 
 
@@ -188,3 +188,120 @@ def test_actual_owned_batch_export_wire_unchanged(monkeypatch, tmp_path, capsys)
         "export_worker_owned_metadata", "export_worker_dependencies",
         "export_worker_function_objects", "export_worker_native_wire",
         "export_worker_reexport_wire"]
+
+
+def test_actual_lift_split_and_summary_wire_unchanged(monkeypatch, tmp_path, capsys):
+    manifest = _manifest(tmp_path)
+    (tmp_path / "a.py").write_text("value = len\n", encoding="utf-8")
+    (tmp_path / "b.py").write_text("constant = 42\n", encoding="utf-8")
+    monkeypatch.delenv("PCC_STAGE1_CHECKPOINT_STAGE", raising=False)
+    monkeypatch.delenv("PCC_PY_FRONTEND_WORKER_TIMING", raising=False)
+    assert pipeline._run_python_multi_export_worker(manifest) == 0
+    export_path = (tmp_path / "worker.tsv").read_text().split("\t")[1]
+    summary_manifest = dict(manifest, exports_path=export_path,
+                            result_path=str(tmp_path / "summary.tsv"))
+    assert pipeline._run_python_multi_summary_worker(summary_manifest) == 0
+    snapshots = {path: path.read_bytes() for directory in ("ast", "exports")
+                 for path in (tmp_path / directory).iterdir()}
+    result = (tmp_path / "summary.tsv").read_bytes()
+    assert capsys.readouterr().err == ""
+    monkeypatch.setenv("PCC_PY_FRONTEND_WORKER_TIMING", "1")
+    assert pipeline._run_python_multi_export_worker(manifest) == 0
+    assert pipeline._run_python_multi_summary_worker(summary_manifest) == 0
+    assert all(path.read_bytes() == before for path, before in snapshots.items())
+    assert (tmp_path / "summary.tsv").read_bytes() == result
+    phases = _phases(capsys.readouterr().err)
+    names = [name for name, *_ in phases]
+    lift_names = [name for name in names if name.startswith("lift_")
+                  or name == "build_closed_world_context_lift_raw"]
+    assert lift_names == [
+        "build_closed_world_context_lift_raw", "lift_finish_constant_fold",
+        "lift_builtin_raw_check", "lift_builtin_discovery", "lift_builtin_injection",
+        "build_closed_world_context_lift_raw", "lift_finish_constant_fold",
+        "lift_builtin_raw_check", "lift_builtin_discovery",
+    ]
+    summary_names = [name for name in names if name.startswith("summary_worker_")]
+    assert summary_names == ["summary_worker_exports_read"] + [
+        "summary_worker_ast_read", "summary_worker_effect_build",
+        "summary_worker_wire_write"] * 2
+    for group in (lift_names, summary_names):
+        selected = [p for p in phases if p[0] in group]
+        assert all(end >= start and elapsed == end - start
+                   for _, start, end, elapsed in selected)
+        assert all(a[2] <= b[1] for a, b in zip(selected, selected[1:]))
+
+
+def test_lift_raw_module_does_not_emit_absent_discovery(monkeypatch, capsys):
+    from pcc.frontends.python import py_lift
+    monkeypatch.setenv("PCC_PY_FRONTEND_WORKER_TIMING", "1")
+    raw = py_lift.pp.parse("__pcc_freestanding__ = True\n", filename="raw.py")
+    module = py_lift.lift_module(raw, "raw.py", "raw")
+    finished = py_lift.finish_lifted_module(module)
+    assert finished.name == module.name
+    assert [p[0] for p in _phases(capsys.readouterr().err)] == [
+        "lift_finish_constant_fold", "lift_builtin_raw_check"]
+
+
+@pytest.mark.parametrize("flag", ["0", "1"])
+def test_lift_and_summary_optional_clock_failure_preserves_callbacks(
+    flag, monkeypatch, tmp_path, capsys,
+):
+    from pcc.frontends.python import py_lift
+    monkeypatch.setenv("PCC_PY_FRONTEND_WORKER_TIMING", flag)
+    clock_reads = []
+    def unavailable():
+        clock_reads.append(True)
+        raise OSError("clock unavailable")
+    monkeypatch.setattr(pipeline_profile, "profile_now_ms", unavailable)
+    raw = py_lift.pp.parse("value = len\n", filename="value.py")
+    module = py_lift.lift_module(raw, "value.py", "value")
+    finished = py_lift.finish_lifted_module(module)
+    assert finished.body[-1] is module.body[-1]
+    ast_obj, exports, summary = object(), {}, object()
+    calls = []
+    def read_exports(path):
+        calls.append("exports")
+        assert path == "exports"
+        return exports, {}
+    def read_ast(path):
+        calls.append("ast")
+        assert path.endswith("module_0.json")
+        return ast_obj
+    def build_summary(ast, module_name, actual):
+        calls.append("build")
+        assert ast is ast_obj and actual is exports and module_name == "value"
+        return summary
+    def write_summary(path, actual):
+        calls.append("write")
+        assert path.endswith("summary_0.wire") and actual is summary
+    manifest = {"assigned_indices": [0], "module_names": ["value"],
+                "ast_dir": str(tmp_path), "exports_path": "exports",
+                "ir_dir": str(tmp_path), "result_path": str(tmp_path / "summary.tsv")}
+    assert execution.run_summary_worker(
+        manifest, read_native_exports_wire=read_exports, read_ast_wire=read_ast,
+        build_effect_summary=build_summary, write_effect_summary=write_summary) == 0
+    assert calls == ["exports", "ast", "build", "write"]
+    assert bool(clock_reads) is (flag == "1")
+    assert capsys.readouterr().err == ""
+
+
+
+def test_lift_timing_helpers_match_real_export_abi():
+    from pathlib import Path
+
+    from pcc.frontends.python.codegen.layer1_support import _default_native_module_exports
+    from pcc.frontends.python.pipeline_context import build_closed_world_context
+
+    name = "pcc.frontends.python.pipeline_profile"
+    source = str(Path(pipeline_profile.__file__).resolve())
+    _, actual, _ = build_closed_world_context([source], [name], merge_exports=False)
+    declared = _default_native_module_exports("pcc.frontends.python.py_lift")[name]
+    assert set(declared) == {"_stream_timing_enabled", "profile_begin", "profile_end"}
+    for fn, info in declared.items():
+        real = actual[name][fn]
+        for key in ("kind", "return_ty", "param_types", "box_int_abi"):
+            assert info[key] == real[key]
+        assert [{k: v for k, v in arg.items() if k != "default"}
+                for arg in info["call_sig"]] == [
+            {k: v for k, v in arg.items() if k != "default"}
+            for arg in real["call_sig"]]

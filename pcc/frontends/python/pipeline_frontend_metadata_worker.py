@@ -7,6 +7,7 @@ import sys
 import time
 
 from pcc.frontends.python.worker_resource_plan import publish_worker_resource
+from pcc.frontends.python.pipeline_profile import _stream_timing_enabled
 
 
 def run_export_worker(
@@ -218,10 +219,23 @@ def _write_one_effect_summary(
     # Keep AST and analysis temporaries within one invocation. A process can
     # amortize imports/export decoding without owning a batch of live ASTs.
     ast_path = os.path.join(ast_dir, "module_" + str(index) + ".json")
+    timing = _stream_timing_enabled()
+    if timing:
+        from pcc.frontends.python.pipeline_profile import profile_begin, profile_end
+
+        started = profile_begin(None)
     ast_module = read_ast_wire(ast_path)
+    if timing:
+        profile_end(None, "summary_worker_ast_read", started, None)
+        started = profile_begin(None)
     summary = build_effect_summary(ast_module, module_name, native_exports)
+    if timing:
+        profile_end(None, "summary_worker_effect_build", started, None)
+        started = profile_begin(None)
     summary_path = os.path.join(ir_dir, "summary_" + str(index) + ".wire")
     write_effect_summary(summary_path, summary)
+    if timing:
+        profile_end(None, "summary_worker_wire_write", started, None)
     return "SUMMARY\t" + str(index) + "\t" + module_name + "\t" + summary_path + "\n"
 
 
@@ -246,7 +260,14 @@ def run_summary_worker(
     exports_path = str(manifest.get("exports_path", "") or "")
     if not ast_dir or not exports_path:
         raise ValueError("frontend summary worker inputs are missing")
+    timing = _stream_timing_enabled()
+    if timing:
+        from pcc.frontends.python.pipeline_profile import profile_begin, profile_end
+
+        started = profile_begin(None)
     native_exports, _derived = read_native_exports_wire(exports_path)
+    if timing:
+        profile_end(None, "summary_worker_exports_read", started, None)
     ir_dir = str(manifest["ir_dir"])
     with open(str(manifest["result_path"]), "w", encoding="utf-8") as stream:
         for index in assigned_indices:

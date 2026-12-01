@@ -833,6 +833,22 @@ def _populate_static_native_exports_2(out):
             ("dyn",), (("dyn",),), (_export_arg("body", ("dyn",)),),
         ),
     }
+    # The opt-in lifter phase timings use the existing stream owner. Match
+    # its ordinary boxed Python-int ABI even in standalone compilation.
+    out["pcc.frontends.python.pipeline_profile"] = {
+        "_stream_timing_enabled": _function_export(("bool",), (), ()),
+        "profile_begin": _function_export(
+            ("int", 64, True), (("dyn",),),
+            (_export_arg("profile"),), box_int_abi=True,
+        ),
+        "profile_end": _function_export(
+            ("none",), (("dyn",), ("str",), ("int", 64, True), ("str",)),
+            (_export_arg("profile"), _export_arg("name", ("str",)),
+             _export_arg("start_ms", ("int", 64, True)),
+             _export_arg("detail", ("str",), has_default=True)),
+            box_int_abi=True,
+        ),
+    }
     out["pcc.frontends.python.py_lift"] = {
         "parse_and_lift": _function_export(
             ("dyn",),

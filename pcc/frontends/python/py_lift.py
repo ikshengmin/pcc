@@ -32,6 +32,7 @@ from pcc.frontends.python.builtin_function_values import inject_builtin_function
 from pcc.frontends.python.class_body_statements import lower_class_body_statements
 from pcc.frontends.python.method_decorators import split_general_method_decorators
 from pcc.frontends.python import py_parse as pp
+from pcc.frontends.python.pipeline_profile import profile_begin, profile_end, _stream_timing_enabled
 
 _DYN = pa.DynType("dyn")
 
@@ -1436,7 +1437,12 @@ def finish_lifted_module(lifted: pa.Module) -> pa.Module:
     (freestanding and runtime-port modules have none). Every path that lifts
     a module for compilation must finish it here.
     """
-    return inject_builtin_function_values(fold_module_int_constants(lifted))
+    if not _stream_timing_enabled():
+        return inject_builtin_function_values(fold_module_int_constants(lifted))
+    started = profile_begin(None)
+    folded = fold_module_int_constants(lifted)
+    profile_end(None, "lift_finish_constant_fold", started, None)
+    return inject_builtin_function_values(folded)
 
 
 # Stable reader identity for the synchronous dependency-discovery pair only.

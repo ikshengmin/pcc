@@ -172,7 +172,14 @@ def build_closed_world_context(
             )
         _profile_end(profile, "build_closed_world_context_parse", parse_t, mod_name)
         lift_t = _profile_begin(profile)
-        if lift_index_set is None or module_index in lift_index_set:
+        if profile is not None or lift_t:
+            if lift_index_set is None or module_index in lift_index_set:
+                ast_mod = _lift_module(raw_mod, src, mod_name)
+            else:
+                ast_mod = _closed_world_shallow_lift_module(raw_mod, src, mod_name)
+            _profile_end(profile, "build_closed_world_context_lift_raw", lift_t, mod_name)
+            ast_mod = _finish_lifted_module(ast_mod)
+        elif lift_index_set is None or module_index in lift_index_set:
             ast_mod = _finish_lifted_module(_lift_module(raw_mod, src, mod_name))
         else:
             ast_mod = _finish_lifted_module(_closed_world_shallow_lift_module(raw_mod, src, mod_name))

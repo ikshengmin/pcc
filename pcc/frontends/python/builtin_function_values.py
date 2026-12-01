@@ -15,6 +15,7 @@ one object per name: ``len is len`` across every compiled module.
 from __future__ import annotations
 
 from pcc.frontends.python import py_parse as pp
+from pcc.frontends.python.pipeline_profile import profile_begin, profile_end, _stream_timing_enabled
 from pcc.frontends.python.pipeline_ast_wire import _py_ast_field_names, _py_ast_field_value, _py_ast_node_replace
 from pcc.frontends.python.py_ast import (
     Assign, Attr, BoolLit, Call, FuncDef, ImportFrom, ListExpr, Module, Name,
@@ -403,12 +404,24 @@ def _declares_raw_module(module: Module) -> bool:
 
 def inject_builtin_function_values(module: Module) -> Module:
     """Add the wrapper (and helper) definitions ``module`` references."""
-    if _declares_raw_module(module):
+    timing = _stream_timing_enabled()
+    if timing:
+        started = profile_begin(None)
+    raw_module = _declares_raw_module(module)
+    if timing:
+        profile_end(None, "lift_builtin_raw_check", started, None)
+    if raw_module:
         return module
     found: set = set()
+    if timing:
+        started = profile_begin(None)
     _referenced_builtin_values(module.body, found)
+    if timing:
+        profile_end(None, "lift_builtin_discovery", started, None)
     if not found:
         return module
+    if timing:
+        started = profile_begin(None)
     helpers: list = []
     wrappers: list = []
     for name in sorted(found):
@@ -418,4 +431,7 @@ def inject_builtin_function_values(module: Module) -> Module:
                 helpers.append(helper)
         wrappers.append(_parse_function(BUILTIN_VALUE_PREFIX + name, source))
     definitions = [_parse_function(BUILTIN_HELPER_PREFIX + helper, _HELPERS[helper]) for helper in helpers]
-    return _py_ast_node_replace(module, {"body": tuple(definitions) + tuple(wrappers) + tuple(module.body)})
+    result = _py_ast_node_replace(module, {"body": tuple(definitions) + tuple(wrappers) + tuple(module.body)})
+    if timing:
+        profile_end(None, "lift_builtin_injection", started, None)
+    return result
