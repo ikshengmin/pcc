@@ -549,3 +549,48 @@ def test_indexed_module_reader_slices_only_selected_payload_rows(tmp_path):
     assert order == ("root", "dep", "unrelated")
     assert all(isinstance(value, str) for value in (*preloads.values(), *modules.values()))
     assert len(observed) == 6
+
+
+def test_owned_wire_fused_references_match_compatibility_scan():
+    key = pipeline_exports._EXPORT_DEFAULT_WIRE_KEY
+    raw = {
+        "owner.key": {"nested": ["owner.value", "owner.value", False, 2]},
+        "other": [{"owner.nested": ["owner.key"]}],
+        "default": {key: "str", "value": "owner.hidden"},
+        "ignored": {key: "complex", "payload": "owner.hidden"},
+    }
+    known = {"owner.key", "owner.value", "owner.nested", "owner.hidden"}
+    baseline = pipeline_exports._native_export_from_owned_wire(json.loads(json.dumps(raw)))
+    expected = []
+    pipeline_exports._native_export_wire_module_references(baseline, known, expected)
+    private = json.loads(json.dumps(raw))
+    actual = []
+    result = pipeline_exports._native_export_from_owned_wire_collect_refs(
+        private, known, set(), actual,
+    )
+    assert result is private
+    assert result == baseline
+    assert set(actual) == set(expected) == {"owner.key", "owner.value", "owner.nested"}
+    assert len(actual) == len(set(actual))
+
+
+def test_indexed_fused_reference_closure_matches_legacy_order_and_preload(tmp_path):
+    # Different pending discovery order is harmless: publication uses the
+    # original module inventory, not traversal order.
+    exports = {
+        "z": {"refer": {"kind": "opaque", "values": ("b", "a")}},
+        "a": {"ref": {"nested": ("c",)}},
+        "b": {"ref": {"a": "c"}},
+        "c": {},
+        "unrelated": {},
+    }
+    path = tmp_path / "wire"
+    pipeline_exports._write_native_exports_wire(
+        path, exports, {}, module_dependencies={"z": ("b",)},
+        unique_class_preload_index=type_infer.build_unique_external_class_preload_index(exports),
+    )
+    selected, derived, preload, indexed = pipeline_exports._read_native_exports_wire_for_module(path, "z")
+    assert tuple(selected) == ("z", "a", "b", "c")
+    assert selected == {name: exports[name] for name in selected}
+    assert derived == {} and indexed
+    assert preload is not None

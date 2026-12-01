@@ -1520,6 +1520,38 @@ def _native_export_from_owned_wire(value):
     return value
 
 
+def _native_export_from_owned_wire_collect_refs(value, known_modules, seen, out):
+    """Consume a plain JSON shard and find its conservative module references.
+
+    Only private tree nodes from json.loads enter this path. The final closure
+    is published in module_order, independent of the order in which its work
+    list discovers references. Default markers become opaque AST nodes, as in
+    the compatibility conversion followed by the reference scan.
+    """
+    if isinstance(value, dict):
+        if _EXPORT_DEFAULT_WIRE_KEY in value:
+            return _export_default_from_wire(value)
+        for key, item in value.items():
+            # JSON object keys are always strings.
+            if key in known_modules and key not in seen:
+                seen.add(key)
+                out.append(key)
+            value[key] = _native_export_from_owned_wire_collect_refs(
+                item, known_modules, seen, out,
+            )
+        return value
+    if isinstance(value, list):
+        for index in range(len(value)):
+            value[index] = _native_export_from_owned_wire_collect_refs(
+                value[index], known_modules, seen, out,
+            )
+        return tuple(value)
+    if isinstance(value, str) and value in known_modules and value not in seen:
+        seen.add(value)
+        out.append(value)
+    return value
+
+
 def _native_export_wire_module_references(value, known_modules, out) -> None:
     """Collect conservative module-name references from one decoded shard.
 
@@ -1928,9 +1960,11 @@ def _read_indexed_native_exports_wire(text: str, root_module: str = ""):
             raise ValueError(
                 "indexed frontend native exports reference missing module"
             )
+        referenced = []
         try:
-            module_exports = _native_export_from_owned_wire(
-                json.loads(_indexed_module_row_payload(row))
+            module_exports = _native_export_from_owned_wire_collect_refs(
+                json.loads(_indexed_module_row_payload(row)), known_modules,
+                set(), referenced,
             )
         except Exception as exc:
             raise ValueError(
@@ -1954,12 +1988,6 @@ def _read_indexed_native_exports_wire(text: str, root_module: str = ""):
                 )
             if dependency not in selected:
                 pending.append(dependency)
-        referenced = []
-        _native_export_wire_module_references(
-            module_exports,
-            known_modules,
-            referenced,
-        )
         for export_name, info in module_exports.items():
             if not isinstance(info, dict) or info.get("kind") != "class":
                 continue
