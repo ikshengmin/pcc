@@ -8406,8 +8406,36 @@ in the relevant section or issue and removes the entry.
    priority: guard5334.789s/1959493632B, raw2847866416 vs2560016384,
    ledger_retained459137760, no OS OOM. No new full CI; release.
 
+   2026-12-01 #674 Mac cold Stage1 real failure: artifact15447628981
+   SHA2d98dfb4..., guard5334.789s/1959493632B, return1, all 747 FE/BE
+   pairs retired; link refused detached merge metadata raw2847866416
+   against2560016384, ledger_retained459137760. Not OOM or timeout.
+   Actual ARM host Stage1 747 codegen workers occupied6991.9 worker-seconds;
+   Mac host split admitted only one active child for2442.9s, two for1379.8s
+   (width 6 for114.5s). Separate Stage1 speed issue, not solved by this fix.
+   Detached placement reserved three full symbol-count mappings although
+   undefined occurrences enter only reference sets, not provenance, placed
+   definition or local collision maps. Bound these three maps by external
+   definition count, all definition count, and local definition count,
+   retaining per-occurrence string/sequence/object and reference-set costs;
+   add fixed shard/lock/pointer and per-input map headers. No cap increase,
+   no unique-name graph, weakened guard or change to emitted work.
+   Repro 12 actual generated AArch64 PCOs, 512 repeated external references
+   in eleven consumers, all resolved definitions. Original exact new test
+   RED at same15MB budget, raw21648752 with retained1024; candidate passes,
+   guard one byte below derived placement bound still refuses before
+   provenance allocation. Five alternating cross-host actual object/link
+   comparisons: reservation21648112->8008080 bytes, complete81928-byte
+   Mach-O image SHA990b6a75957ca3f469c90bbcc6df974610a0dfbc1e097734c3f4a42583684910
+   identical; median actual process RSS37.384->37.433MB, CPU.108->.114s,
+   no speed/RSS benefit claimed. 167 focused tests pass including existing
+   repeated local collision, archive, staged and eager parity controls.
+   Actual full Mac PCOs not preserved in artifact; hosted current-source
+   Stage1 closure not yet qualified, requires next cumulative CI once queue
+   clears. Next native split sealed integration and reduce actual Stage1/2
+   large owner work; no new full CI. Release.
+
    Claims:
-   - Mac Stage1 detached merge metadata ownership bound: Codex, Linux, 2026-12-01T03:29Z, area selfhost-macho-link
    - Stage2 complementary same-IR container/TLS backend static attribution: Codex, Linux, 2026-11-27T01:41Z, area selfhost-cross-backend
 9. **Then: review this mechanism.** Maintainer decision of 2026-11-22: once
    pcc's kernel is stable, the "推进" mechanism in AGENTS.md and this work

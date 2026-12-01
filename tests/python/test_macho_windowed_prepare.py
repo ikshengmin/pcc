@@ -396,6 +396,82 @@ def test_symbol_phase_retirement_admits_and_emits_identical_image(tmp_path, monk
         host.prepare_executable_from_paths(local_paths, compact_budget=_budget(local_peaks[0] - 1))
 
 
+
+def test_repeated_undefined_symbols_do_not_reserve_definition_maps(tmp_path, monkeypatch):
+    """Repeated imports are references, not three new definition mappings."""
+    from pcc.backend import macho_host_prepare as host
+
+    names = ["_external_" + str(index) for index in range(512)]
+    paths = []
+    for index in range(12):
+        defined = ["_main", *names] if index == 0 else ["_unit" + str(index)]
+        sections = [
+            obj.Section(
+                "__text", "__TEXT", data=b"\xc0\x03\x5f\xd6" * len(defined),
+                flags=obj.TEXT_SECTION_FLAGS, align_log2=2,
+                symbols=tuple(obj.TextSymbol(name, position * 4)
+                              for position, name in enumerate(defined)),
+            ),
+        ]
+        if index:
+            sections.append(obj.Section(
+                "__data", "__DATA", data=b"\0" * (8 * len(names)), align_log2=3,
+                relocations=tuple(obj.Relocation(
+                    8 * position, name, spec.ARM64_RELOC_UNSIGNED, False, 3,
+                ) for position, name in enumerate(names)),
+            ))
+        value = native.NativeObject.from_sections(
+            sections, undefined=tuple(names) if index else (),
+        )
+        path = tmp_path / (str(index) + ".pco")
+        path.write_bytes(native.encode_native_object(value))
+        paths.append(str(path))
+
+    # The original full-symbol-count reservation rejected this exact PCO
+    # group at 15 MB. No budget increase, discarded inputs, or skipped rows.
+    budget = _budget(15_000_000)
+    budget.retained_bytes = 1024
+    placement_peaks = []
+    original_check = budget.check_peak
+
+    def record(raw_bytes, **kwargs):
+        if kwargs.get("label") == "Mach-O detached merge metadata":
+            placement_peaks.append(raw_bytes)
+        return original_check(raw_bytes, **kwargs)
+
+    monkeypatch.setattr(budget, "check_peak", record)
+    view = host.prepare_executable_from_paths(paths, compact_budget=budget)
+    actual = macho_exec.link_prepared_executable(view, compact_budget=budget)
+    eager_budget = _budget(50_000_000)
+    eager_view = macho_exec.prepare_executable_object(
+        [native.decode_packed_native_object((tmp_path / (str(index) + ".pco")).read_bytes())
+         for index in range(12)],
+        _consume_inputs=True, _source_view=True, compact_budget=eager_budget,
+    )
+    expected = macho_exec.link_prepared_executable(eager_view, compact_budget=eager_budget)
+    assert actual == expected
+    assert spec.parse_object(actual).header["filetype"] == spec.MH_EXECUTE
+    assert budget.retained_bytes == 1024
+    assert len(placement_peaks) == 1
+    assert placement_peaks[0] < 12_000_000
+
+    # A one-byte-too-small reservation must still refuse before provenance
+    # allocation. It is demand accounting, not an exception to admission.
+    refused = _budget(placement_peaks[0] - 1024 - 1)
+    allocated = []
+    original_definitions = host.ShardedSymbolDefinitions
+
+    class ObservedDefinitions(original_definitions):
+        def __init__(self):
+            allocated.append(True)
+            super().__init__()
+
+    monkeypatch.setattr(host, "ShardedSymbolDefinitions", ObservedDefinitions)
+    with pytest.raises(macho_link.LinkError, match="Mach-O detached merge metadata"):
+        host.prepare_executable_from_paths(paths, compact_budget=refused)
+    assert allocated == []
+
+
 def test_symbol_planning_owners_retire_before_payload_windows(tmp_path, monkeypatch):
     import weakref
     from pcc.backend import macho_host_prepare as host

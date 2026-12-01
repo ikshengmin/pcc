@@ -1433,9 +1433,8 @@ def _merge_paths(paths, archives, archive_paths, ledger, _phase_callback=None, *
         # definitions need symbol-count mappings. Canonical rows are never
         # constructed here; final-index/address lookups start after the
         # provenance and duplicate/reference owners have actually retired.
-        symbol_metadata = 3 * ledger.mapping(symbol_count)
-        symbol_metadata += ledger.sequence(symbol_count) + symbol_count * 256
-        external_count = local_count = max_input_locals = 0
+        symbol_metadata = ledger.sequence(symbol_count) + symbol_count * 256
+        external_count = external_definitions_count = local_count = max_input_locals = 0
         weak_count = strong_count = 0
         # Every occurrence can get a distinct collision suffix. Do not use
         # a distinct-name census to charge repeated source name ownership.
@@ -1446,6 +1445,8 @@ def _merge_paths(paths, archives, archive_paths, ledger, _phase_callback=None, *
                 sym_type = link._symbol_type(symbol)
                 if sym_type & spec.N_EXT:
                     external_count += 1
+                    if sym_type & spec.N_TYPE == spec.N_SECT:
+                        external_definitions_count += 1
                 elif sym_type & spec.N_TYPE == spec.N_SECT:
                     input_locals += 1
                 if sym_type & spec.N_TYPE == spec.N_UNDF:
@@ -1455,6 +1456,22 @@ def _merge_paths(paths, archives, archive_paths, ledger, _phase_callback=None, *
                         strong_count += 1
             local_count += input_locals
             max_input_locals = max(max_input_locals, input_locals)
+        # Each mapping has a different insertion owner. Undefined occurrences
+        # enter the reference sets below, never the definition provenance,
+        # placed-definition map, or per-input local collision maps. Bound those
+        # maps by their exact occurrence classes, not the much larger complete
+        # symbol table. Duplicated definitions still count separately; no
+        # unique-name census or allocation of an extra measuring graph.
+        symbol_metadata += ledger.mapping(external_definitions_count)
+        symbol_metadata += ledger.mapping(external_definitions_count + local_count)
+        symbol_metadata += ledger.mapping(local_count)
+        # Include the fixed shard dictionaries/locks and both pointer arrays,
+        # plus independent empty per-input rename maps. Each shard can own
+        # at most the already charged total entry inventory across all shards.
+        shard_count = ShardedSymbolDefinitions._SHARD_COUNT
+        symbol_metadata += (shard_count - 1) * ledger.mapping(0)
+        symbol_metadata += 2 * ledger.sequence(shard_count) + shard_count * 128
+        symbol_metadata += max(0, len(descriptors) - 1) * ledger.mapping(0)
         # Rename scratch retires before the placement reference sets exist.
         # Reserve all source names plus at most one new collision name per
         # local occurrence, used externals plus locals, and one-input duplicate
