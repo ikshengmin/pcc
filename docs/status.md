@@ -8835,7 +8835,7 @@ in the relevant section or issue and removes the entry.
 
    Claims:
    - Stage2 complementary same-IR container/TLS backend static attribution: Codex, Linux, 2026-11-27T01:41Z, area selfhost-cross-backend
-   - x86 function-emission typed dataflow attribution: Codex, Linux, 2026-12-01T19:51Z, area backend-x86-text
+   - x86 function-emission typed dataflow attribution: Codex, Linux, 2026-12-01T21:29Z, area backend-x86-text
    - Stage2 owned full-body absolute import lexical bulk construction (pipeline_dependency_closure.py and test_pipeline_dependency_closure.py only; preserve all readers, order, eager and fallback): Codex, Linux, 2026-12-01T20:50Z, area selfhost-closure-lexical
 9. **Then: review this mechanism.** Maintainer decision of 2026-11-22: once
    pcc's kernel is stable, the "推进" mechanism in AGENTS.md and this work
