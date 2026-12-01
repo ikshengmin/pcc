@@ -172,6 +172,20 @@ def go_darwin_rows():
     assert sum(row["groups"] == ["go-darwin-owned"] for row in rows) == 5
     assert sum(row["groups"] == ["go-darwin-native"] and row["lane"] == "ordinary" for row in rows) == 9
     assert sum(row["lane"] == "reference" for row in rows) == 2
+    # This CLI runtime boundary has a standalone Apple-host skipif, not
+    # the legacy grouped owner gate. Only that exact node transfers.
+    module = "tests/go/test_go_cli_program.py"
+    tree = ast.parse((ROOT / module).read_text())
+    name = "test_dynamic_signed_shift_panic_stays_explicit_on_apple_arm64"
+    function = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name)
+    marks = {ast.unparse(mark.func): mark for mark in function.decorator_list if isinstance(mark, ast.Call)}
+    assert ast.unparse(marks["pytest.mark.skipif"].args[0]) == "not HOST.endswith('apple-darwin')"
+    assert "pytest.mark.pcc_source_group" not in marks and "pytest.mark.pcc_gate" not in marks
+    node = module + "::" + name
+    rows.append({"file": module, "function": name, "nodeid": node, "canonical_nodeid": node,
+                 "lane": classify(module, name, False, registry), "groups": [], "gates": [],
+                 "selected_by_repository": True,
+                 "reference_activity": registry.get(module, {}).get(name, "unknown")})
     return sorted(rows, key=lambda row: row["canonical_nodeid"])
 
 
@@ -271,7 +285,10 @@ def test_mixed_module_partition_preserves_raw_gate_metadata():
     # untouched host-native Go oracles across the original two lanes.
     go_rows = go_darwin_rows()
     frozen_go = copy.deepcopy(go_rows)
-    native_ids = [entry["canonical_nodeid"] for entry in go_rows if entry["groups"] == ["go-darwin-owned"]]
+    grouped_native_ids = [entry["canonical_nodeid"] for entry in go_rows if entry["groups"] == ["go-darwin-owned"]]
+    cli_ids = [entry["canonical_nodeid"] for entry in go_rows if entry["file"] == "tests/go/test_go_cli_program.py"]
+    assert len(grouped_native_ids) == 5 and len(cli_ids) == 1
+    native_ids = sorted(grouped_native_ids + cli_ids)
     expected_rules = [{"domain": "go", "lane": "ordinary", "nodeid": node,
                        "platforms": [MAC], "tools": {MAC: []}} for node in native_ids]
     assert [rule for rule in actual["overrides"] if rule["domain"] == "go"] == expected_rules
@@ -284,7 +301,8 @@ def test_mixed_module_partition_preserves_raw_gate_metadata():
     assert owners.additional_campaigns(["go"], actual) == [
         dict(domain="go", lane="ordinary", platform=MAC, runner="macos-15")]
     modules = owners.owner_modules(actual, "go", "ordinary", MAC)
-    assert modules == ["tests/go/test_elided_composite_literals.py", "tests/go/test_floating_types.py"]
+    assert modules == ["tests/go/test_elided_composite_literals.py", "tests/go/test_floating_types.py",
+                       "tests/go/test_go_cli_program.py"]
     mac_rows = [copy.deepcopy(entry) for entry in go_rows if entry["file"] in modules]
     unavailable = owners.partition(mac_rows, actual, "go", "ordinary", MAC, complete=False)
     assert unavailable["local_nodeids"] == native_ids
@@ -294,7 +312,7 @@ def test_mixed_module_partition_preserves_raw_gate_metadata():
     assert run.campaign_status({"batches": [], "unrun": unrun, "lane_count": 5,
                                "coverage": unavailable}) == "INCOMPLETE_UNRUN"
     for entry in mac_rows:
-        if entry["canonical_nodeid"] in native_ids:
+        if entry["canonical_nodeid"] in grouped_native_ids:
             entry.update(selected_by_repository=True, gates=[{"unavailable": None}])
     mac = owners.partition(mac_rows, actual, "go", "ordinary", MAC, complete=False)
     assert mac["local_nodeids"] == native_ids and len(mac["transfers"]) == 7
@@ -303,7 +321,7 @@ def test_mixed_module_partition_preserves_raw_gate_metadata():
     assert go_rows == frozen_go
     for wrong in ("missing", "linux", "both"):
         bad = copy.deepcopy(actual)
-        target = next(rule for rule in bad["overrides"] if rule["nodeid"] == native_ids[0])
+        target = next(rule for rule in bad["overrides"] if rule["nodeid"] == grouped_native_ids[0])
         if wrong == "missing":
             bad["overrides"].remove(target)
         else:
