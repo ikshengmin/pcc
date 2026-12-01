@@ -61,6 +61,7 @@ _os_urandom = extern("py_os_urandom", (c_obj,), c_obj)
 _os_putenv = extern("py_os_putenv", (c_obj, c_obj), c_obj)
 _os_open_function = extern("py_os_open_function", (), c_obj)
 _os_mkdir_function = extern("py_os_mkdir_function", (), c_obj)
+_stat_unsigned64_object = extern("PyLong_FromUInt64", (c_int64,), c_obj)
 _index_value = extern("py_obj_index", (c_obj,), c_obj)
 _errno_get = extern("pcc_errno_get", (), c_int)
 _http_download = extern("py_http_download_to_file", (c_obj, c_obj), c_int64)
@@ -347,9 +348,10 @@ class stat_result(tuple):
 
 
 def _unsigned_64(value):
-    if value < 0:
-        return value + 18446744073709551616
-    return value
+    # The normalized stat record carries unsigned C fields as signed i64
+    # bit patterns. Box those bits through the runtime's owned u64-to-int
+    # constructor; 2**64 itself cannot be a machine immediate.
+    return _stat_unsigned64_object(value)
 
 
 def _stat_device(value):

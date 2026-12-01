@@ -1573,8 +1573,35 @@ in the relevant section or issue and removes the entry.
    - 2026-11-28 consolidated CI checkpoint: #659 run46142627285 head4228ecde all54 jobs terminal (23 success,29 failure,2 skipped); repository in_progress/queued/pending/waiting/requested all zero. Native x64/Win Stage1 build1302.516/1014.819s but admission failed on unsupported owned effect helper, no valid Stage2. Cumulative native canary repair8bd41a02, strict full owner no stubs, private AST writerbbcc3a62 (host same-input CPU−6.53% aggregate, 5/5; native unverified) and compact reader719a10d6 (actual old native CLI both paths rejected, corrected model exact tape; four target runtime strict builds, native timing pending), peer6b4aa6fa and3d24a068. One ordinary cumulative checkpoint enables existing optional x64 Stage1 map receipt for quantitative same-source compiler attribution. User explicitly targets method body +117.240s, binding +18.057s, boundness +6.278s across498 matched methods in #658; active claim preserved. No gate changes or duplicate CI; current desired full Stage2 strictly faster and peak RSS no worse than Stage1.
    - 2026-11-29 consolidated CI checkpoint: #660 run46152414957 head ea0723d4 all54 jobs terminal (23 success,29 failure,2 skipped); whole repo in_progress/queued/pending/waiting/requested all zero. x64/Win runtime build failed new GEP-inlining regression repaired525db9d8. ARM Stage1 internal1695.032s/4.780GB 632/632 admitted, Stage2 1800.442s timeout4.290GB 3 workers; Mac Stage1 4707.944s/1.989GB 632/632 admitted, Stage2 inner600.207s timeout1.564GB 1worker; native prior separate400.522s timeout2.305GB. Same-source ARM relative closure2.132→100.431s, Mac2.544→84.356s, exact source zip duplicate root and actual native proxy substantially fixed10ff5809; also accepted binding818a8524 and metadata5e0b9c5e, all host/strict or isolated native validation only, fresh whole native time unverified. Generic zip candidate held unmerged; sparse residual formal active with local RSS adverse, excluded. One normal cumulative validation of merged code enables existing optional x64 Stage1 function-map for quantitative compiler attribution. Preserve all gates/timeouts and separate active claim; no duplicate CI. User goals include full Stage2 strictly faster, peak RSS independently no worse, all CI, Stage1≤300s, GC/QPS above asyncio, four language fronts C maturity and actual ecosystem projects.
    - 2026-11-29 consolidated CI checkpoint: #661 run46163685586 head852d50c5 all54 terminal (22 success,28 failure,2 cancelled,2 skipped); whole repo in_progress/queued/pending/waiting/requested all zero. Real Stage1 x64/ARM/Windows/Mac internal1157.362/1691.731/1327.716/4735.242s; x64/ARM/Mac admitted, Windows canary passed but stats missing start; x64/ARM native prior, bound find and actual wheel installation/execution pass. Stage2 all completed lanes timeout; exact ARM closure100.431->9.984s and Mac84.356->9.449s vs prior run, x64 parameter binding19.039->4.120s same498 methods, body138.821 vs host23.448. Cumulative Windows path compatibility dc63eee, private preprocessing05399b2, evidence capture47b3b98, strict imported table oracle51097f6; all locally qualified but not covered by #661. Current backend static runtime MIR9195->6849 vs ARM opt5370 instructions; actual ownership MIR CPU+20.85%/static stack+6%, no default change. Exact raw root-home generation candidate held (39–48% static hotspot stack reduction, formal compile +3.09% vs control, no dynamic evidence); stackmap event-plane prototype held (screen −4.48% planner, HWM+1.47%, insufficient). No unverified candidates included. One ordinary cumulative validation only, preserve resource and correctness gates, do not queue another run.
+   2026-12-01 #674 x64 Stage1 os unsigned-stat regression: actual Linux
+   and Windows bootstrap diagnostics 15443597234/15444055851 identify
+   module os, mov immediate 18446744073709551616 does not fit 64 bits.
+   Both Linux native ordering and cleanup and Windows ordering/cleanup
+   show the same compile failure; separate Windows callback failure not
+   claimed here. Exact current 747-module host context, actual os index681,
+   passes=off reproduction 41561 supported/327 functions/7822 blocks/32007
+   instructions equals hosted shape; same error, no fallback. Replace only
+   _unsigned_64 with PCC-owned PyLong_FromUInt64 i64 bits -> c_obj, no
+   encoder relaxation, retain NODEV -1. Exact candidate recaptured 747
+   modules, os strict off worker PASS 41463 supported/zero fallback,
+   1232688-byte real x64 ELF SHA17dcd120bf366dce01e12b70bd062a3c13c8440615283cb37d48e718ee4ea4f5
+   with actual PyLong_FromUInt64 PLT32 relocation. Five focused host tests
+   PASS (three platform stat layout, actual extracted helper ELF/COFF
+   Linux/Windows encoding). Actual recovered native pcc1 + matched old
+   runtime exact helper source compiled23.118s/205078528B; seven signed
+   boundary inputs through collection return exact Python unsigned values,
+   including 2^63, 2^64-1 and device sentinel; stdout SHA0821250e.
+   Fresh current candidate source-owned 194-module runtime built188.755s/
+   338157568B, archive e5fd24f9, strict source/config/codegen94b5854a
+   admitted. Actual Linux native fstat/dup/descriptor-relative operations
+   (extended width/sentinel oracle) and exact #674 ordering node both PASS
+   23.464s/181272576B under 1GiB guard. Host IR-only tests and strict native
+   tests selected separately; initial mixed direct-emission environment
+   rejected five LLVM/library requests by design, corrected two groups
+   above. No full Stage1, native Windows execution or hosted green claim;
+   #674 still active; [skip ci] only. Release scope.
+
    Claims:
-   - #674 x64 Stage1 os unsigned fstat boxing: Codex, Linux, 2026-12-01T02:02Z, area frontend-python-stdlib-os
 
    2026-12-01 CI #673 macOS shared ordinary artifact 15342784900
    (SHA256 d2e9bdfdcc9c3ea6a3f01e184d9688ae4bdfad765751bc08d505376641187e29):
@@ -8285,7 +8312,11 @@ in the relevant section or issue and removes the entry.
    SHA2ce36cfc, five-pair classification-only host projection 0.9885 ->
    0.3443s medians, 5/5 exact digests and counts, unchanged control0.2776s.
    Standalone native projection strict compile with recovered matched
-   runtime completed74.970s/402333696B, execution diagnostic pending.
+   runtime completed74.970s/402333696B; native five alternating projection
+   pairs actual medians1.465504 -> .700462s, exact 741 function outputs,
+   unchanged control.368546s, 5/5. Absolute classification-only .765s
+   below a meaningful share of full backend; whole-host screen adverse,
+   HOLD no source candidate, do not pursue this isolated micro-slice.
    Urgent #674 Stage1 os signed-bit to unsigned integer regression
    takes priority; release scope; no claim that projection is whole-stage.
 

@@ -133,6 +133,22 @@ try:
     os.stat_result((1, 2, 3))
 except TypeError as error:
     print("TypeError", error)
+# The stat record carries signed i64 bit patterns for unsigned C fields.
+# Exercise the actual owned conversion and the device NODEV sentinel without
+# requiring a filesystem to have a particular high-bit inode/device number.
+if sys.implementation.name == "pcc":
+    for value in (-9223372036854775808, -9223372036854775807, -2, -1, 0, 1, 9223372036854775807):
+        unsigned = os._unsigned_64(value)
+        device = os._stat_device(value)
+        print("unsigned", str(unsigned), str(device), isinstance(unsigned, int), isinstance(device, int))
+else:
+    for value in (-9223372036854775808, -9223372036854775807, -2, -1, 0, 1, 9223372036854775807):
+        # Python's arbitrary precision arithmetic is the independent oracle;
+        # use the bit pattern's decimal reference directly, not a wide native
+        # immediate or another PCC conversion.
+        expected = value & int("18446744073709551615")
+        device = -1 if value == -1 else expected
+        print("unsigned", str(expected), str(device), isinstance(expected, int), isinstance(device, int))
 '''
 
 
@@ -157,3 +173,45 @@ def test_native_fd_operations_match_cpython(tmp_path):
                             text=True, timeout=60, env=environment)
     assert (result.returncode, result.stderr) == (0, "")
     assert result.stdout.splitlines() == reference.stdout.splitlines()
+
+
+@pytest.mark.parametrize("triple", ("x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"))
+def test_stat_unsigned_helper_emits_owned_x64_object(triple, tmp_path):
+    import ast
+    from pathlib import Path
+
+    from pcc.backend.self_backend_parse import parse_self_backend_module
+    from pcc.backend.target_objects import emit_x86_64_streamed_module
+    from pcc.frontends.python import pipeline
+
+    # Compile the production helper bodies, not a replacement implementation.
+    # A wide machine immediate used to fail at the real x64 object writer.
+    os_source = (Path(__file__).resolve().parents[2] / "pcc" / "stdlib" / "os.py").read_text()
+    tree = ast.parse(os_source)
+    selected = [
+        node for node in tree.body
+        if (isinstance(node, ast.FunctionDef) and node.name in ("_unsigned_64", "_stat_device"))
+        or (isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id == "_stat_unsigned64_object"
+            for target in node.targets
+        ))
+    ]
+    assert len(selected) == 3
+    source = tmp_path / "unsigned_stat.py"
+    source.write_text(
+        "from pcc.extern import c_int64, c_obj, extern\n"
+        + "\n\n".join(ast.get_source_segment(os_source, node) for node in selected) + "\n",
+        encoding="utf-8",
+    )
+    target = tmp_path / "unsigned_stat.ll"
+    pipeline.compile_python(str(source), str(target), emit_llvm_only=True,
+                            python_library=True, target_triple=triple)
+    ir = target.read_text()
+    assert re.search(r"call ptr \(i64\) @PyLong_FromUInt64\(i64 ", ir)
+    assert "18446744073709551616" not in ir
+    object_bytes = emit_x86_64_streamed_module(parse_self_backend_module(ir)).encode_object()
+    assert b"PyLong_FromUInt64" in object_bytes
+    if triple.endswith("windows-msvc"):
+        assert object_bytes[:2] == b"\x64\x86"
+    else:
+        assert object_bytes[:4] == b"\x7fELF"
