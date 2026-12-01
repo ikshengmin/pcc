@@ -2541,12 +2541,15 @@ def test_host_linux_worker_rss_belongs_to_exec_image(tmp_path):
     """A child image must not inherit its parent's pre-exec RSS high water."""
     parent = r'''
 import json
+import os
+import resource
 import subprocess
 import sys
 
 resident = bytearray(96 * 1024 * 1024)
-for index in range(0, len(resident), 4096):
+for index in range(0, len(resident), os.sysconf("SC_PAGE_SIZE")):
     resident[index] = 1
+parent_peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
 child = """
 import json
 import resource
@@ -2559,18 +2562,28 @@ def image_peak():
                 return int(row.split()[1]) * 1024
     raise AssertionError('Linux image high water unavailable')
 
-before = image_peak()
+before = [image_peak() for _ in range(3)]
 reported = workers._worker_peak_rss_bytes()
-after = image_peak()
+after = [image_peak() for _ in range(3)]
 print(json.dumps([before, reported, after,
                   resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024]))
 """
 result = subprocess.run([sys.executable, "-B", "-c", child], process_group=0,
                         check=True, text=True, capture_output=True, timeout=10)
 assert resident[0] == 1
-print(result.stdout, end="")
+print(json.dumps([parent_peak, len(resident), json.loads(result.stdout)]))
 '''
     result = subprocess.run([sys.executable, "-B", "-c", parent],
                             check=True, capture_output=True, text=True, timeout=20)
-    before, reported, after, raw = json.loads(result.stdout)
-    assert 0 < before <= reported <= after, (before, reported, after, raw)
+    parent_peak, resident_bytes, (before, reported, after, raw) = json.loads(result.stdout)
+    samples = before + after
+    evidence = (parent_peak, resident_bytes, before, reported, after, raw)
+    # Linux's independently sampled VmHWM can move backwards by a page as
+    # RSS accounting is folded into the mm. The three ordered reads need
+    # not be monotonic; the report still belongs to the observed image.
+    assert 0 < min(samples) <= reported <= max(samples), evidence
+    # Require a real, distinguishable pre-exec witness. A reporter using
+    # inherited getrusage instead of image VmHWM must fail this test even
+    # when the sampled image fluctuates around one page.
+    assert parent_peak >= resident_bytes and raw >= resident_bytes, evidence
+    assert raw - max(samples + [reported]) >= resident_bytes // 2, evidence
