@@ -8531,8 +8531,9 @@ in the relevant section or issue and removes the entry.
 
    - 2026-12-01 native sealed pool prerequisite: same frozen class_gen input actual native PCO 348.312s vs host45.979s, both byte-identical12239496B; split peak1170554880B vs integrated1618026496B (-27.7%), no speed claim. Actual current native pool explicit reservation and observed calibration complete, latter six live native processes (two exclusive calibrations then overlapping FE peers), exact receipt and retirement, 1.848s/60706816B; synthetic PCO only. Park experimental native coordinator route pending exact regression wrapper and strict owned IR; user prioritizes Source memory correction now.
 
+   - 2026-12-01 Source #675 C++ reference batch011 and Go ordinary batch004 hit strict 1GiB tree guard; actual archived raw inventories and current source planner exactly reproduced original plans. Add only five compiler-heavy files to existing two-worker policy: C++ climits/cmath/complex, Go cli_program/statements. C++6 of1426 nodes and Go23 of2518 switch worker count6 to2; every other node retains worker count, selected union exact/disjoint, C++68 batches unchanged, Go12 to13. No memory/deadline/gate change or hosted pass claim. Release claim.
+
    Claims:
-   - Source CI compile-heavy C++ and Go scheduling: Codex, Linux, 2026-12-01T04:18Z, area ci-source-memory
    - Stage2 complementary same-IR container/TLS backend static attribution: Codex, Linux, 2026-11-27T01:41Z, area selfhost-cross-backend
 9. **Then: review this mechanism.** Maintainer decision of 2026-11-22: once
    pcc's kernel is stable, the "推进" mechanism in AGENTS.md and this work
