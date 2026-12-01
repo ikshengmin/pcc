@@ -162,7 +162,19 @@ under each item and through Git alone.
 
 **Integrated validation, 2026-12-01 09:30 +0800.** Run #673 (46343461475, source `fbd7012d`) completed all 54 jobs: 24 success, 27 failed, one canceled and two skipped. All five repository queue states (in_progress, queued, pending, waiting, requested) returned zero before this single accumulated checkpoint. Maintainer informed. Current source parent `d19cbe6d` includes the verified tuple scalar discovery rewrite (`666f1d7b`) and Mac shared ordinary compile-worker batch scheduling (`d19cbe6d`); no relaxed gate or claimed full-stage gain. Exact #673 Linux x64 native bundle re-admitted locally against all 194 runtime source members and matching compiler checksum; same-source canary recompiled and executed with matching output. This is old-source recovery, not latest-source acceptance. The single new integrated validation is for cumulative source; no additional dispatch, rerun or non-skip push while active or queued.
 
-**Checkpoint.** Last checkpoint: `7ce5cf663`, validated by
+**Checkpoint.** Latest cumulative source validation, 2026-12-01 03:50 UTC:
+run [46553952710 (#674)](https://github.com/ikshengmin/pcc/actions/runs/46553952710)
+all 54 jobs terminal (19 success, 33 failure, 2 skipped). All five
+repository workflow states in_progress/queued/pending/waiting/requested
+zero. One normal push checkpoint now includes exact source fixes a580551,
+7d9aab3, cbb17d9, 8313944, 8af341a and experimental opt-in 7ef0cbe
+(default previous admission model, no hosted performance qualification).
+The maintainer was informed before this push; no duplicate dispatch, rerun
+or cancellation, no gate/budget relaxation. Current native handoff claim
+remains active. Next compare this exact push's run and preserve all
+per-platform evidence.
+
+Last checkpoint: `7ce5cf663`, validated by
 [run 44358778171](https://github.com/ikshengmin/pcc/actions/runs/44358778171).
 That run is a red baseline. Prior push-triggered exact-source validation
 [run 45663526933](https://github.com/ikshengmin/pcc/actions/runs/45663526933)
