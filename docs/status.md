@@ -1676,6 +1676,7 @@ in the relevant section or issue and removes the entry.
 
    Claims:
    - Mac ARM64 indexed backend finalization repeated record scans: Codex, Linux cross-target, 2026-12-01T16:20Z, area aarch64-finalize
+   - #678 C++ Source reference oracle and anonymous enum worker batch: Codex, Linux, 2026-12-01T16:29Z, area frontend-cpp
 
    2026-12-02 00:28 +0800 #678 Complete pytest real-child observer fixture:
    actual Linux x64/ARM and Windows ordinary JUnit artifacts 15504849176,
