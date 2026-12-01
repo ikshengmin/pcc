@@ -8925,6 +8925,7 @@ in the relevant section or issue and removes the entry.
 
    Claims:
    - Stage2 complementary same-IR container/TLS backend static attribution: Codex, Linux, 2026-11-27T01:41Z, area selfhost-cross-backend
+   - Mac Stage1 smoke ownership audit context (pcc/runtime/py/py_obj.py, scripts/bootstrap.py, tests/python/test_bootstrap_script_safety.py, test_refcount_provenance_probe.py, test_admitted_immortal_refcounts.py only; unchanged fail-closed probe, fixed operation label and bounded phase context; no raw pointer or root-cause fix claim): Codex, Linux, 2026-12-01T23:51Z, area runtime-smoke-ownership-diagnostic
 9. **Then: review this mechanism.** Maintainer decision of 2026-11-22: once
    pcc's kernel is stable, the "推进" mechanism in AGENTS.md and this work
    order are reviewed again. The trigger is the fixed point meeting its
