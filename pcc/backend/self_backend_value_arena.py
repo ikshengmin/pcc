@@ -1042,6 +1042,9 @@ class CompilerRecordSpanArena:
         self.generation: int = 1
         self.closed: bool = False
         self.projection_count: int = 0
+        self.host_tail_runs: bool = False
+        self.host_tail_span: int = -1
+        self.host_tail_node: int = -1
 
     def _require_open(self) -> None:
         if self.closed:
@@ -1071,6 +1074,34 @@ class CompilerRecordSpanArena:
             raise ValueError("compiler record id must be nonnegative")
         if root.second >= 0x7FFFFFFF:
             raise OverflowError("compiler record span exceeds its length limit")
+        if self.host_tail_runs:
+            if self.host_tail_span == span.first and self.host_tail_node >= 0:
+                tail = self.host_tail_node
+                # The tail node has not been shared by an extend or cursor.
+                tail_count = self.nodes.get_unchecked(tail * 3 + 2)
+                old_runs = self.runs._length
+                next_count = tail_count + 1
+                next_length = root.second + 1
+                try:
+                    self.runs.append(record_id)
+                    self.nodes.set_unchecked(tail * 3 + 2, next_count)
+                    self.spans.set_unchecked(span.first * 2 + 1, next_length)
+                except Exception:
+                    self.runs.truncate(old_runs)
+                    self.nodes.set_unchecked(tail * 3 + 2, tail_count)
+                    self.spans.set_unchecked(span.first * 2 + 1, root.second)
+                    raise
+                return
+            start = self.runs._length
+            self.runs.append(record_id)
+            try:
+                self._publish_run(span, root, start, 1, -2)
+            except Exception:
+                self.runs.truncate(start)
+                raise
+            self.host_tail_span = span.first
+            self.host_tail_node = self.nodes._length // 3 - (2 if root.first >= 0 else 1)
+            return
         leaf = self.nodes._length // 3
         self.nodes.append3(-1, record_id, 1)
         next_root = leaf
@@ -1082,6 +1113,9 @@ class CompilerRecordSpanArena:
         self.spans.set2_unchecked(span.first * 2, next_root, root.second + 1)
 
     def extend(self, destination: CompilerInt2, source: CompilerInt2) -> None:
+        if self.host_tail_runs:
+            self.host_tail_span = -1
+            self.host_tail_node = -1
         left: CompilerInt2 = self._root(destination)
         right: CompilerInt2 = self._root(source)
         if right.second == 0:
@@ -1098,6 +1132,9 @@ class CompilerRecordSpanArena:
 
     def append_ids(self, span: CompilerInt2, ids: CompilerIntArena, checked: bool = False) -> None:
         """Append every record ID of ``ids`` in order as one run node."""
+        if self.host_tail_runs:
+            self.host_tail_span = -1
+            self.host_tail_node = -1
 
         root: CompilerInt2 = self._root(span)
         count = len(ids)
@@ -1111,6 +1148,9 @@ class CompilerRecordSpanArena:
 
     def append_id_list(self, span: CompilerInt2, records: list[int]) -> None:
         """Append every record ID of one ``list[int]`` in order as one run node."""
+        if self.host_tail_runs:
+            self.host_tail_span = -1
+            self.host_tail_node = -1
 
         root: CompilerInt2 = self._root(span)
         count = len(records)
@@ -1151,6 +1191,9 @@ class CompilerRecordSpanArena:
     def copy_ids(self, span: CompilerInt2, out: CompilerIntArena) -> None:
         """Append the span's record IDs to ``out``; runs are copied in bulk."""
 
+        if self.host_tail_runs:
+            self.host_tail_span = -1
+            self.host_tail_node = -1
         root: CompilerInt2 = self._root(span)
         if root.first < 0:
             return
@@ -1183,6 +1226,9 @@ class CompilerRecordSpanArena:
             pending.close()
 
     def start_cursor(self, span: CompilerInt2, cursor: CompilerIntArena) -> None:
+        if self.host_tail_runs:
+            self.host_tail_span = -1
+            self.host_tail_node = -1
         root: CompilerInt2 = self._root(span)
         cursor.clear()
         cursor.append(self.generation)
@@ -1238,6 +1284,8 @@ class CompilerRecordSpanArena:
         self.nodes.clear()
         self.spans.clear()
         self.runs.clear()
+        self.host_tail_span = -1
+        self.host_tail_node = -1
         self.generation += 1
 
     def close(self) -> None:

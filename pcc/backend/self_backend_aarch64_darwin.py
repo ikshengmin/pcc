@@ -259,6 +259,10 @@ class _NativeAArch64Emission:
             self.scratch: CompilerIntArena = CompilerIntArena()
             try:
                 self.fragments: AArch64EmissionFragments = AArch64EmissionFragments(capture_semantics=optimize)
+                if (optimize and owned_stack_windows and sys.implementation.name == "cpython"
+                        and self.fragments.semantics is not None
+                        and not self.fragments.semantics.verify_each):
+                    self.fragments.spans.host_tail_runs = True
             except Exception:
                 self.scratch.close()
                 raise
