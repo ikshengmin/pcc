@@ -321,3 +321,124 @@ def test_stage_environment_drives_real_indexed_worker(tmp_path, monkeypatch, tar
     object_path = tmp_path / "module_0.direct.pco"
     assert object_path.stat().st_size > 0
     assert "\tPCO\t" + str(object_path) in result.read_text()
+
+
+def test_canary_compile_progress_keeps_original_failure_and_guard(tmp_path):
+    import subprocess
+
+    command = ["native-pcc1", "canary.py", "-o", "canary1", "--backend", "self"]
+    failure = subprocess.CalledProcessError(1, command)
+    env = {"PCC_DEBUG_WORKER_RERAISE": "1", "PCC_COMPILE_PROGRESS_FILE": "caller-owned"}
+    options = dict(cwd=tmp_path, log_path=tmp_path / "canary1-compile.log",
+                   timeout=90, rss_limit=1073741824, native=True)
+    calls = []
+
+    def guarded(actual, *, env, **kwargs):
+        assert actual == command and kwargs == options
+        assert env["PCC_DEBUG_WORKER_RERAISE"] == "1"
+        base = Path(env["PCC_COMPILE_PROGRESS_FILE"])
+        assert base.parent.parent == tmp_path and base.name == "progress"
+        calls.append(base.parent)
+        for ending, value in ((".10", "canary\n"), (".fn.10", "canary :: run\n"),
+                             (".fail.10", "Exception: native detail\n")):
+            Path(str(base) + ending).write_text(value)
+        Path(str(base) + ".fail.11").write_bytes(b"x" * 5000)
+        Path(str(base) + ".unrelated.10").write_text("not a marker")
+        for pid in range(20, 40):
+            Path(str(base) + "." + str(pid)).write_text("bounded")
+        raise failure
+
+    with pytest.raises(subprocess.CalledProcessError) as caught:
+        platform._run_canary_compile_with_progress(guarded, command, out_dir=tmp_path,
+                                                   stage=1, env=env, **options)
+    assert caught.value is failure and env["PCC_COMPILE_PROGRESS_FILE"] == "caller-owned"
+    assert len(calls) == 1 and not calls[0].exists()
+    [path] = tmp_path.glob("canary1-worker-progress-*.json")
+    receipt = json.loads(path.read_text())
+    assert receipt["schema"] == "pcc.canary-worker-progress.v1"
+    assert receipt["diagnostic_only"] and not receipt["qualified"] and not receipt["admissible"]
+    assert len(receipt["markers"]) == 16 and receipt["omitted"] == 8
+    assert not receipt["inventory_truncated"] and receipt["unreadable"] == 0
+    by_marker = {row["marker"]: row for row in receipt["markers"]}
+    assert by_marker["progress.10"]["text"] == "canary\n"
+    assert by_marker["progress.fn.10"]["text"] == "canary :: run\n"
+    assert by_marker["progress.fail.10"]["text"] == "Exception: native detail\n"
+    assert by_marker["progress.fail.11"]["truncated"]
+    assert len(by_marker["progress.fail.11"]["text"]) == 4096
+    assert "progress.unrelated.10" not in by_marker
+
+
+def test_canary_compile_progress_success_and_optional_io_do_not_change_result(tmp_path, monkeypatch):
+    command = ["native-pcc1"]
+    original = {"PCC_DEBUG_WORKER_RERAISE": "1"}
+    actual = object()
+    calls = []
+
+    def guarded(command, *, env, **options):
+        calls.append(dict(env))
+        if "PCC_COMPILE_PROGRESS_FILE" in env:
+            Path(env["PCC_COMPILE_PROGRESS_FILE"] + ".2").write_text("canary")
+        return actual
+
+    assert platform._run_canary_compile_with_progress(
+        guarded, command, out_dir=tmp_path, stage=1, env=original) is actual
+    assert calls and "PCC_COMPILE_PROGRESS_FILE" in calls[0]
+    assert original == {"PCC_DEBUG_WORKER_RERAISE": "1"}
+    assert not list(tmp_path.iterdir())
+
+    def denied(*args, **kwargs):
+        raise OSError("diagnostic unavailable")
+
+    monkeypatch.setattr(platform.tempfile, "TemporaryDirectory", denied)
+    assert platform._run_canary_compile_with_progress(
+        guarded, command, out_dir=tmp_path, stage=1, env=original) is actual
+    assert calls[-1] == original
+
+
+def test_canary_compile_progress_receipt_failure_cannot_hide_primary_error(tmp_path, monkeypatch):
+    failure = RuntimeError("original compiler failure")
+
+    def denied(*args, **kwargs):
+        raise OSError("diagnostic publication denied")
+
+    def guarded(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(platform, "_retain_canary_worker_progress", denied)
+    with pytest.raises(RuntimeError) as caught:
+        platform._run_canary_compile_with_progress(
+            guarded, ["native-pcc1"], out_dir=tmp_path, stage=1, env={})
+    assert caught.value is failure
+    assert not list(tmp_path.iterdir())
+
+
+def test_failed_stage1_canary_preserves_marker_without_qualifying(tmp_path, monkeypatch):
+    import subprocess
+
+    _fake_platform(tmp_path, monkeypatch)
+    original = platform.run
+    failed = []
+
+    def run(command, *, env, log_path, **options):
+        if Path(log_path).name == "canary1-compile.log":
+            assert env["PCC_DEBUG_WORKER_RERAISE"] == "1"
+            base = Path(env["PCC_COMPILE_PROGRESS_FILE"])
+            Path(str(base) + ".42").write_text("canary\n")
+            Path(str(base) + ".fail.42").write_text("Exception: packed failure\n")
+            error = subprocess.CalledProcessError(1, command)
+            failed.append(error)
+            raise error
+        return original(command, env=env, log_path=log_path, **options)
+
+    monkeypatch.setattr(platform, "run", run)
+    directory = tmp_path / "shared"
+    with pytest.raises(subprocess.CalledProcessError) as caught:
+        platform.run_chain("0", directory, stage_limit=1, jobs=1, timeout=90)
+    assert caught.value is failed[0]
+    assert not (directory / "receipt.json").exists()
+    failure = json.loads((directory / "failure.json").read_text())
+    assert failure["stages"] == [] and failure["incomplete_stage"]["canary_status"] == "pending"
+    [path] = directory.glob("canary1-worker-progress-*.json")
+    diagnostic = json.loads(path.read_text())
+    assert diagnostic["diagnostic_only"] and not diagnostic["qualified"] and not diagnostic["admissible"]
+    assert any(row["text"] == "Exception: packed failure\n" for row in diagnostic["markers"])

@@ -34,6 +34,91 @@ def _digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def _retain_canary_worker_progress(directory, destination):
+    """Retain bounded worker-owned markers, never a qualification receipt."""
+    entries = []
+    omitted = 0
+    # Failure text and the last function are more useful than extra module
+    # markers if a broken worker creates an unexpectedly large inventory.
+    def priority(path):
+        name = path.name
+        return (0 if name.startswith("progress.fail.") else
+                1 if name.startswith("progress.fn.") else 2, name)
+
+    paths = []
+    inventory_truncated = False
+    for path in directory.iterdir():
+        if len(paths) >= 256:
+            inventory_truncated = True
+            break
+        paths.append(path)
+    unreadable = 0
+    for path in sorted(paths, key=priority):
+        parts = path.name.split(".")
+        if (parts[0] != "progress" or not parts[-1].isascii()
+                or not parts[-1].isdigit()
+                or not (len(parts) == 2 or
+                        (len(parts) == 3 and parts[1] in ("fn", "fail")))):
+            continue
+        if path.is_symlink() or not path.is_file():
+            continue
+        if len(entries) >= 16:
+            omitted += 1
+            continue
+        try:
+            with path.open("rb") as stream:
+                data = stream.read(4097)
+        except OSError:
+            unreadable += 1
+            continue
+        entries.append({"marker": path.name, "text": data[:4096].decode("utf-8", "replace"),
+                        "truncated": len(data) > 4096})
+    temporary = destination.with_suffix(".tmp")
+    try:
+        with temporary.open("x", encoding="utf-8") as stream:
+            json.dump({"schema": "pcc.canary-worker-progress.v1", "diagnostic_only": True,
+                       "qualified": False, "admissible": False, "markers": entries,
+                       "omitted": omitted, "unreadable": unreadable,
+                       "inventory_truncated": inventory_truncated}, stream, indent=2, sort_keys=True)
+            stream.write("\n")
+        os.replace(temporary, destination)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _run_canary_compile_with_progress(guarded, command, *, out_dir, stage, env, **options):
+    """Enable the existing native progress markers in one private canary scope.
+
+    Successful canaries retain nothing new. A failed worker's last module,
+    function and exception marker are independent of stderr/traceback transport.
+    Optional diagnostic I/O must never change the result or original exception.
+    """
+    diagnostic = None
+    try:
+        diagnostic = tempfile.TemporaryDirectory(prefix=f"canary{stage}-worker-progress-", dir=out_dir)
+        directory = Path(diagnostic.name)
+        observed = dict(env, PCC_COMPILE_PROGRESS_FILE=str(directory / "progress"))
+    except Exception:
+        observed = env
+    try:
+        return guarded(command, env=observed, **options)
+    except BaseException:
+        if diagnostic is not None:
+            try:
+                # Existing workflow log/JSON globs collect this separately
+                # from any admitted Stage1 artifact and failure identity.
+                _retain_canary_worker_progress(directory, out_dir / (directory.name + ".json"))
+            except Exception:
+                pass
+        raise
+    finally:
+        if diagnostic is not None:
+            try:
+                diagnostic.cleanup()
+            except Exception:
+                pass
+
+
 def _image_header_receipt(path):
     """Bounded metadata for failure evidence, never a loader/admission verdict."""
     receipt = {"path": str(path), "capture_limit_bytes": 4096}
@@ -569,8 +654,8 @@ def run_chain(gc_backend, out_dir, *, stage_limit=3, timeout=2400, stage1_timeou
                 smoke_env["PCC_DEBUG_WORKER_RERAISE"] = "1"
                 failure_phase = "canary_compile"
                 failure_command = compiler + [str(canary), "-o", str(executable), "--backend", "self"]
-                canary_compile = guarded(
-                    failure_command,
+                canary_compile = _run_canary_compile_with_progress(
+                    guarded, failure_command, out_dir=out_dir, stage=stage,
                     cwd=ROOT, env=smoke_env, log_path=out_dir / f"canary{stage}-compile.log",
                     timeout=timeout, rss_limit=rss_limit, native=True)
                 failure_phase = None
