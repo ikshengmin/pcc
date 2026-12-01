@@ -1703,7 +1703,29 @@ in the relevant section or issue and removes the entry.
 
    Claims:
    - Mac ARM64 indexed backend finalization repeated record scans: Codex, Linux cross-target, 2026-12-01T16:20Z, area aarch64-finalize
-   - Source shared observed nested compiler memory scheduling: Codex, Linux, 2026-12-01T16:31Z, area ci-shared-scheduling (pyproject.toml only)
+
+   2026-12-02 00:31 +0800 #678 Source shared ordinary/integration memory
+   contention: actual ordinary artifact15496685016 batch022 reaches
+   1076678656B over 1GiB while the indexed-kernel witness retains 387MB in
+   one pytest worker and both industrial cross-module compiles refuse
+   admission. Actual integration artifact15494623284 batches003/004/005
+   refuse nested workers for frame comparisons, indexed arguments/receipts,
+   live module and method ABI; batch006 reaches 1140117504B with concurrent
+   local import and local module function replacement compiles. Add only
+   these nine observed source files to the existing two-worker compiler
+   policy, leaving unrelated six-worker batches, exact 1GiB guard and 90s
+   deadline unchanged. Strict replay of both frozen raw inventories,
+   selected owner partition and original archived batch-plan.json matches
+   the old plan exactly, then the new plan is the same exact disjoint IDs:
+   ordinary10669 (49 six + 4 two -> 49 six + 5 two batches; 106 directly
+   affected nodes), integration271 (13 six + 2 two -> 12 six + 4 two;
+   20 directly affected nodes). Latest C++ addition retained. Exact runner
+   source SHA c6c0fffa8edc17836692e0d907a3af86667cb9bcd8a5fbaa4d370e65a3512a7b
+   unchanged; rebased pyproject SHA 6b7ade263735e4fc4b47f53b5de2c20cc96b75c2e71a54276a620409ef1073d0
+   -> 6b2dd71c94051bf71291d3f94272ecedfced0f7581a6480c65911479f49ff7fc.
+   This is exact planning replay, not execution of affected native tests or
+   a hosted memory-limit qualification. Actual remaining shared test
+   correctness and CI execution still required. No full CI started. Release claim.
 
    2026-12-02 00:28 +0800 #678 Complete pytest real-child observer fixture:
    actual Linux x64/ARM and Windows ordinary JUnit artifacts 15504849176,
