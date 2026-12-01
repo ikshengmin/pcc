@@ -8241,8 +8241,35 @@ in the relevant section or issue and removes the entry.
    current source checkout and prioritize measurable full worker structural
    changes, preserve compact receipts in durable storage. Release scope.
 
+   2026-12-01 source-context capture tooling: accepted independent diagnostic
+   unit, no compiler/runtime or performance-gate changes. Extend the existing
+   replay_pcc_codegen_worker.py with host-only --capture-context: real
+   source closure/export/summary coordinator, shared wire and selected
+   singleton AST/manifest identities, no codegen worker, linker or runtime
+   provisioning. Explicit source root for child cwd and imports, fresh
+   output, distinct names, fixed direct strict route, capture receipt usable
+   by normal replay; unavailable scheduling fails without serial fallback.
+   Test-first two intended RED plus actual cwd poisoning and ambient pass
+   override RED; final 15 focused tests passed (CPython 3.15, standalone
+   ordinary tool tests). Actual current 747-module source closure, class_gen
+   index218 and unsafe_lowering index414, 129.409s/379654144B guarded;
+   shared wire SHA28204d02 and both AST hashes exactly the independently
+   captured coordinator inputs (6df22264/f4f63396); zero emitted artifacts.
+   Actual existing tool replay worker with new capture receipt completed
+   62.125s/797241344B, native-object=0 host only, 441421 supported and zero
+   fallback, full assembly SHA cb32f67e8e0aa806f141bda2065acd4ed6a610e2c54d17834ef75651af7eb1d8
+   identical to independently run current host worker. No speed claim.
+   Actual same current class_gen cProfile (not A/B) has 12.43M get4 reads,
+   2.76M instruction metadata, 1.44M call headers; text frame-register
+   pass 14.885s cumulative and register forwarding 16.372s cumulative
+   (includes dead moves), 332886 instructions and 741 functions. Next:
+   freeze a genuine current PIDX, compare host and recovered older native
+   compiler's identical backend source on the same input, target shared
+   metadata/stack-map classification scans and structurally avoid repeated
+   textual pointer-alias lookup; quantify before implementation. No
+   duplicate CI; #674 active. Release scope.
+
    Claims:
-   - Stage1/Stage2 source-context capture for replay tool: Codex, Linux, 2026-12-01T01:38Z, area selfhost-tooling
    - Stage2 complementary same-IR container/TLS backend static attribution: Codex, Linux, 2026-11-27T01:41Z, area selfhost-cross-backend
 9. **Then: review this mechanism.** Maintainer decision of 2026-11-22: once
    pcc's kernel is stable, the "推进" mechanism in AGENTS.md and this work

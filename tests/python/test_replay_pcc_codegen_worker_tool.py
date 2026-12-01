@@ -287,3 +287,97 @@ def test_internal_linux_timing_requires_fresh_absolute_receipt(tmp_path, args):
     tool = _load_tool()
     with pytest.raises(tool.ReplayError):
         tool._linux_time(args)
+
+
+def test_capture_context_exports_real_selected_singleton_without_codegen(tmp_path, monkeypatch):
+    import hashlib
+    import os
+    import subprocess
+
+    pkg = tmp_path / "capture_pkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    entry = pkg / "__main__.py"
+    entry.write_text("from .helper import answer\nprint(answer())\n", encoding="utf-8")
+    (pkg / "helper.py").write_text("def answer() -> int:\n    return 42\n", encoding="utf-8")
+    out = tmp_path / "captured"
+    # A different cwd checkout must not become the child worker's import
+    # owner even though -m inserts cwd ahead of PYTHONPATH.
+    poison = tmp_path / "pcc"
+    poison.mkdir()
+    (poison / "__init__.py").write_text("", encoding="utf-8")
+    (poison / "__main__.py").write_text(
+        "raise RuntimeError('wrong capture source root')\n", encoding="utf-8",
+    )
+    command = [
+        sys.executable, str(TOOL), "--capture-context",
+        "--host-source-root", str(ROOT), "--entry", str(entry),
+        "--module", "capture_pkg.helper", "--output-dir", str(out), "--jobs", "1",
+    ]
+    env = os.environ.copy()
+    env.pop("PCC_RUNTIME_ARCHIVE", None)
+    env.pop("PCC_PYTHON_IR_PASSES", None)
+    completed = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True,
+                               text=True, timeout=90)
+    assert completed.returncode == 0, completed.stderr
+    receipt = json.loads((out / "capture.json").read_text())
+    assert receipt["schema"] == "pcc.codegen-worker-context.v1"
+    assert receipt["execution_owner"] == "host-cpython"
+    assert receipt["codegen_workers_executed"] == 0
+    assert receipt["module_count"] >= 2
+    assert receipt["environment"]["PCC_DIRECT_INDEXED_KERNEL_REQUIRE_ZERO_FALLBACK"] == "1"
+    manifest, = receipt["manifests"]
+    assert manifest["module"] == "capture_pkg.helper"
+    assert manifest["sha256"] == hashlib.sha256(Path(manifest["manifest"]).read_bytes()).hexdigest()
+    assert manifest["ast_sha256"] == hashlib.sha256(Path(manifest["ast"]).read_bytes()).hexdigest()
+    assert receipt["exports_sha256"] == hashlib.sha256(Path(receipt["exports"]).read_bytes()).hexdigest()
+    assert not Path(manifest["result"]).exists()
+    assert not list((out / "artifacts").iterdir())
+    # The ordinary replay reader can consume the captured receipt without a
+    # bootstrap receipt or runtime build. Preparation does not execute a worker.
+    tool = _load_tool()
+    monkeypatch.setenv("PCC_PYTHON_IR_PASSES", "off")
+    _, actual_env = tool.prepare_replay(
+        compiler=Path(sys.executable), manifest=Path(manifest["manifest"]),
+        stage_receipt=out / "capture.json", output_dir=tmp_path / "replay",
+        native_object=0, host_source_root=ROOT,
+    )
+    assert actual_env["PCC_DIRECT_INDEXED_KERNEL_REQUIRE_ZERO_FALLBACK"] == "1"
+    assert actual_env["PCC_PYTHON_IR_PASSES"] == ""
+    again = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True,
+                           text=True, timeout=15)
+    assert again.returncode != 0 and "existing" in again.stderr
+
+
+def test_capture_context_refuses_duplicate_modules_before_work(tmp_path):
+    tool = _load_tool()
+    out = tmp_path / "capture"
+    with pytest.raises(tool.ReplayError, match="distinct"):
+        tool.capture_host_context(
+            host_source_root=ROOT, entry=ROOT / "pcc" / "__main__.py",
+            modules=["pcc.backend", "pcc.backend"], output_dir=out, jobs=1,
+        )
+    assert not out.exists()
+
+
+def test_capture_context_does_not_fall_through_to_compile(tmp_path, monkeypatch):
+    from pcc.frontends.python import pipeline
+
+    tool = _load_tool()
+    source = tmp_path / "single.py"
+    source.write_text("print(42)\n", encoding="utf-8")
+    out = tmp_path / "capture"
+    # If the ordinary uncached coordinator cannot schedule a worker, the
+    # diagnostic must fail before any serial codegen or runtime/link fallback.
+    monkeypatch.setattr(pipeline, "_compile_python_multi_codegen_parallel_uncached",
+                        lambda *args, **kwargs: None)
+    def forbidden(*args, **kwargs):
+        pytest.fail("capture invoked the outer compile driver")
+    monkeypatch.setattr(pipeline, "compile_python", forbidden)
+    with pytest.raises(tool.ReplayError, match="did not reach"):
+        tool.capture_host_context(
+            host_source_root=ROOT, entry=source, modules=["single"],
+            output_dir=out, jobs=1,
+        )
+    assert not (out / "capture.json").exists()
+    assert not (out / "unbuilt").exists()
