@@ -6864,7 +6864,7 @@ in the relevant section or issue and removes the entry.
    into the locked source or convert the existing host failure to UNRUN.
 
    Claims:
-   - none
+   - C++ standard basic_string nominal declaration and dependent class type defaults, exact original NumPy source route only: Codex, Linux, 2026-12-01T21:02Z, area frontend-cpp-string-declarations
 6. **Maintainer-selected branches**, after the items above unless the
    maintainer names one:
    - Local-model mode and GPU
