@@ -2111,3 +2111,132 @@ def test_compile_worker_modules_run_in_their_own_smaller_batches(tmp_path, monke
         with pytest.raises(pytest.UsageError):
             _source_group_inventory(tmp_path / name, monkeypatch, platform="linux-x86_64",
                                     worker="gw0", workers=scheduled, declared=declared)
+
+
+# Only recognized actual compiler-owner calls, not module names or generic
+# integration markers, justify the extra C++ integration-only resource width.
+_CPP_COMPILER_HELPERS = frozenset({
+    "tests.cpp.sizeof_execution.execute_row_pair",
+    "tests.cpp.sizeof_execution.execute_public_row_pair",
+    "tests.cpp.owned_execution.compile_reference_cpp",
+    "tests.cpp.test_cpp_constructor_direct_list_execution.syntax_reference",
+    "tests.cpp.test_cpp_friend_class_execution.reference_syntax",
+    "tests.cpp.test_cpp_placement_new.compile_reference_with_new",
+    "tests.cpp.test_cpp_class_execution.execute_and_record",
+})
+
+
+def _cpp_integration_compiler_evidence(path):
+    module = ast.parse(path.read_text(), filename=str(path))
+    functions = {node.name: node for node in module.body if isinstance(node, ast.FunctionDef)}
+    marked_module = any(
+        isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "pytestmark" for t in node.targets)
+        and "pytest.mark.integration" in ast.unparse(node.value) for node in module.body)
+    roots = {name for name, node in functions.items() if name.startswith("test_") and
+             (marked_module or any(ast.unparse(mark) == "pytest.mark.integration" for mark in node.decorator_list))}
+
+    def add_import(node, names):
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                names[alias.asname or alias.name] = (node.module or "") + "." + alias.name
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                names[alias.asname or alias.name.split(".")[0]] = alias.name
+
+    outer = {}
+    for node in module.body:
+        add_import(node, outer)
+    seen, owners = set(), set()
+
+    def visit(name):
+        if name in seen:
+            return
+        seen.add(name)
+        function = functions[name]
+        imports = dict(outer)
+        for node in ast.walk(function):
+            add_import(node, imports)
+        for node in ast.walk(function):
+            if not isinstance(node, ast.Call):
+                continue
+            if isinstance(node.func, ast.Name) and node.func.id in functions:
+                visit(node.func.id)
+            spelling = ast.unparse(node.func)
+            head = spelling.split(".")[0]
+            owner = imports.get(head, "") + spelling[len(head):]
+            if owner in _CPP_COMPILER_HELPERS:
+                owners.add(owner)
+            if owner == "subprocess.run" and node.args:
+                constants = {item.value for item in ast.walk(node.args[0])
+                             if isinstance(item, ast.Constant) and isinstance(item.value, str)}
+                if "-std=c++17" in constants:
+                    owners.add("direct-cpp17-compiler")
+                if "--meson-source" in constants and "str(DRIVER)" in ast.unparse(node.args[0]):
+                    assert any(isinstance(item, ast.Assign) and ast.unparse(item) == "DRIVER = ROOT / 'scripts/pcc_meson_setup.py'"
+                               for item in module.body)
+                    owners.add("owned-meson-compiler")
+
+    for name in roots:
+        visit(name)
+    return owners
+
+
+def test_cpp_integration_compiler_owners_keep_default_ordinary_and_exact_batch_union():
+    import tomllib
+
+    config = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    workers, baseline_files = run.compile_worker_policy(config)
+    extra = config["tool"]["pcc-ci"]["cpp_integration_worker_batches"]["files"]
+    assert workers == 2 and extra == sorted(set(extra)) and not set(extra) & set(baseline_files)
+    actual = {}
+    for path in extra:
+        actual[path] = _cpp_integration_compiler_evidence(ROOT / path)
+        assert actual[path], path
+    # Three kinds of independently authenticated source owner: common pair,
+    # direct compiler subprocess, and the real PCC Meson tool re-entry.
+    assert "tests.cpp.sizeof_execution.execute_row_pair" in actual["tests/cpp/test_cpp_character_literals_execution.py"]
+    assert "tests.cpp.test_cpp_constructor_direct_list_execution.syntax_reference" in actual["tests/cpp/test_cpp_class_reference_arguments_execution.py"]
+    assert "tests.cpp.owned_execution.compile_reference_cpp" in actual["tests/cpp/test_cpp_member_template_named_template_id.py"]
+    assert "direct-cpp17-compiler" in actual["tests/cpp/test_cpp_member_pointer_deduction.py"]
+    assert "owned-meson-compiler" in actual["tests/cpp/test_cpp_pcc_meson_tools.py"]
+    unrelated = ("tests/cpp/test_cpp_assert_header.py", "tests/cpp/test_cpp_stdlib_header.py")
+    assert not set(unrelated) & set(extra)
+    assert all(not _cpp_integration_compiler_evidence(ROOT / path) for path in unrelated)
+
+    constrained_workers, constrained = run.campaign_compile_worker_policy(config, "cpp", "integration")
+    assert constrained_workers == workers and constrained == tuple(sorted((*baseline_files, *extra)))
+    for domain, lane in (("cpp", "ordinary"), ("cpp", "reference"), ("shared", "integration"), ("rust", "integration")):
+        assert run.campaign_compile_worker_policy(config, domain, lane) == (workers, baseline_files)
+    assert run.campaign_compile_worker_policy({}, "cpp", "integration") == (6, ())
+    assert config["tool"]["pytest"]["ini_options"]["addopts"].startswith("-n 6 ")
+
+    # Synthetic closed inventory covers every declared module, retains a
+    # same-file ordinary node, and keeps unrelated integration width six.
+    authored = [row(path, 0, lane="integration") for path in (*extra, *unrelated)]
+    authored += [row(path, 1, lane="ordinary") for path in (*extra, *unrelated)]
+    for lane, policy in (("integration", constrained), ("ordinary", baseline_files)):
+        plan = run.campaign_batches(authored, "cpp", lane, compile_files=policy)
+        scheduled = {entry["canonical_nodeid"]: run.campaign_batch_workers(batch, "cpp", lane, policy, workers)
+                     for batch in plan for entry in batch}
+        expected = [entry for entry in authored if entry["lane"] == lane]
+        assert len(scheduled) == len(expected) and set(scheduled) == {entry["canonical_nodeid"] for entry in expected}
+        for entry in expected:
+            assert scheduled[entry["canonical_nodeid"]] == (2 if lane == "integration" and entry["file"] in extra else 6)
+
+
+@pytest.mark.parametrize("extra", (
+    {"files": []}, {"files": ["tests/python/test_a.py"]},
+    {"files": ["tests/cpp/test_b.py", "tests/cpp/test_a.py"]},
+    {"files": ["tests/cpp/test_a.py", "tests/cpp/test_a.py"]},
+    {"files": ["tests/cpp/test_prior.py"]}, {"files": ["tests/cpp/a.py"], "workers": 3},
+    {"files": "tests/cpp/a.py"}, None,
+))
+def test_cpp_integration_compile_worker_policy_rejects_invalid_owner_lists(extra):
+    config = {"tool": {"pcc-ci": {
+        "compile_worker_batches": {"workers": 2, "files": ["tests/cpp/test_prior.py"]},
+        "cpp_integration_worker_batches": extra}}}
+    if extra is None:
+        assert run.campaign_compile_worker_policy(config, "cpp", "integration") == (2, ("tests/cpp/test_prior.py",))
+    else:
+        with pytest.raises(ValueError, match=r"invalid C\+\+ integration"):
+            run.campaign_compile_worker_policy(config, "cpp", "integration")

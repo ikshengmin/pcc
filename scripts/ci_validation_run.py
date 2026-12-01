@@ -219,6 +219,24 @@ def compile_worker_policy(config):
     return workers, tuple(files)
 
 
+def campaign_compile_worker_policy(config, domain, lane):
+    """Extend the existing narrow worker policy only for C++ integration."""
+    workers, files = compile_worker_policy(config)
+    extra = config.get("tool", {}).get("pcc-ci", {}).get("cpp_integration_worker_batches")
+    if extra is None:
+        return workers, files
+    paths = extra.get("files") if isinstance(extra, dict) else None
+    if (not isinstance(extra, dict) or set(extra) != {"files"} or
+            not 1 <= workers < DEFAULT_WORKERS or not isinstance(paths, list) or not paths or
+            any(not isinstance(path, str) or not path.startswith("tests/cpp/") or
+                not path.endswith(".py") for path in paths) or
+            paths != sorted(set(paths)) or set(paths) & set(files)):
+        raise ValueError("invalid C++ integration compile-worker batch policy")
+    if domain == "cpp" and lane == "integration":
+        return workers, tuple(sorted((*files, *paths)))
+    return workers, files
+
+
 def batch_workers(batch, compile_files, compile_workers):
     """The pytest worker count of one planned batch."""
     files = {row["file"] for row in batch}
@@ -595,7 +613,7 @@ def run(args):
         config = tomllib.loads((ROOT / "pyproject.toml").read_text())
         resources = resource_exclusion_groups(config, args.domain)
         receipt["group_policy"] = {name: "resource-exclusion-only" for name in resources}
-        compile_workers, compile_files = compile_worker_policy(config)
+        compile_workers, compile_files = campaign_compile_worker_policy(config, args.domain, args.lane)
         receipt["compile_worker_batches"] = {"workers": compile_workers, "files": list(compile_files)}
         options = shlex.split(config["tool"]["pytest"]["ini_options"]["addopts"])
         if options != ["-n", "6", "--dist=loadgroup", "-m", "not integration"]:
