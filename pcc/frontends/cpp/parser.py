@@ -1324,8 +1324,16 @@ class CppParser:
                                     "only a declaration of noexcept T*(T*) is implemented", constexpr.coord)
         validate_declaration(self, name, result_type, tuple(t for _, t in params),
                              bool(exception_specification), definition, member_owner, storage, template_parameters, bool(variadic))
+        # The allocation owner above has admitted only the usual global,
+        # unaligned replacement definitions. [new.syn] specifies noexcept
+        # for the deallocation forms. Admit a definition only when its
+        # lowered body can prove that it cannot call anything that throws.
+        closed_deallocation_definition = (definition and exception_specification is True
+                                          and not noreturn
+                                          and name.value in ('operator delete', 'operator delete[]'))
         if ((exception_specification is not None or noreturn) and constexpr is None
-                and (definition or member_owner is not None or template_parameters)):
+                and (definition or member_owner is not None or template_parameters)
+                and not closed_deallocation_definition):
             raise CppDiagnostic("cpp.unsupported.exceptions", "function contract definitions/members/templates require additional semantics", name.coord)
         if (definition or member_owner is not None or template_parameters) and any(
                 contains_function(t) for t in (result_type,) + tuple(t for _, t in params)):
@@ -1411,7 +1419,7 @@ class CppParser:
             elif not (named_scope and namespace_owner is None and storage is None and definition):
                 raise CppDiagnostic("cpp.unsupported.inline-declarations",
                                     "external inline requires the admitted named namespace definition", name.coord)
-        if definition and (symbol.nonthrowing or symbol.noreturn):
+        if definition and (symbol.nonthrowing or symbol.noreturn) and not closed_deallocation_definition:
             raise CppDiagnostic("cpp.unsupported.exceptions", "definitions of inherited function contracts require runtime enforcement", name.coord)
         if template_parameters:
             # Sema may inspect viable signatures without registering work.
@@ -1563,6 +1571,11 @@ class CppParser:
         effect_proof = ResultBodyEffects(self, symbol) if result_plan is not None else None
         try:
             body = self._block(new_scope=False)
+            if symbol.nonthrowing and symbol.name in ('operator delete', 'operator delete[]'):
+                from pcc.frontends.cpp.constructors import call_free_body
+                if not call_free_body(body):
+                    raise CppDiagnostic('cpp.unsupported.exceptions',
+                                        'noexcept deallocation definition requires a closed call-free body', coord)
             if effect_proof is not None:
                 effect_proof.check(body, coord)
             if result_plan is not None:

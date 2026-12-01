@@ -8,6 +8,9 @@ https://itanium-cxx-abi.github.io/cxx-abi/abi.html#mangling-operator
 destructible E, no cookie) passes n*sizeof(E), or SIZE_MAX when that
 overflows or n is negative; `delete p` destroys a non-null object and calls
 the sized operator delete; `delete[] p` calls the unsized operator delete[].
+The usual deallocation replacement definitions carry the explicit noexcept
+contract of C++17 [new.syn] and [except.spec], avoiding an implicit/explicit
+exception-specifier redeclaration warning in strict Clang.
 These programs replace the usual functions (valid C++), so the freestanding
 host lane needs no runtime. Each replacement pair counts sized and unsized
 forms equally, so a reference without sized deallocation agrees.
@@ -27,10 +30,10 @@ ALLOCATOR = (
     'void*take(size_t n){void*p=arena+used;used+=(n+15)&~(size_t)15;return p;}'
     'void*operator new(size_t n){return take(n);}'
     'void*operator new[](size_t n){return take(n);}'
-    'void operator delete(void*p){frees=frees+1;}'
-    'void operator delete(void*p,size_t n){frees=frees+1;}'
-    'void operator delete[](void*p){frees=frees+10;}'
-    'void operator delete[](void*p,size_t n){frees=frees+10;}'
+    'void operator delete(void*p)noexcept{frees=frees+1;}'
+    'void operator delete(void*p,size_t n)noexcept{frees=frees+1;}'
+    'void operator delete[](void*p)noexcept{frees=frees+10;}'
+    'void operator delete[](void*p,size_t n)noexcept{frees=frees+10;}'
 )
 
 PROGRAMS = (
@@ -132,3 +135,23 @@ def test_cpp_executables_link_weak_default_allocation_functions():
     assert all(kind == 'weak function' for kind, _name, _ in unit[3])
     calls = unit[1][unit[1].index('@_Znwm('):]
     assert '@malloc(' in calls and '@abort(' in calls
+
+
+@pytest.mark.parametrize('source', (
+    'void f();void operator delete(void*p)noexcept{f();}',
+    'void f();void operator delete[](void*p)noexcept{if(0)f();}',
+    'void f();void operator delete(void*p,unsigned long n)noexcept{f();}',
+    'void f();void operator delete[](void*p,unsigned long n)noexcept{f();}',
+    'void operator delete(void*p)noexcept(false){}',
+    'void f()noexcept{}',
+))
+def test_noexcept_deallocation_stays_closed_and_ordinary_contracts_rejected(source):
+    with pytest.raises(CppDiagnostic) as error:
+        CppParser().parse(source)
+    assert error.value.code == 'cpp.unsupported.exceptions'
+
+
+def test_noexcept_usual_deallocation_signature_redeclaration_and_call_free_body():
+    source=('void operator delete(void*)noexcept;'
+            'void operator delete(void*p)noexcept{if(p==nullptr)return;}')
+    CppParser().parse(source)
