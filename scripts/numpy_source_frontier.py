@@ -3,7 +3,8 @@
 
 The host-PCC lane compiles two complete unchanged upstream translation units,
 including their original headers. It is intentionally independent of native
-pcc1 readiness. Missing generated headers are an input frontier, not language
+pcc1 readiness. Generated public configuration is a separate, bounded compile-only source
+proof; remaining generated inputs are still an input frontier, not language
 coverage. No typedef extraction, source rewriting, host cc or C++ stdlib is used.
 The production stages stay separate and cannot be promoted by this lane.
 """
@@ -238,6 +239,7 @@ def attempt_host_units(root, manifest, out, report):
         _pcc_runtime_include_dir,
     )
     from scripts.platform_process_watchdog import run
+    from scripts import numpy_source_config
 
     source = source_path(root, manifest["directory"])
     capi = _materialize_pcc_capi_include(out / "headers", execute=True)
@@ -248,13 +250,25 @@ def attempt_host_units(root, manifest, out, report):
                 source / "numpy/_core/src/common", source / "numpy/_core/src/multiarray",
                 source / "numpy/_core/src/npymath", source / "numpy/_core"]
     env = environment(root, out)
+    config_report = {}
+    report["host_pcc_generated_inputs"] = config_report
+    generated = numpy_source_config.produce(
+        source, manifest, out, includes, run=run, compile_command=compile_command,
+        env=env, cwd=root, timeout=TIMEOUT, rss_limit=RSS_LIMIT,
+        report=config_report, interpreter=sys.executable,
+    )
+    if generated is not None:
+        includes.insert(2, generated)
     for language, relative in manifest["translation_units"].items():
         unit = source_path(source, relative)
         output = out / (language + ".o")
         row = {"language": language, "source": relative, "sha256": digest(unit),
                "mode": "host-pcc/self/object-only/development", "status": "UNRUN",
-               "generated_inputs": "none; clean original source and owned PCC C-API headers",
+               "generated_inputs": "proved public _numpyconfig.h only; private config and other generated inputs absent"
+                   if generated is not None else "none; clean original source and owned PCC C-API headers",
                "target_build_qualified": False, "object_emitted": False}
+        if generated is not None:
+            row["public_config_sha256"] = config_report["header_sha256"]
         row["command"] = compile_command(unit, output, includes, interpreter=sys.executable)
         row["log"] = str(out / (language + ".log"))
         report["host_pcc_development"].append(row)
@@ -277,6 +291,8 @@ def attempt_host_units(root, manifest, out, report):
             row["source_unchanged"] = digest(unit) == row["sha256"]
             if not row["source_unchanged"]:
                 raise ValueError("compiler changed original NumPy source")
+            if generated is not None and digest(generated / "_numpyconfig.h") != config_report["header_sha256"]:
+                raise ValueError("compiler changed proved public NumPy configuration")
 
 
 def check_native(compiler, receipt_path, report):

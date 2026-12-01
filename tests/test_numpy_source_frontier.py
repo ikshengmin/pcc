@@ -309,3 +309,96 @@ def test_environment_blocks_external_tool_discovery_and_keeps_locale(tmp_path, m
     assert env["PCC_SOURCE_ROOT"] == env["PCC_REPO_ROOT"] == str(tmp_path)
     assert frontier.os.environ["PCC_SOURCE_ROOT"] == "/old/source"
     assert frontier.os.environ["PCC_REPO_ROOT"] == "/old/repository"
+
+
+def test_public_numpy_config_plan_authenticates_complete_original_template():
+    from scripts import numpy_source_config as config
+    source = frontier.ROOT / manifest()["directory"]
+    proof = config.plan(source, manifest())
+    assert set(proof["input_sha256"]) == set(config.INPUTS)
+    assert len(proof["values"]) == 21
+    assert len(proof["size_symbols"]) == 16  # 15 unique types plus endian
+    assert proof["values"]["NPY_SIZEOF_COMPLEX_FLOAT"] == 8
+    assert proof["values"]["NPY_SIZEOF_COMPLEX_DOUBLE"] == 16
+    assert proof["values"]["NPY_SIZEOF_COMPLEX_LONGDOUBLE"] == 32
+    assert proof["values"]["NPY_ABI_VERSION"] == "0x02000000"
+    assert proof["values"]["NPY_API_VERSION"] == "0x00000015"
+    assert proof["values"]["NPY_NO_SMP"] == 0
+    assert proof["visibility_source"] == (
+        'int foo(void) __attribute__((visibility("hidden"))); int foo(void) { return 0; }')
+    assert "_Static_assert(sizeof(Py_intptr_t) == 8" in proof["size_source"]
+    assert "_Static_assert(sizeof(PY_LONG_LONG) == 8" in proof["size_source"]
+    assert "_Static_assert(sizeof(off_t) == 8" in proof["size_source"]
+    assert '_Static_assert(BYTE_ORDER == LITTLE_ENDIAN' in proof["size_source"]
+
+
+def test_public_numpy_config_rejects_mutated_template_before_any_compilation(tmp_path):
+    from scripts import numpy_source_config as config
+    source = frontier.ROOT / manifest()["directory"]
+    for relative in config.INPUTS:
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes((source / relative).read_bytes())
+    (tmp_path / config.TEMPLATE).write_bytes((source / config.TEMPLATE).read_bytes()+b"\n")
+    with pytest.raises(ValueError, match="public config source pin mismatch"):
+        config.plan(tmp_path, manifest())
+
+
+def test_public_numpy_config_uses_actual_elf_visibility_not_compile_success():
+    from scripts import numpy_source_config as config
+    from pcc.backend.owned_object_emit import emit_owned_object
+    from pcc.frontends.c.evaluator.c_evaluator import _compile_preprocessed_translation_unit_artifact
+    from pcc.frontends.c.preprocessor import preprocess
+    source = frontier.ROOT / manifest()["directory"]
+    stock = config.plan(source, manifest())["visibility_source"]
+    target = "x86_64-unknown-linux-gnu"
+    artifact = _compile_preprocessed_translation_unit_artifact(
+        "actual_stock_visibility", preprocess(stock, target_triple=target), target_triple=target)
+    payload = emit_owned_object(artifact["ir_text"], target)
+    # Current compiler accepts syntax as inert, but the actual symbol is DEFAULT.
+    assert not config.prove_visibility(payload)
+    other = _compile_preprocessed_translation_unit_artifact(
+        "missing_stock_symbol", "int other(void){return 0;}", target_triple=target)
+    with pytest.raises(ValueError, match="no unambiguous global function symbol"):
+        config.prove_visibility(emit_owned_object(other["ir_text"], target))
+
+
+def test_public_numpy_config_failure_never_exposes_an_include(tmp_path, monkeypatch):
+    from scripts import numpy_source_config as config
+    source = frontier.ROOT / manifest()["directory"]
+    monkeypatch.setattr(config, "host_supported", lambda: True)
+    def failed(command, **kwargs):
+        assert 0 < kwargs["timeout"] <= config.CONFIG_PROOF_SECONDS < 90
+        assert kwargs["rss_limit"] == 1024**3
+        raise subprocess.CalledProcessError(1, command)
+    report = {}
+    result = config.produce(source, manifest(), tmp_path, [], run=failed,
+                            compile_command=frontier.compile_command, env={}, cwd=tmp_path,
+                            timeout=90, rss_limit=1024**3, report=report, interpreter="/owned/python")
+    assert result is None and report["status"] == "BLOCKED"
+    assert not (tmp_path/"public-config").exists()
+    assert report["production_qualified"] is False
+    assert "values" not in report
+
+
+def test_stock_numpy_public_config_renderer_preserves_original_template(tmp_path):
+    from scripts import numpy_source_config as config
+    import sys
+    source = frontier.ROOT / manifest()["directory"]
+    proof = config.plan(source, manifest())
+    input_file = tmp_path/"configuration.json"
+    output = tmp_path/"_numpyconfig.h"
+    input_file.write_text(json.dumps(proof["values"]))
+    result = subprocess.run(config.render_command(source, source/config.TEMPLATE, output,
+                                                 input_file, interpreter=sys.executable),
+                            capture_output=True, timeout=5)
+    assert result.returncode == 0, result.stderr
+    config.validate_rendered(output.read_bytes(), proof["values"])
+    assert b"#define NPY_VISIBILITY_HIDDEN\n" in output.read_bytes()
+    assert b"#define NPY_SIZEOF_COMPLEX_LONGDOUBLE 32\n" in output.read_bytes()
+    with pytest.raises(ValueError, match="does not match proved fields"):
+        config.validate_rendered(output.read_bytes().replace(b"NPY_SIZEOF_COMPLEX_LONGDOUBLE 32",
+                                                             b"NPY_SIZEOF_COMPLEX_LONGDOUBLE 16"),
+                                 proof["values"])
+    # A pure renderer test is not compiler capability evidence or production qualification.
+    assert config.plan(source, manifest())["input_sha256"] == proof["input_sha256"]

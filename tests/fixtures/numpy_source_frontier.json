@@ -22,6 +22,12 @@
     "numpy/_core/src/multiarray/alloc.c": "9644d1e06904cea74dd388d4b60bb9187772aaf9b777e3e57eebb02c89f11823",
     "numpy/_core/src/npymath/halffloat.cpp": "cef1d814273d196c52ed0f3ac840f2e172906beca56b6b9e3ecebdcf8658cd26",
     "numpy/_core/include/numpy/numpyconfig.h": "163c41f9cc1c4bcc17da63186368044710e062fb1535a0e6ef582294c6cc6089",
+    "meson.options": "0d9c9027b3dfacea6b446b04cf99031165f0716a87d9bee249349ea83d7c5783",
+    "numpy/_core/include/numpy/_numpyconfig.h.in": "5aa64d49a942bfbc105cc43ba2ca7e7d2191a6cefe69abe0e7d27107137e31bf",
+    "vendored-meson/meson/mesonbuild/compilers/c_function_attributes.py": "f7470244f80ab6f2cdbf9ea8bd5d00934084aa0d2648ec19a76c6b5ba7155779",
+    "vendored-meson/meson/mesonbuild/compilers/mixins/clike.py": "98edd10882878b80fc1ee2430be5d7dcac014771de2cf86e1cdfcf2d87164748",
+    "vendored-meson/meson/mesonbuild/build.py": "ba35b5fc2736642d391014fbdd32a117564e449c3244f979d1559dfc73942460",
+    "vendored-meson/meson/mesonbuild/utils/universal.py": "4c0672a7c4ea270bd4393d1a361b526a730a2c0a65789c2fcac67430b23c267a",
     "vendored-meson/meson/COPYING": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
   }
 }
