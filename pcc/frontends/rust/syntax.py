@@ -1621,7 +1621,13 @@ class Parser:
                     associated_types, associated_consts = [], []
                     while not self.accept("}"):
                         from .inline_attributes import function_attributes
-                        method_docs, method_inline = function_attributes(self)
+                        method_start = self.pos
+                        method_cfg = ()
+                        if trait_name is None:
+                            method_docs, method_inline, method_cfg = self.inherent_method_attributes()
+                        else:
+                            method_docs, method_inline = function_attributes(self)
+                        method_snapshot = self.item_snapshot(functions) if method_cfg else None
                         visible = parse_visibility(self)
                         require_function_target(self, method_inline)
                         const_method = None
@@ -1650,6 +1656,11 @@ class Parser:
                             implementation=implementation, documentation=method_docs,
                             inline_attributes=method_inline))
                         functions[-1].const_fn = const_method is not None
+                        # Parse the entire existing method grammar first. A
+                        # disabled method must not reach name/sema/IR owners,
+                        # but cfg does not waive unsupported or malformed syntax.
+                        if method_cfg:
+                            self.finish_configured_item((method_cfg, method_start, method_snapshot), functions)
                     if associated_types or associated_consts:
                         original = implementation
                         implementation = replace(original, associated_types=tuple(associated_types),
@@ -1757,6 +1768,32 @@ class Parser:
 
     def validate_crate_policy(self):
         self.crate_policy.require_owned_lang_item_context()
+
+    def inherent_method_attributes(self):
+        """Interleave cfg with the existing docs/inline inherent-method grammar.
+
+        Associated type/const and trait-item cfg remain outside this owner.
+        Preserve the original attribute tokens and require the same owned or
+        source/options-bound checked configuration as ordinary items.
+        """
+        from .inline_attributes import function_attributes
+        from .configuration import item_cfg_attribute, ConfiguredItemAttribute
+        docs, hints, cfg = [], [], []
+        while True:
+            method_docs, method_hints = function_attributes(self)
+            docs.extend(method_docs)
+            hints.extend(method_hints)
+            position = self.pos
+            if not (self.token.text == '#' and self.tokens[position + 1].text == '['
+                    and self.tokens[position + 2].text == 'cfg'):
+                return tuple(docs), tuple(hints), tuple(cfg)
+            start = self.take()
+            self.expect('[')
+            token = self.take()
+            syntax = item_cfg_attribute(self, token, start)
+            self.item_cfg_syntax += (syntax,)
+            context = self.cfg_configuration(token, 'cfg')
+            cfg.append(ConfiguredItemAttribute(syntax, context, context.predicate(syntax.predicate)))
 
     def cfg_configuration(self, attribute, kind):
         """The one cfg owner of this parse: owned, or an actual checked command."""
