@@ -257,10 +257,18 @@ def _header_size(path):
     with open(path, "rb") as stream:
         _require(stream.read(len(_MAGIC)) == _MAGIC, "PIDX magic mismatch")
         line = stream.readline(32)
-    _require(line.endswith(b"\n") and line[:-1].isdigit(), "PIDX header length invalid")
-    size = int(line[:-1])
-    _require(str(size).encode("ascii") + b"\n" == line
-             and 0 < size <= _MAX_HEADER_BYTES, "PIDX header length invalid")
+    # Parse the canonical ASCII length directly. The native bytes method
+    # owner does not implement isdigit; converting the whole line also
+    # admits spellings (whitespace, plus signs) outside the sealed wire.
+    digit_count = len(line) - 1
+    _require(digit_count > 0 and line[digit_count] == 10
+             and 49 <= line[0] <= 57, "PIDX header length invalid")
+    size = 0
+    for index in range(digit_count):
+        digit = line[index]
+        _require(48 <= digit <= 57, "PIDX header length invalid")
+        size = size * 10 + digit - 48
+        _require(size <= _MAX_HEADER_BYTES, "PIDX header length invalid")
     return size, len(_MAGIC) + len(line)
 
 
