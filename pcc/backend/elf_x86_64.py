@@ -31,6 +31,8 @@ from pcc.unsafe import (
 from .precise_stackmap import (
     ARCH_X86_64,
     ARCH_AARCH64,
+    PRECISE_STACKMAP_TABLE_SYMBOL,
+    merge_stack_map_payloads,
     PreciseStackMapError,
     _FUNCTION as _STACK_MAP_FUNCTION,
     function_address_offsets,
@@ -1235,6 +1237,44 @@ def _report_relocation_progress(timing, event, completed_sections, total_section
         return False
 
 
+def _plan_published_stackmaps(objects):
+    """Bind the merged wire table to exact source-object function targets.
+
+    Raw per-object stack-map sections are not copied into a publishing
+    executable.  The final address offsets belong only to the merged table.
+    Local function symbols retain their source object identity.
+    """
+    payloads = []
+    bindings = {}
+    for object_index, obj in enumerate(objects):
+        for section in obj.sections:
+            if section.name != ".pcc_stackmaps":
+                continue
+            payload = section.data
+            payloads.append(payload)
+            offsets = set(function_address_offsets(payload))
+            for relocation in section.relocations:
+                if relocation.offset not in offsets:
+                    raise ElfError("unexpected stack-map publication relocation")
+                identity = _STACK_MAP_FUNCTION.unpack_from(payload, relocation.offset - 8)[0]
+                if identity in bindings:
+                    raise ElfError("duplicate published stack-map function id")
+                symbol = obj.symbols[relocation.symbol_index]
+                if identity != function_id(symbol.name):
+                    raise ElfError("published stack-map function identity differs")
+                bindings[identity] = (object_index, relocation.symbol_index)
+    if not payloads or not bindings:
+        raise ElfError("published precise stack-map table has no input maps")
+    try:
+        merged, addresses = merge_stack_map_payloads(tuple(payloads))
+    except PreciseStackMapError as exc:
+        raise ElfError("merged ELF stack-map table is invalid: " + str(exc)) from exc
+    if len(addresses) != len(bindings) or {identity for identity, _ in addresses} != set(bindings):
+        raise ElfError("published stack-map address coverage differs")
+    return merged, tuple((offset, bindings[identity][0], bindings[identity][1])
+                         for identity, offset in addresses)
+
+
 def _link_static_executable_image(
     objects: list[ElfObject],
     *,
@@ -1308,6 +1348,18 @@ def _link_static_executable_image(
         # that never reference this reserved anchor remain byte-identical.
         objects.append(host_export_object((), machine=machine))
         definitions, undefined = _global_state(objects)
+    if PRECISE_STACKMAP_TABLE_SYMBOL in definitions:
+        raise ElfError("reserved precise stack-map table anchor must be linker-owned")
+    publish_stackmaps = PRECISE_STACKMAP_TABLE_SYMBOL in undefined
+    published_payload = b""
+    published_bindings = ()
+    if publish_stackmaps:
+        published_payload, published_bindings = _plan_published_stackmaps(objects)
+        objects.append(ElfObject((), (
+            ElfSymbol.null(),
+            ElfSymbol(PRECISE_STACKMAP_TABLE_SYMBOL, SHN_ABS, 0, 0, STB_GLOBAL, STT_NOTYPE),
+        ), machine))
+        definitions, undefined = _global_state(objects)
     if undefined:
         raise ElfError("undefined static ELF symbols: " + ", ".join(sorted(undefined)))
     if export_symbols:
@@ -1336,6 +1388,8 @@ def _link_static_executable_image(
     alloc_sections: list[tuple[int, int, ElfSection]] = []
     for object_index, obj in enumerate(objects):
         for section_index, section in enumerate(obj.sections, start=1):
+            if publish_stackmaps and section.name == ".pcc_stackmaps":
+                continue
             if not section.flags & SHF_ALLOC:
                 if section.relocations:
                     raise ElfError(f"non-alloc section {section.name!r} carries relocations")
@@ -1523,7 +1577,7 @@ def _link_static_executable_image(
 
     has_rw = bool(rw_file_sections or tdata_sections or tbss_sections or bss_sections or got_identities)
     has_tls = bool(tdata_sections or tbss_sections)
-    phnum = 1 + int(has_rw) + int(has_tls) + int(bool(metadata_sections))
+    phnum = 1 + int(has_rw) + int(has_tls) + int(bool(metadata_sections or publish_stackmaps))
     header_bytes = _ELF_HEADER.size + phnum * _PROGRAM_HEADER.size
     placements: dict[tuple[int, int], _Placement] = {}
 
@@ -1594,11 +1648,11 @@ def _link_static_executable_image(
     metadata_file_start = 0
     metadata_file_end = 0
     metadata_address_start = 0
-    if metadata_sections:
+    if metadata_sections or publish_stackmaps:
         # Metadata is read-only and may be much larger than the signed PC-relative
         # window. Keep code, constants and writable globals together first.
         # File and virtual positions differ when the RW segment ends in BSS.
-        metadata_align = max(_PAGE, max(item[2].align for item in metadata_sections))
+        metadata_align = max(_PAGE, max((item[2].align for item in metadata_sections), default=8))
         metadata_file_start = _align(max(rx_file_end, rw_file_end), metadata_align)
         metadata_address_start = _align(max(rx_file_end, rw_memory_end), metadata_align)
         cursor = metadata_file_start
@@ -1611,6 +1665,8 @@ def _link_static_executable_image(
             )
             cursor += section.size
             address_cursor += section.size
+        if publish_stackmaps:
+            cursor += len(published_payload)
         metadata_file_end = cursor
     image_size = max(rx_file_end, rw_file_end, metadata_file_end, header_bytes)
     if coordinator_timing is not None:
@@ -1624,6 +1680,10 @@ def _link_static_executable_image(
             continue
         placement = placements[(object_index, section_index)]
         image[placement.file_offset:placement.file_offset + section.size] = section.data
+
+    if publish_stackmaps:
+        image[metadata_file_start:metadata_file_end] = published_payload
+        published_payload = b""
 
     if veneer_pools:
         from .elf_aarch64_relocations import initialize_veneer_pool
@@ -1640,6 +1700,8 @@ def _link_static_executable_image(
         coordinator_timing.complete("elf_image_allocate_copy", image_phase_started)
         image_phase_started = coordinator_timing.begin("elf_image_resolve_relocate")
     boundaries = {}
+    if publish_stackmaps:
+        boundaries[PRECISE_STACKMAP_TABLE_SYMBOL] = base_address + metadata_address_start
     for family in ("init", "fini"):
         selected = [item for item in alloc_sections if item[2].name.startswith("." + family + "_array")]
         begin = min((placements[(oi, si)].address for oi, si, sec in selected), default=0)
@@ -1955,6 +2017,19 @@ def _link_static_executable_image(
         image_phase_started = coordinator_timing.begin("elf_image_finalize")
     if _input_store is not None:
         _input_store.clear()
+    if publish_stackmaps:
+        for offset, object_index, symbol_index in published_bindings:
+            address, _symbol = resolve_symbol(object_index, symbol_index)
+            _write_int(image, metadata_file_start + offset, address, 64, False)
+        try:
+            validate_stack_map_payload(
+                bytes(image[metadata_file_start:metadata_file_end]),
+                expected_arch=ARCH_AARCH64 if machine == EM_AARCH64 else ARCH_X86_64,
+                final_image=True,
+            )
+        except PreciseStackMapError as exc:
+            raise ElfError("invalid published ELF stack-map table: " + str(exc)) from exc
+
     # Validate the exact bytes that will become executable metadata after all
     # function-address relocations have been applied.  The final ET_EXEC drops
     # section headers, so this is the last owned publication boundary at which
@@ -2006,7 +2081,7 @@ def _link_static_executable_image(
             base_address + tls_file_start, tls_file_end - tls_file_start,
             tls_memory_end - tls_file_start, tls_align,
         ))
-    if metadata_sections:
+    if metadata_sections or publish_stackmaps:
         program_headers.append(_PROGRAM_HEADER.pack(
             PT_LOAD, PF_R, metadata_file_start,
             base_address + metadata_address_start,
