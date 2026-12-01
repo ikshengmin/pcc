@@ -19,6 +19,111 @@
     {
       "domain": "cpp",
       "lane": "ordinary",
+      "nodeid": "tests/cpp/test_cpp_darwin_varargs.py::test_cstdarg_originals_execute_through_the_cli_on_apple_arm64[adjusted-array-final-parameter]",
+      "platforms": ["macos-arm64"],
+      "tools": {"macos-arm64": []}
+    },
+    {
+      "domain": "cpp",
+      "lane": "ordinary",
+      "nodeid": "tests/cpp/test_cpp_darwin_varargs.py::test_cstdarg_originals_execute_through_the_cli_on_apple_arm64[c-linkage-definition]",
+      "platforms": ["macos-arm64"],
+      "tools": {"macos-arm64": []}
+    },
+    {
+      "domain": "cpp",
+      "lane": "ordinary",
+      "nodeid": "tests/cpp/test_cpp_darwin_varargs.py::test_cstdarg_originals_execute_through_the_cli_on_apple_arm64[effectful-argument-cursor]",
+      "platforms": ["macos-arm64"],
+      "tools": {"macos-arm64": []}
+    },
+    {
+      "domain": "cpp",
+      "lane": "ordinary",
+      "nodeid": "tests/cpp/test_cpp_darwin_varargs.py::test_cstdarg_originals_execute_through_the_cli_on_apple_arm64[effectful-copy-operands]",
+      "platforms": ["macos-arm64"],
+      "tools": {"macos-arm64": []}
+    },
+    {
+      "domain": "cpp",
+      "lane": "ordinary",
+      "nodeid": "tests/cpp/test_cpp_darwin_varargs.py::test_cstdarg_originals_execute_through_the_cli_on_apple_arm64[floating-register-and-stack]",
+      "platforms": ["macos-arm64"],
+      "tools": {"macos-arm64": []}
+    },
+    {
+      "domain": "cpp",
+      "lane": "ordinary",
+      "nodeid": "tests/cpp/test_cpp_darwin_varargs.py::test_cstdarg_originals_execute_through_the_cli_on_apple_arm64[generic-effectful-array-decay]",
+      "platforms": ["macos-arm64"],
+      "tools": {"macos-arm64": []}
+    },
+    {
+      "domain": "cpp",
+      "lane": "ordinary",
+      "nodeid": "tests/cpp/test_cpp_darwin_varargs.py::test_cstdarg_originals_execute_through_the_cli_on_apple_arm64[integer-gp-overflow]",
+      "platforms": ["macos-arm64"],
+      "tools": {"macos-arm64": []}
+    },
+    {
+      "domain": "cpp",
+      "lane": "ordinary",
+      "nodeid": "tests/cpp/test_cpp_darwin_varargs.py::test_cstdarg_originals_execute_through_the_cli_on_apple_arm64[parameter-copy-independent]",
+      "platforms": ["macos-arm64"],
+      "tools": {"macos-arm64": []}
+    },
+    {
+      "domain": "cpp",
+      "lane": "ordinary",
+      "nodeid": "tests/cpp/test_cpp_darwin_varargs.py::test_cstdarg_originals_execute_through_the_cli_on_apple_arm64[pointer-and-unsigned]",
+      "platforms": ["macos-arm64"],
+      "tools": {"macos-arm64": []}
+    },
+    {
+      "domain": "cpp",
+      "lane": "ordinary",
+      "nodeid": "tests/cpp/test_cpp_darwin_varargs.py::test_cstdarg_originals_execute_through_the_cli_on_apple_arm64[record-one-past-address]",
+      "platforms": ["macos-arm64"],
+      "tools": {"macos-arm64": []}
+    },
+    {
+      "domain": "cpp",
+      "lane": "ordinary",
+      "nodeid": "tests/cpp/test_cpp_darwin_varargs.py::test_cstdarg_originals_execute_through_the_cli_on_apple_arm64[restart-after-end]",
+      "platforms": ["macos-arm64"],
+      "tools": {"macos-arm64": []}
+    },
+    {
+      "domain": "cpp",
+      "lane": "ordinary",
+      "nodeid": "tests/cpp/test_cpp_darwin_varargs.py::test_cstdarg_originals_execute_through_the_cli_on_apple_arm64[scalar-promotions]",
+      "platforms": ["macos-arm64"],
+      "tools": {"macos-arm64": []}
+    },
+    {
+      "domain": "cpp",
+      "lane": "ordinary",
+      "nodeid": "tests/cpp/test_cpp_darwin_varargs.py::test_cstdarg_originals_execute_through_the_cli_on_apple_arm64[standard-namespace-list]",
+      "platforms": ["macos-arm64"],
+      "tools": {"macos-arm64": []}
+    },
+    {
+      "domain": "cpp",
+      "lane": "ordinary",
+      "nodeid": "tests/cpp/test_cpp_darwin_varargs.py::test_cstdarg_originals_execute_through_the_cli_on_apple_arm64[trivial-record-array]",
+      "platforms": ["macos-arm64"],
+      "tools": {"macos-arm64": []}
+    },
+    {
+      "domain": "cpp",
+      "lane": "ordinary",
+      "nodeid": "tests/cpp/test_cpp_darwin_varargs.py::test_cstdio_printf_hello_world_executes_on_apple_arm64",
+      "platforms": ["macos-arm64"],
+      "tools": {"macos-arm64": []}
+    },
+    {
+      "domain": "cpp",
+      "lane": "ordinary",
       "nodeid": "tests/cpp/test_cpp_deferred_construction_proofs.py::test_programs_run_natively_with_owned_compile_assemble_and_link[base-defined-after-derived]",
       "platforms": ["macos-arm64"],
       "tools": {"macos-arm64": []}

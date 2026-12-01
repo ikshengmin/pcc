@@ -8539,8 +8539,9 @@ in the relevant section or issue and removes the entry.
 
    - 2026-12-01 #675 Source ci-contracts ordinary real-child observer fails fixed 512MiB budget due inherited Linux getrusage high water across fork/exec. Local actual parent live220MiB causes child ru_maxrss237932KiB but VmHWM10504KiB; new real regression baseline red child before16838656/reported114003968/after16904192B. Exact former test red at parent222088KiB reservation418490368B vs available175235072B; candidate Linux host own-image VmHWM, fallback old high-water on absent procfs and unchanged Darwin/Windows. Independent guard still accounts pre-exec current tree; no gate/limit relax. Real exact former test green at parent215804KiB, new real regression and ten focused actual bodies/fallback checks PASS, guard COMPLETE3.141s peak220999680B. No full Stage1 speed claim. Release claim.
 
+   - 2026-12-01 #675 C++ ordinary actual 15 skipped/UNRUN are exact arm64 Darwin Mach-O execution nodes in test_cpp_darwin_varargs.py; actual Mac compact receipt had 29 obligations and omitted this file. Add exact 15 platform ownership overrides to existing Mac campaign, retain portable parser tests on Linux; original Linux and Mac inventories replayed exactly, projected Linux6182→6167 and Mac29→44, total6211 obligations unchanged, exact moves15, absent module and stale node negative controls reject. No hosted Mac pass or relaxed skip claim. Release claim.
+
    Claims:
-   - Source C++ exact Darwin arm64 varargs ownership: Codex, Linux, 2026-12-01T04:26Z, area ci-platform-ownership
    - Stage2 complementary same-IR container/TLS backend static attribution: Codex, Linux, 2026-11-27T01:41Z, area selfhost-cross-backend
 9. **Then: review this mechanism.** Maintainer decision of 2026-11-22: once
    pcc's kernel is stable, the "推进" mechanism in AGENTS.md and this work
