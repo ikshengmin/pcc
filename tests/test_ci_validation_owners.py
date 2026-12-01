@@ -74,6 +74,31 @@ def cpp_darwin_rows():
                              "gates": [{"unavailable": "Darwin required"}] if is_native else [],
                              "selected_by_repository": not is_native,
                              "reference_activity": registry.get(module, {}).get(name, "unknown")})
+    # These standalone Darwin variadic executions use pytest skipif, not
+    # the legacy pcc_source_group/pcc_gate pair. Preserve their exact IDs
+    # and raw marker shape; parse/error probes remain ordinary obligations.
+    module = "tests/cpp/test_cpp_darwin_varargs.py"
+    tree = ast.parse((ROOT / module).read_text())
+    functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+    source_tree = ast.parse((ROOT / "tests/cpp/test_cpp_cstdarg.py").read_text())
+    programs = next(node.value for node in source_tree.body if isinstance(node, ast.Assign)
+                    and any(isinstance(target, ast.Name) and target.id == "PROGRAMS" for target in node.targets))
+    names = [ast.literal_eval(program.elts[0]) for program in programs.elts]
+    assert len(names) == len(set(names)) == 14
+    execute = "test_cstdarg_originals_execute_through_the_cli_on_apple_arm64"
+    hello = "test_cstdio_printf_hello_world_executes_on_apple_arm64"
+    for name in (execute, hello):
+        marks = {ast.unparse(mark.func): mark for mark in functions[name].decorator_list if isinstance(mark, ast.Call)}
+        assert "pytest.mark.skipif" in marks
+        assert ast.unparse(marks["pytest.mark.skipif"].args[0]) == "not ON_DARWIN_ARM64"
+        assert "pytest.mark.pcc_source_group" not in marks
+        assert "pytest.mark.pcc_gate" not in marks
+        for suffix in ([f"[{program}]" for program in names] if name == execute else [""]):
+            node = module + "::" + name + suffix
+            rows.append({"file": module, "function": name, "nodeid": node, "canonical_nodeid": node,
+                         "lane": classify(module, name, False, registry), "groups": [],
+                         "gates": [], "selected_by_repository": True,
+                         "reference_activity": registry.get(module, {}).get(name, "unknown")})
     return sorted(rows, key=lambda entry: entry["canonical_nodeid"])
 
 
@@ -181,9 +206,12 @@ def test_mixed_module_partition_preserves_raw_gate_metadata():
 
     actual, _ = owners.read_manifest(ROOT)
     cpp_rows = cpp_darwin_rows()
-    native = [entry for entry in cpp_rows if entry["groups"] == ["cpp-darwin-owned"]]
+    grouped_native = [entry for entry in cpp_rows if entry["groups"] == ["cpp-darwin-owned"]]
+    vararg_native = [entry for entry in cpp_rows if entry["file"] == "tests/cpp/test_cpp_darwin_varargs.py"]
+    native = [entry for entry in cpp_rows if entry in grouped_native or entry in vararg_native]
     reference = [entry for entry in cpp_rows if entry["groups"] == ["cpp-darwin-native"]]
-    assert len(native) == 29 and all(entry["lane"] == "ordinary" for entry in native)
+    assert len(grouped_native) == 29 and len(vararg_native) == 15
+    assert len(native) == 44 and all(entry["lane"] == "ordinary" for entry in native)
     assert sum(entry["lane"] == "ordinary" for entry in reference) == 16
     assert sum(entry["lane"] == "reference" for entry in reference) == 17
     native_ids = [entry["canonical_nodeid"] for entry in native]
@@ -205,7 +233,7 @@ def test_mixed_module_partition_preserves_raw_gate_metadata():
     assert all_rows == frozen
     mac_rows = copy.deepcopy(cpp_rows)
     for entry in mac_rows:
-        if entry["canonical_nodeid"] in native_ids:
+        if entry in grouped_native:
             entry.update(selected_by_repository=True, gates=[{"unavailable": None}])
     mac = owners.partition(mac_rows, actual, "cpp", "ordinary", MAC, complete=False)
     assert mac["local_nodeids"] == native_ids
@@ -224,7 +252,7 @@ def test_mixed_module_partition_preserves_raw_gate_metadata():
     # declaration can silently split the serial native group.
     for wrong in ("missing", "linux"):
         bad = copy.deepcopy(actual)
-        target = next(rule for rule in bad["overrides"] if rule["nodeid"] == native_ids[0])
+        target = next(rule for rule in bad["overrides"] if rule["nodeid"] == grouped_native[0]["canonical_nodeid"])
         if wrong == "missing":
             bad["overrides"].remove(target)
         else:
@@ -233,7 +261,7 @@ def test_mixed_module_partition_preserves_raw_gate_metadata():
             owners.partition(all_rows, bad, "cpp", "ordinary", LINUX)
     legacy_rows = copy.deepcopy(all_rows)
     for entry in legacy_rows:
-        if entry["canonical_nodeid"] in native_ids:
+        if entry["canonical_nodeid"] in {row["canonical_nodeid"] for row in grouped_native}:
             entry["groups"] = ["cpp-darwin-native"]
     with pytest.raises(ValueError, match="splits xdist group"):
         owners.partition(legacy_rows, actual, "cpp", "ordinary", LINUX)
