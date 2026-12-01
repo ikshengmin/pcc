@@ -1676,7 +1676,27 @@ in the relevant section or issue and removes the entry.
 
    Claims:
    - Mac ARM64 indexed backend finalization repeated record scans: Codex, Linux cross-target, 2026-12-01T16:20Z, area aarch64-finalize
-   - #678 Worker prior ELF proof-chain and native-wheel export-retention fixture repair: Codex, Linux, 2026-12-01T16:26Z, area checkpoint
+
+   2026-12-01 #678 Worker prior and native-wheel host fixtures: the four
+   worker preflight artifacts 15487584060 (Linux x64), 15488451135 (Linux
+   ARM), 15487749469 (Windows), and 15489191429 (macOS) all fail at the
+   same ELF owner digest check; x64 had 2153 passing nodes before the
+   failures. Restore the precise-stackmap-publication owner with the
+   complete eleven authenticated inverse hunks from 81a032913; exact
+   live ELF LF SHA256 a403e949c9c705922f7d827283304671be3dcb67a5eba821715ff49724384dbc
+   restores its parent's 4a1bcf676875128a38c2148dbacc757b7e520996e0deb3cb04f9161226b8a91a,
+   byte-for-byte, before the existing function-map/external-ODR proof
+   chain. Reject altered source and preserve every existing hash/control.
+   Native-wheel host contracts on Linux x64/ARM and Windows fail six
+   Stage2 capture tests because those fixtures reference the old worker
+   owner; point their import (including the failing-open monkeypatch) to
+   the actual metadata worker, with assertions unchanged. Exact focused
+   Stage2 capture and all four ELF source-control files: 23 passed in
+   1.28s on Linux CPython 3.15. No production, gate, timeout, test selection,
+   or resource limit changed. Next for this CI unit: hosted full worker
+   preflight and native-wheel contract requalification, then remaining
+   native bootstrap deadlines; no full run started. Release claim.
+
    2026-12-01 #677 C++ reference artifact15470197660 SHA256
    7dc13dcbb003221a9285bc9e9f08f1cea6e481bcca78f96b81de99d4c3422ca1:
    exact batch000 29 arithmetic-cast nodes all unrecorded after 6.603s,

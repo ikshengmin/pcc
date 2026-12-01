@@ -9,6 +9,11 @@ This module imports no production code and performs no link or compiler run.
 
 import hashlib
 
+from tests.elf_precise_stackmap_publication_preimage import (
+    OWNER_SHA256 as PRECISE_STACKMAP_PUBLICATION_OWNER_SHA256,
+    without_precise_stackmap_publication,
+)
+
 from tests.elf_function_map_preimage import OWNER_SHA256 as FUNCTION_MAP_OWNER_SHA256
 
 from tests.elf_unwind_section_preimage import OWNER_SHA256 as UNWIND_OWNER_SHA256, FILE_OWNER_SHA256
@@ -152,6 +157,9 @@ OWNER_REVERSE_EDITS = (
 
 def without_host_exports(source):
     digest = hashlib.sha256(source.encode()).hexdigest()
+    if digest == PRECISE_STACKMAP_PUBLICATION_OWNER_SHA256:
+        source = without_precise_stackmap_publication(source)
+        digest = hashlib.sha256(source.encode()).hexdigest()
     if digest in (EXTERNAL_ODR_OWNER_SHA256, UNWIND_OWNER_SHA256, FILE_OWNER_SHA256, FUNCTION_MAP_OWNER_SHA256):
         source = without_external_odr(source)
         digest = hashlib.sha256(source.encode()).hexdigest()

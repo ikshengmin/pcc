@@ -3,7 +3,7 @@
 import pytest
 
 from pcc.frontends.python import pipeline_frontend_parallel as parallel
-from pcc.frontends.python import pipeline_frontend_worker_execution as execution
+from pcc.frontends.python import pipeline_frontend_metadata_worker as execution
 from pcc.frontends.python import pipeline_frontend_workers as workers
 from scripts import bootstrap_platform as bootstrap
 
