@@ -1701,9 +1701,32 @@ in the relevant section or issue and removes the entry.
    project and NumPy/orjson real frontend/package prerequisites remain
    open, preserve normative reference obligations. Release claim.
 
+   **CI #678 Rust build-script output witness, 2026-12-02 00:31 +0800:**
+   Rust integration coverage artifact15494218129 reports the exact
+   formerly unsupported println! literal node FAILED because no
+   ScriptStageError was raised. Current source uses an actual owned
+   Rust standard output writer, not source-text output. Preserve the
+   former exact original as a positive authenticated script, check
+   exact source SHA and actual rc0/stdout
+   `cargo:rustc-cfg=not_executed\n`/empty stderr, object and image hashes;
+   add actual function/conditional branch whose dead print must not
+   appear and whose live output must equal
+   `cargo:rustc-cfg=executed\n`. Local actual native x64 execution at
+   2026-12-01T16:31:11Z: original source566e4cee/object9632c05b/
+   image514d7bde; branch sourceae87b913/objectb5a56065/image48d874b4;
+   both exact output, both original hashes retained (full receipt in
+   local evidence). All four unchanged ABI/env negative tests and
+   archive authentication negative pass, seven checks in0.250s total.
+   Unchanged genuine execution/timeout witness independently passes
+   at16:31:20Z in0.372s. Test-only, no project qualification, native
+   closure/source code or CI guard change. Next: real fallible
+   streaming iterator no-std core::cmp and core::marker::PhantomData
+   missing source/owned system provider, not a reference waiver.
+   Preserve source-authenticated core/prelude/link identity and test
+   actual borrowed/trait/generic consumers. Release claim.
+
    Claims:
    - Mac ARM64 indexed backend finalization repeated record scans: Codex, Linux cross-target, 2026-12-01T16:20Z, area aarch64-finalize
-   - #678 Rust owned build-script output witness: Codex, Linux, 2026-12-01T16:32Z, area frontend-rust
 
    2026-12-01 #678 CI-contracts integration: artifact15494382703 SHA256
    cdc907a624e88cad108a50f06ec71eb0ab6774d5c84f20f79533bbbb83cd8752

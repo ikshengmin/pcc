@@ -1,4 +1,5 @@
 """Linux native host scripts. No test confuses a control run with orjson."""
+import hashlib
 import platform
 import sys
 
@@ -45,7 +46,6 @@ fn main(){let v=VERSION; if twice(21u32)!=42u32 {loop{}}}
     ('fn main(x:i32){}','fn main'),
     ('fn main()->u32{42}','fn main'),
     ('fn main(){let x=env!("NOT_PROVIDED");}','NOT_PROVIDED'),
-    ('fn main(){println!("cargo:rustc-cfg=not_executed");}','owned std::io'),
 ])
 def test_no_script_abi_invention_or_stdout_from_source_text(tmp_path,code,reason):
     if not _native:
@@ -54,6 +54,31 @@ def test_no_script_abi_invention_or_stdout_from_source_text(tmp_path,code,reason
         return
     with pytest.raises(ScriptStageError,match=reason):
         _script(tmp_path,code)
+
+
+@pytest.mark.parametrize('source,stdout',[
+    ('fn main(){println!("cargo:rustc-cfg=not_executed");}',
+     b'cargo:rustc-cfg=not_executed\n'),
+    ('''fn twice(n:u32)->u32{n*2u32}
+fn main(){
+    if twice(21u32)!=42u32 {println!("cargo:rustc-cfg=not_executed");}
+    else {println!("cargo:rustc-cfg=executed");}
+}''', b'cargo:rustc-cfg=executed\n'),
+], ids=['original-literal-stdout', 'actual-branch-not-source-text'])
+def test_owned_build_script_output_is_observed_from_execution(tmp_path,source,stdout):
+    # Owned println! now has a real std output writer. Keep the exact
+    # former negative original and also require that actual branching
+    # excludes the dead print, rather than extracting output from source.
+    if not _native:
+        with pytest.raises(ScriptStageError,match="qualified static Linux"):
+            _script(tmp_path,source)
+        return
+    result=_script(tmp_path,source)
+    assert result.source_path=='build.rs'
+    assert result.source_sha256==hashlib.sha256(source.encode()).hexdigest()
+    assert result.returncode==0 and result.stdout==stdout and result.stderr==b''
+    assert len(result.object_sha256)==len(result.executable_sha256)==64
+    assert result.object_sha256!=result.executable_sha256
 
 
 def test_native_api_authenticates_archive_before_rust_or_machine_code(tmp_path):
