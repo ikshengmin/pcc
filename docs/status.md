@@ -1655,6 +1655,7 @@ in the relevant section or issue and removes the entry.
    **CI #676 Go ordinary owner, 2026-12-01 15:18 +0800:** Exact coverage artifact15459870202 all13 guarded batches rc0, 2,517 PASS and one UNRUN_OR_SKIPPED `tests/go/test_go_cli_program.py::test_dynamic_signed_shift_panic_stays_explicit_on_apple_arm64`; its authored skipif excludes non-Apple targets, not a memory or compiler failure. Add only that exact ordinary node to Mac ARM64 manifest, preserve all existing rules. Fixture derives actual skipif AST and keeps original five grouped owner negative tests. Current runner replay exact original Linux2518→2517 (only this node transfers), Mac owner scope six nodes, no test removed. Focused owner model passes under original 1GiB guard. Actual Mac execution and aggregate hosted green pending. Next: observed C++ integration/shared integration memory pressure exact batches and backend serial admission for native JSON/weakset, no cap relaxation. #676 active, [skip ci] only.
 
    Claims:
+   - CI #675 observed integration compile-worker memory contention: Codex, Linux, 2026-12-01T07:18Z, area ci-contracts
 
    2026-12-01 CI #673 macOS shared ordinary artifact 15342784900
    (SHA256 d2e9bdfdcc9c3ea6a3f01e184d9688ae4bdfad765751bc08d505376641187e29):
