@@ -34,6 +34,10 @@ JAVA_MANAGED_ABI_INPUTS = frozenset({
     "tests/java/test_source_class_initialization_model.py", "tests/java/test_source_native_arrays.py",
     "tests/java/test_source_static_member_classes.py",
 })
+GO_MANAGED_ABI_INPUTS = frozenset({
+    "pcc/frontends/go/scalar_slice_group.py",
+    "tests/go/test_scalar_slice_owner_group.py",
+})
 CI_FILES = ("scripts/ci_validation", "scripts/data/ci_validation", ".github/workflows/")
 NATIVE_PLATFORMS = (
     {"platform": "linux-x86_64", "runner": "ubuntu-24.04", "docker_platform": "linux/amd64"},
@@ -101,6 +105,9 @@ def select(changes, *, scope="auto", before=None, after=None, full_chain=False, 
             if path in JAVA_MANAGED_ABI_INPUTS:
                 domains.add("shared")
                 reasons.append({"path": path, "reason": "shared native Java managed-reference ABI"})
+            if path in GO_MANAGED_ABI_INPUTS:
+                domains.add("shared")
+                reasons.append({"path": path, "reason": "shared native Go scalar slice owner ABI"})
         elif path.startswith(CI_FILES) or path == "tests/test_ci_validation.py":
             # A workflow/harness edit can alter an old gate itself. Its source
             # policy tests are not a substitute for executing that gate.
