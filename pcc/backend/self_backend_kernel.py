@@ -929,6 +929,7 @@ class IndexedFunctionKernel:
     instruction_use_total: int
     type_field_ids: CompilerIntArena
     type_scalars: CompilerIntArena
+    _verifier_executable_type_mask: int
     terminator_case_scalars: CompilerIntArena
     terminator_scalars: CompilerIntArena
     block_phi_facts: CompilerIntArena
@@ -987,6 +988,7 @@ class IndexedFunctionKernel:
         "type_field_ids",
         "type_scalars",
         "type_object_projections",
+        "_verifier_executable_type_mask",
         "terminator_case_scalars",
         "terminator_scalars",
         "terminator_diagnostic_projections",
@@ -1154,6 +1156,7 @@ class IndexedFunctionKernel:
             private_type_scalars = CompilerIntArena()
             self.type_scalars = private_type_scalars
             self.type_object_projections = 0
+            self._verifier_executable_type_mask = -1
             if self.indexed_call_plane is not None:
                 self._adopt_indexed_call_types()
             self.terminator_case_scalars = (

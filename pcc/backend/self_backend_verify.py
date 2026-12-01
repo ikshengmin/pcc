@@ -85,6 +85,13 @@ _ORIGINAL_VALUE_HEADER = getattr(IndexedFunctionKernel, "value_header", None)
 _ORIGINAL_DEFINITION_POSITION = getattr(IndexedFunctionKernel, "definition_position", None)
 _ORIGINAL_VALUE_NAME = getattr(IndexedFunctionKernel, "value_name", None)
 _ORIGINAL_TYPE_HEADER = getattr(IndexedFunctionKernel, "type_header", None)
+_ORIGINAL_TYPE_FIELD_START = getattr(IndexedFunctionKernel, "type_field_start", None)
+_ORIGINAL_TYPE_FIELD_COUNT = getattr(IndexedFunctionKernel, "type_field_count", None)
+_ORIGINAL_INTERN_TYPE = getattr(IndexedFunctionKernel, "intern_type", None)
+_ORIGINAL_PUBLISH_TYPE = getattr(IndexedFunctionKernel, "_publish_type_record", None)
+_ORIGINAL_GET_KERNEL = get_indexed_function_kernel
+_ORIGINAL_RELEASE_PHI = getattr(IndexedFunctionKernel, "release_scalar_phi_projections", None)
+_ORIGINAL_RELEASE_TERMINATOR = getattr(IndexedFunctionKernel, "release_terminator_projections", None)
 _ORIGINAL_ARENA_GET = getattr(CompilerIntArena, "get_unchecked", None)
 _ORIGINAL_ARENA_GET4 = getattr(CompilerIntArena, "get4_unchecked", None)
 
@@ -190,11 +197,27 @@ def _storage_only_float_type_id(kernel: IndexedFunctionKernel, type_id: int) -> 
 def _require_executable_type_id(
     func: ParsedFunction, kernel: IndexedFunctionKernel, type_id: int, context: str,
 ) -> None:
+    # Only the exact ordinary function verifier owns this short-lived
+    # scalar memo. First use still runs the canonical recursive ABI check.
+    # Type interning appends IDs; large IDs retain the canonical route.
+    mask = -1
+    if type(kernel) is IndexedFunctionKernel:
+        if _HOST_SCALAR_VERIFIER:
+            mask = getattr(kernel, "_verifier_executable_type_mask", -1)
+        else:
+            mask = kernel._verifier_executable_type_mask
+    bit = 0
+    if mask >= 0 and type(type_id) is int and 0 <= type_id < 63:
+        bit = 1 << type_id
+        if mask & bit:
+            return
     if _storage_only_float_type_id(kernel, type_id):
         _fail(
             "unsupported-value-type", func,
             context + " requires x86_fp80 value/ABI lowering; only storage is implemented",
         )
+    if bit and type_id < len(kernel.types):
+        kernel._verifier_executable_type_mask = mask | bit
 
 
 def _type_ids_match(
@@ -1730,6 +1753,31 @@ def _verify_terminator_types(
 
 def verify_parsed_function(func: ParsedFunction) -> None:
     kernel = get_indexed_function_kernel(func)
+    if not _owned_executable_type_memo(func, kernel):
+        # Direct/reentrant callers with an active owner must not borrow that
+        # owner's proof. Preserve the original verifier for their invocation.
+        previous = -1
+        if type(kernel) is IndexedFunctionKernel:
+            previous = getattr(kernel, "_verifier_executable_type_mask", -1)
+        if previous < 0:
+            _verify_parsed_function_body(func, kernel)
+        else:
+            kernel._verifier_executable_type_mask = -1
+            try:
+                _verify_parsed_function_body(func, kernel)
+            finally:
+                kernel._verifier_executable_type_mask = previous
+        return
+    kernel._verifier_executable_type_mask = 0
+    try:
+        _verify_parsed_function_body(func, kernel)
+    finally:
+        # Never retain a fact across public re-verification, a mutation,
+        # a failure traceback, or the subsequent target layout.
+        kernel._verifier_executable_type_mask = -1
+
+
+def _verify_parsed_function_body(func: ParsedFunction, kernel: IndexedFunctionKernel) -> None:
     _require_executable_type_id(func, kernel, kernel.intern_type(func.ret_type), "return ABI")
     for argument in func.args:
         _require_executable_type_id(func, kernel, kernel.intern_type(argument.type), "argument ABI")
@@ -1875,6 +1923,78 @@ def _verify_inline_error_edges(
                 "inline error-edge target contains unsupported PHI records",
             )
         edge_id += 1
+
+
+# These phase callbacks do not change an existing type record. A custom
+# accessor or verifier callback can observe arbitrary mutations; the direct
+# canonical checker remains authoritative for that route.
+_OWNED_STORAGE_ONLY_TYPE = _storage_only_float_type_id
+_OWNED_REQUIRE_EXECUTABLE_TYPE = _require_executable_type_id
+_OWNED_REQUIRE_LOCAL_TYPE_REF = _require_local_type_ref
+_OWNED_VERIFY_BODY = _verify_parsed_function_body
+_OWNED_BUILD_CFG = _build_cfg
+_OWNED_COMPUTE_DOMINATORS = _compute_dominators
+_OWNED_REQUIRE_LOCAL_TYPE = _require_local_type
+_OWNED_REQUIRE_LOCAL_TYPE_ID = _require_local_type_id
+_OWNED_REQUIRE_LOCAL_INT = _require_local_int
+_OWNED_BUILD_DEFINITIONS = _build_definitions
+_OWNED_VERIFY_EDGE_SHAPE = _verify_inline_error_edge_shape
+_OWNED_VERIFY_EDGES = _verify_inline_error_edges
+_OWNED_VERIFY_PHIS = _verify_phis
+_OWNED_VERIFY_ORDINARY = _verify_ordinary_uses
+_OWNED_VERIFY_CALL = _verify_call_instruction_types_indexed
+_OWNED_VERIFY_FIXED = _verify_fixed_instruction_types_indexed
+_OWNED_VERIFY_GEP = _verify_gep_instruction_types_indexed
+_OWNED_VERIFY_TERMINATORS = _verify_terminator_types
+_OWNED_VERIFY_COLD = _verify_instruction_types_parts
+
+
+def _owned_executable_type_memo(func, kernel):
+    if (type(func) is not ParsedFunction or type(kernel) is not IndexedFunctionKernel
+            or type(kernel.types) is not list
+            or type(kernel.type_scalars) is not CompilerIntArena
+            or type(kernel.type_field_ids) is not CompilerIntArena
+            or kernel.type_scalars._closed or kernel.type_field_ids._closed
+            or len(kernel.type_scalars) != len(kernel.types) * 12):
+        return False
+    if getattr(kernel, "_verifier_executable_type_mask", -1) != -1:
+        return False
+    for value_type in kernel.types:
+        if type(value_type) is not TypeDesc:
+            return False
+    if (get_indexed_function_kernel is not _ORIGINAL_GET_KERNEL
+            or IndexedFunctionKernel.release_scalar_phi_projections is not _ORIGINAL_RELEASE_PHI
+            or IndexedFunctionKernel.release_terminator_projections is not _ORIGINAL_RELEASE_TERMINATOR
+            or IndexedFunctionKernel.type_header is not _ORIGINAL_TYPE_HEADER
+            or IndexedFunctionKernel.type_field_start is not _ORIGINAL_TYPE_FIELD_START
+            or IndexedFunctionKernel.type_field_count is not _ORIGINAL_TYPE_FIELD_COUNT
+            or IndexedFunctionKernel.intern_type is not _ORIGINAL_INTERN_TYPE
+            or IndexedFunctionKernel._publish_type_record is not _ORIGINAL_PUBLISH_TYPE
+            or CompilerIntArena.get_unchecked is not _ORIGINAL_ARENA_GET
+            or CompilerIntArena.get4_unchecked is not _ORIGINAL_ARENA_GET4
+            or _storage_only_float_type_id is not _OWNED_STORAGE_ONLY_TYPE
+            or _require_executable_type_id is not _OWNED_REQUIRE_EXECUTABLE_TYPE
+            or _require_local_type_ref is not _OWNED_REQUIRE_LOCAL_TYPE_REF
+            or _verify_parsed_function_body is not _OWNED_VERIFY_BODY
+            or _build_cfg is not _OWNED_BUILD_CFG
+            or _compute_dominators is not _OWNED_COMPUTE_DOMINATORS
+            or _require_local_type is not _OWNED_REQUIRE_LOCAL_TYPE
+            or _require_local_type_id is not _OWNED_REQUIRE_LOCAL_TYPE_ID
+            or _require_local_int is not _OWNED_REQUIRE_LOCAL_INT
+            or _definition_by_id is not _ORIGINAL_DEFINITION_BY_ID
+            or _type_ids_match is not _ORIGINAL_TYPE_IDS_MATCH
+            or _build_definitions is not _OWNED_BUILD_DEFINITIONS
+            or _verify_inline_error_edge_shape is not _OWNED_VERIFY_EDGE_SHAPE
+            or _verify_inline_error_edges is not _OWNED_VERIFY_EDGES
+            or _verify_phis is not _OWNED_VERIFY_PHIS
+            or _verify_ordinary_uses is not _OWNED_VERIFY_ORDINARY
+            or _verify_call_instruction_types_indexed is not _OWNED_VERIFY_CALL
+            or _verify_fixed_instruction_types_indexed is not _OWNED_VERIFY_FIXED
+            or _verify_gep_instruction_types_indexed is not _OWNED_VERIFY_GEP
+            or _verify_terminator_types is not _OWNED_VERIFY_TERMINATORS
+            or _verify_instruction_types_parts is not _OWNED_VERIFY_COLD):
+        return False
+    return True
 
 
 def verify_parsed_module(module: ParsedModule) -> None:
