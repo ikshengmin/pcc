@@ -49,3 +49,23 @@ double trunc(double x);
 double frexp(double x, int *exponent);
 double modf(double x, double *integral);
 double copysign(double x, double y);
+
+/* Existing owned freestanding_libc_numeric binary64 exports. Keep their
+ * real standard prototypes rather than letting C fall through implicit-int.
+ * Unimplemented real or complex functions are not declared here. */
+double sin(double x);
+double cos(double x);
+double tan(double x);
+double fabs(double x);
+double floor(double x);
+double ceil(double x);
+double sqrt(double x);
+double log10(double x);
+double log(double x);
+double exp(double x);
+double rint(double x);
+double log2(double x);
+double fmod(double x, double y);
+double pow(double x, double y);
+double hypot(double x, double y);
+double atan2(double y, double x);
