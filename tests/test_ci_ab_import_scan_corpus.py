@@ -190,6 +190,9 @@ def test_flattened_entry_reaches_real_top_level_and_owned_package_scans(
         "pair1": entry.resolve(),
         "urllib": (ROOT / "pcc/stdlib/urllib/__init__.py").resolve(),
         "urllib.parse": (ROOT / "pcc/stdlib/urllib/parse.py").resolve(),
+        # The owned parse module uses builtin list[...] annotations. The
+        # native runtime dependency scanner conservatively includes types.
+        "types": (ROOT / "pcc/stdlib/types.py").resolve(),
     }
     assert (("top", ""), source) in observations
     for module_name in ("urllib", "urllib.parse"):
