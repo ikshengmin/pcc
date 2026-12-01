@@ -1670,6 +1670,7 @@ in the relevant section or issue and removes the entry.
    Stage1 speed claim, no candidate source included in this checkpoint.
 
    Claims:
+   - Source CI-contracts Go standalone owner model: Codex, Linux, 2026-12-01T11:22Z, area ci-contract-model
    2026-12-01 guarded native Stage2 codegen admission: completed five
    real same-image two-module A/B pairs on #676 Linux x64 pcc1 (class_gen,
    elf_x86_64, captured real compiler inputs, isolated CPython fixture driver;
