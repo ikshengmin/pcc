@@ -855,7 +855,8 @@ def _assert_stage1_admission_budget(
         raise StageABError(arm + " Stage1 admission budget differs from the external cap")
 
 
-def _assert_stage1_execution_route(receipt, manifest, *, requested, stage1):
+def _assert_stage1_execution_route(receipt, manifest, *, requested, stage1,
+                                   requested_prior_v4=False):
     environment = receipt.get("environment")
     command = receipt.get("command")
     if (not isinstance(environment, dict) or not isinstance(command, list)
@@ -863,7 +864,9 @@ def _assert_stage1_execution_route(receipt, manifest, *, requested, stage1):
             or receipt.get("command_sha256") != _canonical_sha256(command)):
         raise StageABError("Stage1 execution identity mismatch")
     try:
-        route = stage1._stage1_execution_route(requested=requested, env=environment)
+        route = stage1._stage1_execution_route(
+            requested=requested, env=environment, requested_prior_v4=requested_prior_v4,
+        )
     except ValueError as exc:
         raise StageABError(str(exc)) from exc
     if (manifest.get("execution_route") != route
@@ -920,6 +923,8 @@ def _run_stage1(
     ]
     if getattr(args, "host_indexed_process_split", False):
         command.append("--host-indexed-process-split")
+    if getattr(args, "host_indexed_prior_v4", False):
+        command.append("--host-indexed-prior-v4")
     if getattr(args, "measure_compile_window", False):
         command.append("--measure-compile-window")
     process = sampler.run(
@@ -948,6 +953,7 @@ def _run_stage1(
     execution_route = _assert_stage1_execution_route(
         receipt, _read_json(output / "manifest.json"),
         requested=getattr(args, "host_indexed_process_split", False),
+        requested_prior_v4=getattr(args, "host_indexed_prior_v4", False),
         stage1=stage1,
     )
     pycache_root = Path(receipt["environment"]["PYTHONPYCACHEPREFIX"])
@@ -1027,6 +1033,7 @@ def _run_stage2(
     # This selector belongs only to the host build. Native Stage2 retains its
     # existing deferred route and must not inherit a host-only opt-in.
     environment.pop("PCC_HOST_INDEXED_PROCESS_SPLIT", None)
+    environment.pop("PCC_HOST_INDEXED_PRIOR_V4", None)
     profile = output / "profile"
     environment.update({"PCC_BOOTSTRAP_PROFILE_DIR": str(profile)})
     environment.update(
@@ -1150,6 +1157,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def _run(args: argparse.Namespace, *, ab) -> dict[str, Any]:
+    if getattr(args, "host_indexed_prior_v4", False) and not getattr(args, "host_indexed_process_split", False):
+        raise StageABError("--host-indexed-prior-v4 requires --host-indexed-process-split")
     _validate_resource_limits(args)
     context = _verify_inherited(args)
     output = Path(args.output_dir).expanduser().absolute()
@@ -1230,6 +1239,7 @@ def _run_prepared(args, *, ab, context, output, manifest_path):
         "runtime_archive_sha256": ab.sha256_path(runtime_archive),
         "requested_stages": args.stages,
         "host_indexed_process_split_requested": getattr(args, "host_indexed_process_split", False),
+        "host_indexed_prior_v4_requested": getattr(args, "host_indexed_prior_v4", False),
         "resource_limits": {
             "stage1_timeout_s": args.stage1_timeout,
             "stage2_timeout_s": args.stage2_timeout,
@@ -1407,6 +1417,10 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--host-indexed-process-split", action="store_true",
         help="opt in to split host Stage1 processes; native Stage2 is unchanged",
+    )
+    parser.add_argument(
+        "--host-indexed-prior-v4", action="store_true",
+        help="configure the experimental host prior for both source arms; native Stage2 is unchanged",
     )
     parser.add_argument("--pairs", type=int, default=2)
     parser.add_argument("--first-pair-index", type=int, default=1)

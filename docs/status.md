@@ -8435,8 +8435,45 @@ in the relevant section or issue and removes the entry.
    clears. Next native split sealed integration and reduce actual Stage1/2
    large owner work; no new full CI. Release.
 
+   2026-12-01 Mac Stage1 large admission bottleneck, opt-in candidate:
+   #674 complete 747 FE/BE actual trace, 5141.413s split interval,
+   2442.9s single, of which backend2327.5s; startup reservation/actual
+   median FE4.18x and BE3.47x, despite intact2843164672B outer cap.
+   Downloaded exact #661/662/663/673 and #674 bootstrap artifacts;
+   train only #661-663 (632 modules each, 2 cancelled attempts per run
+   excluded; 3792 verified completed FE/BE rows). Independent #673
+   635 and #674 747 modules (2764 held-out completed rows); candidate
+   covers every padded peak, raw actual/forecast maxima FE.978 BE.929.
+   Separate source/AST/export bytes from fixed FE owner and split backend
+   sealed header, total arenas, largest-function size. New v2/v4 model
+   uses FE224MiB+180*(source+AST)+3*exports, BE64MiB+
+   78*header+123*sum(total)+119*sum(largest), existing 25%+128MiB
+   reservation margin, same variable-only growth, explicit min floors,
+   live/guard/cancel/retry/whole-tree cap unchanged. No native worker
+   priors changed. Darwin exact own host only, opt-in
+   PCC_HOST_INDEXED_PRIOR_V4=1 (default remains v1/v3); Stage1/A-B
+   tools record configured selector, require split, strip from Stage2.
+   Reusable ci_worker_size_prior_gate.py --replay-indexed-priors LOG
+   --width 6 validates complete uncancelled singleton inventory and
+   no padded forecast miss. Actual #673 replay under median recorded
+   worker allowance:3831.415->3318.309s (-13.39%), 12->4 exclusive;
+   #674:4884.029->4149.248s (-15.04%),13->4, max sum of frozen actual
+   individual worker peaks unchanged1856356352/1817182208 respectively.
+   This is counterfactual fixed measured durations/peaks, no measured
+   Stage1 wall/RSS or five-pair performance qualification. #661-663
+   cancelled traces correctly rejected by production replay tool.
+   112 focused tests pass; one pre-existing stage resource-envelope
+   fixture fails identically against exact parent, not modified or
+   suppressed in CI; one native smoke unavailable without its fixture.
+   Host strict public compile of both changed providers 5.682s/
+   140967936B, 9-module closed world 765 definitions, no libpython
+   edge or strict stub, whole owned verify7.254s/96583680B; two actual
+   x64 ELF objects1711176/114664B,9.140s/116412416B. No native execution
+   or Mac performance claim. Next real guarded A/B of selector (no
+   full local bootstrap without approval); continue broad native Stage2
+   sealed handoff and reduce work, plus remaining CI. No new CI; release.
+
    Claims:
-   - Mac Stage1 actual admission occupancy and forecast structural replay: Codex, Linux, 2026-12-01T03:33Z, area selfhost-admission
    - Stage2 complementary same-IR container/TLS backend static attribution: Codex, Linux, 2026-11-27T01:41Z, area selfhost-cross-backend
 9. **Then: review this mechanism.** Maintainer decision of 2026-11-22: once
    pcc's kernel is stable, the "推进" mechanism in AGENTS.md and this work

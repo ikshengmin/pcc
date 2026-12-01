@@ -10,6 +10,9 @@ import sys
 
 
 HOST_SPLIT_ENV = "PCC_HOST_INDEXED_PROCESS_SPLIT"
+# Opt in only for matched Darwin CPython A/B. Default remains the qualified
+# prior until a real guarded campaign validates the changed scheduling.
+HOST_PRIOR_V4_ENV = "PCC_HOST_INDEXED_PRIOR_V4"
 _TRUE = ("1", "true", "yes", "on")
 _FALSE = ("0", "false", "no", "off")
 
@@ -36,6 +39,18 @@ def require_host_indexed_split(env, *, checkpoint_root, action_cache_plan, artif
 
     if worker_tree_budget_bytes(env.get("PCC_WORKER_TREE_BUDGET_BYTES", "")) <= 0:
         raise ValueError("host indexed process split requires measured tree admission")
+
+
+def _host_indexed_prior_models(target, worker_prefix, env):
+    host_owner = (sys.implementation.name == "cpython"
+                  and list(worker_prefix) == [sys.executable, "-m", "pcc"])
+    darwin = host_owner and target == "arm64-apple-darwin"
+    experimental = (darwin and str(env.get(HOST_PRIOR_V4_ENV, "") or "")
+                    .strip().lower() in _TRUE)
+    frontend = "host-indexed-frontend-v2" if experimental else "host-indexed-frontend-v1"
+    backend = "host-indexed-backend-v4" if experimental else (
+        "host-indexed-backend-v3" if darwin else "host-indexed-backend-v2")
+    return frontend, backend, host_owner
 
 
 def run_host_indexed_stage(commands, manifest_paths, result_paths, chunks,
@@ -71,15 +86,13 @@ def run_host_indexed_stage(commands, manifest_paths, result_paths, chunks,
     frontend_tasks = resource_tasks_for_commands(commands)
     if frontend_tasks is None or len(frontend_tasks) != count:
         raise ValueError("host indexed process split requires complete worker resource identities")
+    frontend_model, backend_model, backend_host_prior = _host_indexed_prior_models(
+        target, worker_prefix, os.environ,
+    )
     frontend_tasks = [dict(task) for task in frontend_tasks]
     for task in frontend_tasks:
         if task.get("startup_prior_model", "") in ("host-codegen-v1", "host-codegen-module-v1"):
-            task["startup_prior_model"] = "host-indexed-frontend-v1"
-    backend_host_prior = (sys.implementation.name == "cpython"
-                          and list(worker_prefix) == [sys.executable, "-m", "pcc"])
-    backend_model = "host-indexed-backend-v2"
-    if backend_host_prior and target == "arm64-apple-darwin":
-        backend_model = "host-indexed-backend-v3"
+            task["startup_prior_model"] = frontend_model
     order, _bands = resource_task_order(frontend_tasks)
     width = min(jobs, count)
     all_commands = []
@@ -111,7 +124,7 @@ def run_host_indexed_stage(commands, manifest_paths, result_paths, chunks,
             "receipt_path": output + ".receipt.json",
         }
         write_request(request_path, request)
-        task["class"] += "|host-indexed-frontend-v1"
+        task["class"] += "|" + frontend_model
         task["diagnostic_phase"] = "indexed-frontend"
         task["calibrate_before_peers"] = True
         task["depends_on"] = -1

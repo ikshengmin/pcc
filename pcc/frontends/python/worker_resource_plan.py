@@ -102,7 +102,7 @@ def acquire_shared_pool_slot(tree_path: str, tree_budget: int):
 def is_indexed_backend_prior_model(model) -> bool:
     """Backend priors sized from a sealed PIDX handoff (v1 bytes, v2/v3 shape)."""
     return (model == "host-indexed-backend-v1" or model == "host-indexed-backend-v2"
-            or model == "host-indexed-backend-v3")
+            or model == "host-indexed-backend-v3" or model == "host-indexed-backend-v4")
 
 
 def peak_reservation(peak_bytes: int) -> int:
@@ -160,6 +160,14 @@ def task_startup_prior_bytes(task) -> int:
         if (len(shape) < 5 or len(shape) % 2 == 0
                 or any(type(value) is not int or value < 0 for value in shape)):
             raise WorkerMemoryError("indexed worker prior needs the sealed kernel shape")
+        if model == "host-indexed-backend-v4":
+            # Experimental Darwin CPython shape model. Separate retained wire
+            # metadata, total scalar arenas and the largest function instead
+            # of scaling the entire v2 projection by one exceptional ratio.
+            # Fit #661-663 completed peaks with upward-rounded 10% coefficient
+            # margin; independent #673/#674 held-out completions were covered.
+            variable = 78 * shape[0] + 123 * sum(shape[3::2]) + 119 * sum(shape[4::2])
+            return peak_reservation(64 * mib + variable)
         variable = 40 * sum(shape[3::2]) + 48 * sum(shape[4::2])
         if model == "host-indexed-backend-v3":
             # CPython Darwin split backends: #661 max variable-only ratio
@@ -200,6 +208,11 @@ def task_startup_prior_bytes(task) -> int:
         working_bytes = 128 * mib + 224 * (source_bytes + ast_bytes) + 43 * export_bytes
     elif model == "host-indexed-frontend-v1":
         working_bytes = 128 * mib + 80 * (source_bytes + ast_bytes) + 11 * export_bytes
+    elif model == "host-indexed-frontend-v2":
+        # Experimental Darwin CPython module reader. A larger fixed and
+        # source/AST term keeps rare large frontends covered without charging
+        # eleven copies of the shared export bytes to every small module.
+        working_bytes = 224 * mib + 180 * (source_bytes + ast_bytes) + 3 * export_bytes
     else:
         raise WorkerMemoryError("unknown worker startup prior model: " + model)
     return peak_reservation(working_bytes)
@@ -249,7 +262,7 @@ def estimated_task_bytes(task, observations) -> int:
                 raise WorkerMemoryError("worker observation prior binding differs")
             # Arbitrary-precision integer ceil avoids float precision loss,
             # division by zero, and fixed-width intermediate overflow.
-            if model == "host-indexed-backend-v3":
+            if model == "host-indexed-backend-v3" or model == "host-indexed-backend-v4":
                 if fitted[1] < _INDEXED_BACKEND_FIXED_BYTES:
                     raise WorkerMemoryError("worker observation prior binding differs")
                 padded = peak_reservation(peak)
@@ -303,7 +316,7 @@ def _modeled_observation_ratio(observations, execution_class, model):
             return None
         padded = peak_reservation(peak)
         fit = fitted[1]
-        if model == "host-indexed-backend-v3":
+        if model == "host-indexed-backend-v3" or model == "host-indexed-backend-v4":
             if fit < _INDEXED_BACKEND_FIXED_BYTES:
                 return None
             if fit == _INDEXED_BACKEND_FIXED_BYTES:
@@ -357,7 +370,7 @@ def _choose_task_estimate(task, observations, ratio_cache) -> int:
     # ceil is monotone, so max(ceil(P * each ratio)) equals this one ceil.
     # Keep arbitrary-precision cross products and the existing raw/fixed floors.
     numerator, denominator = ratio
-    if model == "host-indexed-backend-v3" and prior > 0:
+    if (model == "host-indexed-backend-v3" or model == "host-indexed-backend-v4") and prior > 0:
         return max(estimate, _INDEXED_BACKEND_FIXED_BYTES + ((prior - _INDEXED_BACKEND_FIXED_BYTES) * numerator + denominator - 1) // denominator)
     return max(estimate, (prior * numerator + denominator - 1) // denominator)
 

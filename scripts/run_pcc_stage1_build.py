@@ -196,12 +196,17 @@ def _set_stage1_build_modes(
     with_threads: int,
     direct_indexed_emit: bool = False,
     host_indexed_process_split: bool = False,
+    host_indexed_prior_v4: bool = False,
     python_ir_passes: str = "default",
 ) -> None:
     if host_indexed_process_split and not direct_indexed_emit:
         raise ValueError("--host-indexed-process-split requires --direct-indexed-emit")
+    if host_indexed_prior_v4 and not host_indexed_process_split:
+        raise ValueError("--host-indexed-prior-v4 requires --host-indexed-process-split")
     if "PCC_HOST_INDEXED_PROCESS_SPLIT" in env:
         raise ValueError("ambient host indexed process split leaked into measurement environment")
+    if "PCC_HOST_INDEXED_PRIOR_V4" in env:
+        raise ValueError("ambient host indexed prior v4 leaked into measurement environment")
     # Every runtime (and so pcc1 itself) is threaded.
     if with_threads != 1:
         raise ValueError("stage1 thread mode must be 1: the single-thread runtime was removed")
@@ -220,15 +225,23 @@ def _set_stage1_build_modes(
 
     if host_indexed_process_split:
         env["PCC_HOST_INDEXED_PROCESS_SPLIT"] = "1"
+    if host_indexed_prior_v4:
+        env["PCC_HOST_INDEXED_PRIOR_V4"] = "1"
 
 
-def _stage1_execution_route(*, requested: bool, env: dict[str, str]) -> dict:
+def _stage1_execution_route(*, requested: bool, env: dict[str, str],
+                            requested_prior_v4: bool = False) -> dict:
     """Bind the configured host route, not a claim of backend execution proof."""
     effective = env.get("PCC_HOST_INDEXED_PROCESS_SPLIT") == "1"
     if type(requested) is not bool or effective != requested:
         raise ValueError("Stage1 requested/effective host split mismatch")
     if not requested and "PCC_HOST_INDEXED_PROCESS_SPLIT" in env:
         raise ValueError("unexpected host split selector in Stage1 environment")
+    selected_prior_v4 = env.get("PCC_HOST_INDEXED_PRIOR_V4") == "1"
+    if (type(requested_prior_v4) is not bool or selected_prior_v4 != requested_prior_v4
+            or (requested_prior_v4 and not requested)
+            or (not requested_prior_v4 and "PCC_HOST_INDEXED_PRIOR_V4" in env)):
+        raise ValueError("Stage1 requested/configured host indexed prior v4 mismatch")
     direct = all(env.get(key) == "1" for key in (
         "PCC_DIRECT_INDEXED_KERNEL_CAPTURE", "PCC_DIRECT_INDEXED_KERNEL_EMIT",
         "PCC_DIRECT_INDEXED_KERNEL_REQUIRE_ZERO_FALLBACK",
@@ -237,13 +250,19 @@ def _stage1_execution_route(*, requested: bool, env: dict[str, str]) -> dict:
     ))
     if requested and not direct:
         raise ValueError("host split requires the complete direct indexed mode")
-    return {
+    route = {
         "owner": "host-python",
         "host_indexed_process_split_requested": requested,
         "host_indexed_process_split_effective": effective,
         "configured_route": ("host-indexed-process-split" if effective else
                              "host-direct-indexed" if direct else "host-default"),
     }
+    if requested_prior_v4:
+        # A baseline source may predate this diagnostic model; this records
+        # the configured selector, not a claim about its actual execution.
+        route["host_indexed_prior_v4_requested"] = True
+        route["host_indexed_prior_v4_configured"] = True
+    return route
 
 
 def run_function_smoke(
@@ -335,6 +354,8 @@ def _validate_source_root(path: str, ab) -> Path:
 def _run_build(args: argparse.Namespace, ab, *, run_token: str) -> dict[str, Any]:
     if getattr(args, "host_indexed_process_split", False) and not args.direct_indexed_emit:
         raise ValueError("--host-indexed-process-split requires --direct-indexed-emit")
+    if getattr(args, "host_indexed_prior_v4", False) and not getattr(args, "host_indexed_process_split", False):
+        raise ValueError("--host-indexed-prior-v4 requires --host-indexed-process-split")
     ab.require_claim_platform()
     source_root = _validate_source_root(args.source_root, ab)
     runtime_archive = ab._absolute_existing(args.runtime_archive)
@@ -401,10 +422,12 @@ def _run_build(args: argparse.Namespace, ab, *, run_token: str) -> dict[str, Any
         with_threads=args.with_threads,
         direct_indexed_emit=args.direct_indexed_emit,
         host_indexed_process_split=getattr(args, "host_indexed_process_split", False),
+        host_indexed_prior_v4=getattr(args, "host_indexed_prior_v4", False),
         python_ir_passes=args.python_ir_passes,
     )
     execution_route = _stage1_execution_route(
         requested=getattr(args, "host_indexed_process_split", False), env=env,
+        requested_prior_v4=getattr(args, "host_indexed_prior_v4", False),
     )
     output = output_dir / "pcc1"
     time_path = output_dir / "stage1.time"
@@ -637,6 +660,10 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--host-indexed-process-split", action="store_true",
         help="split host Stage1 frontend/backend processes; requires --direct-indexed-emit",
+    )
+    parser.add_argument(
+        "--host-indexed-prior-v4", action="store_true",
+        help="experimental Darwin host split admission model; requires --host-indexed-process-split",
     )
     parser.add_argument(
         "--python-ir-passes", choices=("default", "off"), default="default",

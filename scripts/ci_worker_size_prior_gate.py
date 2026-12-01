@@ -769,6 +769,165 @@ def admission_metrics(text, compile_wall, *, dedicated=False):
             "scope": "original event durations; incomplete attempts excluded from area until terminal; no CPU inference"}
 
 
+
+def replay_indexed_priors(text, width=6):
+    """Screen completed real host split traces, not a wall/RSS qualification.
+
+    This counterfactual freezes each measured duration and peak, the median
+    observed worker-space allowance, and the slot/dependency contract. It
+    excludes guard polling, launch overhead, contention changes and retries.
+    It only replays when every recorded padded peak fits its candidate prior:
+    otherwise completed/live growth would change the decisions being modeled.
+    """
+    import heapq
+    import statistics
+    from pcc.frontends.python import worker_resource_plan as policy
+
+    if type(width) is not int or not 1 <= width <= 6:
+        raise ValueError("indexed replay width must be one through six")
+    starts, completed = {}, {}
+    phase_classes = {}
+    phases = ("indexed-frontend", "indexed-backend")
+    prior_models = (
+        ("host-indexed-frontend-v1", "host-indexed-backend-v3"),
+        ("host-indexed-frontend-v2", "host-indexed-backend-v4"),
+    )
+    for line in text.splitlines():
+        if not line.startswith("pcc frontend admission "):
+            continue
+        row = {}
+        for key, value in re.findall(r'(\w+)=(.*?)(?= \w+=|$)', line):
+            if key in row:
+                raise ValueError("duplicate admission replay field")
+            try:
+                row[key] = value if key == "class_sha256" else ast.literal_eval(value)
+            except (ValueError, SyntaxError):
+                row[key] = value
+        phase = row.get("phase")
+        if phase not in phases:
+            continue
+        task, pid, event = row["task"], row["pid"], row["event"]
+        indices, modules, inputs = row["indices"], row["modules"], row["inputs"]
+        stamp = row["monotonic_s"]
+        if (type(task) is not int or task < 0 or type(pid) is not int or pid <= 0
+                or type(stamp) not in (int, float) or not 0 <= stamp < float("inf")
+                or row["mapping_offset"] != 0 or row["module_count"] != 1
+                or type(indices) is not list or type(modules) is not list or type(inputs) is not list
+                or not re.fullmatch(r"[0-9a-f]{64}", row["class_sha256"])
+                or len(indices) != 1 or type(indices[0]) is not int or indices[0] < 0
+                or len(modules) != 1 or type(modules[0]) is not str
+                or row["input_count"] != len(inputs)
+                or len(inputs) != (6 if phase == phases[0] else 47)
+                or any(type(value) is not int or value < 0 for value in inputs)):
+            raise ValueError("invalid singleton indexed replay event")
+        identity = (pid, phase, indices[0], modules[0], tuple(inputs), row["class_sha256"])
+        if phase_classes.setdefault(phase, row["class_sha256"]) != row["class_sha256"]:
+            raise ValueError("mixed indexed replay execution classes")
+        if event in ("start", "calibrate"):
+            available = row["available_bytes"]
+            if task in starts or task in completed or type(available) is not int or available <= 0:
+                raise ValueError("duplicate or invalid indexed replay start")
+            starts[task] = (identity, stamp, available)
+        elif event == "exclusive":
+            if task not in starts or starts[task][0] != identity:
+                raise ValueError("unmatched indexed replay exclusive event")
+        elif event == "retire":
+            if task not in starts:
+                raise ValueError("unmatched indexed replay retirement")
+            original, start, available = starts.pop(task)
+            peak = row["peak_bytes"]
+            if original != identity or stamp <= start or type(peak) is not int or peak <= 0:
+                raise ValueError("invalid indexed replay completion")
+            completed[task] = (identity, start, stamp, available, peak)
+        else:
+            raise ValueError("indexed replay requires uncancelled completed attempts")
+    count = len(completed)
+    if (starts or count == 0 or count % 2
+            or set(completed) != set(range(count))):
+        raise ValueError("incomplete indexed replay inventory")
+    modules = set()
+    for task in range(0, count, 2):
+        frontend, backend = completed[task], completed[task + 1]
+        if (frontend[0][1] != phases[0] or backend[0][1] != phases[1]
+                or frontend[0][2:4] != backend[0][2:4]
+                or frontend[2] > backend[1] or frontend[0][2] in modules):
+            raise ValueError("indexed replay dependency inventory differs")
+        modules.add(frontend[0][2])
+    if modules != set(range(count // 2)):
+        raise ValueError("indexed replay module inventory is incomplete")
+    cap = int(statistics.median(row[3] for row in completed.values()))
+    actual_span = max(row[2] for row in completed.values()) - min(
+        row[1] for row in completed.values())
+
+    def simulate(models):
+        demand, peaks, durations = [], [], []
+        for task in range(count):
+            identity, start, end, _available, peak = completed[task]
+            model = models[task % 2]
+            # These versions use only sealed shape fields; the packed-size
+            # positivity check is a witness, not a fitted v1 bytes input.
+            entry = {"startup_prior_model": model, "inputs": list(identity[4]),
+                     "input_ready": True, "prior_input_bytes": 1}
+            reservation = policy.task_startup_prior_bytes(entry)
+            if reservation < policy.peak_reservation(peak):
+                raise ValueError("indexed replay prior does not cover observed peak: " + identity[3])
+            demand.append(reservation)
+            peaks.append(peak)
+            durations.append(end - start)
+        pending = list(range(count))
+        active, slots, retired = [], set(), set()
+        now = 0.0
+        calibrations, max_sum_peaks = 0, 0
+        occupancy = {}
+        while pending or active:
+            while pending and len(active) < width and not any(item[3] for item in active):
+                ready = [task for task in pending
+                         if ((task % 2 == 1 and task - 1 in retired)
+                             or (task % 2 == 0 and len(slots) < width))]
+                ready.sort(key=lambda task: (-demand[task], task))
+                if not ready:
+                    break
+                exclusive = demand[ready[0]] > cap
+                if exclusive:
+                    if active:
+                        break
+                    task = ready[0]
+                    calibrations += 1
+                else:
+                    free = cap - sum(item[2] for item in active)
+                    task = next((task for task in ready if demand[task] <= free), -1)
+                    if task < 0:
+                        break
+                if task % 2 == 0:
+                    slots.add(task)
+                pending.remove(task)
+                heapq.heappush(active, (now + durations[task], task, demand[task], exclusive))
+                max_sum_peaks = max(max_sum_peaks, sum(peaks[item[1]] for item in active))
+            if not active:
+                raise ValueError("indexed replay cannot make progress")
+            end = active[0][0]
+            occupancy[len(active)] = occupancy.get(len(active), 0.0) + end - now
+            now = end
+            while active and active[0][0] <= now:
+                _end, task, _reservation, _exclusive = heapq.heappop(active)
+                retired.add(task)
+                if task % 2:
+                    slots.remove(task - 1)
+        if max_sum_peaks > cap:
+            raise ValueError("indexed replay worker-peak sum exceeds worker space")
+        return {"models": list(models), "replayed_s": now,
+                "exclusive_calibrations": calibrations,
+                "max_sum_observed_worker_peaks": max_sum_peaks,
+                "width_seconds": occupancy}
+
+    return {"schema": "pcc.indexed-prior-replay.v1", "complete_modules": count // 2,
+            "log_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+            "actual_observed_span_s": actual_span, "assumed_worker_space_bytes": cap,
+            "width": width, "baseline": simulate(prior_models[0]),
+            "candidate": simulate(prior_models[1]),
+            "scope": "counterfactual using frozen completed durations/peaks; not measured A/B or tree RSS"}
+
+
 def read_stage1_admission(path, compile_wall):
     """Read the fresh Stage1 controller's own complete lines, never stderr."""
     assert path.is_file() and not path.is_symlink(), "missing dedicated Stage1 admission log"
@@ -957,6 +1116,15 @@ def run(out, phase, *, strict_closure_timeout=300, full_chain=False):
 
 
 def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["--replay-indexed-priors"]:
+        parser = argparse.ArgumentParser(description="Replay completed indexed host admission priors")
+        parser.add_argument("admission_log", type=Path)
+        parser.add_argument("--width", type=int, default=6)
+        args = parser.parse_args(argv[1:])
+        print(json.dumps(replay_indexed_priors(args.admission_log.read_bytes().decode("utf-8"), args.width),
+                         indent=2, sort_keys=True))
+        return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--phase", choices=PHASES, required=True)
