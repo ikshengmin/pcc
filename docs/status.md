@@ -1601,8 +1601,22 @@ in the relevant section or issue and removes the entry.
    above. No full Stage1, native Windows execution or hosted green claim;
    #674 still active; [skip ci] only. Release scope.
 
+   2026-12-01 #674 Linux C++ reference actual compact artifact 15441659404
+   (SHA256 8de91c5f44e955f7b550ae4259de6ba73783c115886a1f1ed4b67dd2f4041149):
+   batch-000 23 selected aggregate initialization differential nodes,
+   all UNRUN/ambiguous; 1GiB cap vs 1356132352B peak at 9.460s,
+   before a terminal test report, no assertion evidence. This module's
+   execute_and_record launches the owned and actual C++ reference builds.
+   Add only tests/cpp/test_cpp_aggregate_initialization.py to existing
+   maintainer-approved two-worker compile batch policy. Exact current
+   runner 41a08cc6 and actual raw 9383-row inventory reproduced all 68
+   hosted batches, 1426 selected node IDs; candidate 68 batches, affected
+   23-node set exactly preserved in one two-worker batch (was six),
+   other 67 batches unchanged membership/six workers, exact disjoint
+   coverage union. No guard, timeout, oracle, test or coverage change;
+   hosted execution pending. #674 remains active, no new CI. Release.
+
    Claims:
-   - #674 Linux C++ reference aggregate batch memory: Codex, Linux, 2026-12-01T02:14Z, area ci-scheduling
 
    2026-12-01 CI #673 macOS shared ordinary artifact 15342784900
    (SHA256 d2e9bdfdcc9c3ea6a3f01e184d9688ae4bdfad765751bc08d505376641187e29):
