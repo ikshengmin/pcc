@@ -1670,7 +1670,24 @@ in the relevant section or issue and removes the entry.
    Stage1 speed claim, no candidate source included in this checkpoint.
 
    Claims:
-   - Guarded native Stage2 codegen oversized serial prefix: Codex, Linux, 2026-12-01T09:51Z, area native-codegen-admission
+   2026-12-01 guarded native Stage2 codegen admission: completed five
+   real same-image two-module A/B pairs on #676 Linux x64 pcc1 (class_gen,
+   elf_x86_64, captured real compiler inputs, isolated CPython fixture driver;
+   actual child compilation native, PATH empty, exact prior model and fixed
+   7.1GB tree cap plus 2GiB physical reserve). Old serial A 727.546, 754.899,
+   767.565, 727.173, 687.214s; guarded shared B 539.719, 578.010, 546.109,
+   577.599, 520.160s. Median 727.546 -> 546.109s (-24.94%, 5/5 wins).
+   Peak RSS medians 1726771200 -> 1846218752B (+119447552B); max B 1918742528B.
+   Unchanged same safe native elf module control, five subsequent alternating
+   pairs: A 209.184,219.148,225.350,198.784,215.359s; B 210.921,229.301,
+   205.772,197.738,198.411s; maximum paired deviation 8.69%. All raw outputs
+   byte-identical to first A (both .direct.s and .ll). 57 focused host tests
+   and actual strict native route fixture passed. Preserve oversized singleton
+   classification, assembly handoff, declared cap, actual guarded admission
+   and unguarded serial fallback. This is measured isolated native-worker
+   schedule improvement, not full Stage2, Stage1, fixed-point or Mac qualification.
+   Release claim; hosted integration remains pending. [skip ci].
+
 
    2026-12-01 CI #673 macOS shared ordinary artifact 15342784900
    (SHA256 d2e9bdfdcc9c3ea6a3f01e184d9688ae4bdfad765751bc08d505376641187e29):

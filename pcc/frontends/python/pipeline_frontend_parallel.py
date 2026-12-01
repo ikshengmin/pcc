@@ -825,6 +825,40 @@ def _codegen_safe_worker_jobs(jobs: int, native_owned_lanes: bool,
     return _compiled_native_auto_jobs(jobs)
 
 
+def _serial_codegen_prefix_count(oversized_count: int, native_owned_lanes: bool) -> int:
+    """A live tree guard makes the shared scheduler the memory owner.
+
+    Oversized classification still determines singleton manifests and the
+    assembly handoff. It must not serialize otherwise independent tasks
+    before measured byte admission. Without observation transport retain
+    the separate conservative serial lane.
+    """
+    if (native_owned_lanes
+            and _worker_tree_budget_bytes(os.environ.get(_WORKER_TREE_BUDGET_ENV, "")) > 0
+            and os.environ.get("PCC_WORKER_TREE_STATE_PATH", "")):
+        return 0
+    return oversized_count
+
+
+def _run_regular_codegen_worker_pools(
+    commands, oversized_count, serial_count, safe_jobs, run_worker_commands,
+    profile, profile_begin, profile_end,
+) -> None:
+    """Dispatch the exact manifest inventory, retaining the legacy fallback."""
+    if serial_count:
+        started = profile_begin(profile)
+        run_worker_commands(commands[:serial_count], max_parallel=1)
+        profile_end(profile, "multi_frontend_codegen_oversized_workers", started)
+    remaining = commands[serial_count:]
+    if remaining:
+        started = profile_begin(profile)
+        run_worker_commands(remaining, max_parallel=safe_jobs)
+        phase = ("multi_frontend_codegen_guarded_workers"
+                 if oversized_count and not serial_count
+                 else "multi_frontend_codegen_safe_workers")
+        profile_end(profile, phase, started)
+
+
 def _prepare_stage1_checkpoint_graph(
     root, build_digest, src_paths, module_names, chunks, exports_path,
     ast_dir, entry_module, sibling_inits, ir_scaffold_mode,
@@ -1432,6 +1466,9 @@ def compile_parallel_uncached(
                         skip_mask.append(index)
                 checkpoint_skip_masks.append(skip_mask)
         oversized_chunk_count = len(oversized_chunks)
+        serial_codegen_count = _serial_codegen_prefix_count(
+            oversized_chunk_count, native_owned_lanes,
+        )
         safe_jobs = jobs
         deferred_codegen_plan = str(
             os.environ.get("PCC_DEFER_FRONTEND_CODEGEN_PLAN", "") or ""
@@ -1452,7 +1489,7 @@ def compile_parallel_uncached(
         profile_counter(
             profile,
             "multi_frontend_codegen_oversized_jobs",
-            1 if oversized_chunks else 0,
+            (1 if serial_codegen_count else safe_jobs) if oversized_chunks else 0,
         )
         profile_counter(profile, "multi_frontend_codegen_safe_jobs", safe_jobs)
         profile_counter(profile, "multi_frontend_action_cache_hits", action_hits)
@@ -1684,25 +1721,10 @@ def compile_parallel_uncached(
                         os.environ.pop("PCC_PY_FRONTEND_JOBS", None)
                     else:
                         os.environ["PCC_PY_FRONTEND_JOBS"] = old_frontend_jobs
-            elif oversized_chunk_count:
-                oversized_started = profile_begin(profile)
-                run_worker_commands(
-                    commands[:oversized_chunk_count],
-                    max_parallel=1,
-                )
-                profile_end(
-                    profile,
-                    "multi_frontend_codegen_oversized_workers",
-                    oversized_started,
-                )
-            safe_commands = commands[oversized_chunk_count:]
-            if safe_commands and not in_process_codegen and not host_indexed_split:
-                safe_started = profile_begin(profile)
-                run_worker_commands(safe_commands, max_parallel=safe_jobs)
-                profile_end(
-                    profile,
-                    "multi_frontend_codegen_safe_workers",
-                    safe_started,
+            else:
+                _run_regular_codegen_worker_pools(
+                    commands, oversized_chunk_count, serial_codegen_count,
+                    safe_jobs, run_worker_commands, profile, profile_begin, profile_end,
                 )
             profile_end(
                 profile,
