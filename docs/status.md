@@ -1617,6 +1617,7 @@ in the relevant section or issue and removes the entry.
    hosted execution pending. #674 remains active, no new CI. Release.
 
    Claims:
+   - #674 Mac indexed handoff real provider closure census: Codex, Linux, 2026-12-01T02:29Z, area ci-closure-gate
 
    2026-12-01 CI #673 macOS shared ordinary artifact 15342784900
    (SHA256 d2e9bdfdcc9c3ea6a3f01e184d9688ae4bdfad765751bc08d505376641187e29):
