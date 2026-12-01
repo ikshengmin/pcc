@@ -8,6 +8,9 @@ specific register set or calling convention.
 """
 
 from dataclasses import dataclass, field
+import sys
+
+from pcc.extern import c_int64, c_obj, extern
 
 from . import BackendUnavailable
 from .self_backend_call_flags import classify_call_flags
@@ -52,8 +55,18 @@ def text_collection_contains(values, key: str) -> bool:
     return False
 
 
+_NATIVE_TEXT_BUCKET = sys.implementation.name == "pcc"
+_native_ascii_text_bucket = extern(
+    "pcc_compiler_ascii_text_bucket", (c_obj,), c_int64
+)
+
+
 def _text_key_bucket_id(text: str) -> int:
     """Deterministic char-based hash; native str hashing may false-miss."""
+    if _NATIVE_TEXT_BUCKET:
+        candidate = _native_ascii_text_bucket(text)
+        if candidate >= 0:
+            return candidate
     mask = 1099511627775
     value = 0
     index = 0

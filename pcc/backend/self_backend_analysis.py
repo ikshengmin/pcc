@@ -33,6 +33,7 @@ from .self_backend_ir import (
     ParsedFunction,
     ParsedInstr,
     _dot_numeric_text_key_id,
+    _text_key_bucket_id,
     text_key_names_equal,
 )
 from .self_backend_literals import (
@@ -426,16 +427,8 @@ def _stable_text_bucket_key(text: str) -> int:
     # different bases but the same final ordinal (``local.N.phi.1``); using
     # only that suffix makes lookup/insertion quadratic in those names.
     # Only the canonical numeric aliases above intentionally share a key.
-    # 1099511627776 is 2**40, so the modulo is a mask.  A `%` per character is
-    # the single most expensive operation in this loop, and under pcc1 an
-    # arbitrary-precision modulo is worse still; masking is bit-identical.
-    mask = 1099511627775
-    value = 0
-    index = 0
-    while index < len(text):
-        value = (value * 131 + ord(text[index])) & mask
-        index += 1
-    return value
+    # Share the exact char polynomial with the value-slot lookup index.
+    return _text_key_bucket_id(text)
 
 
 def _record_definition(

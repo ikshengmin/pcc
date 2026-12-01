@@ -1110,6 +1110,8 @@ int64_t   py_bytearray_del_slice(PyObject *o, PyObject *lo, PyObject *hi, PyObje
 PyObject *py_str_new(const char *utf8, int64_t byte_len);
 int64_t   py_str_len(PyObject *s);             /* in codepoints */
 int64_t   py_str_byte_len(PyObject *s);        /* in UTF-8 bytes */
+/* Compiler-only exact ASCII 40-bit polynomial, or -1 for codepoint fallback. */
+int64_t   pcc_compiler_ascii_text_bucket(PyObject *s);
 const char *py_str_utf8(PyObject *s);          /* borrowed, NUL-terminated */
 const char *pcc_capi_str_utf8_pinned(PyObject *s);
 int64_t   py_str_ord(PyObject *s);             /* first codepoint, -1 on empty/invalid */

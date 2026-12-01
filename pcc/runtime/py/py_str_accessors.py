@@ -2358,6 +2358,35 @@ def py_str_count_range(s, sub, start, end) -> int:
     return count
 
 
+@c_abi_export("pcc_compiler_ascii_text_bucket")
+def pcc_compiler_ascii_text_bucket(s) -> int:
+    """Exact ASCII projection of the compiler's 40-bit text polynomial.
+
+    This is deliberately not Python's hash() or its cached hash word.
+    Non-ASCII text (and any non-exact str) takes the compiler's original
+    codepoint loop. A held exact str is immutable with the current
+    nonmoving collector. This leaf does not allocate or retain its borrowed
+    bytes; ordinary runtime loop safepoint polls are preserved.
+    """
+    if ptr_is_null(s) != 0 or is_tagged_int(s) != 0:
+        return -1
+    if load_i32(s, PYOBJECTHEADER_TYPE_TAG_OFFSET) != PY_TYPE_STR:
+        return -1
+    n: int = load_i64(s, PYSTROBJECT_BYTE_LEN_OFFSET)
+    if n < 0:
+        return -1
+    data = ptr_add(s, PYSTROBJECT_DATA_OFFSET)
+    i: int = 0
+    value: int = 0
+    while i < n:
+        ch: int = load_i8(data, i) & 255
+        if ch >= 128:
+            return -1
+        value = (value * 131 + ch) & 1099511627775
+        i = i + 1
+    return value
+
+
 @c_abi_export("py_str_hash")
 def py_str_hash(s) -> int:
     if ptr_is_null(s) != 0:
