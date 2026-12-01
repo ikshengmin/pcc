@@ -4370,7 +4370,27 @@ class _ClassificationProof:
             assert ast.literal_eval(slots.value)
     window_mask_key = "self_backend_aarch64_window_mask.py:NecessaryWindowMask"
     assert contract[window_mask_key] == "phase_shell"
-    for missing_key in (key, frame_key, *typed_classifications, *mir_classifications, window_mask_key):
+    # The native x86 stack-map call-fact plane owns packed integer columns,
+    # not per-call semantic records or a borrowed phase shell. Bind the
+    # classification to the concrete storage owner and complete retirement.
+    stackmap_call_key = "self_backend_precise_stackmaps.py:_PackedIndexedCallFacts"
+    assert contract[stackmap_call_key] == "native_arena"
+    stackmap_tree = ast.parse((ROOT / "pcc/backend/self_backend_precise_stackmaps.py").read_text())
+    call_facts = one(node for node in stackmap_tree.body
+                     if isinstance(node, ast.ClassDef) and node.name == "_PackedIndexedCallFacts")
+    fact_columns = ("call_rows", "call_spans", "protocol_ids", "protocol_spans", "enter_ids")
+    assert ast.literal_eval(one(node.value for node in call_facts.body
+                                if assigned(node, "__slots__"))) == fact_columns
+    init_facts = one(node for node in call_facts.body
+                     if isinstance(node, ast.FunctionDef) and node.name == "__init__")
+    close_facts = one(node for node in call_facts.body
+                      if isinstance(node, ast.FunctionDef) and node.name == "close")
+    assert statements(init_facts.body) == statements(ast.parse("\n".join(
+        "self." + name + " = CompilerIntArena()" for name in fact_columns)).body)
+    assert statements(close_facts.body) == statements(ast.parse("\n".join(
+        "self." + name + ".close()" for name in fact_columns)).body)
+    for missing_key in (key, frame_key, *typed_classifications, *mir_classifications,
+                        window_mask_key, stackmap_call_key):
         missing = dict(contract)
         del missing[missing_key]
         namespace["DATA_PLANE_CLASS_CONTRACT"] = missing
