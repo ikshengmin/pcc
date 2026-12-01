@@ -1670,6 +1670,7 @@ in the relevant section or issue and removes the entry.
    Stage1 speed claim, no candidate source included in this checkpoint.
 
    Claims:
+   - Source C++ reference compile-worker admission: Codex, Linux, 2026-12-01T11:24Z, area cpp-reference-budget
    2026-12-01 #677 Source ci-contracts ordinary: artifact15469987964
    SHA256 cbb15cbecb35808c4ad6315e8cd09d94901a4bf81dd5b2c7f83417400a31c8e7,
    3362 passed, 3 actual failures. All three reproduced before edit on
