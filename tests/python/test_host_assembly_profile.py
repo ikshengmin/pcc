@@ -625,14 +625,61 @@ def test_stage1_wiring_is_opt_in_surgical_and_uses_existing_report_boundary():
     assert "profile_installed = profiled_env is not stage_env" in source
     # Exercise the actual guarded-call expressions instead of requiring a
     # source spelling that predates the separate host Stage1 deadline.
-    calls = [node for node in ast.walk(ast.parse(source))
-             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-             and node.func.id == "guarded" and node.args
-             and isinstance(node.args[0], ast.Name) and node.args[0].id == "command"]
-    assert len(calls) == 1
-    options = {keyword.arg: keyword.value for keyword in calls[0].keywords}
+    bootstrap_tree = ast.parse(source)
+    owners = {node.name: node for node in bootstrap_tree.body
+              if isinstance(node, ast.FunctionDef)}
+
+    def command_guard_calls(owner):
+        return [node for node in ast.walk(owner)
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id == "guarded" and node.args
+                and isinstance(node.args[0], ast.Name) and node.args[0].id == "command"]
+
+    # The ordinary stage owner still has exactly one command guard. The
+    # bounded native-canary diagnostic owns an independent forwarding call.
+    # Keep the whole-module count exhaustive: no unclassified extra owner.
+    stage_calls = command_guard_calls(owners["run_chain"])
+    canary_calls = command_guard_calls(owners["_run_canary_compile_with_progress"])
+    assert len(stage_calls) == len(canary_calls) == 1
+    assert set(command_guard_calls(bootstrap_tree)) == {stage_calls[0], canary_calls[0]}
+
+    options = {keyword.arg: keyword.value for keyword in stage_calls[0].keywords}
+    assert len(stage_calls[0].args) == 1
+    assert len(options) == len(stage_calls[0].keywords)
+    assert set(options) == {"cwd", "env", "log_path", "timeout", "rss_limit",
+                            "native", "observe_stage1", None}
+    assert ast.unparse(options[None]) == "stage2_observation"
+    # The optional Stage2 observer is absent by default, not inherited from
+    # Stage1 or the separate canary compile.
+    observation_defaults = [node.value for node in ast.walk(owners["run_chain"])
+                            if isinstance(node, ast.Assign)
+                            and any(isinstance(target, ast.Name)
+                                    and target.id == "stage2_observation"
+                                    for target in node.targets)]
+    assert len(observation_defaults) == 1
+    assert isinstance(observation_defaults[0], ast.Dict)
+    assert not observation_defaults[0].keys and not observation_defaults[0].values
     expressions = {name: compile(ast.Expression(options[name]), "bootstrap guard", "eval")
-                   for name in ("timeout", "rss_limit", "native", "env")}
+                   for name in ("timeout", "rss_limit", "native", "env", "observe_stage1")}
+
+    canary_guard = canary_calls[0]
+    assert len(canary_guard.args) == 1
+    assert [(keyword.arg, ast.unparse(keyword.value))
+            for keyword in canary_guard.keywords] == [("env", "observed"), (None, "options")]
+    canary_invocations = [node for node in ast.walk(owners["run_chain"])
+                          if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                          and node.func.id == "_run_canary_compile_with_progress"]
+    assert len(canary_invocations) == 1
+    canary_invocation = canary_invocations[0]
+    assert [ast.unparse(arg) for arg in canary_invocation.args] == ["guarded", "failure_command"]
+    canary_options = {keyword.arg: ast.unparse(keyword.value)
+                      for keyword in canary_invocation.keywords}
+    assert len(canary_options) == len(canary_invocation.keywords)
+    assert canary_options == {
+        "out_dir": "out_dir", "stage": "stage", "cwd": "ROOT", "env": "smoke_env",
+        "log_path": ast.unparse(ast.parse('out_dir / f"canary{stage}-compile.log"', mode="eval")),
+        "timeout": "timeout", "rss_limit": "rss_limit", "native": "True",
+    }
     stage_env = {"PCC_HOST_ASSEMBLY_PROFILE": "1"}
     for stage in (1, 2, 3):
         for stage1_timeout in (None, 7200):
@@ -643,6 +690,7 @@ def test_stage1_wiring_is_opt_in_surgical_and_uses_existing_report_boundary():
             assert actual["timeout"] == (7200 if stage == 1 and stage1_timeout is not None else 6000)
             assert actual["rss_limit"] == 17179869184
             assert actual["native"] is (stage > 1)
+            assert actual["observe_stage1"] is (stage == 1)
             assert actual["env"] is stage_env
     worker = (root / "pcc/frontends/python/pipeline_frontend_worker_execution.py").read_text()
     assert worker.index("codegen_ms = int((time.monotonic() - codegen_started)") < worker.index("phase_timing.report(sys.stderr, phase_timing_complete)")
