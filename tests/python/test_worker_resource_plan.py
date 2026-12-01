@@ -2481,9 +2481,27 @@ def test_stage1_host_observer_no_production_hooks(tmp_path, monkeypatch):
 
 
 def test_stage1_host_observer_real_children(tmp_path, monkeypatch):
+    # The six-worker pytest partition may retain hundreds of MiB of unrelated
+    # collection and earlier fixture state. Keep the real 512 MiB worker-tree
+    # cap; run the observer owner in a fresh interpreter instead of measuring
+    # that persistent pytest process as its owner.
+    monkeypatch.delenv(policy.TREE_STATE_ENV, raising=False)
+    code = (
+        'import sys; from pathlib import Path; '
+        'from tests.python.test_worker_resource_plan import '
+        '_assert_stage1_host_observer_real_children; '
+        '_assert_stage1_host_observer_real_children(Path(sys.argv[1]))'
+    )
+    result = run_process_tree_timeout(
+        [sys.executable, '-B', '-c', code, str(tmp_path)],
+        evidence=tmp_path / 'observer-owner', timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def _assert_stage1_host_observer_real_children(tmp_path):
     from scripts.research.trace_stage1_admission import Stage1AdmissionObserver
 
-    monkeypatch.delenv(policy.TREE_STATE_ENV, raising=False)
     path = tmp_path / 'causal.jsonl'
     code = 'from pcc.frontends.python.worker_resource_plan import publish_worker_resource; publish_worker_resource("complete")'
     tasks = [task(tmp_path / f'report{i}', estimate=16*MIB) for i in range(2)]

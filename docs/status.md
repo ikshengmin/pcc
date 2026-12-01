@@ -1676,7 +1676,23 @@ in the relevant section or issue and removes the entry.
 
    Claims:
    - Mac ARM64 indexed backend finalization repeated record scans: Codex, Linux cross-target, 2026-12-01T16:20Z, area aarch64-finalize
-   - Complete pytest observer real-child fixture isolation: Codex, Linux, 2026-12-01T16:28Z, area ci-observer-fixture (test_worker_resource_plan.py only)
+
+   2026-12-02 00:28 +0800 #678 Complete pytest real-child observer fixture:
+   actual Linux x64/ARM and Windows ordinary JUnit artifacts 15504849176,
+   15504542110, 15504906917 all reject the same fixed 512 MiB real-child
+   witness because their persistent pytest owner alone retains 865603584,
+   862892032, 783749120 bytes respectively, plus unchanged 134217728 B
+   policy headroom. This is a fixture-owner isolation issue, not a reason
+   to relax the production worker budget. Preserve the exact original
+   two real children and all observer/event/retirement/source-identity
+   assertions; execute the assertion body in a fresh interpreter with
+   the existing bounded process-tree capture helper. Preimage test
+   SHA256 cb6b34f2648b218a1f9f7184ab4afdc3629835af978634e305c2595ba828f103,
+   candidate f0e01955103b66f78a14d22dc48a82ebc8400a3178d1bc5515a574b38af050d3.
+   Actual Linux CPython 3.15 isolated exact node passed in 0.87s (1.320s
+   shell wall), no native provisioning. No production code, 512 MiB
+   fixture cap, CI gate, test selection or qualification change. Hosted
+   complete pytest rerun still required; no full CI started. Release claim.
 
    2026-12-01 #678 Worker prior and native-wheel host fixtures: the four
    worker preflight artifacts 15487584060 (Linux x64), 15488451135 (Linux
