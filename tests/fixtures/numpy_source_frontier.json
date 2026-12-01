@@ -28,6 +28,11 @@
     "vendored-meson/meson/mesonbuild/compilers/mixins/clike.py": "98edd10882878b80fc1ee2430be5d7dcac014771de2cf86e1cdfcf2d87164748",
     "vendored-meson/meson/mesonbuild/build.py": "ba35b5fc2736642d391014fbdd32a117564e449c3244f979d1559dfc73942460",
     "vendored-meson/meson/mesonbuild/utils/universal.py": "4c0672a7c4ea270bd4393d1a361b526a730a2c0a65789c2fcac67430b23c267a",
+    "numpy/_core/code_generators/generate_umath.py": "f1770ba92f43fea045f8637c3c7d7000daf94f6e4d2deab5402859f2f20be3ef",
+    "numpy/_core/code_generators/generate_numpy_api.py": "037fc323f821bf02745dc89f772997767ee8854e41424219873e564e94b1ef73",
+    "numpy/_core/code_generators/genapi.py": "731e5abacb2755ddc9235c1353d22ad701628b6c8607c4a76fc9f149a43dd9c2",
+    "numpy/_core/code_generators/numpy_api.py": "a46c9ed5f9fa1b5f8f4b19c1eca90bdb24947cc6f93a0f31fd0a584f3de8b7a3",
+    "numpy/distutils/conv_template.py": "17ee2f9247c08c26fe7cdefd598ad75f704c1cca2240ef96daed3dab5d8e3ee2",
     "vendored-meson/meson/COPYING": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
   }
 }

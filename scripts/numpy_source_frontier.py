@@ -239,7 +239,7 @@ def attempt_host_units(root, manifest, out, report):
         _pcc_runtime_include_dir,
     )
     from scripts.platform_process_watchdog import run
-    from scripts import numpy_source_config
+    from scripts import numpy_source_config, numpy_source_api
 
     source = source_path(root, manifest["directory"])
     capi = _materialize_pcc_capi_include(out / "headers", execute=True)
@@ -257,18 +257,31 @@ def attempt_host_units(root, manifest, out, report):
         env=env, cwd=root, timeout=TIMEOUT, rss_limit=RSS_LIMIT,
         report=config_report, interpreter=sys.executable,
     )
+    api = None
     if generated is not None:
         includes.insert(2, generated)
+        api_report = {}
+        report["host_pcc_generated_api"] = api_report
+        api = numpy_source_api.produce(
+            source, manifest, report["source"], out, run=run, env=env,
+            cwd=root, timeout=TIMEOUT, rss_limit=RSS_LIMIT,
+            report=api_report, interpreter=sys.executable,
+        )
+        if api is not None:
+            includes.insert(3, api)
     for language, relative in manifest["translation_units"].items():
         unit = source_path(source, relative)
         output = out / (language + ".o")
         row = {"language": language, "source": relative, "sha256": digest(unit),
                "mode": "host-pcc/self/object-only/development", "status": "UNRUN",
-               "generated_inputs": "proved public _numpyconfig.h only; private config and other generated inputs absent"
-                   if generated is not None else "none; clean original source and owned PCC C-API headers",
+               "generated_inputs": ("proved public _numpyconfig.h and original stock multiarray API; private config and other generated inputs absent"
+                   if api is not None else "proved public _numpyconfig.h only; private config and other generated inputs absent"
+                   if generated is not None else "none; clean original source and owned PCC C-API headers"),
                "target_build_qualified": False, "object_emitted": False}
         if generated is not None:
             row["public_config_sha256"] = config_report["header_sha256"]
+        if api is not None:
+            row["multiarray_api_sha256"] = api_report["generated_sha256"]["__multiarray_api.h"]
         row["command"] = compile_command(unit, output, includes, interpreter=sys.executable)
         row["log"] = str(out / (language + ".log"))
         report["host_pcc_development"].append(row)
@@ -293,6 +306,9 @@ def attempt_host_units(root, manifest, out, report):
                 raise ValueError("compiler changed original NumPy source")
             if generated is not None and digest(generated / "_numpyconfig.h") != config_report["header_sha256"]:
                 raise ValueError("compiler changed proved public NumPy configuration")
+            if api is not None and any(digest(api / name) != expected
+                                       for name, expected in api_report["generated_sha256"].items()):
+                raise ValueError("compiler changed original stock generated API outputs")
 
 
 def check_native(compiler, receipt_path, report):

@@ -402,3 +402,63 @@ def test_stock_numpy_public_config_renderer_preserves_original_template(tmp_path
                                  proof["values"])
     # A pure renderer test is not compiler capability evidence or production qualification.
     assert config.plan(source, manifest())["input_sha256"] == proof["input_sha256"]
+
+
+@pytest.fixture(scope="module")
+def original_numpy_api_inputs():
+    lock = manifest()
+    receipt = frontier.verify_source(frontier.ROOT, lock)
+    return frontier.ROOT / lock["directory"], lock, receipt
+
+
+def test_numpy_api_requires_full_original_source_admission(original_numpy_api_inputs):
+    from scripts import numpy_source_api as api
+    source, lock, receipt = original_numpy_api_inputs
+    with pytest.raises(ValueError, match="full original NumPy tree"):
+        api.plan(source, lock, {})
+    proof = api.plan(source, lock, receipt)
+    assert proof["source_git_tree"] == lock["git_tree"]
+    assert len(proof["scanned_source_sha256"]) == 54
+    assert proof["scanned_source_sha256"]["numpy/_core/src/multiarray/alloc.c"] == (
+        lock["sha256"]["numpy/_core/src/multiarray/alloc.c"])
+
+
+def test_numpy_api_stock_generation_preserves_original_tree_and_dependency(tmp_path, original_numpy_api_inputs):
+    from scripts import numpy_source_api as api
+    from scripts.platform_process_watchdog import run
+    import sys
+    source, lock, receipt = original_numpy_api_inputs
+    report = {}
+    result = api.produce(source, lock, receipt, tmp_path,
+                         run=run, env=frontier.environment(frontier.ROOT, tmp_path),
+                         cwd=frontier.ROOT, timeout=90, rss_limit=1024**3,
+                         report=report, interpreter=sys.executable)
+    assert result == tmp_path / "multiarray-api"
+    assert report["status"] == "MULTIARRAY_API_EMITTED"
+    assert report["production_qualified"] is False
+    assert report["generated_sha256"] == {
+        "__umath_generated.c": "72ad4a07198cf53291a52400e1abe31e0a8be570c5f9475ee0425d9c533ab7fa",
+        "__multiarray_api.c": "9dd045e706dd77b17cff35af479d8c0ced109b5e7f3eb0820654a4e1d932e05f",
+        "__multiarray_api.h": "260b8e85e2294969e6f6ebe5adf75964934e7f43f721712a41cd77c26c5a7821",
+    }
+    assert report["steps"][1]["command"][-2:] == [
+        "--ignore", str(tmp_path/"multiarray-api-work"/"__umath_generated.c")]
+    assert set(path.name for path in result.iterdir()) == set(api.OUTPUTS)
+    assert frontier.verify_source(frontier.ROOT, lock) == receipt
+
+
+def test_numpy_api_failure_never_exposes_generated_include(tmp_path, original_numpy_api_inputs):
+    from scripts import numpy_source_api as api
+    source, lock, receipt = original_numpy_api_inputs
+    report = {}
+    def failed(command, **kwargs):
+        assert 0 < kwargs["timeout"] <= api.TOTAL_SECONDS
+        assert kwargs["rss_limit"] == 1024**3
+        raise subprocess.CalledProcessError(1, command)
+    result = api.produce(source, lock, receipt, tmp_path,
+                         run=failed, env={}, cwd=tmp_path,
+                         timeout=90, rss_limit=1024**3,
+                         report=report, interpreter="/owned/python")
+    assert result is None and report["status"] == "BLOCKED"
+    assert report["production_qualified"] is False
+    assert not (tmp_path/"multiarray-api").exists()
