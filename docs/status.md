@@ -1616,8 +1616,27 @@ in the relevant section or issue and removes the entry.
    coverage union. No guard, timeout, oracle, test or coverage change;
    hosted execution pending. #674 remains active, no new CI. Release.
 
+   2026-12-01 #674 macOS shared ordinary actual artifact15441719705
+   SHA f53613288bd1f2a7b75ae12e0e4dbc4e09d4bdc160c074cba34fe664aa95b561:
+   previous bounded compile batch now COMPLETE 17.645s/505315328B,
+   54 PASS/1 FAIL (formerly 35 PASS/20 UNRUN memory limit). Actual failing
+   handoff closed-world expectation omitted the legitimate os.stat_result
+   child pcc.stdlib._structseq and json's implicit builtin generic alias
+   types provider. The independent source-only import census also RED on
+   os's new pcc.stdlib import. Update ONLY the exact test's expected seven
+   provider names and exact source paths/import census, assert structseq
+   child import and json generic syntax; preserve strict exact closure,
+   source identity, whole parsed definition coverage, no CPython/stub
+   and actual indexed helper emission/negative guards. Source-only test
+   PASS. Real Linux-host explicit arm64-apple-darwin cross-target compile
+   with otherwise identical gate body PASS 26.875s/181792768B: exact seven
+   providers, 781 owned closure definitions, all31 helper functions, six
+   actual-body negative controls, IR e8616897/ASM09811f2e; no runtime build
+   or native execution, original Mac host guard unchanged. Candidate
+   source a580551 codegen94b5854a. No hosted Mac execution claim. Release;
+   #674 still active, [skip ci] only.
+
    Claims:
-   - #674 Mac indexed handoff real provider closure census: Codex, Linux, 2026-12-01T02:29Z, area ci-closure-gate
 
    2026-12-01 CI #673 macOS shared ordinary artifact 15342784900
    (SHA256 d2e9bdfdcc9c3ea6a3f01e184d9688ae4bdfad765751bc08d505376641187e29):

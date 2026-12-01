@@ -19,11 +19,22 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 PROVIDER = "pcc.frontends.python.pipeline_indexed_handoff"
 SOURCE = ROOT / "pcc/frontends/python/pipeline_indexed_handoff.py"
-EXPECTED_CLOSURE_MODULES = {PROVIDER, "hashlib", "json", "os", "warnings"}
+EXPECTED_CLOSURE_MODULES = {
+    PROVIDER, "hashlib", "json", "os", "warnings", "types",
+    "pcc.stdlib._structseq",
+}
 SECTION = re.compile(r"^; ---- module: ([A-Za-z_][\w.]*) ----$", re.M)
 DEFINITION = re.compile(r'^define[^\n]*@"?([A-Za-z_][\w.$]*)"?\(', re.M)
 CPY_CALL = re.compile(r'\b(?:call|invoke)\b[^\n]*@"?py_cpy_')
 NOT_IMPLEMENTED = re.compile(r'@"?py_exc_new"?\(\s*i64\s+11\s*,')
+
+
+def _provider_source(name):
+    if name == PROVIDER:
+        return SOURCE
+    if name == "pcc.stdlib._structseq":
+        return ROOT / "pcc/stdlib/_structseq.py"
+    return ROOT / "pcc/stdlib" / (name + ".py")
 
 
 def _sha256(data):
@@ -76,13 +87,16 @@ def test_handoff_owned_import_census_source_policy():
         PROVIDER: {"hashlib", "json", "os"},
         "hashlib": {"__future__", "pcc.extern", "pcc.unsafe"},
         "json": {"__future__", "sys", "pcc.extern"},
-        "os": {"__future__", "os", "sys", "pcc.extern", "pcc.unsafe", "warnings"},
+        "os": {"__future__", "os", "sys", "pcc.extern", "pcc.stdlib",
+               "pcc.unsafe", "warnings"},
         "warnings": {"__future__", "re", "sys"},
+        "pcc.stdlib._structseq": {"pcc.extern"},
+        "types": {"__future__", "sys", "pcc.extern"},
     }
     assert set(expected_imports) == EXPECTED_CLOSURE_MODULES
     trees = {}
     for name, expected in expected_imports.items():
-        path = SOURCE if name == PROVIDER else ROOT / "pcc/stdlib" / (name + ".py")
+        path = _provider_source(name)
         tree = ast.parse(path.read_bytes(), filename=str(path))
         trees[name] = tree
         imports = set()
@@ -97,6 +111,15 @@ def test_handoff_owned_import_census_source_policy():
                  if isinstance(node, ast.FunctionDef) and node.name == "fsync")
     assert any(isinstance(node, ast.Import) and any(alias.name == "warnings" for alias in node.names)
                for node in ast.walk(fsync)), "owned os.fsync must retain its warnings provider edge"
+    # os.stat_result owns a tuple payload plus a hidden-field provider.
+    # Keep the exact child import, not a broad approval of pcc.stdlib.
+    assert any(isinstance(node, ast.ImportFrom) and node.module == "pcc.stdlib"
+               and [alias.name for alias in node.names] == ["_structseq"]
+               for node in ast.walk(trees["os"]))
+    # The source scanner admits types implicitly for builtin generic aliases
+    # (e.g. json's list[str]); it is a real provider, not a literal import.
+    assert any(isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name)
+               and node.value.id == "list" for node in ast.walk(trees["json"]))
     # Read literal policy tables without importing PCC or invoking discovery.
     path = ROOT / "pcc/frontends/python/pipeline_import_policy.py"
     tree = ast.parse(path.read_bytes(), filename=str(path))
@@ -116,7 +139,8 @@ def test_handoff_owned_import_census_source_policy():
     required = tables["REQUIRED_COMPILED_STDLIB_PROVIDERS"]
     scaffold = tables["SCAFFOLD_IMPORT_MODULES"]
     assert {"os", "json"} <= required
-    assert {"hashlib", "warnings"}.isdisjoint(native)
+    assert {"hashlib", "warnings", "types", "pcc.stdlib._structseq"}.isdisjoint(native)
+    assert {"types", "pcc.stdlib._structseq"}.isdisjoint(scaffold)
     assert {"re", "sys"} <= native and {"re", "sys"}.isdisjoint(required)
     # The JSON native fast path adds an extern declaration, not a provider.
     assert "pcc.extern" in scaffold and "pcc.extern" not in required
@@ -146,10 +170,12 @@ def test_handoff_provider_closed_world_aarch64(tmp_path, monkeypatch):
     assert {"json", "os"} <= policy.REQUIRED_COMPILED_STDLIB_PROVIDERS
     assert {"json", "os"} <= policy.NATIVE_BUILTIN_IMPORTS_WITH_COMPILED_PROVIDER
     assert "hashlib" not in policy.NATIVE_BUILTIN_IMPORTS
-    sources = {PROVIDER: SOURCE, **{name: ROOT / "pcc/stdlib" / (name + ".py")
+    sources = {PROVIDER: SOURCE, **{name: _provider_source(name)
                                   for name in sorted(imports)}}
-    # The owned-provider queue also scans function bodies: os.fsync imports warnings.
-    sources["warnings"] = ROOT / "pcc/stdlib/warnings.py"
+    # Whole provider closure includes os.fsync's warnings, os.stat_result's
+    # hidden fields, and json's implicit builtin-generic-alias provider.
+    for name in ("warnings", "pcc.stdlib._structseq", "types"):
+        sources[name] = _provider_source(name)
     assert set(sources) == EXPECTED_CLOSURE_MODULES
     source_hashes = {name: _sha256(path.read_bytes()) for name, path in sources.items()}
     target = host_target_triple()
