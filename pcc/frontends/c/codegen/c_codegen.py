@@ -2860,7 +2860,11 @@ class CCodeGenerator(
 
     def _codegen_sizeof(self, expr):
         """Return sizeof as an i64 constant (always unsigned in C)."""
-        if isinstance(expr, c_ast.Typename):
+        from pcc.frontends.c.codegen.c_types import direct_complex_query_names
+        complex_names = direct_complex_query_names(expr)
+        if complex_names is not None:
+            size = builtin_scalar_layout(complex_names, str(self.module.triple)).size
+        elif isinstance(expr, c_ast.Typename):
             ir_t = self._resolve_ast_type(expr.type)
             size = self._ir_type_size(ir_t)
         elif self._is_string_constant(expr):
@@ -2894,6 +2898,11 @@ class CCodeGenerator(
 
     def _codegen_alignof(self, expr):
         """Return alignment as an i64 constant (always unsigned in C)."""
+        from pcc.frontends.c.codegen.c_types import direct_complex_query_names
+        complex_names = direct_complex_query_names(expr)
+        if complex_names is not None:
+            alignment = builtin_scalar_layout(complex_names, str(self.module.triple)).alignment
+            return self._tag_unsigned(ir.Constant(int64_t, alignment))
         if isinstance(expr, c_ast.Typename):
             ir_t = self._resolve_ast_type(expr.type)
         elif self._is_string_constant(expr):

@@ -168,6 +168,19 @@ def pointer_scalar_layout() -> CAbiScalarLayout:
     return CAbiScalarLayout(size=8, alignment=8)
 
 
+def complex_real_type_names(names):
+    """C11 6.2.5p13: complex representation is two matching real elements.
+
+    Accept only the three standard complex spellings. This is a storage
+    fact, not an admission of complex values, declarations or call ABI.
+    """
+    raw = tuple(sorted(names))
+    real_names = tuple(name for name in raw if name != "_Complex")
+    if raw.count("_Complex") != 1 or real_names not in (("float",), ("double",), ("double", "long")):
+        raise ValueError("unsupported C complex type specifiers")
+    return real_names
+
+
 def builtin_scalar_layout(names: list[str] | tuple[str, ...], target_triple=None) -> CAbiScalarLayout:
     """Return storage layout for one C builtin spelling on this target."""
     triple = c_target_triple(target_triple)
@@ -175,11 +188,9 @@ def builtin_scalar_layout(names: list[str] | tuple[str, ...], target_triple=None
         "signed", "unsigned", "const", "volatile", "restrict", "register",
     )))
 
-    # A C complex object has two corresponding real components, not
-    # one scalar. Do not report a component's layout as the whole type
-    # before the complex storage and argument ABI are implemented.
-    if "_Complex" in normalized:
-        raise ValueError("C complex types are not implemented")
+    if "_Complex" in names:
+        real = builtin_scalar_layout(complex_real_type_names(names), triple)
+        return CAbiScalarLayout(size=2 * real.size, alignment=real.alignment)
     if normalized == ("_Bool",):
         return integer_scalar_layout(8)
     if "char" in normalized:

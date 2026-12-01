@@ -1,8 +1,9 @@
 """C complex syntax is retained, but unsupported values/layout must not lie.
 
 C11 N1570 6.2.5p13: a complex type has the representation and alignment
-of a two-element array of its corresponding real type. No complex value,
-call ABI, layout query, or NumPy generated-header admission is claimed.
+of a two-element array of its corresponding real type. Direct builtin
+sizeof/alignof are supported; no complex value, declaration, call ABI,
+or NumPy generated-header admission is claimed.
 """
 from pathlib import Path
 import platform
@@ -25,22 +26,51 @@ TARGET = "x86_64-unknown-linux-gnu"
 GAP = "C complex types are not implemented"
 
 
-def test_complex_sizeof_cannot_silently_emit_one_real_component():
-    source = "int answer(void){return sizeof(float _Complex);}"
-    ast = make_c_parser().parse(source, "complex-sizeof.c")
-    generator = CCodeGenerator(translation_unit_name="complex-sizeof.c")
-    generator.set_target_text(TARGET, "")
-    try:
-        generator.generate_code(ast)
-    except CodegenError as error:
-        assert GAP in str(error)
-        return
-    pytest.fail("unsupported complex query reached actual IR:\n" + str(generator.module))
+@pytest.mark.parametrize("target,ld_size,ld_align", [
+    ("x86_64-unknown-linux-gnu",32,16), ("aarch64-unknown-linux-gnu",32,16),
+    ("arm64-apple-darwin",16,8), ("x86_64-w64-windows-gnu",32,16),
+    ("x86_64-pc-windows-msvc",16,8),
+])
+def test_direct_unevaluated_complex_queries_owned_ir(target, ld_size, ld_align):
+    from pcc.frontends.c.evaluator.c_evaluator import _compile_preprocessed_translation_unit_artifact
+    from pcc.frontends.c.passes import PassContext, PassPipeline
+    from pcc.frontends.c.passes.ssa_bootstrap import SSABootstrapPass
+    from pcc.backend.owned_object_emit import emit_owned_object
+    expected = (8,4,16,8,ld_size,ld_align)
+    source = """
+        int f0(void){return sizeof(float _Complex);}
+        int f1(void){return _Alignof(float _Complex);}
+        int f2(void){return sizeof(const _Complex double);}
+        int f3(void){return _Alignof(volatile double _Complex);}
+        int f4(void){return sizeof(long double _Complex);}
+        int f5(void){return _Alignof(_Complex long double);}
+    """
+    for use_ssa in (False, True):
+        pipeline = PassPipeline()
+        if use_ssa:
+            pipeline.add_high(SSABootstrapPass())
+        context = PassContext()
+        artifact = _compile_preprocessed_translation_unit_artifact(
+            "complex_query", source, target_triple=target,
+            pass_pipeline=pipeline, pass_ctx=context,
+        )
+        import re
+        for index,value in enumerate(expected):
+            body = re.search(r"^define[^\n]*@f"+str(index)+r"\([^\n]*\)[^\n]*\{\n(.*?)^\}",artifact["ir_text"],re.M|re.S)
+            assert body is not None, artifact["ir_text"]
+            assert ("trunc i64 "+str(value)+" to i32" in body[1]
+                    or "ret i32 "+str(value) in body[1])
+            if use_ssa and index % 2 == 0:
+                # The existing C SSA owner does not yet lower _Alignof,
+                # so those functions intentionally use the validated AST path.
+                assert context.ssa_functions["f"+str(index)].blocks[-1].terminator.value.value == value
+        assert emit_owned_object(artifact["ir_text"],target)
 
 
 SOURCES = (
-    ("sizeof", "int f(void){return sizeof(float _Complex);}"),
-    ("alignof", "int f(void){return _Alignof(double _Complex);}"),
+    ("sizeof-expression-cast", "int f(void){return sizeof((float _Complex)1);}"),
+    ("sizeof-array", "int f(void){return sizeof(float _Complex[2]);}"),
+    ("sizeof-pointer", "int f(void){return sizeof(float _Complex*);}"),
     ("return", "double _Complex f(void){return 1.0;}"),
     ("parameter", "int f(float _Complex x){return 0;}"),
     ("global", "float _Complex value;"),
@@ -91,16 +121,26 @@ def test_complex_rejected_by_direct_codegen_owner(name, source):
     ("float", "_Complex"), ("_Complex", "double"),
     ("long", "double", "_Complex"),
 ))
-def test_complex_layout_and_ir_projection_fail_closed(target, names):
+def test_complex_layout_and_ir_projection_separate(target, names):
+    from pcc.frontends.c.c_abi_layout import long_double_width
+    real_size = 4 if "float" in names else (16 if "long" in names and long_double_width(target) != 64 else 8)
     with pytest.raises(CodegenError, match=GAP):
         get_ir_type_from_names(list(names), target)
-    with pytest.raises(ValueError, match=GAP):
-        builtin_scalar_layout(list(names), target)
-    from pcc.frontends.c.ssa.builder import SSAConstructionError
-    with pytest.raises(SSAConstructionError, match="unsupported builtin sizeof"):
-        SSABuilder._builtin_type_size(list(names), target)
-    with pytest.raises(SSAConstructionError, match="unsupported builtin align"):
-        SSABuilder._builtin_type_align(list(names), target)
+    layout = builtin_scalar_layout(list(names), target)
+    assert (layout.size, layout.alignment) == (2*real_size, real_size)
+    assert SSABuilder._builtin_type_size(list(names), target) == 2*real_size
+    assert SSABuilder._builtin_type_align(list(names), target) == real_size
+
+
+@pytest.mark.parametrize("type_name", ("_Complex", "int _Complex", "unsigned float _Complex", "float _Complex _Complex"))
+def test_invalid_complex_spelling_stays_rejected(type_name):
+    with pytest.raises(ValueError,match="unsupported C complex type"):
+        builtin_scalar_layout(type_name.split(),TARGET)
+    ast=make_c_parser().parse("int f(void){return sizeof("+type_name+");}")
+    generator=CCodeGenerator()
+    generator.set_target_text(TARGET,"")
+    with pytest.raises(CodegenError,match="unsupported C complex type"):
+        generator.generate_code(ast)
 
 
 @pytest.mark.integration

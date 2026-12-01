@@ -186,7 +186,9 @@ def check_translation_unit(ast):
     The evaluator checks right after parsing and codegen checks again for
     direct callers; an AST already checked is not walked twice. Complex
     syntax remains in the parser AST but may not be dropped by optimization
-    or projected as a real scalar, even in an unused declaration or query.
+    or projected as a real scalar, even in unused declarations. Only a
+    direct builtin type spelling inside an unevaluated sizeof/alignof
+    operand may consult the separately owned complex storage layout.
     """
     try:
         if ast in _CHECKED_UNITS:
@@ -195,10 +197,18 @@ def check_translation_unit(ast):
         pass
     propagate_typedef_alignment(ast)
     definition_declarations = function_definition_attributes(ast)
+    from pcc.frontends.c.codegen.c_types import direct_complex_query_names
+
     pending = [ast]
     while pending:
         node = pending.pop()
         if node is None:
+            continue
+        if (isinstance(node, c_ast.UnaryOp)
+                and node.op in ("sizeof", "_Alignof", "__alignof", "__alignof__")
+                and direct_complex_query_names(node.expr) is not None):
+            # The validated subtree is just Typename -> TypeDecl ->
+            # IdentifierType. Its enclosing unary query owns layout only.
             continue
         if isinstance(node, (c_ast.Struct, c_ast.Union)):
             _check(node.attributes, "a struct or union", HONORED)

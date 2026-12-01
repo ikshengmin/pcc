@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pcc.frontends.c.ast import c_ast
-from pcc.frontends.c.c_abi_layout import builtin_scalar_layout, long_double_width
+from pcc.frontends.c.c_abi_layout import builtin_scalar_layout, complex_real_type_names, long_double_width
 from pcc.ir.compat import ir_c as ir
 
 from pcc.frontends.c.codegen.c_declaration_state import CodegenError
@@ -42,6 +42,23 @@ def long_double_type(target_triple):
     if width == 128:
         return ir.FP128Type()
     return double_t
+
+
+def direct_complex_query_names(expr):
+    """Only an unevaluated direct builtin type operand, never a value type."""
+    if (not isinstance(expr, c_ast.Typename)
+            or not isinstance(expr.type, c_ast.TypeDecl)
+            or not isinstance(expr.type.type, c_ast.IdentifierType)
+            or "_Complex" not in expr.type.type.names):
+        return None
+    names = expr.type.type.names
+    if any(qual not in ("const", "volatile") for qual in (*expr.quals, *expr.type.quals)):
+        raise CodegenError("unsupported C complex type qualifiers")
+    try:
+        complex_real_type_names(names)
+    except ValueError as exc:
+        raise CodegenError(str(exc)) from exc
+    return names
 
 
 def get_ir_type(type_str, target_triple=""):
