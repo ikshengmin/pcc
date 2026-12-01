@@ -22,6 +22,7 @@ from .self_backend_aarch64_fragments import (
     EMISSION_RECORD_DIRECTIVE,
 )
 from .self_backend_value_arena import CompilerInt2, CompilerInt4, CompilerIntArena, CompilerRecordSpanArena
+from .self_backend_aarch64_typed_pass_context import _exact_host_headers
 from .self_backend_aarch64_window_mask import NecessaryWindowMask, ZERO_TEST, CSET_BRANCH, SIGN_LOAD
 
 _RENAMEABLE = frozenset((
@@ -261,6 +262,8 @@ def _retire_owned_peephole_span(fragments, span, permission, phase_timing, run_k
 class _Pass:
     # A pass built without __init__ shares no decoded records.
     decoded_limit: int = 0
+    host_headers = None
+    host_header_limit: int = 0
     window_mask: NecessaryWindowMask | None = None
 
     def __init__(self, fragments, semantics, span, window_mask: NecessaryWindowMask | None = None):
@@ -271,6 +274,9 @@ class _Pass:
         # decoded_limit): records older than this pass never change.
         shared = semantics is fragments.semantics and not semantics.verify_each
         self.decoded_limit: int = fragments.records._length // 4 if shared else 0
+        # Appended replacements do not invalidate the previously validated prefix.
+        self.host_header_limit = min(self.decoded_limit, semantics.complete_records)
+        self.host_headers = _exact_host_headers(fragments, semantics, self.host_header_limit)
         self.opcodes: dict = fragments.decoded_opcodes
         self.token_lists: dict = fragments.decoded_tokens
         self.ids = CompilerIntArena()
@@ -341,6 +347,8 @@ class _Pass:
         if rid < 0:
             return ""
         if rid < self.decoded_limit:
+            if self.host_headers is not None and rid < self.host_header_limit:
+                return sem.OPCODE_NAMES[self.host_headers[rid * 4]]
             cache = self.opcodes
             if rid in cache:
                 return cache[rid]

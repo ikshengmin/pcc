@@ -16,13 +16,31 @@ from .self_backend_aarch64_fragments import (
 )
 from .self_backend_aarch64_semantics import (
     FORM_CANONICAL, OPCODE_NAMES, append_semantic_instruction, semantic_opcode_id,
+    AArch64InstructionSemantics,
 )
 from .self_backend_value_arena import CompilerInt4, CompilerIntArena
+
+
+def _exact_host_headers(fragments, semantics, limit):
+    """Borrow only immutable, already-validated host record-header lanes."""
+    if not _HOST_READSPAN_SCALAR or limit <= 0:
+        return None
+    if (type(fragments) is not AArch64EmissionFragments
+            or type(semantics) is not AArch64InstructionSemantics
+            or semantics is not fragments.semantics or semantics.verify_each
+            or semantics.complete_records < limit):
+        return None
+    headers = semantics.headers
+    if (type(headers) is not CompilerIntArena or headers._address != 0
+            or type(headers._values) is not list or headers._length < limit * 4):
+        return None
+    return headers._values
 
 
 class TypedPassContext:
     # A context built without __init__ shares no decoded records.
     decoded_limit: int = 0
+    host_headers = None
 
     def __init__(self, fragments, semantics):
         self.fragments = fragments
@@ -40,6 +58,7 @@ class TypedPassContext:
         # under the per-read debug validation.
         shared = semantics is fragments.semantics and not self.verify_each
         self.decoded_limit: int = fragments.records._length // 4 if shared else 0
+        self.host_headers = _exact_host_headers(fragments, semantics, self.decoded_limit)
         self.opcodes: dict = fragments.decoded_opcodes
         self.local_labels: dict = fragments.decoded_local_labels
         self.branches: dict = fragments.decoded_branches
@@ -72,6 +91,8 @@ class TypedPassContext:
 
     def opcode(self, record_id):
         if 0 <= record_id < self.decoded_limit:
+            if self.host_headers is not None:
+                return OPCODE_NAMES[self.host_headers[record_id * 4]]
             cache = self.opcodes
             if record_id in cache:
                 return cache[record_id]

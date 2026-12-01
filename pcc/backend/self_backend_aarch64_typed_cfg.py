@@ -6,6 +6,7 @@ Event indices, including blanks and directives, intentionally define the old
 from __future__ import annotations
 
 from .self_backend_aarch64_fragments import EMISSION_RECORD_LABEL
+from .self_backend_aarch64_typed_pass_context import _HOST_READSPAN_SCALAR
 from .self_backend_aarch64_semantics import (
     TOKEN_IMMEDIATE, TOKEN_REGISTER, TOKEN_SYMBOL, OPCODE_NAMES,
     REGISTER_WSP, REGISTER_XZR, REGISTER_WZR,
@@ -17,6 +18,10 @@ from .self_backend_aarch64_semantics import (
 def _branch(ctx, record_id):
     # Cached for records older than the pass (TypedPassContext.decoded_limit).
     if 0 <= record_id < ctx.decoded_limit:
+        # Most records cannot be branches; do not retain negative entries.
+        headers = getattr(ctx, "host_headers", None) if _HOST_READSPAN_SCALAR else None
+        if headers is not None and headers[record_id * 4] not in _CFG_BRANCH_OPCODE_IDS:
+            return None
         cache = ctx.branches
         if record_id in cache:
             return cache[record_id]
@@ -52,6 +57,9 @@ def _decode_branch(ctx, record_id):
 
 def _local(ctx, record_id):
     if 0 <= record_id < ctx.decoded_limit:
+        headers = getattr(ctx, "host_headers", None) if _HOST_READSPAN_SCALAR else None
+        if headers is not None and headers[record_id * 4] != 0:
+            return None
         cache = ctx.local_labels
         if record_id in cache:
             return cache[record_id]
@@ -78,6 +86,9 @@ def _function(ctx, record_id):
 
 def _boundary(ctx, record_id):
     if 0 <= record_id < ctx.decoded_limit:
+        headers = getattr(ctx, "host_headers", None) if _HOST_READSPAN_SCALAR else None
+        if headers is not None and headers[record_id * 4] != 0:
+            return False
         cache = ctx.boundaries
         if record_id in cache:
             return cache[record_id]
