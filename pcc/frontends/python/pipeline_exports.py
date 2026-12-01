@@ -14,8 +14,7 @@ from pcc.frontends.python import pipeline_ir_text as _pipeline_ir_text
 from pcc.frontends.python.export_meta import encode_type
 from pcc.frontends.python.raw_pointer_types import resolve_raw_pointer_annotation
 from pcc.frontends.python.pipeline_modes import PyPipelineError
-from pcc.frontends.python.codegen.module_name_lowering import module_symbol_suffix
-from pcc.frontends.python.symbol_names import identifier_symbol
+from pcc.frontends.python.symbol_names import identifier_symbol, module_symbol_suffix
 
 
 _py_ast_field_value = _pipeline_ast_wire._py_ast_field_value
