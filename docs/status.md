@@ -18,6 +18,9 @@ unchanged.
 
 ## Work order
 
+**Integrated validation, 2026-12-01 20:29 +0800.** Run #677 (46615417315, source `dec2863b`) ended all 54 jobs with 28 failures. All five repository queue states were checked empty; the preceding empty-tree checkpoint `47970401` created no workflow because push paths require a changed file. This single cumulative validation records that correction and includes prior guarded native Stage2 admission and Source/C++ test fixes. No additional dispatch, rerun or non-skip push while any workflow is active or pending.
+
+
 The queue an agent takes when the maintainer says only "推进"; see
 [AGENTS.md](../AGENTS.md#continuing-on-推进). Platform "any" means Linux or
 macOS.
