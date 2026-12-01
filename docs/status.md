@@ -8793,6 +8793,7 @@ in the relevant section or issue and removes the entry.
 
    Claims:
    - Stage2 complementary same-IR container/TLS backend static attribution: Codex, Linux, 2026-11-27T01:41Z, area selfhost-cross-backend
+   - ARM64 immutable semantic views eliminate dense decoded cache: Codex, Linux cross-target, 2026-12-01T17:24Z, area aarch64-finalize
 9. **Then: review this mechanism.** Maintainer decision of 2026-11-22: once
    pcc's kernel is stable, the "推进" mechanism in AGENTS.md and this work
    order are reviewed again. The trigger is the fixed point meeting its
