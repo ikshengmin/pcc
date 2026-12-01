@@ -1703,6 +1703,7 @@ in the relevant section or issue and removes the entry.
 
    Claims:
    - Mac ARM64 indexed backend finalization repeated record scans: Codex, Linux cross-target, 2026-12-01T16:20Z, area aarch64-finalize
+   - #678 CI-contracts independent native-owner integration guard batching: Codex, Linux, 2026-12-01T16:31Z, area checkpoint
 
    2026-12-02 00:31 +0800 #678 Source shared ordinary/integration memory
    contention: actual ordinary artifact15496685016 batch022 reaches
