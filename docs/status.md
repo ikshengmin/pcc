@@ -8842,6 +8842,7 @@ in the relevant section or issue and removes the entry.
    Claims:
    - Stage2 complementary same-IR container/TLS backend static attribution: Codex, Linux, 2026-11-27T01:41Z, area selfhost-cross-backend
    - x86 function-emission typed dataflow attribution: Codex, Linux, 2026-12-01T21:29Z, area backend-x86-text
+   - Stage2 effect-facts export/summary transport (pcc/frontends/python/codegen/vthread_effect_analysis.py, pipeline_context.py, pipeline_frontend_metadata_worker.py, new vthread_effect_facts_wire.py, new tests/python/test_vthread_effect_facts.py only; private owned unchanged-AST facts, no CI or scheduling changes): Codex, Linux, 2026-12-01T21:39Z, area selfhost-effect-facts
 9. **Then: review this mechanism.** Maintainer decision of 2026-11-22: once
    pcc's kernel is stable, the "推进" mechanism in AGENTS.md and this work
    order are reviewed again. The trigger is the fixed point meeting its
