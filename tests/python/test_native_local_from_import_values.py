@@ -266,7 +266,8 @@ def test_host_emitted_local_import_scopes_and_owners(tmp_path, monkeypatch, expl
                          entry_module="import_entry", backend="self",
                          ir_scaffold_mode=scaffold, runtime_archive=str(explicit_runtime))
     expected = "local-from-import-lifetimes-ok\n" if lifetime else "local-from-import-bindings-ok\n"
-    for backend in (1, 4):
+    # The current runtime has one collector; the probe must observe backend 0.
+    for backend in (0,):
         result = subprocess.run([str(binary), str(backend)], cwd=tmp_path, capture_output=True, text=True, timeout=30,
                                 env=dict(os.environ, PCC_GC_BACKEND=str(backend), PATH="/nonexistent"))
         (tmp_path / ("execute-gc" + str(backend) + ".stdout")).write_text(result.stdout)

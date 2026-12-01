@@ -205,6 +205,7 @@ def test_cross_module_base_annotation_preserves_subclass_override(
     tmp_path,
 ) -> None:
     from pcc.frontends.python.pipeline import compile_python_multi
+    from pcc.frontends.python.pipeline_targets import host_target_triple
 
     owner = tmp_path / "owner.py"
     consumer = tmp_path / "consumer.py"
@@ -244,7 +245,8 @@ print(dispatch(Child()))
         ir_scaffold_mode="on",
         backend="self",
         recursive_stdlib=False,
-        target_triple="arm64-apple-darwin23.6.0",
+        # Execute the actual host image with a host-matched runtime archive.
+        target_triple=host_target_triple(),
     )
     result = subprocess.run(
         [str(output)],
