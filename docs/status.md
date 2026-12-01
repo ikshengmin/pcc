@@ -8510,8 +8510,26 @@ in the relevant section or issue and removes the entry.
    exact ARM collected node sets differ by solely newly added Mach-O
    test, no removals. No new full CI; #675 active, release.
 
+   2026-12-01 #675 early ARM preflight exact regression: actual
+   artifact15450218189 SHA607a0a5a097ae3cffeaf1bfeca495b4a0bb46a4555041555017fc544aa894b65,
+   failure test_default_command_retains_project_xdist (43 actual vs42
+   frozen Mach-O windowed count), 1328 PASS1 FAIL before fail-fast.
+   #674 actual ARM success artifact15445780035 SHA035ad15b...
+   six identical collection witnesses from each run: prior universe3804,
+   selected3803; current universe3805 selected3804; same sole declared
+   platform-inapplicable repeated-suffix-phi node. Exact set delta one
+   test_repeated_undefined_symbols_do_not_reserve_definition_maps,
+   no removals. Update only the strict per-file inventory count 42->43
+   and all dependent literal cumulative receipts/mock expectations;
+   add negative control for stale42 and omitted new node.
+   Actual all six #675 witnesses match every revised per-file canonical
+   count, 39 exact source numeric assertions pass, actual AST43.
+   Exact source synthetic all-pass3805 and new stale/missing-node
+   rejection controls pass; no hosted execution claim or gate relaxation.
+   #675 already running, no rerun/dispatch. Release; resume Stage2 native
+   split pool prerequisite and actual PCO memory/CPU evidence.
+
    Claims:
-   - #675 ARM strict Mach-O test inventory regression: Codex, Linux, 2026-12-01T03:56Z, area selfhost-ci-inventory
    - Stage2 complementary same-IR container/TLS backend static attribution: Codex, Linux, 2026-11-27T01:41Z, area selfhost-cross-backend
 9. **Then: review this mechanism.** Maintainer decision of 2026-11-22: once
    pcc's kernel is stable, the "推进" mechanism in AGENTS.md and this work
