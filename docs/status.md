@@ -8269,8 +8269,26 @@ in the relevant section or issue and removes the entry.
    textual pointer-alias lookup; quantify before implementation. No
    duplicate CI; #674 active. Release scope.
 
+   2026-12-01 same-input x64 backend and sparse frame classification census:
+   current class_gen 741 functions, 86166 blocks, 332886 instructions,
+   196733 calls, 58532 protocol calls (15136 enter/43396 leave), only 24356
+   protocol blocks and 7143 enter blocks, 5707 cast/GEP candidates. Exact
+   PIDX b9d92d8b, 86 MB; actual recovered fbd7012 native pcc1 (all 154
+   backend files identical to current d19cbe6) replays same frozen PIDX
+   with identical complete 57170530B assembly cb32f67e...: 278.017s guard,
+   CPU276.383s, peak666890240B vs host52.094s/462741504B; old compiler
+   codegen, includes PIDX decode, no latest full Stage2 claim. Candidate
+   shared sparse frame route scratch host assembly exact, but single
+   candidate/base whole CPU42.218/37.253s and stackmap10.328/9.274s;
+   not a qualified win, no production source. Exact actual 741 raw arenas
+   SHA2ce36cfc, five-pair classification-only host projection 0.9885 ->
+   0.3443s medians, 5/5 exact digests and counts, unchanged control0.2776s.
+   Standalone native projection strict compile with recovered matched
+   runtime completed74.970s/402333696B, execution diagnostic pending.
+   Urgent #674 Stage1 os signed-bit to unsigned integer regression
+   takes priority; release scope; no claim that projection is whole-stage.
+
    Claims:
-   - Stage2 shared x64 frame-protocol sparse route census: Codex, Linux, 2026-12-01T01:52Z, area selfhost-x64-stackmap
    - Stage2 complementary same-IR container/TLS backend static attribution: Codex, Linux, 2026-11-27T01:41Z, area selfhost-cross-backend
 9. **Then: review this mechanism.** Maintainer decision of 2026-11-22: once
    pcc's kernel is stable, the "推进" mechanism in AGENTS.md and this work
