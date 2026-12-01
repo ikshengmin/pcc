@@ -5071,6 +5071,7 @@ def _class_type_from_export(
     module_exports: dict,
     memo: dict[tuple[str, str], ClassType],
     bind_unique_preload_name: bool = False,
+    replay_step=None,
 ) -> ClassType:
     from pcc.frontends.python.pipeline_closed_world import resolve_class_base_export
 
@@ -5078,6 +5079,9 @@ def _class_type_from_export(
     owning_module = info.get("owning_module", module_name)
     if not owning_module:
         owning_module = module_name
+    if replay_step is not None:
+        replay_step.modules.add(module_name)
+        replay_step.modules.add(owning_module)
     if ctx._record_preload_dependencies:
         if module_name not in ctx._preload_dependency_modules:
             ctx._preload_dependency_modules.append(module_name)
@@ -5090,9 +5094,13 @@ def _class_type_from_export(
             owner_exports = maybe_owner_exports
     key = (owning_module, class_name)
     cached = memo.get(key)
+    if replay_step is not None:
+        replay_step.read_memo(key, cached)
     if cached is not None:
         if bind_unique_preload_name:
             ctx.register_class_type(class_name, cached)
+            if replay_step is not None:
+                replay_step.register(class_name, cached)
         return cached
 
     is_valueclass = bool(info.get("valueclass", False))
@@ -5104,12 +5112,18 @@ def _class_type_from_export(
         valueclass=is_valueclass,
     )
     memo[key] = placeholder
+    if replay_step is not None:
+        replay_step.write_memo(key, placeholder)
 
     base_names = _py_ast_static_base_names_for_export(owning_module, class_name)
     if not base_names:
         base_names = tuple(info.get("base_names", ()))
     bases: list[ClassType] = []
     for base_name in base_names:
+        if replay_step is not None:
+            base_owner, separator, _leaf = base_name.rpartition(".")
+            if separator:
+                replay_step.modules.add(base_owner)
         resolved_base = resolve_class_base_export(ctx.external_exports, owning_module, base_name)
         if resolved_base is not None:
             base_module, base_info = resolved_base
@@ -5120,6 +5134,7 @@ def _class_type_from_export(
                     base_info,
                     ctx.external_exports[base_module],
                     memo,
+                    replay_step=replay_step,
                 )
             )
         else:
@@ -5138,6 +5153,7 @@ def _class_type_from_export(
                 owner_exports,
                 memo,
                 field_ty,
+                replay_step,
             )
             for fname, field_ty in static_fields
         }
@@ -5149,6 +5165,7 @@ def _class_type_from_export(
                 owner_exports,
                 memo,
                 _annotation_to_type(decode_type(field_ty)),
+                replay_step,
             )
             for fname, field_ty in info.get("field_types", ())
         }
@@ -5167,6 +5184,8 @@ def _class_type_from_export(
         valueclass=is_valueclass,
     )
     memo[key] = cls_ty
+    if replay_step is not None:
+        replay_step.write_memo(key, cls_ty)
     # Resolving a qualified export does not execute an unqualified import.
     # Only the unique preload's top-level binding may introduce a bare
     # name here. It must use register_class_type's bare-then-qualified order
@@ -5174,8 +5193,13 @@ def _class_type_from_export(
     # and do not overwrite an ambiguous or same-named local class.
     if bind_unique_preload_name:
         ctx.register_class_type(class_name, cls_ty)
+        if replay_step is not None:
+            replay_step.register(class_name, cls_ty)
     else:
-        ctx.class_types[owning_module + "." + class_name] = cls_ty
+        class_key = owning_module + "." + class_name
+        ctx.class_types[class_key] = cls_ty
+        if replay_step is not None:
+            replay_step.write_class(class_key, cls_ty)
     return cls_ty
 
 
@@ -5667,18 +5691,22 @@ def _resolve_export_type_refs(
     module_exports: dict,
     memo: dict[tuple[str, str], ClassType],
     ty: Type,
+    replay_step=None,
 ) -> Type:
     if isinstance(ty, ClassType):
         ty_module = _class_type_module(ty)
         ty_fields = _class_type_fields(ty)
         ty_bases = _class_type_bases(ty)
         if ty_module and not ty_fields and not ty_bases:
+            if replay_step is not None:
+                replay_step.modules.add(ty_module)
             qualified_exports = ctx.external_exports.get(ty_module)
             if qualified_exports is not None:
                 ref_info = qualified_exports.get(ty.name)
                 if isinstance(ref_info, dict) and ref_info.get("kind") == "class":
                     return _class_type_from_export(
                         ctx, ty_module, ref_info, qualified_exports, memo,
+                        replay_step=replay_step,
                     )
         if (
             (not ty_module or ty_module == module_name)
@@ -5693,38 +5721,45 @@ def _resolve_export_type_refs(
                     ref_info,
                     module_exports,
                     memo,
+                    replay_step=replay_step,
                 )
         # An imported signature belongs to its defining module. Resolve its
         # lexical class binding before looking at the consumer's type table.
         if ty_module:
-            found = ctx.class_types.get(ty_module + "." + ty.name)
+            class_key = ty_module + "." + ty.name
+            found = ctx.class_types.get(class_key)
+            if replay_step is not None:
+                replay_step.read_class(class_key, found)
             if found is not None and _class_type_module(found) == ty_module:
                 return found
             # A provider's unresolved prefix is never a consumer import alias.
             return ty
+        if replay_step is not None:
+            replay_step.safe = False
         return ctx.resolve_type_refs(ty)
     if isinstance(ty, ListType):
         elem = _resolve_export_type_refs(
-            ctx, module_name, module_exports, memo, ty.elem
+            ctx, module_name, module_exports, memo, ty.elem, replay_step
         )
         if elem == ty.elem:
             return ty
         return _make_list_type(elem)
     if isinstance(ty, DictType):
-        key = _resolve_export_type_refs(ctx, module_name, module_exports, memo, ty.key)
+        key = _resolve_export_type_refs(ctx, module_name, module_exports, memo, ty.key, replay_step)
         value = _resolve_export_type_refs(
             ctx,
             module_name,
             module_exports,
             memo,
             ty.value,
+            replay_step,
         )
         if key == ty.key and value == ty.value:
             return ty
         return _make_dict_type(key, value)
     if isinstance(ty, TupleType):
         elems = tuple(
-            _resolve_export_type_refs(ctx, module_name, module_exports, memo, elem)
+            _resolve_export_type_refs(ctx, module_name, module_exports, memo, elem, replay_step)
             for elem in ty.elems
         )
         if elems == ty.elems:
@@ -5732,10 +5767,10 @@ def _resolve_export_type_refs(
         return _make_tuple_type(ty.name, elems)
     if isinstance(ty, FuncType):
         params = tuple(
-            _resolve_export_type_refs(ctx, module_name, module_exports, memo, param)
+            _resolve_export_type_refs(ctx, module_name, module_exports, memo, param, replay_step)
             for param in ty.params
         )
-        ret = _resolve_export_type_refs(ctx, module_name, module_exports, memo, ty.ret)
+        ret = _resolve_export_type_refs(ctx, module_name, module_exports, memo, ty.ret, replay_step)
         if params == ty.params and ret == ty.ret:
             return ty
         return _make_func_type(params, ret)
@@ -5937,7 +5972,124 @@ def _bind_ir_compat_module_alias(
         scope.update(local_name, DynType(name="module:pcc.ir.ir"))
 
 
-def _preload_unique_external_classes(ctx: _InferCtx) -> None:
+class _PreloadReplayStep:
+    """An exact global top-level resolver action, reusable under checked inputs."""
+
+    def __init__(self, module_name, info):
+        self.module_name = module_name
+        self.info = info
+        self.modules = set()
+        self.memo_reads = {}
+        self.class_reads = {}
+        self.memo_writes = {}
+        self.class_writes = {}
+        self.safe = True
+
+    def read_memo(self, key, value):
+        if key not in self.memo_writes:
+            self.memo_reads[key] = value
+
+    def write_memo(self, key, value):
+        self.memo_writes[key] = value
+
+    def read_class(self, key, value):
+        if key not in self.class_writes:
+            self.class_reads[key] = value
+
+    def write_class(self, key, value):
+        self.class_writes[key] = value
+
+    def register(self, local_name, ty):
+        self.write_class(local_name, ty)
+        self.write_class(ty.name, ty)
+        module = _class_type_module(ty)
+        if module:
+            self.write_class(module + "." + ty.name, ty)
+
+    def apply(self, ctx, memo, root, module_name, info):
+        if (not self.safe or root in self.modules
+                or self.module_name != module_name or self.info is not info):
+            return False
+        for key, value in self.memo_reads.items():
+            if memo.get(key) is not value:
+                return False
+        for key, value in self.class_reads.items():
+            if ctx.class_types.get(key) is not value:
+                return False
+        # Exact insertion order, including overwrites of existing slots.
+        for key, value in self.memo_writes.items():
+            memo[key] = value
+        for key, value in self.class_writes.items():
+            ctx.class_types[key] = value
+        return True
+
+
+def _preload_replay_actions(external_exports):
+    """Freeze unique-action order and the roots that expose one extra entry.
+
+    Once a name has exactly one surviving record, its insertion position is
+    that record's original ordinal. No sort or rebuild of all class buckets
+    is needed for each excluded root.
+    """
+    ordered = []
+    by_name = {}
+    for module_name, module_exports in external_exports.items():
+        for info in module_exports.values():
+            if not isinstance(info, dict) or info.get("kind") != "class":
+                continue
+            name = info["class_name"]
+            row = (len(ordered), name, module_name, info, module_exports)
+            ordered.append(row)
+            by_name.setdefault(name, []).append(row)
+    base_ids = set()
+    extra_roots = {}
+    for entries in by_name.values():
+        if len(entries) == 1:
+            base_ids.add(entries[0][0])
+            continue
+        counts = {}
+        for row in entries:
+            owner = row[2]
+            counts[owner] = counts.get(owner, 0) + 1
+        for owner, count in counts.items():
+            if len(entries) - count != 1:
+                continue
+            for row in entries:
+                if row[2] != owner:
+                    extra_roots[row[0]] = owner
+                    break
+    base = []
+    extras = {}
+    for row in ordered:
+        if row[0] in base_ids:
+            base.append(row)
+        else:
+            root = extra_roots.get(row[0])
+            if root is not None:
+                extras.setdefault(root, []).append(row)
+    return base, extras
+
+
+def _preload_actions_for_root(actions, root):
+    base, extras = actions
+    extra = extras.get(root, ())
+    result = []
+    i = 0
+    j = 0
+    while i < len(base) or j < len(extra):
+        if j < len(extra) and (i >= len(base) or extra[j][0] < base[i][0]):
+            row = extra[j]
+            j += 1
+        else:
+            row = base[i]
+            i += 1
+        if row[2] != root:
+            result.append((row[1], row[2], row[3], row[4]))
+    return result
+
+
+def _preload_unique_external_classes(ctx: _InferCtx, replay_steps=None,
+                                     record_replay=False, excluded_root="", replay_actions=None) -> None:
     indexed_preload = ctx.unique_external_class_preload
     if indexed_preload is not None:
         if not isinstance(indexed_preload, dict):
@@ -5988,19 +6140,35 @@ def _preload_unique_external_classes(ctx: _InferCtx) -> None:
                 raise ValueError("invalid indexed external class preload key")
             ctx.class_types[row[0]] = decoded_types[row[1]]
         return
-    by_name: dict[str, list[tuple[str, dict, dict]]] = {}
-    for module_name, module_exports in ctx.external_exports.items():
-        for info in module_exports.values():
-            if not isinstance(info, dict) or info.get("kind") != "class":
-                continue
-            by_name.setdefault(info["class_name"], []).append(
-                (module_name, info, module_exports)
-            )
+    if replay_actions is None:
+        by_name: dict[str, list[tuple[str, dict, dict]]] = {}
+        for module_name, module_exports in ctx.external_exports.items():
+            for info in module_exports.values():
+                if not isinstance(info, dict) or info.get("kind") != "class":
+                    continue
+                by_name.setdefault(info["class_name"], []).append(
+                    (module_name, info, module_exports)
+                )
+        selected = []
+        for class_name, entries in by_name.items():
+            if len(entries) == 1:
+                module_name, info, module_exports = entries[0]
+                selected.append((class_name, module_name, info, module_exports))
+    else:
+        selected = _preload_actions_for_root(replay_actions, excluded_root)
     memo: dict[tuple[str, str], ClassType] = {}
-    for class_name, entries in by_name.items():
-        if len(entries) != 1:
-            continue
-        module_name, info, module_exports = entries[0]
+    for class_name, module_name, info, module_exports in selected:
+        step = None
+        if replay_steps is not None:
+            if record_replay:
+                step = _PreloadReplayStep(module_name, info)
+                replay_steps[class_name] = step
+            else:
+                previous = replay_steps.get(class_name)
+                if previous is not None and previous.apply(
+                    ctx, memo, excluded_root, module_name, info
+                ):
+                    continue
         _class_type_from_export(
             ctx,
             module_name,
@@ -6008,6 +6176,7 @@ def _preload_unique_external_classes(ctx: _InferCtx) -> None:
             module_exports,
             memo,
             bind_unique_preload_name=True,
+            replay_step=step,
         )
 
 
@@ -6056,12 +6225,21 @@ def _preload_worker_class_export_surface(external_exports):
     return surface
 
 
-def build_unique_external_class_preload(external_exports):
+def build_unique_external_class_preload(external_exports, replay_plan=None):
     """Freeze the repeated unique-class scan into dense type IDs once."""
 
     ctx = _InferCtx(Module(name="", body=()), external_exports=external_exports)
     ctx._record_preload_dependencies = True
-    _preload_unique_external_classes(ctx)
+    replay_steps = None
+    if replay_plan is not None:
+        replay_steps = {}
+        replay_plan["owner"] = external_exports
+        replay_plan["steps"] = replay_steps
+        replay_plan["actions"] = _preload_replay_actions(external_exports)
+    if replay_plan is None:
+        _preload_unique_external_classes(ctx)
+    else:
+        _preload_unique_external_classes(ctx, replay_steps, True)
     descriptors = []
     descriptor_ids = {}
     identity_ids = {}
@@ -6084,6 +6262,11 @@ def build_unique_external_class_preload(external_exports):
             # frozen preload, never across root-dependent reconstruction.
             identity_ids[identity] = (ty, type_id)
         key_rows.append((key, type_id))
+    if replay_plan is not None:
+        encoded_types = {}
+        for identity, item in identity_ids.items():
+            encoded_types[identity] = (item[0], descriptors[item[1]])
+        replay_plan["encoded_types"] = encoded_types
     return {
         "types": tuple(descriptors),
         "keys": tuple(key_rows),
@@ -6100,14 +6283,15 @@ def build_unique_external_class_preload_index(external_exports, root_deltas=None
     way, so the index is identical to the serial build.
     """
 
+    replay_plan = {} if root_deltas is None else None
     global_preload, sensitive_roots, global_by_key = _preload_index_plan(
-        external_exports
+        external_exports, replay_plan
     )
     if root_deltas is None:
         deltas = {}
         for root_module in sensitive_roots:
             deltas[root_module] = preload_root_delta(
-                external_exports, root_module, global_by_key
+                external_exports, root_module, global_by_key, replay_plan
             )
     else:
         deltas = root_deltas(sensitive_roots, global_by_key)
@@ -6123,8 +6307,10 @@ def preload_global_by_key(global_preload):
     return global_by_key
 
 
-def preload_root_delta(external_exports, root_module, global_by_key):
+def preload_root_delta(external_exports, root_module, global_by_key, replay_plan=None):
     """``(drop_keys, ((key, descriptor), ...))`` for one sensitive root."""
+    if replay_plan is not None and replay_plan["owner"] is not external_exports:
+        raise ValueError("preload replay plan belongs to different exports")
     external_for_root = {}
     for module_name, module_exports in external_exports.items():
         if module_name != root_module:
@@ -6134,7 +6320,12 @@ def preload_root_delta(external_exports, root_module, global_by_key):
     # same order: recursive placeholder and bare-name resolution remain
     # root-local and unchanged.
     ctx = _InferCtx(Module(name="", body=()), external_exports=external_for_root)
-    _preload_unique_external_classes(ctx)
+    if replay_plan is None:
+        _preload_unique_external_classes(ctx)
+    else:
+        _preload_unique_external_classes(
+            ctx, replay_plan["steps"], False, root_module, replay_plan["actions"]
+        )
     drop_keys = []
     for key in global_by_key:
         if key not in ctx.class_types:
@@ -6143,7 +6334,11 @@ def preload_root_delta(external_exports, root_module, global_by_key):
     encode_memo = {}
     changed_descriptors = {}
     for key, ty in ctx.class_types.items():
-        descriptor = encode_type_memo(ty, encode_memo)
+        cached = None if replay_plan is None else replay_plan["encoded_types"].get(id(ty))
+        if cached is not None and cached[0] is ty:
+            descriptor = cached[1]
+        else:
+            descriptor = encode_type_memo(ty, encode_memo)
         if global_by_key.get(key) == descriptor:
             continue
         # Retain structural descriptor sharing among emitted rows, but avoid
@@ -6181,10 +6376,13 @@ def assemble_preload_index(external_exports, global_preload, sensitive_roots, de
     }
 
 
-def _preload_index_plan(external_exports):
+def _preload_index_plan(external_exports, replay_plan=None):
     """The global preload, the roots (in export order) whose preload may
     differ from it, and its key -> descriptor map."""
-    global_preload = build_unique_external_class_preload(external_exports)
+    if replay_plan is None:
+        global_preload = build_unique_external_class_preload(external_exports)
+    else:
+        global_preload = build_unique_external_class_preload(external_exports, replay_plan)
     global_by_key = preload_global_by_key(global_preload)
 
     class_counts = {}

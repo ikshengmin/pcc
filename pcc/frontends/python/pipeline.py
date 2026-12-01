@@ -3322,7 +3322,7 @@ def _preload_deltas_in_workers(native_exports, roots, prefix, jobs, work_dir):
                 worker_exports = _preload_worker_class_export_surface(native_exports)
             else:
                 worker_exports = preload_class_export_surface(native_exports)
-            _write_native_exports_wire(exports_path, worker_exports, {})
+            _write_native_exports_wire(exports_path, worker_exports, {}, annotate_descendants=False)
             worker_exports = None
             width = max(1, min(jobs, len(roots)))
             commands = []

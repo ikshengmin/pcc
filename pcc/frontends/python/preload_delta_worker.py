@@ -30,15 +30,16 @@ def run(exports_path: str, roots_path: str, out_path: str) -> int:
     publish_worker_resource("exports")
     with open(roots_path, "r", encoding="utf-8") as stream:
         roots = [line for line in stream.read().splitlines() if line]
+    replay_plan = {}
     global_by_key = preload_global_by_key(
-        build_unique_external_class_preload(native_exports)
+        build_unique_external_class_preload(native_exports, replay_plan)
     )
     publish_worker_resource("preload")
     rows = []
     for root in roots:
         if root not in native_exports:
             raise ValueError("preload delta root is not an exported module")
-        drop_keys, set_rows = preload_root_delta(native_exports, root, global_by_key)
+        drop_keys, set_rows = preload_root_delta(native_exports, root, global_by_key, replay_plan)
         rows.append((root, drop_keys, set_rows))
         publish_worker_resource("root:" + root)
     text = json.dumps(_native_export_to_wire(tuple(rows)))

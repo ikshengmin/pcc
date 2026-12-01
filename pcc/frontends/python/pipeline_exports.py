@@ -2052,14 +2052,20 @@ def _write_native_exports_wire(
     unique_class_preload_index=None,
     contextual_modules=(),
     contextual_host_exports=None,
+    annotate_descendants=True,
 ) -> None:
-    from pcc.frontends.python.codegen.class_override_index import (
-        annotate_descendant_class_facts,
-    )
-
-    # A module's compile reads only its dependencies' exports; subclasses
-    # defined downstream reach it through these facts on its own classes.
-    annotate_descendant_class_facts(native_exports)
+    if annotate_descendants:
+        from pcc.frontends.python.codegen.class_override_index import (
+            annotate_descendant_class_facts,
+        )
+        # A module's compile reads only its dependencies' exports; subclasses
+        # defined downstream reach it through these facts on its own classes.
+        annotate_descendant_class_facts(native_exports)
+    elif module_dependencies is not None:
+        raise ValueError("indexed compiler exports require descendant facts")
+    # The private preload worker reads only class resolution fields. Its
+    # input can alias the coordinator's original records and must not mutate
+    # them or add unused descendant metadata.
     if module_dependencies is not None:
         _write_indexed_native_exports_wire(
             path,
