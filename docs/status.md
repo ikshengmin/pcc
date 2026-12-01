@@ -1703,6 +1703,7 @@ in the relevant section or issue and removes the entry.
 
    Claims:
    - Mac ARM64 indexed backend finalization repeated record scans: Codex, Linux cross-target, 2026-12-01T16:20Z, area aarch64-finalize
+   - #678 Rust owned build-script output witness: Codex, Linux, 2026-12-01T16:32Z, area frontend-rust
 
    2026-12-01 #678 CI-contracts integration: artifact15494382703 SHA256
    cdc907a624e88cad108a50f06ec71eb0ab6774d5c84f20f79533bbbb83cd8752
