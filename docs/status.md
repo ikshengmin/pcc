@@ -8542,6 +8542,7 @@ in the relevant section or issue and removes the entry.
    - 2026-12-01 #675 C++ ordinary actual 15 skipped/UNRUN are exact arm64 Darwin Mach-O execution nodes in test_cpp_darwin_varargs.py; actual Mac compact receipt had 29 obligations and omitted this file. Add exact 15 platform ownership overrides to existing Mac campaign, retain portable parser tests on Linux; original Linux and Mac inventories replayed exactly, projected Linux6182→6167 and Mac29→44, total6211 obligations unchanged, exact moves15, absent module and stale node negative controls reject. No hosted Mac pass or relaxed skip claim. Release claim.
 
    Claims:
+   - Stage2 immutable class field index and measured runtime lookup: Codex, Linux, 2026-12-01T04:28Z, area runtime-class-field-index
    - Stage2 complementary same-IR container/TLS backend static attribution: Codex, Linux, 2026-11-27T01:41Z, area selfhost-cross-backend
 9. **Then: review this mechanism.** Maintainer decision of 2026-11-22: once
    pcc's kernel is stable, the "推进" mechanism in AGENTS.md and this work
