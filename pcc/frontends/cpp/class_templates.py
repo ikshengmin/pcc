@@ -227,6 +227,33 @@ def instantiate_nested_classes(parser, pattern, definition, instance, arguments)
         parser.class_template_declarations.append(member_definition.c_declaration(parser._scalar_type))
 
 
+def validate_type_default(dtype, index, coord):
+    """A type default may refer only to earlier type parameters.
+
+    This initial owner retains a real type pattern, not source tokens. Value
+    expressions, injected class patterns and self/forward references remain
+    closed until their separate template default rules are implemented.
+    """
+    if isinstance(dtype, TypeParameter):
+        if dtype.index >= index:
+            raise CppDiagnostic('cpp.invalid-template-default',
+                                'class template default refers to itself or a later parameter', coord)
+        return
+    if isinstance(dtype, (ValueParameter, IntegralArgument, Pattern, ArrayType, InjectedClassPattern)):
+        unsupported(coord, 'unsupported class template type default')
+    if isinstance(dtype, ConstType):
+        validate_type_default(dtype.base, index, coord)
+    elif isinstance(dtype, PointerType):
+        validate_type_default(dtype.pointee, index, coord)
+    elif isinstance(dtype, ReferenceType):
+        validate_type_default(dtype.referent, index, coord)
+    elif getattr(dtype, 'cpp_template_id_pattern', False):
+        for argument in dtype.arguments:
+            validate_type_default(argument, index, coord)
+    elif dependent(dtype):
+        unsupported(coord, 'unsupported dependent class template type default')
+
+
 def parameter_key(parameters):
     return tuple(('type',) if isinstance(p, TypeParameter)
                  else ('value', type_key(p.dtype)) for p in parameters)
@@ -273,6 +300,13 @@ def parse_declaration(parser, parameters, parent):
         unsupported(name.coord, 'class template specializations are not implemented')
     previous = parent.names.get(name.value)
     if previous is None:
+        seen_default = False
+        for parameter in parameters:
+            has_default = isinstance(parameter, TypeParameter) and parameter.default_type is not None
+            if seen_default and not has_default:
+                raise CppDiagnostic('cpp.invalid-template-default-order',
+                                    'class template parameters following a default require defaults', parameter.coord)
+            seen_default = seen_default or has_default
         pattern = ClassTemplatePattern(name.value, parameters, parent, keyword.value, name.coord)
         previous = parent.declare(Symbol(name.value, 'class-template', name.coord, dtype=pattern))
     elif previous.kind != 'class-template':
@@ -283,6 +317,10 @@ def parse_declaration(parser, parameters, parent):
         pattern = previous.dtype
         if parameter_key(pattern.parameters) != parameter_key(parameters):
             raise CppDiagnostic('cpp.redeclaration', 'class template parameter lists differ', name.coord)
+        if any(isinstance(parameter, TypeParameter) and parameter.default_type is not None
+               for parameter in parameters):
+            raise CppDiagnostic('cpp.unsupported.template-default-arguments',
+                                'class template default redeclarations require a merge owner', name.coord)
     if parser._accept(';'):
         return
     if pattern.members is not None:
@@ -449,9 +487,12 @@ class TemplateIdPattern:
         return self.name + '<...>'
 
 
-def bind_arguments(parser, pattern, allow_dependent=False, allow_function_patterns=False):
+def bind_arguments(parser, pattern, allow_dependent=False, allow_function_patterns=False,
+                   allow_default_patterns=False):
     explicit = parser._explicit_template_arguments(allow_class_types=True)
-    if len(explicit) != len(pattern.parameters):
+    if (len(explicit) > len(pattern.parameters)
+            or any(not isinstance(parameter, TypeParameter) or parameter.default_type is None
+                   for parameter in pattern.parameters[len(explicit):])):
         raise CppDiagnostic('cpp.template-argument-count', 'class template argument count differs from its parameter list', pattern.coord)
     bindings = []
     for parameter, argument in zip(pattern.parameters, explicit):
@@ -460,7 +501,7 @@ def bind_arguments(parser, pattern, allow_dependent=False, allow_function_patter
                 raise CppDiagnostic('cpp.template-argument-kind', 'class template parameter requires a type argument', argument.coord)
             dtype = argument.value
             if (isinstance(unqualified(dtype), InjectedClassPattern)
-                    or isinstance(unqualified(dtype), TypeParameter) and not allow_function_patterns or (
+                    or isinstance(unqualified(dtype), TypeParameter) and not (allow_function_patterns or allow_default_patterns) or (
                     dependent(dtype) and not (allow_dependent or allow_function_patterns))):
                 unsupported(argument.coord, 'dependent class template-ids are not implemented')
             bindings.append(dtype)
@@ -485,6 +526,18 @@ def bind_arguments(parser, pattern, allow_dependent=False, allow_function_patter
                 unsupported(argument.coord, 'value-dependent class template arguments are not implemented')
             dtype = substitute(parameter.dtype, bindings)
             bindings.append(convert_integral_argument(argument.value, dtype, parser.types, argument.coord))
+    for parameter in pattern.parameters[len(explicit):]:
+        if not isinstance(parameter, TypeParameter) or parameter.default_type is None:
+            raise CppDiagnostic('cpp.template-argument-count',
+                                'class template argument count differs from its parameter list', pattern.coord)
+        if any(dependent(binding) for binding in bindings if not isinstance(binding, IntegralArgument)):
+            raise CppDiagnostic('cpp.unsupported.template-default-arguments',
+                                'omitted defaults on a dependent template-id are not implemented', pattern.coord)
+        default = substitute(parameter.default_type, bindings,
+                             lambda symbol, args, at: specialization(parser, symbol, args, at))
+        if dependent(default):
+            unsupported(pattern.coord, 'class template default remains dependent after substitution')
+        bindings.append(default)
     return tuple(bindings)
 
 
@@ -492,12 +545,14 @@ def specialize(parser, symbol, coord):
     pattern = symbol.dtype
     member_declaration = getattr(parser, 'class_template_member_declaration', False)
     function_patterns = getattr(parser, 'function_template_type_patterns', False)
-    if parser.parsing_template and not (member_declaration or function_patterns):
+    default_patterns = getattr(parser, 'class_template_default_pattern', False)
+    if parser.parsing_template and not (member_declaration or function_patterns or default_patterns):
         unsupported(coord, 'dependent/nested template-id member type patterns are not implemented')
     if parser._peek().value != '<':
         unsupported(coord, 'class template argument deduction is not implemented')
-    arguments = bind_arguments(parser, pattern, allow_dependent=member_declaration,
-                               allow_function_patterns=function_patterns)
+    arguments = bind_arguments(parser, pattern, allow_dependent=member_declaration or default_patterns,
+                               allow_function_patterns=function_patterns,
+                               allow_default_patterns=default_patterns)
     if any(isinstance(argument, ValueParameter) or dependent(argument)
            for argument in arguments if not isinstance(argument, IntegralArgument)):
         return TemplateIdPattern(symbol, arguments, coord)

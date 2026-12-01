@@ -914,8 +914,19 @@ class CppParser:
                     self.scope.declare(symbol)
                 parameters.append(parameter)
                 if self._peek().value == "=":
-                    raise CppDiagnostic("cpp.unsupported.template-default-arguments",
-                                        "template defaults, including value-dependent defaults, are not implemented", self._peek().coord)
+                    default_at = self.cursor.take()
+                    if not isinstance(parameter, TypeParameter):
+                        raise CppDiagnostic("cpp.unsupported.template-default-arguments",
+                                            "non-type template defaults are not implemented", default_at.coord)
+                    from pcc.frontends.cpp.class_templates import validate_type_default
+                    previous = getattr(self, "class_template_default_pattern", False)
+                    self.class_template_default_pattern = True
+                    try:
+                        default = self._abstract_pointer_type(self._type(check_lowering=False))
+                    finally:
+                        self.class_template_default_pattern = previous
+                    validate_type_default(default, parameter.index, default_at.coord)
+                    parameter.default_type = default
                 if self._accept(">"):
                     break
                 self._expect(",")
@@ -923,6 +934,10 @@ class CppParser:
                 from pcc.frontends.cpp.class_templates import parse_declaration
                 parse_declaration(self, tuple(parameters), parent)
             else:
+                if any(isinstance(parameter, TypeParameter) and parameter.default_type is not None
+                       for parameter in parameters):
+                    raise CppDiagnostic("cpp.unsupported.template-default-arguments",
+                                        "function template defaults are not implemented", keyword.coord)
                 self._function(template_parameters=tuple(parameters), declaration_scope=parent,
                                member_definition=member_definition)
         finally:

@@ -20,6 +20,7 @@ class TypeParameter:
         self.index = index
         self.name = name
         self.coord = coord
+        self.default_type = None
 
 
 class ValueParameter:
