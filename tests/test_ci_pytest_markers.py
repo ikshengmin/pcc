@@ -233,6 +233,26 @@ def test_inventory_streaming_preserves_canonical_bytes_and_atomic_failure(tmp_pa
     assert set(stream_dir.iterdir()) == {expected_path, actual_path}
 
 
+@pytest.mark.parametrize("worker", ("../outside", "/absolute", "gw0/../gw1", "", None, "controller"))
+def test_marker_go_reference_cache_rejects_invalid_worker_id(tmp_path, worker):
+    with pytest.raises(ValueError, match="invalid marker worker ID"):
+        gate._marker_go_reference_cache(tmp_path, worker)
+    assert not (tmp_path / "go-reference-cache").exists()
+
+
+def test_marker_go_reference_cache_is_fresh_absolute_and_worker_local(tmp_path, monkeypatch):
+    first = gate._marker_go_reference_cache(tmp_path, "gw0")
+    second = gate._marker_go_reference_cache(tmp_path, "gw1")
+    assert first == tmp_path / "go-reference-cache/gw0"
+    assert second == tmp_path / "go-reference-cache/gw1"
+    assert first.is_absolute() and first.is_dir() and second.is_dir()
+    with pytest.raises(FileExistsError):
+        gate._marker_go_reference_cache(tmp_path, "gw0")
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(ValueError, match="absolute marker report directory"):
+        gate._marker_go_reference_cache(".", "gw2")
+
+
 @pytest.mark.xdist_group(name="ci_marker_pytest_fixtures")
 def test_complete_marker_entry_real_six_worker_execution(tmp_path, monkeypatch):
     # Real pytest processes: default six workers, actual test bodies, and both
@@ -243,7 +263,14 @@ def test_complete_marker_entry_real_six_worker_execution(tmp_path, monkeypatch):
         '[tool.pytest.ini_options]\naddopts = "-n 6 --dist=loadgroup -m \'not integration\'"\n'
         'markers = ["integration: native group"]\n')
     (corpus / "conftest.py").write_text(
+        'import os\nfrom pathlib import Path\n'
         'def pytest_collection_modifyitems(config, items):\n'
+        '    worker = config.workerinput["workerid"]\n'
+        '    report = Path(os.environ["PCC_MARKER_REPORT_DIR"])\n'
+        '    cache = Path(os.environ["PCC_GO_REFERENCE_CACHE"])\n'
+        '    assert cache == report / "go-reference-cache" / worker\n'
+        '    assert cache.is_absolute() and cache.is_dir()\n'
+        '    (report / ("go-cache-" + worker)).write_text(str(cache))\n'
         '    dropped = [item for item in items if item.name == "test_unavailable"]\n'
         '    if dropped:\n'
         '        config.hook.pytest_deselected(items=dropped)\n'
@@ -271,10 +298,16 @@ def test_complete_marker_entry_real_six_worker_execution(tmp_path, monkeypatch):
         assert not any(option in command for option in ("-n", "-n0", "-o", "--collect-only", "--noconftest", "-k", "--ignore"))
         env = dict(os.environ, PYTHONPATH=str(gate.ROOT), PCC_MARKER_REPORT_DIR=str(out))
         env.pop("PYTEST_ADDOPTS", None)
+        inherited = tmp_path / "external-go-cache"
+        env["PCC_GO_REFERENCE_CACHE"] = str(inherited)
         result = subprocess.run(command, cwd=corpus, env=env, capture_output=True, text=True, timeout=60)
         assert result.returncode == 0, result.stdout + result.stderr
         assert "created: 6/6 workers" in result.stdout
         assert "LoadGroupScheduling" in result.stdout
+        expected = {out / "go-reference-cache" / f"gw{i}" for i in range(6)}
+        assert {Path(path.read_text()) for path in out.glob("go-cache-gw*")} == expected
+        assert set((out / "go-reference-cache").iterdir()) == expected
+        assert not inherited.exists()
         assert (corpus / sentinel).read_text() == "actual body"
         summary = gate.summarize(out, marker)
         rows = json.loads((out / "inventory-gw0.json").read_text())

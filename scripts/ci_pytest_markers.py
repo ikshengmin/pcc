@@ -12,6 +12,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -203,6 +204,21 @@ def admitted_stage1(root, manifest_path, runtime_archive):
     return compiler
 
 
+def _marker_go_reference_cache(directory, worker):
+    """One fresh cache per marker worker; never contend across xdist workers."""
+    directory = Path(directory)
+    require(directory.is_absolute() and directory.is_dir(),
+            "Go reference cache requires an absolute marker report directory")
+    require(isinstance(worker, str) and re.fullmatch(r"gw[0-9]+", worker),
+            "invalid marker worker ID for Go reference cache")
+    base = directory / "go-reference-cache"
+    base.mkdir(exist_ok=True)
+    require(not base.is_symlink(), "refuse symlink Go reference cache root")
+    cache = base / worker
+    cache.mkdir()  # Existing leaf means stale/reused owner, never silently reuse it.
+    return cache
+
+
 def pytest_configure(config):
     """A small plugin records full marker inventory before repository gates."""
     directory = os.environ.get("PCC_MARKER_REPORT_DIR")
@@ -215,7 +231,10 @@ def pytest_configure(config):
             "invalid marker partition")
     require(phase in RUNTIME_PHASES and (phase == "all" or config.getoption("markexpr") == "integration"),
             "invalid runtime phase")
-    if not hasattr(config, "workerinput"):
+    if hasattr(config, "workerinput"):
+        cache = _marker_go_reference_cache(directory, config.workerinput.get("workerid"))
+        os.environ["PCC_GO_REFERENCE_CACHE"] = str(cache)
+    else:
         save(Path(directory) / "configuration.json", {
             "marker": config.getoption("markexpr"), "workers": config.getoption("numprocesses"),
             "dist": config.getoption("dist"),
