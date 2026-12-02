@@ -1188,6 +1188,55 @@ def pcc_exp(value: float) -> float:
     return result
 
 
+@c_abi_export("exp2")
+def pcc_exp2(value: float) -> float:
+    if _is_nan(value):
+        return _nan_result(value)
+    if _is_infinite(value):
+        if f64_signbit(value) != 0:
+            return 0.0
+        return value
+    if value >= 1024.0:
+        return _math_overflow(0)
+    if value <= -1075.0:
+        return _math_underflow(0)
+    if _absolute(value) < 5.551115123125783e-17:
+        # Same binary64 rounded side of one for |x| < 2**-54, without
+        # a spurious underflow from multiplying a tiny x by log(2).
+        return 1.0 + value
+
+    nearest: float = _round_ties_even(value)
+    exponent: i64 = float_to_i64(nearest)
+    fraction: float = value - nearest
+    if fraction == 0.0:
+        # Exact powers include subnormals down to 2**-1074. IEC 60559
+        # default handling requires no underflow/inexact for exact results.
+        return _scale_binary64(1.0, exponent, False)
+
+    # Reduce in base two, rather than rounding the full x*log(2) product.
+    # Horner form avoids underflowing powers of small nonzero fractions.
+    reduced: float = fraction * 0.6931471803691238
+    reduced = reduced + fraction * 1.9082149292705877e-10
+    series: float = 1.0
+    index: i64 = 18
+    while index > 0:
+        series = 1.0 + f64_div(reduced * series, i64_to_float(index))
+        index = index - 1
+    result: float = _scale_binary64(series, exponent, False)
+    # Linux libm sets errno for a result rounded to zero but not for an
+    # inexact finite nonzero subnormal. Actual scaling owns the FP flags.
+    if result == 0.0:
+        pcc_errno_set(34)
+    elif result < 2.2250738585072014e-308:
+        # A noninteger exponent cannot have an exact binary64 dyadic
+        # result. Rounded mantissa scaling can nevertheless be exact.
+        # The probe rounds to zero or one minsubnormal. Subtract and
+        # add it on the exact subnormal integer grid, retaining bits.
+        probe: float = result * result
+        result = (result - probe) + probe
+    return result
+
+
 @c_abi_export("log")
 def pcc_log(value: float) -> float:
     if _is_nan(value):

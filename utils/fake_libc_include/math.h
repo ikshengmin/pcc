@@ -65,6 +65,7 @@ double log10(double x);
 double log(double x);
 double log1p(double x);
 double exp(double x);
+double exp2(double x);
 double expm1(double x);
 double sinh(double x);
 double cosh(double x);
