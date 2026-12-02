@@ -120,8 +120,22 @@ def test_shared_linux_singletons_keep_exact_guards_and_other_components(lane, tm
         assert cmd[cmd.index("-n") + 1] == "2"
         assert "--performance-lock" in cmd
     assert run.campaign_batch_workers(unrelated, "shared", lane, (), 2, platform="linux-x86_64") == 6
-    for platform in (None, "macos-arm64"):
-        assert run.campaign_batches(rows, "shared", lane, platform=platform) == prior
+    assert run.campaign_batches(rows, "shared", lane, platform=None) == prior
+    if lane == "integration":
+        with pytest.raises(ValueError, match="Darwin packed-link owner inventory changed"):
+            run.campaign_batches(rows, "shared", lane, platform="macos-arm64")
+        mac_rows = [_row(nodeid, lane=lane, groups=()) for nodeid in run.SHARED_MACOS_PACKED_LINK_NODES]
+        mac_plan = run.campaign_batches(mac_rows, "shared", lane, platform="macos-arm64")
+        assert len(mac_plan) == len(mac_rows) == 2 and all([row] in mac_plan for row in mac_rows)
+        for row in mac_rows:
+            workers = run.campaign_batch_workers([row], "shared", lane, (), 2, platform="macos-arm64")
+            assert workers == 2
+            cmd = run.guarded_command(tmp_path, run.pytest_command(tmp_path, [row["file"]], workers=workers))
+            assert cmd[cmd.index("--timeout") + 1] == "90"
+            assert cmd[cmd.index("--auto-tree-rss-ceiling-bytes") + 1] == "1073741824"
+            assert cmd[cmd.index("--min-tree-rss-bytes") + 1] == "1073741824"
+    else:
+        assert run.campaign_batches(rows, "shared", lane, platform="macos-arm64") == prior
     assert run.campaign_batches(rows, "cpp", lane, platform="linux-x86_64") == prior
     with pytest.raises(ValueError, match="compile-worker policy"):
         run.campaign_batch_workers([witnesses[0]], "shared", lane, (), 6, platform="linux-x86_64")

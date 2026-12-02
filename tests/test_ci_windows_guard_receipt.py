@@ -102,8 +102,23 @@ class WindowsGuardReceiptTests(unittest.TestCase):
         with TemporaryDirectory() as temporary:
             directory = Path(temporary)
             command = gate.marker_command(directory, "integration")
-            result = {"command": command, "peak_tree_rss": 123, "seconds": 0.2}
-            with patch.object(watchdog, "run", return_value=result) as run, \
+            from scripts import ci_windows_test_temp as temp_owner
+            import sys
+            def complete(actual, **options):
+                self.assertEqual(actual[:3], [sys.executable, str(temp_owner.ROOT / "scripts/ci_windows_test_temp.py"), "marker"])
+                root, receipt = Path(actual[3]), Path(actual[4])
+                self.assertTrue(root.is_dir())
+                self.assertEqual(actual[5], "--")
+                replaced = list(command)
+                replaced[replaced.index("--basetemp") + 1] = str(root / "single/tmp")
+                self.assertEqual(actual[6:], replaced)
+                self.assertEqual(receipt, directory / "windows-test-temp/receipt.json")
+                self.assertEqual(options["rss_limit"], 17179869184)
+                self.assertEqual(options["timeout"], 1800)
+                receipt.parent.mkdir()
+                receipt.write_text(json.dumps({"status": "PASS", "policy": "marker", "scopes": ["single"]}))
+                return {"command": actual, "peak_tree_rss": 123, "seconds": 0.2}
+            with patch.object(watchdog, "run", side_effect=complete) as run, \
                     patch.object(gate, "time", SimpleNamespace(monotonic=lambda: 1000.0)):
                 gate.run_guarded(directory, "integration", {}, "windows-x86_64")
             run.assert_called_once()

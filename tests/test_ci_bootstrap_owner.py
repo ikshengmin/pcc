@@ -198,7 +198,8 @@ def test_workflow_keeps_local_owner_exclusive_and_old_postcheck_prerequisites():
             return eval(rendered, {"__builtins__": {}}, {})
         assert eligible("bootstrap_owner") and eligible("bootstrap_owner_upload")
         assert all(not eligible(name) for name in prerequisites)
-        assert eligible("bootstrap_owner", legacy=False) is (block == mac)
+        assert not eligible("bootstrap_owner", legacy=False)
+        assert not eligible("bootstrap_owner_upload", legacy=False)
         wheel = block.split("      - name: " + ("Build, install, and execute the native wheel" if block == mac else "Hand the Stage1 pcc1 to the wheel build"), 1)[1].split("\n      - ", 1)[0]
         assert "steps.native_prior.outcome == 'success'" in wheel
         assert "steps.bound_find.outcome == 'success'" in wheel

@@ -304,7 +304,10 @@ def test_diagnostic_cannot_alias_success_bundle_or_native_inputs(fixture, monkey
     for name in ("PCC_CURRENT_PCC1", "PCC_TEST_COMPILER", "PCC_PLATFORM_TEST_COMPILER", "PCC_RUNTIME_ARCHIVE",
                  "PCC_THREADED_RUNTIME_ARCHIVE", "PCC_CI_STAGE1_MANIFEST", "PCC_CI_STAGE1_MANIFEST_SHA256"):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setattr(native_inputs, "requires_native_inputs", lambda *args: True)
+    def required(domain, lane, *, platform):
+        assert (domain, lane, platform) == ("python", "integration", "linux-x86_64")
+        return True
+    monkeypatch.setattr(native_inputs, "requires_native_inputs", required)
     with pytest.raises(ValueError, match="schema"):
         native_inputs.admit(case["root"], directory, domain="python", lane="integration")
 

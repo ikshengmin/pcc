@@ -1856,13 +1856,14 @@ def workflow_native_platforms(body, *, legacy):
 
 def assert_workflow_marker_permissions(text):
     # Global scope and A/B request qualification are contents-read only. The
-    # planner, three same-run consumers and explicit A/B receipt reader add
+    # planner, four same-run consumers and explicit A/B receipt reader add
     # Actions read; no original producer gains permissions.
     global_block = re.search(r"(?m)^permissions:\n((?:  [^\n]*\n)+)", text)
     assert global_block is not None and global_block.group(1) == "  contents: read\n"
     expected = {
         "validation-plan": "      contents: read\n      actions: read\n",
         "shared-source-validation": "      contents: read\n      actions: read\n",
+        "source-platform-native-validation": "      contents: read\n      actions: read\n",
         "source-platform-coverage": "      contents: read\n      actions: read\n",
         "pytest-markers": "      contents: read\n      actions: read\n",
         "pcc-ab-qualification": "      contents: read\n",
@@ -1898,6 +1899,7 @@ def assert_workflow_job_budgets(text):
         "source-validation": 15,
         "shared-source-validation": 15,
         "source-platform-validation": 15,
+        "source-platform-native-validation": 15,
         "source-platform-coverage": 15,
         "numpy-source-frontier": 5,
         "orjson-source-frontier": 5,

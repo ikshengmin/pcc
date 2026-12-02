@@ -94,6 +94,15 @@ def test_pressure_windows_reuses_one_job_object_and_residual_timeout(tmp_path, m
         calls.append((command, options))
         assert options["timeout"] == 317 and options["rss_limit"] == 17179869184
         assert options["env"]["PCC_WORKER_TREE_BUDGET_BYTES"] == "17179869184"
+        from scripts import ci_windows_test_temp as temp_owner
+        assert command[:3] == [sys.executable, str(temp_owner.ROOT / "scripts/ci_windows_test_temp.py"), "remainder"]
+        assert Path(command[3]).is_dir() and command[5] == "--"
+        assert command[6:] == gate.execution_command(tmp_path, "integration", "remainder")
+        receipt = tmp_path / "windows-test-temp/receipt.json"
+        assert command[4] == str(receipt)
+        receipt.parent.mkdir()
+        receipt.write_text(json.dumps({"status": "PASS", "policy": "remainder",
+                                       "scopes": ["pressure", "ordinary"]}))
         return {"command": command, "peak_tree_rss": 100, "seconds": 0.2}
     monkeypatch.setattr(platform_process_watchdog, "run", run)
     gate.run_guarded(tmp_path, "integration", {}, "windows-x86_64", partition="remainder", timeout=317)
@@ -282,6 +291,7 @@ def test_final_pressure_summary_readmits_exact_artifacts_and_restores_ordinary_c
                "manifest_sha256": gate.digest(manifest_path), "interval": 3,
                "archive_files": {str(p): gate.digest(p) for p in paths}, "provenance": provenance,
                "routing": gate.verify_pressure_routing(routing_path, compiler, runtime)}
+    (pressure_dir / "command.json").write_text(json.dumps({"tests": gate.pressure_test_command(pressure_dir)}))
     ordinary, pressure = _runtime_inventories()
     (ordinary_dir / "inventory-gw0.json").write_text(json.dumps(ordinary))
     (pressure_dir / "inventory-gw0.json").write_text(json.dumps(pressure))
@@ -557,7 +567,12 @@ def test_pressure_owner_keeps_build_and_tests_inside_existing_lock(tmp_path, mon
         return runtime, {"contract_fixture": True}
     monkeypatch.setattr(runtime_fixture_provenance, "_verified_test_runtime_archive", verify)
     monkeypatch.setattr(gate, "summarize", lambda *a, **kw: {"status": "PASS", "selected_count": 6})
-    monkeypatch.setattr(gate, "verify_pressure_routing", lambda *a: {"status": "PASS"})
+    def verify_routing(path, admitted_compiler, admitted_runtime, *, fixture_root):
+        assert held and path == directory / "pcc1-routing.jsonl"
+        assert admitted_compiler == compiler and admitted_runtime == runtime
+        assert fixture_root == directory / "tmp"
+        return {"status": "PASS"}
+    monkeypatch.setattr(gate, "verify_pressure_routing", verify_routing)
     if failure:
         with pytest.raises((OSError, ValueError, subprocess.CalledProcessError)):
             gate.execute_pressure_phase(directory)

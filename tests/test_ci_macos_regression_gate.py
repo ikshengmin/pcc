@@ -189,7 +189,8 @@ def _assert_macos_stage1_step_contracts(stage1):
     # the admitted threaded runtime; it must not change the build/job env.
     assert _workflow_step_scalar(find, "id") == "bound_find"
     assert _workflow_step_scalar(find, "if") == (
-        "${{ !cancelled() && steps.mac_stage1.outcome == 'success' }}")
+        "${{ !cancelled() && needs.validation-plan.outputs.legacy == 'true' && "
+        "steps.mac_stage1.outcome == 'success' }}")
     assert _workflow_step_scalar(find, "timeout-minutes") == "6"
     assert _workflow_step_env(find) == [
         'PCC_TEST_NO_NATIVE_PROVISIONING: "1"',
@@ -208,9 +209,14 @@ def _assert_macos_stage1_step_contracts(stage1):
     assert _workflow_step_scalar(evidence, "if") == "always()"
     assert _workflow_step_scalar(evidence, "uses") == "actions/upload-artifact@v6"
     prior = _workflow_step(stage1, "Verify the new pcc1 on native prior worker shapes")
+    assert _workflow_step_scalar(prior, "if") == (
+        "${{ !cancelled() && needs.validation-plan.outputs.legacy == 'true' && "
+        "steps.mac_stage1.outcome == 'success' && steps.stage1_export.outcome == 'success' && "
+        "steps.stage1_bundle.outcome == 'success' }}")
     wheel = _workflow_step(stage1, "Build, install, and execute the native wheel")
     assert _workflow_step_scalar(wheel, "if") == (
-        "${{ !cancelled() && steps.native_prior.outcome == 'success' && "
+        "${{ !cancelled() && needs.validation-plan.outputs.legacy == 'true' && "
+        "steps.native_prior.outcome == 'success' && "
         "steps.bound_find.outcome == 'success' && "
         "steps.qualification_evidence.outcome == 'success' }}")
     assert (stage1.index(build) < stage1.index(prior) < stage1.index(find)

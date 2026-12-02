@@ -1424,7 +1424,7 @@ def test_collection_abort_keeps_completed_shards_and_never_admits_test_bodies(tm
     out = tmp_path / "campaign"
     assert run.run(SimpleNamespace(domain=domain, lane=lane, out=out,
                                    stage1_bundle=tmp_path / "modeled-stage1-bundle")) == 1
-    assert admissions == [{"domain": domain, "lane": lane}] and verified == [native_state]
+    assert admissions == [{"domain": domain, "lane": lane, "platform": None}] and verified == [native_state]
     assert json.loads((out / "native-inputs-after.json").read_text()) == native_state
     receipt = json.loads((out / "receipt.json").read_text())
     assert attempts == ["collection-000", "collection-001"]
