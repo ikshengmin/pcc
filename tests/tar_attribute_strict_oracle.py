@@ -774,6 +774,182 @@ def _require_bound_unsafe_ptr_arguments(source, section, body):
     assert _binding_origin(pair, args[3], set(result_values[-2:])) == result_values[-1]
 
 
+def _exact_loaded_bound_method_sites(section, body, method, count, assignments, whole, loaders):
+    """Prove the complete immediate-positional dual invocation ABI, never a loose getter alias."""
+    lines = body.splitlines()
+    blocks, result_blocks = {}, {}
+    block = None
+    for line in lines:
+        if re.fullmatch(r'[\w.$]+:', line):
+            block = '%' + line[:-1]
+            assert block not in blocks
+            blocks[block] = []
+        elif block is not None and line.strip():
+            blocks[block].append(line.strip())
+            match = re.match(r'\s*(%[\w.$]+)\s*=', line)
+            if match:
+                assert match[1] not in result_blocks
+                result_blocks[match[1]] = block
+
+    def unique(rows):
+        assert len(rows) == 1, 'missing or ambiguous loaded bound method operation'
+        return rows[0]
+
+    def slot(argument, shape='alloca ptr'):
+        assert re.fullmatch(r'ptr %[\w.$]+', argument)
+        result = argument[4:]
+        assert assignments.get(result) == shape
+        return result
+
+    def load_slot(argument):
+        assert re.fullmatch(r'ptr %[\w.$]+', argument)
+        match = re.fullmatch(r'load ptr, ptr (%[\w.$]+)', assignments.get(argument[4:], ''))
+        assert match
+        return slot('ptr ' + match[1])
+
+    def contains(block, instruction):
+        assert blocks[block].count(instruction) == 1
+        return blocks[block].index(instruction)
+
+    def branch(block, condition):
+        match = re.fullmatch(r'br i1 ' + re.escape(condition) + r', label (%[\w.$]+), label (%[\w.$]+)', blocks[block][-1])
+        assert match and all(label in blocks for label in match.groups())
+        return match.groups()
+
+    def unconditional(block, target):
+        assert blocks[block] == ['br label ' + target]
+
+    def reachable(start, finish, *, stop=None):
+        pending, seen = [start], set()
+        while pending:
+            current = pending.pop()
+            if current == finish:
+                return True
+            if current in seen or current == stop:
+                continue
+            seen.add(current)
+            assert current in blocks
+            pending.extend(label for row in blocks[current]
+                           for label in re.findall(r'\blabel (%[\w.$]+)', row))
+        return False
+
+    def null_test(part, root):
+        value = unique([t for t, rhs in assignments.items()
+                        if rhs == 'load ptr, ptr ' + root
+                        and 'icmp ne ptr ' + t + ', null' in part])
+        condition = unique([t for t, rhs in assignments.items()
+                            if rhs == 'icmp ne ptr ' + value + ', null'])
+        assert result_blocks[value] == result_blocks[condition]
+        owner = result_blocks[condition]
+        assert contains(owner, value + ' = ' + assignments[value]) < contains(owner, condition + ' = ' + assignments[condition])
+        return owner, condition, branch(owner, condition)
+
+    def err_checked_success(block, target):
+        flags = [m[1] for row in blocks[block]
+                 if (m := re.fullmatch(r'(%[\w.$]+) = call i64 (?:\(\) )?@"?py_err_occurred"?\(\)', row))]
+        flag = unique(flags)
+        condition = unique([t for t, rhs in assignments.items() if rhs == 'icmp ne i64 ' + flag + ', 0'])
+        assert result_blocks[flag] == result_blocks[condition] == block
+        failure, success = branch(block, condition)
+        unconditional(success, target)
+        assert not reachable(failure, target)
+        return flag
+
+    starts = [unique([i for i, line in enumerate(lines)
+                      if line.strip().startswith(result + ' = ') and line.strip().endswith(instruction)])
+              for result, _args, instruction in loaders]
+    assert starts == sorted(set(starts))
+    seen = set()
+    for pos, (getter, args, getter_instruction) in enumerate(loaders):
+        assert len(args) == 3 and getter_instruction.startswith('call ptr ')
+        assert _binding_origin(whole, args[0], {'%self'}) == '%self'
+        receiver = load_slot(args[0])
+        scratch = slot(args[2])
+        part = '\n'.join(lines[starts[pos]:starts[pos + 1] if pos + 1 < count else len(lines)])
+        flow = _Flow(part, exact_addresses=True)
+        invoke, operands = unique([(r, a) for r, c, a, line in flow.calls
+            if r and c == 'py_obj_call_slots' and len(a) == 4 and line.startswith('call i64 ')
+            and _binding_origin(flow, a[0], {getter}, rooted=True) == getter])
+        method_root, arg_slot, kwargs_slot, out_slot = map(slot, operands)
+        loaded, loaded_args = unique([(r, a) for r, c, a, line in flow.calls
+            if r and c == 'py_obj_call_method' and len(a) == 3 and line.startswith('call ptr ')
+            and _binding_origin(flow, a[0], {getter}) == getter])
+        loaded_method, bound_self, loaded_args_slot = map(load_slot, loaded_args)
+        assert (loaded_method, loaded_args_slot) == (method_root, arg_slot)
+        assert _binding_origin(whole, 'ptr ' + receiver, {'%self'}, rooted=True) == '%self'
+        assert _binding_origin(whole, 'ptr ' + bound_self, {'%self'}, rooted=True) == '%self'
+        roots = (receiver, method_root, bound_self, arg_slot, kwargs_slot, out_slot)
+        assert len(set((*roots, scratch))) == 7 and not seen.intersection((*roots, scratch))
+        seen.update((*roots, scratch))
+        registrations = [a for _r, c, a, _line in whole.calls if c == 'pcc_gc_frame_enter_lifo_local']
+        maps = [unique([a[0] for a in registrations if len(a) == 2 and a[1] == 'ptr ' + root]) for root in roots]
+        assert len(set(maps)) == 1
+        assert not any(a[-1] == 'ptr ' + scratch for a in registrations)
+        assert re.search(r'^\s*store ptr null, ptr ' + re.escape(scratch) + '$', '\n'.join(lines[:starts[pos]]), re.M)
+        getter_block = result_blocks[getter]
+        lookup_store = 'store ptr ' + getter + ', ptr ' + method_root
+        assert contains(getter_block, getter + ' = ' + getter_instruction) < contains(getter_block, lookup_store)
+        lookup_owner, lookup_condition, (move, ready) = null_test(part, scratch)
+        assert contains(lookup_owner, lookup_condition + ' = ' + assignments[lookup_condition]) < contains(lookup_owner, 'store ptr null, ptr ' + scratch)
+        assert reachable(getter_block, lookup_owner)
+        root_move = unique([r for r, c, a, line in flow.calls if r and c == 'pcc_gc_root_move'
+                            and line.startswith('call i64 ') and a == ['ptr ' + bound_self, 'ptr ' + receiver]])
+        scalar = unique([m[1] for line in part.splitlines()
+                         if (m := re.fullmatch(r'\s*store ptr (%[\w.$]+), ptr ' + re.escape(bound_self), line))])
+        assert load_slot('ptr ' + scalar) == receiver
+        scalar_block = unique([label for label, rows in blocks.items()
+                               if 'store ptr ' + scalar + ', ptr ' + bound_self in rows])
+        assert contains(scalar_block, 'store ptr ' + scalar + ', ptr ' + bound_self) < contains(scalar_block, 'store ptr null, ptr ' + receiver)
+        for owner in (result_blocks[root_move], scalar_block):
+            assert reachable(move, owner, stop=ready) and reachable(owner, ready)
+        assert move != ready
+        receiver_clear = unique([i for i, row in enumerate(blocks[ready]) if re.fullmatch(
+            r'call void (?:\(ptr, ptr\) )?@"?pcc_gc_store_root"?\(ptr ' + re.escape(receiver) + r', ptr null\)', row)])
+        receiver_leave = unique([i for i, row in enumerate(blocks[ready]) if re.fullmatch(
+            r'call void (?:\(ptr\) )?@"?pcc_gc_frame_leave_lifo_local"?\(ptr ' + re.escape(receiver) + r'\)', row)])
+        assert receiver_clear < receiver_leave
+        # Exact original argument owners, tuple arity and fallback kwargs.
+        assert _binding_origin(flow, operands[2], {'*@py_None'}, rooted=True) == '*@py_None'
+        if method == '_target_sys_platform_text':
+            unique([r for r, c, a, line in flow.calls if r and c == 'py_tuple_new'
+                    and a == ['i64 0'] and line.startswith('call ptr ')
+                    and _binding_origin(flow, operands[1], {r}, rooted=True) == r])
+        else:
+            assert not flow.edges.get('*' + arg_slot)
+            transfer, transfer_args = unique([(r, a) for r, c, a, line in flow.calls
+                if r and c == 'py_tuple_from_owned_roots' and len(a) == 3
+                and a[1:] == ['i64 2', operands[1]] and line.startswith('call i64 ')])
+            array = slot(transfer_args[0], 'alloca [2 x ptr]')
+            item_slots = []
+            for index, origin in enumerate(('%intrinsic', '%expr')):
+                address = unique([token for token, rhs in assignments.items()
+                    if rhs == f'getelementptr [2 x ptr], ptr {array}, i32 0, i32 {index}'])
+                item = unique([m[1] for line in part.splitlines()
+                    if (m := re.fullmatch(r'\s*store ptr (%[\w.$]+), ptr ' + re.escape(address), line))])
+                item_slots.append(slot('ptr ' + item))
+                assert _binding_origin(whole, item, {origin}, rooted=True) == origin
+            assert len(set(item_slots)) == 2 and not set(item_slots).intersection((*roots, scratch))
+        # The same owned self null-test chooses the two distinct call blocks.
+        decision, _flag, (loaded_block, ordinary_block) = null_test(part, bound_self)
+        assert loaded_block == result_blocks[loaded] and ordinary_block == result_blocks[invoke]
+        assert reachable(ready, decision)
+        assert flow.edges.get('*' + out_slot) == {loaded}
+        assert contains(loaded_block, loaded + ' = ' + assignments[loaded]) < contains(
+            loaded_block, 'store ptr ' + loaded + ', ptr ' + out_slot)
+        take = unique([r for r, c, a, _ in flow.calls if r and c == 'pcc_gc_take_slot' and a == [operands[3]]])
+        join = result_blocks[take]
+        raw_flag = err_checked_success(loaded_block, join)
+        assert contains(loaded_block, 'store ptr ' + loaded + ', ptr ' + out_slot) < contains(
+            loaded_block, raw_flag + ' = ' + assignments[raw_flag])
+        status = unique([t for t, rhs in assignments.items() if rhs == 'icmp slt i64 ' + invoke + ', 0'])
+        assert result_blocks[status] == ordinary_block
+        failure, success = branch(ordinary_block, status)
+        assert not reachable(failure, join)
+        err_checked_success(success, join)
+        assert len({loaded_block, ordinary_block, join}) == 3
+        yield whole, part, flow, take, assignments
+
+
 def _exact_bound_method_sites(section, body, method, count):
     """Only the two additional observed unsafe-owner bound-call ABIs."""
     assert (method, count) in (('_target_sys_platform_text', 7), ('_emit_unsafe_file_mutation', 1))
@@ -801,6 +977,13 @@ def _exact_bound_method_sites(section, body, method, count):
     getters = [(result, args, line) for result, callee, args, line in whole.calls
                if result and callee == 'py_obj_getattr' and len(args) == 2
                and _exact_address(args[1], assignments, names, '[' + str(len(method) + 1) + ' x i8]')]
+    loaders = [(result, args, line) for result, callee, args, line in whole.calls
+               if result and callee == 'py_obj_load_method' and len(args) >= 2
+               and _exact_address(args[1], assignments, names, '[' + str(len(method) + 1) + ' x i8]')]
+    if loaders:
+        assert not getters and len(loaders) == count
+        yield from _exact_loaded_bound_method_sites(section, body, method, count, assignments, whole, loaders)
+        return
     assert len(getters) == count
     starts = [unique([i for i, line in enumerate(lines)
                       if line.strip().startswith(result + ' = ') and line.strip().endswith(instruction)])
