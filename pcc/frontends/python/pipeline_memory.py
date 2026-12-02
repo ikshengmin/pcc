@@ -14,6 +14,57 @@ _dict_storage_snapshot = extern("pcc_gc_live_dict_storage_snapshot", (c_int64,),
 _managed_size_snapshot = extern("pcc_gc_live_managed_size_snapshot", (c_int64, c_int64), c_int64)
 
 
+_live48_snapshot = extern("pcc_gc_live_48_header_snapshot", (c_int64, c_int64), c_int64)
+_dealloc_trash_pending = extern("pcc_dealloc_trash_pending", (), c_int64)
+
+
+def _coordinator_live48_header_profile(phase: str) -> None:
+    """Cold explicit diagnostic; aggregate header categories, no heap addresses."""
+    prefix = "pcc coordinator live48 headers phase=" + phase
+    try:
+        out = stack_alloc(2432)
+        status = _live48_snapshot(out, 2432)
+        if status == 0:
+            bins = ""
+            row = 0
+            while row < 38:
+                offset = row * 64
+                count = load_i64(out, offset)
+                if count != 0:
+                    if bins != "":
+                        bins = bins + ","
+                    bins = bins + str(row)
+                    field = 0
+                    while field < 8:
+                        bins = bins + ":" + str(load_i64(out, offset + field * 8))
+                        field = field + 1
+                row = row + 1
+            print(prefix + " status=ok bins=" + bins, file=sys.stderr, flush=True)
+            _coordinator_deferred_free_profile(phase)
+            return
+    except Exception:
+        pass
+    print(prefix + " status=unavailable", file=sys.stderr, flush=True)
+
+
+def _coordinator_deferred_free_profile(phase: str) -> None:
+    # The current collector's active deallocation trashcan. Read this
+    # independent process gauge AFTER resume; do not label it as part of
+    # the exact stopped-world snapshot or a total terminal-cell count.
+    prefix = "pcc coordinator deferred frees phase=" + phase
+    try:
+        pending = _dealloc_trash_pending()
+        if pending < 0:
+            raise ValueError("deallocation trash metric unavailable")
+        print(prefix + " snapshot=non_atomic trash_pending=" + str(pending),
+              file=sys.stderr, flush=True)
+        return
+    except Exception:
+        pass
+    print(prefix + " status=unavailable", file=sys.stderr, flush=True)
+
+
+
 def _coordinator_dict_storage_profile() -> None:
     """One cold, opt-in, stopped-world snapshot at manifests-ready.
 
@@ -126,6 +177,9 @@ def coordinator_memory_phase(phase: str) -> None:
         if phase == "manifests-ready":
             _coordinator_dict_storage_profile()
             _coordinator_managed_size_profile()
+        live48_phase = os.environ.get("PCC_PROFILE_COORDINATOR_LIVE48_PHASE", "")
+        if live48_phase == phase or live48_phase == "all":
+            _coordinator_live48_header_profile(phase)
     except Exception:
         # Ordinary diagnostic failures are nonfatal; cancellation still propagates.
         pass

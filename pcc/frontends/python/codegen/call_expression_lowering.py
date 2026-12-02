@@ -14,6 +14,10 @@ from pcc.ir.compat import ir
 from pcc.frontends.python.py_ast import (
     RawPointerType,
     Arg,
+    Assign,
+    ExprStmt,
+    If,
+    Pass,
     Attr,
     BinOp,
     BoolLit,
@@ -93,6 +97,52 @@ _CPY_BUILTIN_FALLBACK = frozenset(
         "locals",
     }
 )
+
+
+def _runtime_unpack_tuple_block(host, statements, arity: int) -> int:
+    """-1 unsupported/ambiguous, 0 may fall through, 1 total tuple return.
+
+    The only admitted return producer is the existing managed tuple literal
+    emitter. Restrict control-flow proof to flat statements/if arms: loops,
+    finally, hidden nested scopes and all other return shapes stay manual.
+    """
+    for stmt in statements:
+        if isinstance(stmt, Return):
+            value = stmt.value
+            if not isinstance(value, TupleExpr) or len(value.elems) != arity:
+                return -1
+            for elem in value.elems:
+                if host._is_starred_unpack_expr(elem):
+                    return -1
+            return 1
+        if isinstance(stmt, If):
+            left = _runtime_unpack_tuple_block(host, stmt.body, arity)
+            right = _runtime_unpack_tuple_block(host, stmt.else_body, arity)
+            if left < 0 or right < 0:
+                return -1
+            if left == 1 and right == 1:
+                return 1
+        elif not isinstance(stmt, (Assign, ExprStmt, Pass)):
+            return -1
+    return 0
+
+
+def _runtime_unpack_direct_result_is_owned(host, expr, fn, fd, result) -> bool:
+    if not getattr(host, "_runtime_port_module", False):
+        return False
+    sinks = host._raw_runtime_unpack_sinks
+    if not sinks or sinks[-1][0] is not expr:
+        return False
+    if (not isinstance(fn, ir.Function)
+            or host._native_symbol_funcdefs.get(fn.name) is not fd
+            or fd.is_async or fd.decorators
+            or fd.name in host._cross_module_func_defs
+            or host._func_c_abi_export_symbol(fd) is not None
+            or isinstance(fd.return_ty, RawPointerType)
+            or funcdef_has_source_yield(fd)
+            or not isinstance(result.type, ir.PointerType)):
+        return False
+    return _runtime_unpack_tuple_block(host, fd.body, sinks[-1][1]) == 1
 
 
 def _direct_boxed_int_returns_owned(host, fd, fn) -> bool:
@@ -2911,4 +2961,10 @@ class CallExpressionLoweringMixin:
             # a new reference owned by the caller.  The callee promotes any
             # borrowed CPython return before returning it.
             self._mark_owned_cpy_value(result)
+        elif _runtime_unpack_direct_result_is_owned(self, expr, fn, ast_func_def, result):
+            # The temporary tuple owner cannot be consumed by a named
+            # manual caller because this exact call is the unpack source.
+            # Element reads each acquire their own refs; normal unpack
+            # cleanup now consumes the distinct container owner once.
+            self._note_owned_object_value(result)
         return result

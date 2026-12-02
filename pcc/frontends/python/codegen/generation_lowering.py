@@ -305,6 +305,7 @@ class GenerationLoweringMixin:
         setattr(self, "_post_call_frame_blocks", {})
         setattr(self, "_source_file_lines_cache", {})
         setattr(self, "_owned_dynamic_call_values", set())
+        setattr(self, "_raw_runtime_unpack_sinks", [])
         setattr(self, "_last_fresh_direct_native_ctor_value", None)
         marshal.reset_boxed_i64_constants()
         setattr(self, "_fmt_int", None)

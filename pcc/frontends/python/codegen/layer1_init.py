@@ -143,6 +143,7 @@ class Layer1InitMixin:
         self._slot_call_cleanup_blocks: dict[tuple, tuple] = {}
         self._slot_call_result_sinks: list = []
         self._slot_call_payload_sinks: list = []
+        self._raw_runtime_unpack_sinks: list = []
         # The value of the return statement being lowered: the one place
         # pcc.virtual_thread.forward_call() may appear.
         self._vthread_forward_return = None

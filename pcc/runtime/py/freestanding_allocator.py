@@ -3003,6 +3003,31 @@ _LIVE_OBJECT_SIZE_BINS = 37
 _LIVE_OBJECT_SIZE_BYTES = 1184
 
 
+@c_abi_export("pcc_allocator_live_object_requested_stopped")
+def pcc_allocator_live_object_requested_stopped(obj) -> i64:
+    """Cold-only trusted LIVE slab enumerator result, never arbitrary memory.
+
+    Return exact requested bytes; reject geometry/state inconsistency.
+    Compact and legacy layouts preserve the requested/usable offsets.
+    No semantic header inspection, no mutation, no allocation.
+    """
+    if ptr_is_null(obj) != 0:
+        return -1
+    origin: i64 = load_i64(obj, GRANULE_MAPPING_SIZE_OFFSET)
+    state_offset: i64 = GRANULE_STATE_OFFSET
+    if origin == COMPACT_OBJECT_MARKER:
+        state_offset = COMPACT_STATE_OFFSET
+    elif origin != -1:
+        return -1
+    if atomic_load_i64(obj, state_offset, "acquire") != GC_STATE_LIVE:
+        return -1
+    requested: i64 = load_i64(obj, GRANULE_REQUESTED_SIZE_OFFSET)
+    usable: i64 = load_i64(obj, GRANULE_USABLE_SIZE_OFFSET)
+    if requested < 0 or requested > 16384 or usable <= 0 or usable != pcc_allocator_object_size_class(requested):
+        return -1
+    return requested
+
+
 @c_abi_export("pcc_allocator_live_object_size_snapshot_add_stopped")
 def _live_object_size_snapshot_add(obj, out) -> i64:
     # Only the exact allocator slab enumerator can supply obj. Verify that

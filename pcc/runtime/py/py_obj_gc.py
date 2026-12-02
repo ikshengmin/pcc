@@ -26,10 +26,14 @@ from pcc.runtime.py.py_abi_constants import (
     PY_FLAG_GC_TRACKED,
     PY_FLAG_IMMORTAL,
     PY_TYPE_DICT,
+    PY_TYPE_DESCRIBED_LAYOUT,
+    PY_TYPE_USER,
+    PY_TYPE_CEXT_TAG_BASE,
     PY_TYPE_LIST,
 )
 from pcc.unsafe import (
     atomic_load_i32,
+    atomic_load_i64,
     cstr,
     global_addr,
     global_load_ptr,
@@ -197,6 +201,107 @@ def pcc_gc_live_managed_size_snapshot(output_address: int, output_bytes: int) ->
             return -1
         owns_world = 1
     result: int = pcc_allocator_live_object_size_snapshot_stopped(out)
+    if owns_world != 0:
+        pcc_resume_world()
+    return result
+
+
+pcc_allocator_live_object_requested_stopped = extern(
+    "pcc_allocator_live_object_requested_stopped", (c_ptr,), c_int64
+)
+# Header observations only, NOT a reachability test. Built-in tags 0..35
+# retain their exact rows; 36 is user-shaped and 37 is unknown/external.
+# Per row: count, requested, tracked, deallocating, nonimmortal_nonpositive,
+# both_deallocating_and_nonpositive, immortal_unflagged, positive_unflagged.
+_LIVE48_TYPES = 38
+_LIVE48_ROW = 64
+_LIVE48_BYTES = 2432
+_LIVE48_MAX = 9223372036854775807
+
+
+def _live48_header_add(obj, out) -> int:
+    requested: int = pcc_allocator_live_object_requested_stopped(obj)
+    if requested < 0:
+        return -1
+    if requested < 33 or requested > 48:
+        return 0
+    tag: int = load_i32(obj, PYOBJECTHEADER_TYPE_TAG_OFFSET)
+    row: int = 37
+    if tag >= 0 and tag <= PY_TYPE_DESCRIBED_LAYOUT:
+        row = tag
+    elif tag >= PY_TYPE_USER and tag < PY_TYPE_CEXT_TAG_BASE:
+        row = 36
+    off: int = row * _LIVE48_ROW
+    count: int = load_i64(out, off)
+    total: int = load_i64(out, off + 8)
+    if count < 0 or count == _LIVE48_MAX or total < 0 or total > _LIVE48_MAX - requested:
+        return -1
+    # Do not interpret arbitrary unknown/external payloads as PyObject flags.
+    if row != 37:
+        flags: int = load_i32(obj, PYOBJECTHEADER_FLAGS_OFFSET)
+        rc: int = atomic_load_i64(obj, PYOBJECTHEADER_REFCOUNT_OFFSET, "acquire")
+        immortal: int = int((flags & PY_FLAG_IMMORTAL) != 0)
+        deallocating: int = int((flags & PY_FLAG_GC_DEALLOCATING) != 0)
+        nonpositive: int = int(immortal == 0 and rc <= 0)
+        tracked: int = int((flags & PY_FLAG_GC_TRACKED) != 0)
+        both: int = deallocating * nonpositive
+        immortal_unflagged: int = immortal * (1 - deallocating)
+        positive_unflagged: int = (1 - immortal) * (1 - nonpositive) * (1 - deallocating)
+        # Bins start at zero; no category increments by more than one.
+        # Check previous values against the old population before updating.
+        field: int = 16
+        while field < _LIVE48_ROW:
+            previous: int = load_i64(out, off + field)
+            if previous < 0 or previous > count:
+                return -1
+            field = field + 8
+        store_i64(out, off + 16, load_i64(out, off + 16) + tracked)
+        store_i64(out, off + 24, load_i64(out, off + 24) + deallocating)
+        store_i64(out, off + 32, load_i64(out, off + 32) + nonpositive)
+        store_i64(out, off + 40, load_i64(out, off + 40) + both)
+        store_i64(out, off + 48, load_i64(out, off + 48) + immortal_unflagged)
+        store_i64(out, off + 56, load_i64(out, off + 56) + positive_unflagged)
+    store_i64(out, off, count + 1)
+    store_i64(out, off + 8, total + requested)
+    return 0
+
+
+def _live48_header_walk(out, batch, cursor) -> int:
+    memset(cursor, 0, 32)
+    while load_i64(cursor, 24) == 0:
+        count: int = pcc_allocator_object_cells_enumerate_slice(
+            batch, 256, 0, 0, cursor, 4096
+        )
+        if count < 0 or count > 256:
+            return -1
+        index: int = 0
+        while index < count:
+            if _live48_header_add(load_ptr(batch, index * 8), out) != 0:
+                return -1
+            index = index + 1
+    return 0
+
+
+@c_abi_export("pcc_gc_live_48_header_snapshot")
+def pcc_gc_live_48_header_snapshot(output_address: int, output_bytes: int) -> int:
+    """Stopped-world physical LIVE 33..48-byte requested cells only.
+
+    No heap allocation, tracing/collection, retirement or address output.
+    The caller discards every row on any nonzero status. This is not a
+    reachability ledger; a positive refcount can be an orphaned retain.
+    """
+    if output_address == 0 or (output_address & 7) != 0 or output_bytes != _LIVE48_BYTES:
+        return -1
+    out = int_to_ptr(output_address)
+    batch = stack_alloc(2048)
+    cursor = stack_alloc(32)
+    memset(out, 0, _LIVE48_BYTES)
+    owns_world: int = 0
+    if pcc_thread_owns_stopped_world() == 0:
+        if pcc_stop_the_world() != 0:
+            return -1
+        owns_world = 1
+    result: int = _live48_header_walk(out, batch, cursor)
     if owns_world != 0:
         pcc_resume_world()
     return result

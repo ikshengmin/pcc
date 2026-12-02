@@ -1822,6 +1822,29 @@ class AssignmentStatementLoweringMixin:
             )
         return value, None
 
+    def _emit_raw_runtime_unpack_source(self, rhs: Expr, targets):
+        # Raw runtime ports normally own their pointer ABI by hand. In an
+        # immediate flat unpack there is no named owner for the temporary
+        # result; let the *actual* local direct-call emitter establish one
+        # only for a total fresh-tuple producer. Do not change ordinary
+        # binding, imported/dynamic calls, or pointer results by name.
+        if (not getattr(self, "_runtime_port_module", False)
+                or not self._module_has_c_abi_export
+                or self.current_func_def is None
+                or not isinstance(rhs, Call) or not isinstance(rhs.func, Name)
+                or not targets):
+            return self._emit_expr(rhs)
+        for lhs in targets:
+            if (not isinstance(lhs, Name)
+                    or lhs.ident in self._current_global_names):
+                return self._emit_expr(rhs)
+        sinks = self._raw_runtime_unpack_sinks
+        sinks.append((rhs, len(targets)))
+        try:
+            return self._emit_expr(rhs)
+        finally:
+            sinks.pop()
+
     def _emit_tuple_unpack_assign(
         self,
         stmt: Assign,
@@ -1961,7 +1984,7 @@ class AssignmentStatementLoweringMixin:
         rhs_ty = rhs.ty
         rhs_elems = _assign_tuple_elems(rhs_ty)
         if _assign_is_tuple_type(rhs_ty) and len(rhs_elems) == len(target.elems):
-            tup_val = self._emit_expr(rhs)
+            tup_val = self._emit_raw_runtime_unpack_source(rhs, target.elems)
             tup_obj = marshal.marshal_to_object(
                 self.builder,
                 self.module,
@@ -2098,7 +2121,7 @@ class AssignmentStatementLoweringMixin:
         if _assign_is_tuple_type(rhs_ty) and len(rhs_elems) != len(target.elems):
             rhs_ty = DynType(name="dyn")
         if _assign_is_dyn_type(rhs_ty) or _assign_is_list_type(rhs_ty):
-            tup_val = self._emit_expr(rhs)
+            tup_val = self._emit_raw_runtime_unpack_source(rhs, target.elems)
             elem_ty = (
                 _assign_list_elem(rhs_ty)
                 if _assign_is_list_type(rhs_ty)
