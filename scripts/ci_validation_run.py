@@ -353,9 +353,66 @@ SHARED_MACOS_PACKED_LINK_NODES = (
 )
 
 
+# #687 Linux C++ reference batch000: six simultaneous owned+clang pairs from
+# this exact newly admitted function reached 1,119,174,656 bytes under the
+# unchanged 1-GiB guard before any call completed. The ordinary nodes in the
+# same module do not start the external oracle. Retain the entire exact
+# reference function inventory in one two-worker guarded batch; no general
+# reference worker-width change and no Mac ownership change.
+CPP_REFERENCE_PARTIAL_OWNER_FILE = "tests/cpp/test_cpp_compile_time_class_partials.py"
+CPP_REFERENCE_PARTIAL_OWNER_FUNCTION = "test_compile_time_class_partial_same_original_execution"
+CPP_REFERENCE_PARTIAL_OWNER_NODES = tuple(
+    CPP_REFERENCE_PARTIAL_OWNER_FILE + "::" + CPP_REFERENCE_PARTIAL_OWNER_FUNCTION + "[" + name + "]"
+    for name in ("repeated-type-identity", "pointer-typedef-identity", "bool-partial-type-alias",
+                 "disjoint-fixed-nttp-partials", "qualified-value-as-nttp", "member-alias-primary")
+)
+
+
+def _cpp_reference_partial_owner_batches(plan, rows):
+    ids = set(CPP_REFERENCE_PARTIAL_OWNER_NODES)
+    witnesses = [row for row in rows if row["lane"] == "reference"
+                 and row["file"] == CPP_REFERENCE_PARTIAL_OWNER_FILE]
+    if (len(witnesses) != len(ids) or {row["canonical_nodeid"] for row in witnesses} != ids
+            or any(row["function"] != CPP_REFERENCE_PARTIAL_OWNER_FUNCTION or row["groups"]
+                   or not row["selected_by_repository"] for row in witnesses)):
+        raise ValueError("C++ reference partial owner inventory changed")
+    # The ordinary planner keeps an ungrouped module atomic. Separate only
+    # this observed compiler owner from adjacent reference modules, keeping
+    # the complete ordered row union and all other worker policies intact.
+    result = []
+    owner_batches = 0
+    for batch in plan:
+        owned = [row for row in batch if row["canonical_nodeid"] in ids]
+        if not owned:
+            result.append(batch)
+            continue
+        if {row["canonical_nodeid"] for row in owned} != ids:
+            raise ValueError("C++ reference partial owner was split before admission")
+        owner_batches += 1
+        residual = []
+        inserted = False
+        for row in batch:
+            if row["canonical_nodeid"] in ids:
+                if not inserted:
+                    if residual:
+                        result.append(residual)
+                        residual = []
+                    result.append(owned)
+                    inserted = True
+            else:
+                residual.append(row)
+        if residual:
+            result.append(residual)
+    if owner_batches != 1 or [row for batch in result for row in batch] != [row for batch in plan for row in batch]:
+        raise ValueError("C++ reference partial owner batch union changed")
+    return result
+
+
 def campaign_batches(rows, domain, lane, *, resource_groups=(), compile_files=(), platform=None):
     """Schedule only explicitly independent native compiler witnesses separately."""
     plan = batches(rows, lane, resource_groups=resource_groups, compile_files=compile_files)
+    if domain == "cpp" and lane == "reference" and platform == "linux-x86_64":
+        return _cpp_reference_partial_owner_batches(plan, rows)
     if domain == "shared" and platform == "linux-x86_64" and lane in SHARED_SINGLETON_NODES:
         singleton_ids = set(SHARED_SINGLETON_NODES[lane])
         singleton_files = {node.split("::", 1)[0] for node in singleton_ids}
@@ -408,6 +465,13 @@ def campaign_batches(rows, domain, lane, *, resource_groups=(), compile_files=()
 
 
 def campaign_batch_workers(batch, domain, lane, compile_files, compile_workers, *, platform=None):
+    if domain == "cpp" and lane == "reference" and platform == "linux-x86_64":
+        ids = set(CPP_REFERENCE_PARTIAL_OWNER_NODES)
+        actual = {row["canonical_nodeid"] for row in batch}
+        if ids & actual:
+            if actual != ids or len(batch) != len(ids) or not 1 <= compile_workers < DEFAULT_WORKERS:
+                raise ValueError("C++ reference partial owner requires its exact compile-worker batch")
+            return compile_workers
     if (domain == "shared" and platform == "linux-x86_64" and len(batch) == 1 and
             batch[0]["canonical_nodeid"] in SHARED_SINGLETON_NODES.get(lane, ())):
         if not 1 <= compile_workers < DEFAULT_WORKERS:
