@@ -856,6 +856,52 @@ def pcc_copysign(value: float, sign_source: float) -> float:
     return _float_from_bits(magnitude | sign)
 
 
+@c_abi_export("nextafter")
+def pcc_nextafter(value: float, toward: float) -> float:
+    # C11 7.12.11.3/F.9.8.3: the adjacent binary64 value is exact and
+    # independent of the current rounding direction.  Range exceptions are
+    # still observable.  The errno convention matches the GNU/Linux real
+    # provider: an exact zero origin raises underflow but preserves errno.
+    if _is_nan(value) or _is_nan(toward):
+        return value + toward
+    if value == toward:
+        return toward  # includes both signs of zero
+    value_bits: i64 = f64_bits(value)
+    sign: i64 = f64_signbit(value)
+    if value == 0.0:
+        sign = f64_signbit(toward)
+        next_bits: i64 = 1
+        if sign != 0:
+            next_bits = -9223372036854775807
+    else:
+        next_bits = value_bits
+        if (value < toward) == (sign == 0):
+            next_bits = next_bits + 1
+        else:
+            next_bits = next_bits - 1
+    magnitude: i64 = next_bits & 9223372036854775807
+    if magnitude == 9218868437227405312 and not _is_infinite(value):
+        pcc_errno_set(34)
+        # The arithmetic witness raises overflow/inexact in every rounding
+        # mode; its numerical result may be max finite in directed modes.
+        signal: float = _math_overflow_value(sign)
+        observed: i64 = f64_bits(signal) & 9223372036854775807
+        if observed == 9218868437227405312 or observed == 9218868437227405311:
+            return _float_from_bits(next_bits)
+        return signal
+    if magnitude < 4503599627370496:
+        if value != 0.0:
+            pcc_errno_set(34)
+        # The witness is tiny and inexact even when the exact adjacent
+        # result is nonzero. Its possible rounded magnitude is zero or one.
+        signal = _math_underflow_value(sign)
+        observed = f64_bits(signal) & 9223372036854775807
+        if observed <= 1:
+            return _float_from_bits(next_bits)
+        return signal
+    return _float_from_bits(next_bits)
+
+
 @c_abi_export("trunc")
 def pcc_trunc(value: float) -> float:
     # Clearing fraction bits rounds toward zero independently of the active

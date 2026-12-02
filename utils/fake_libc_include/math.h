@@ -49,6 +49,7 @@ double trunc(double x);
 double frexp(double x, int *exponent);
 double modf(double x, double *integral);
 double copysign(double x, double y);
+double nextafter(double x, double y);
 
 /* Existing owned freestanding_libc_numeric binary64 exports. Keep their
  * real standard prototypes rather than letting C fall through implicit-int.
