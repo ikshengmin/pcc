@@ -505,6 +505,7 @@ def run_codegen_worker(
                         ast_module,
                         module_name,
                     ),
+                    own_exports=native_exports.get(module_name),
                 )
                 if worker_gc_timing is not None:
                     worker_gc_timing.complete(index, "infer")

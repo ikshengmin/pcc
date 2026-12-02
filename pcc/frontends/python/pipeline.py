@@ -4200,6 +4200,7 @@ def compile_python_multi(
                         ast_mod,
                         mod_name,
                     ),
+                    own_exports=native_exports.get(mod_name),
                 )
             except Exception as exc:
                 raise PyPipelineError(

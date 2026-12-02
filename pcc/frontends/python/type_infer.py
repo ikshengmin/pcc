@@ -970,6 +970,7 @@ class _InferCtx:
         derived_class_map: Optional[dict] = None,
         unique_external_class_preload=None,
         contextual_host_params: Optional[dict] = None,
+        own_exports: Optional[dict] = None,
     ) -> None:
         self.module = module
         try:
@@ -1003,6 +1004,15 @@ class _InferCtx:
         # flow into this module's scope at inference time rather than
         # collapsing to DynType.
         self.external_exports = external_exports or {}
+        # Multi-file compile: this module's own unannotated top-level names
+        # whose closed-world export publishes a ``PyObject*`` slot. Importers
+        # read ``.modvar.<module>.<name>`` with that published type, so the
+        # binding here must not take an unboxed bool or float slot
+        # (``_infer_assign``).
+        self.published_object_globals: set = _published_object_module_globals(
+            own_exports,
+            self.module_name,
+        )
         # Multi-file compile: ``{base_class_name: (derived_module,
         # derived_class_name)}``. When a class C in this module is the
         # sole base of some derived class D anywhere in the closure,
@@ -7188,13 +7198,17 @@ def _infer_assign(ctx: _InferCtx, scope: _Scope, stmt: Assign) -> Assign:
         bind_ty = replace(bind_ty, value=TYPE_DYN)
         value = replace(value, ty=bind_ty)
 
+    published_scope = scope is ctx.globals and stmt.annotation is None
     new_targets = []
     for tgt in stmt.targets:
         if isinstance(tgt, Name):
             tgt_ident = _name_ident(tgt)
+            target_ty = bind_ty
+            if published_scope:
+                target_ty = _published_module_binding_type(ctx, tgt_ident, bind_ty)
             if tgt_ident is not None:
-                scope.update(tgt_ident, bind_ty)
-            new_targets.append(_with_ty(tgt, bind_ty))
+                scope.update(tgt_ident, target_ty)
+            new_targets.append(_with_ty(tgt, target_ty))
         elif (
             isinstance(tgt, TupleExpr)
             and isinstance(bind_ty, TupleType)
@@ -7211,6 +7225,8 @@ def _infer_assign(ctx: _InferCtx, scope: _Scope, stmt: Assign) -> Assign:
             sub_targets = []
             for sub, elem_ty in zip(tgt.elems, bind_ty.elems):
                 sub_ident = _name_ident(sub)
+                if published_scope:
+                    elem_ty = _published_module_binding_type(ctx, sub_ident, elem_ty)
                 if sub_ident is not None:
                     scope.update(sub_ident, elem_ty)
                 sub_targets.append(_with_ty(sub, elem_ty))
@@ -8862,6 +8878,41 @@ def _resolve_relative_module(
     return ".".join(base_parts)
 
 
+def _published_module_binding_type(ctx: _InferCtx, ident, ty: Type) -> Type:
+    """The type of an unannotated module-scope binding of ``ident``.
+
+    The export table publishes a computed binding as an object
+    (``FLAG = sys.implementation.name == "cpython"``), and importers load
+    ``.modvar.<module>.FLAG`` as that object, so an unboxed bool or float
+    slot here would be read as a pointer. Ints negotiate their slot through
+    ``box_int_abi`` and keep their inferred type.
+    """
+    if ident not in ctx.published_object_globals or isinstance(ty, IntType):
+        return ty
+    if _typeconf_storage_class(ty) == "object":
+        return ty
+    return TYPE_DYN
+
+
+def _published_object_module_globals(own_exports, module_name: str) -> set:
+    """Names this module exports as ``module_global`` in a ``PyObject*`` slot.
+
+    A re-exported entry names another module's slot and is skipped.
+    """
+    names = set()
+    if not isinstance(own_exports, dict):
+        return names
+    for export_name, info in own_exports.items():
+        if not isinstance(info, dict) or info.get("kind") != "module_global":
+            continue
+        if info.get("owning_module", module_name) != module_name:
+            continue
+        value_ty = _annotation_to_type(decode_type(info.get("value_ty", ("dyn",))))
+        if _typeconf_storage_class(value_ty) == "object":
+            names.add(export_name)
+    return names
+
+
 def _annotation_to_type(value) -> Type:
     """Normalize an annotation field (already-resolved Type or raw
     Expr) into a Type. Mirrors ``_InferCtx.resolve_annotation``."""
@@ -8881,6 +8932,7 @@ def infer_module(
     derived_class_map=None,
     unique_external_class_preload=None,
     contextual_host_params=None,
+    own_exports=None,
 ) -> Module:
     """Run type inference over an entire module and return a new ``Module``.
 
@@ -8908,6 +8960,10 @@ def infer_module(
     the synthetic ``L1CodeGen`` host type so helper modules can type
     ``host._fresh`` / ``host.builder`` without immediately falling to
     ``DynType``.
+
+    ``own_exports`` is this module's own entry of that table. A computed
+    top-level binding it publishes as an object keeps an object slot here
+    instead of an unboxed bool/float one, so importers' reads agree.
     """
 
     from pcc.frontends.python.async_context_lowering import lower_async_contexts
@@ -8918,6 +8974,7 @@ def infer_module(
         derived_class_map=derived_class_map,
         unique_external_class_preload=unique_external_class_preload,
         contextual_host_params=contextual_host_params,
+        own_exports=own_exports,
     )
     _prepopulate_module_scope(ctx, m)
     new_body = []

@@ -1408,6 +1408,7 @@ def compile_contextual_per_module_fallback_counts(
                     ast_mod,
                     mod_name,
                 ),
+                own_exports=native_exports.get(mod_name),
             )
             codegen = _L1CodeGen(
                 typed_mod,
