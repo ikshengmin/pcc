@@ -353,8 +353,8 @@ HOST_FILES = ("tests/python/test_worker_size_priors.py", PROCESS_TEST,
 # Reconcile source hashes and node identities before updating this receipt;
 # collection is not execution evidence and UNRUN is never counted as PASS.
 HOST_COUNTS = (
-    133, 3, 327, 0, 6, 29, 28, 7, 25, 49, 19, 21, 454, 17,
-    4, 5, 61, 67, 26, 13, 100, 55, 16, 136, 19, 117, 23, 55,
+    133, 3, 348, 0, 6, 29, 28, 7, 25, 49, 19, 21, 454, 17,
+    4, 5, 61, 67, 26, 13, 100, 76, 16, 136, 19, 117, 23, 55,
     89, 12, 51, 115, 34, 1, 17, 1, 8, 1, 9, 1, 8, 1,
     116, 43, 10, 1, 38, 43, 41, 46, 43, 31, 25, 43, 24, 6,
     44, 8, 1, 11, 153, 232, 9, 12, 3, 11, 30, 9, 76, 54,
