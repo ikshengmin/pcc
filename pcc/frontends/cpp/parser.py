@@ -156,6 +156,9 @@ class CppParser:
         self.types = ArithmeticTypes(target_triple)
         self.unevaluated_depth = 0
         self.instantiating_template = False
+        self.state_member_calls = {}
+        self.state_member_bodies = {}
+        self.state_pending_constructors = {}
 
     def parse(self, text, filename=""):
         self.scope = Scope()
@@ -180,6 +183,9 @@ class CppParser:
         self.function_projection_names = set()
         self.namespace_objects = []
         self.pending_construction_proofs = {}
+        self.state_member_calls = {}
+        self.state_member_bodies = {}
+        self.state_pending_constructors = {}
         self.pending_explicit_destruction_members = []
         self.direct_destruction_member_graph = None
         self.language_linkage = None
@@ -211,6 +217,8 @@ class CppParser:
             else self._instantiate_body(entry.value, entry.context),
         )
         instances = [item for item in instances if item is not None]
+        from pcc.frontends.cpp.construction_state import finish as finish_state_construction
+        finish_state_construction(self)
         from pcc.frontends.cpp.constructors import unbound_construction_proofs
         unbound_construction_proofs(self)
         from pcc.frontends.cpp.destructors import resolve_explicit_destruction_members

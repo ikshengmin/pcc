@@ -488,8 +488,12 @@ def instantiate_body(parser, context):
     declaration = deepcopy(context.declaration)
     declaration.definition_linkage = 'external_odr'
     symbol.defined = True
+    from pcc.frontends.cpp.construction_state import record_body
+    record_body(parser, symbol, body, context.this,
+                tuple((parameter.c_name, parameter.dtype) if parameter is not None else (None, None)
+                      for parameter in context.parameter_symbols), construction_calls)
     if getattr(symbol, 'constructor', False):
-        finish_construction_body(symbol, body, construction_calls, selected_destructors, symbol.coord)
+        finish_construction_body(parser, symbol, body, construction_calls, selected_destructors, symbol.coord)
     return c_ast.FuncDef(declaration, None, body, symbol.coord)
 
 

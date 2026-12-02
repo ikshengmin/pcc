@@ -131,6 +131,10 @@ def bind_defaulted_definitions(parser, definition):
             continue
         symbol.nonthrowing = True
         pending.function = c_ast.FuncDef(pending.declaration, None, body, pending.coord)
+        # Preserve the exact generated closed C1, not merely its noexcept
+        # flag, for any later member-state proof of this selected subobject.
+        from pcc.frontends.cpp.construction_state import record_body
+        record_body(parser, symbol, body, pending.this, (), construction_calls)
     # DMI binding, conversion and deletion checks belong to class completion.
     # [class.ctor]/7 does not, however, implicitly define an unused defaulted
     # C1. An eager projected body could introduce an otherwise absent extern

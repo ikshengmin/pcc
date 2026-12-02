@@ -390,14 +390,27 @@ def bind_constructor_body(parser, definition, symbol, parameter_scope, declarati
     finally:
         parser.scope = parent
         parser.member_function, parser.this_symbol, parser.return_type = previous_member, previous_this, previous_return
-    finish_construction_body(symbol, body, construction_calls, selected_destructors, coord)
+    from pcc.frontends.cpp.construction_state import record_body
+    params = tuple((param.name, dtype) for param, dtype in zip(
+        declaration.type.args.params[1:], symbol.parameters))
+    record_body(parser, symbol, body, this, params, construction_calls)
+    finish_construction_body(parser, symbol, body, construction_calls, selected_destructors, coord)
     return c_ast.FuncDef(declaration, None, body, coord)
 
 
-def finish_construction_body(symbol, body, construction_calls, selected_destructors, coord):
+def finish_construction_body(parser, symbol, body, construction_calls, selected_destructors, coord):
     """One effect owner for bound C1 definitions and replayed class Patterns."""
     closed = closed_construction_body(body, construction_calls)
     if selected_destructors and not closed:
+        from pcc.frontends.cpp.construction_state import defer_candidate
+        if not symbol.nonthrowing and defer_candidate(parser, symbol, body, coord):
+            # The original C1 obligation remains pending until the exact
+            # concrete instance bodies have been emitted and checked.
+            symbol.state_construction_pending = True
+            symbol.closed_construction_required = coord
+            register_pending_construction(parser, symbol)
+            symbol.closed_normal_body = False
+            return
         raise CppDiagnostic("cpp.unsupported.destructor-subobjects",
                             "unknown construction effects require partial member exception cleanup", coord)
     if symbol.nonthrowing and not closed:
@@ -551,7 +564,8 @@ def call_free_body(body):
 
 def pending_construction_body(selected):
     """A C1 whose body is bound later in this unit, not one already bound."""
-    return not hasattr(selected, "closed_construction_body") and not getattr(selected, "defined", False)
+    return (getattr(selected, "state_construction_pending", False)
+            or not hasattr(selected, "closed_construction_body") and not getattr(selected, "defined", False))
 
 
 def register_pending_construction(parser, selected):
