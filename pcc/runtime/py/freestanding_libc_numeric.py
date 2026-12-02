@@ -1868,6 +1868,57 @@ def pcc_log1p(value: float) -> float:
     return _acosh_log(u) + correction
 
 
+@c_abi_export("asinh")
+def pcc_asinh(value: float) -> float:
+    if _is_nan(value):
+        return _nan_result(value)
+    if _is_infinite(value) or value == 0.0:
+        return value
+    magnitude: float = _absolute(value)
+    result: float = magnitude
+    if magnitude < 2.2250738585072014e-308:
+        # The true correction is far below a subnormal ulp; the inexact
+        # product also observes underflow for a nonzero tiny result.
+        result = magnitude - magnitude * magnitude
+    elif magnitude < 3.725290298461914e-9:
+        result = magnitude
+    elif magnitude >= 268435456.0:
+        # O(x**-2) correction below a result ulp, with no overflowing square.
+        result = (_acosh_log(magnitude) + 0.6931471803691238) + 1.9082149292705877e-10
+    elif magnitude >= 2.0:
+        root: float = pcc_sqrt(1.0 + magnitude * magnitude)
+        result = _acosh_log(2.0 * magnitude + f64_div(1.0, root + magnitude))
+    else:
+        square: float = magnitude * magnitude
+        root: float = pcc_sqrt(1.0 + square)
+        result = pcc_log1p(magnitude + f64_div(square, 1.0 + root))
+    return pcc_copysign(result, value)
+
+
+@c_abi_export("atanh")
+def pcc_atanh(value: float) -> float:
+    if _is_nan(value):
+        return _nan_result(value)
+    magnitude: float = _absolute(value)
+    if magnitude > 1.0:
+        return _math_invalid(value)
+    if magnitude == 1.0:
+        return _math_divzero(f64_signbit(value))
+    if value == 0.0:
+        return value
+    result: float = magnitude
+    if magnitude < 2.2250738585072014e-308:
+        result = magnitude + magnitude * magnitude
+    elif magnitude < 3.725290298461914e-9:
+        result = magnitude
+    elif magnitude < 0.5:
+        twice: float = 2.0 * magnitude
+        result = 0.5 * pcc_log1p(twice + f64_div(twice * magnitude, 1.0 - magnitude))
+    else:
+        result = 0.5 * pcc_log1p(f64_div(2.0 * magnitude, 1.0 - magnitude))
+    return pcc_copysign(result, value)
+
+
 @c_abi_export("acosh")
 def pcc_acosh(value: float) -> float:
     if _is_nan(value):

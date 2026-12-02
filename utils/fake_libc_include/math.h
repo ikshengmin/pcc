@@ -77,6 +77,8 @@ double atan(double x);
 double asin(double x);
 double acos(double x);
 double acosh(double x);
+double asinh(double x);
+double atanh(double x);
 
 /* Owned normalized binary64 cube root. */
 double cbrt(double x);
