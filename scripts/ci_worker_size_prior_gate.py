@@ -561,8 +561,18 @@ def verify_pytest(directory, expected, file_counts=None, *, collection_witness=F
         assert all(any(node.startswith(path + "::") for path in expected) for node in inventory)
     reports = [r for r in rows if r["event"] == "report"]
     assert len(reports) == 3 * len(nodes)
+    # Preserve report order within each node, including worker interleavings.
+    # Ordinary pytest nodeids are exact strings: index them once instead of
+    # scanning all 3N reports for each of the N collected nodes. Keep the
+    # historical equality path for atypical JSON values in malformed receipts.
+    by_node = None
+    if all(type(node) is str for node in nodes) and all(type(r["nodeid"]) is str for r in reports):
+        by_node = {}
+        for report in reports:
+            by_node.setdefault(report["nodeid"], []).append(report)
     for node in nodes:
-        actual = [r for r in reports if r["nodeid"] == node]
+        actual = ([r for r in reports if r["nodeid"] == node]
+                  if by_node is None else by_node.get(node, []))
         assert [r["when"] for r in actual] == ["setup", "call", "teardown"]
         assert all(r["outcome"] == "passed" and "wasxfail" not in r for r in actual)
     finish = [r for r in rows if r["event"] == "finish"]

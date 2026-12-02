@@ -841,6 +841,33 @@ def test_exact_six_worker_reports_are_required(tmp_path, nodes, summary, monkeyp
     assert gate.verify_pytest(tmp_path, [node.split("::")[0] for node in nodes],
                               [1] * len(nodes)) == nodes
 
+    # Real xdist workers can interleave their reports. Preserve per-node phase
+    # order and reject a duplicate, foreign ID, reordered phase, failure, or
+    # xfail marker without changing either node inventory or six-worker count.
+    interleaved = reports(tmp_path, nodes)
+    interleaved[2:-1] = sorted(interleaved[2:-1], key=lambda row:
+                            ("setup", "call", "teardown").index(row["when"]))
+    put(tmp_path, interleaved)
+    assert gate.verify_pytest(tmp_path, nodes) == nodes
+    for fault in ("reorder", "duplicate-phase", "foreign-node", "foreign-json-list",
+                  "missing-nodeid", "failed-call", "xfail"):
+        invalid = copy.deepcopy(interleaved)
+        first_setup = next(row for row in invalid if row["event"] == "report"
+                           and row["nodeid"] == nodes[0] and row["when"] == "setup")
+        first_call = next(row for row in invalid if row["event"] == "report"
+                          and row["nodeid"] == nodes[0] and row["when"] == "call")
+        if fault == "reorder":
+            first_setup["when"], first_call["when"] = first_call["when"], first_setup["when"]
+        elif fault == "duplicate-phase": first_call["when"] = "setup"
+        elif fault == "foreign-node": first_call["nodeid"] = "foreign.py::missing"
+        elif fault == "foreign-json-list": first_call["nodeid"] = [nodes[0]]
+        elif fault == "missing-nodeid": del first_call["nodeid"]
+        elif fault == "failed-call": first_call["outcome"] = "failed"
+        elif fault == "xfail": first_call["wasxfail"] = ""
+        put(tmp_path, invalid)
+        with pytest.raises(KeyError if fault == "missing-nodeid" else AssertionError):
+            gate.verify_pytest(tmp_path, nodes)
+
     from tests import conftest as test_gates
 
     # Extend this existing execution node, preserving the canonical HOST_COUNTS.
