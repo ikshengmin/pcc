@@ -8,7 +8,13 @@
   "upstream_archive_sha256": null,
   "license_expression": "BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0",
   "source_only_license_note": "Additional source-tool licenses apply, including Apache-2.0 for vendored Meson; retain all files in the pinned tree.",
-  "requirements": {"c": "c11", "cxx": "c++17", "meson": ">=1.8.3", "cython": ">=3.0.6", "meson-python": ">=0.18.0"},
+  "requirements": {
+    "c": "c11",
+    "cxx": "c++17",
+    "meson": ">=1.8.3",
+    "cython": ">=3.0.6",
+    "meson-python": ">=0.18.0"
+  },
   "translation_units": {
     "c": "numpy/_core/src/multiarray/alloc.c",
     "cxx": "numpy/_core/src/npymath/halffloat.cpp"
@@ -33,6 +39,14 @@
     "numpy/_core/code_generators/genapi.py": "731e5abacb2755ddc9235c1353d22ad701628b6c8607c4a76fc9f149a43dd9c2",
     "numpy/_core/code_generators/numpy_api.py": "a46c9ed5f9fa1b5f8f4b19c1eca90bdb24947cc6f93a0f31fd0a584f3de8b7a3",
     "numpy/distutils/conv_template.py": "17ee2f9247c08c26fe7cdefd598ad75f704c1cca2240ef96daed3dab5d8e3ee2",
-    "vendored-meson/meson/COPYING": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    "vendored-meson/meson/COPYING": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+    "numpy/_core/config.h.in": "d94e33715823f7d3ab94f2c884b0358a6fe188ca4e2168f0f624e2049e69a983",
+    "numpy/meson.build": "9365ce53fa629ce9552d60f27e844ae8d586d00dcf16448f7287cc27aa4c4bce",
+    "numpy/_core/feature_detection_stdio.h": "70b19e346335f7dbd77939da90501f42e42ad7be109e9a2d07c8a550ebb21316",
+    "numpy/_core/feature_detection_misc.h": "4f521f59f9bb09d754e077970ffa9ed08695f84f49028273b0bf454795b8466b",
+    "meson_cpu/meson.build": "910959ed10e37c34ebcdaa9ba458cac4f3f588962d99e062a2e4150bb2d83174",
+    "meson_cpu/main_config.h.in": "9488074a59db580cc9ad965be4f6cdcd4e2368f6ce86f95eb22f5a3707f8d5ae",
+    "numpy/_core/src/common/templ_common.h.src": "eb8c8a49107384864ad08bc16cffc9b663d2881e5cf3e1a063364728eeb190be",
+    "numpy/_build_utils/process_src_template.py": "76ddfb2aa547f604cbe28aaaa101c74ea6a049a64996ed3f0c6c90f1645e8fd3"
   }
 }

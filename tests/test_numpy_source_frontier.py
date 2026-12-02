@@ -462,3 +462,153 @@ def test_numpy_api_failure_never_exposes_generated_include(tmp_path, original_nu
     assert result is None and report["status"] == "BLOCKED"
     assert report["production_qualified"] is False
     assert not (tmp_path/"multiarray-api").exists()
+
+
+from scripts import numpy_private_config_plan as private
+
+def private_config_inputs():
+    lock = manifest()
+    return frontier.ROOT / lock['directory'], lock
+
+
+def test_private_config_stock_probe_inventory_never_qualifies():
+    source, manifest = private_config_inputs()
+    planned = private.plan(source, manifest)
+    rows = planned['probes']
+    assert len(rows) == 134
+    required = [row for row in rows if row['mandatory']]
+    assert len(required) == 47
+    assert sum(row['kind'] == 'function' for row in required) == 46
+    assert [row['name'] for row in required if row['kind'] == 'run'] == ['longdouble']
+    assert len({(row['kind'], row['name'], row.get('define')) for row in rows}) == len(rows)
+    for row in rows:
+        assert isinstance(row['source'], str) and row['source']
+    assert planned['mode'] == 'SOURCE_ONLY_UNRUN'
+    assert planned['production_qualified'] is False
+    assert planned['cpu_values']['WITH_CPU_BASELINE_N'] == 0
+    assert planned['cpu_values']['WITH_CPU_DISPATCH_N'] == 0
+
+
+def test_private_config_plan_rejects_manifest_pin_drift():
+    source, manifest = private_config_inputs()
+    manifest['sha256']['numpy/_core/config.h.in'] = hashlib.sha256(b'other').hexdigest()
+    with pytest.raises(ValueError, match='source pin missing or mismatched'):
+        private.plan(source, manifest)
+
+
+def test_private_config_plan_rejects_input_byte_drift(tmp_path):
+    source, manifest = private_config_inputs()
+    for name in private.PINS:
+        p = tmp_path / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes((source / name).read_bytes())
+    p = tmp_path / 'numpy/_core/config.h.in'
+    p.write_bytes(p.read_bytes() + b'\n')
+    with pytest.raises(ValueError, match='source pin mismatch'):
+        private.plan(tmp_path, manifest)
+
+
+def test_private_config_plan_rejects_symlink(tmp_path):
+    source, manifest = private_config_inputs()
+    for name in private.PINS:
+        p = tmp_path / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes((source / name).read_bytes())
+    p = tmp_path / 'numpy/_core/config.h.in'
+    p.unlink()
+    p.symlink_to(source / 'numpy/_core/config.h.in')
+    with pytest.raises(ValueError, match='original regular file'):
+        private.plan(tmp_path, manifest)
+
+
+def test_private_config_without_explicit_archive_never_calls_compiler(tmp_path):
+    from scripts import numpy_source_private_config as private_producer
+    source, lock = private_config_inputs()
+    report = {}
+    def forbidden(*a, **k):
+        pytest.fail('private configuration launched without an explicit archive')
+    value = private_producer.produce(source, lock, tmp_path, [], runtime_archive=None,
+                                     run=forbidden, env={}, cwd=tmp_path, timeout=90,
+                                     rss_limit=1024**3, report=report, interpreter='/owned/python')
+    assert value is None and report['status'] == 'BLOCKED'
+    assert not (tmp_path/'private-config').exists()
+    assert report['production_qualified'] is False
+
+
+def test_private_config_mandatory_proof_failure_never_exposes_headers(tmp_path, monkeypatch):
+    from scripts import numpy_source_private_config as private_producer
+    source, lock = private_config_inputs()
+    monkeypatch.setattr(private_producer, 'host_supported', lambda: True)
+    monkeypatch.setattr(private_producer, 'admission', lambda archive: {'archive': str(archive)})
+    report = {}
+    def failed(command, **kwargs):
+        assert 0 < kwargs['timeout'] <= private_producer.PROOF_SECONDS < 90
+        assert kwargs['rss_limit'] == 1024**3
+        assert command[command.index('--worker') + 4] == '/owned/archive.a'
+        raise subprocess.CalledProcessError(1, command)
+    assert private_producer.produce(source, lock, tmp_path, ['/owned/headers'],
+                                    runtime_archive='/owned/archive.a', run=failed, env={}, cwd=tmp_path,
+                                    timeout=90, rss_limit=1024**3, report=report, interpreter='/owned/python') is None
+    assert report['status'] == 'BLOCKED' and report['production_qualified'] is False
+    assert 'values' not in report and not (tmp_path/'private-config').exists()
+
+
+def test_private_config_rejects_incomplete_proof_before_any_value(tmp_path):
+    from scripts import numpy_source_private_config as private_producer
+    source, lock = private_config_inputs()
+    with pytest.raises(ValueError, match='incomplete stock private config proof'):
+        private_producer.validated_values(private.plan(source, lock), [], tmp_path, tmp_path)
+
+
+def test_original_stock_templ_common_render_contains_unchanged_template_provenance(tmp_path):
+    import sys
+    from scripts import numpy_source_templates as template
+    source, lock = private_config_inputs()
+    report = {}
+    def run(command, **kwargs):
+        assert 0 < kwargs['timeout'] <= template.PROOF_SECONDS
+        assert kwargs['rss_limit'] == 1024**3
+        subprocess.run(command, cwd=kwargs['cwd'], env=kwargs['env'], check=True,
+                       timeout=kwargs['timeout'], capture_output=True)
+        return {'command': command}
+    result = template.produce(source, lock, tmp_path, run=run, env=dict(os.environ),
+                              cwd=tmp_path, timeout=90, rss_limit=1024**3,
+                              report=report, interpreter=sys.executable)
+    assert result == tmp_path / 'stock-templates'
+    assert report['status'] == 'STOCK_HEADER_EMITTED' and report['production_qualified'] is False
+    payload = (result/'templ_common.h').read_bytes()
+    assert hashlib.sha256(payload).hexdigest() == report['generated_sha256']['templ_common.h']
+    template.validate_render(payload, source)
+    with pytest.raises(ValueError, match='render is incomplete'):
+        template.validate_render(payload.replace(b'npy_mul_with_overflow_ulonglong', b'gone'), source)
+
+
+def test_stock_template_failure_never_exposes_header(tmp_path):
+    from scripts import numpy_source_templates as template
+    source, lock = private_config_inputs()
+    report = {}
+    def failed(command, **kwargs):
+        raise subprocess.CalledProcessError(1, command)
+    assert template.produce(source, lock, tmp_path, run=failed, env={}, cwd=tmp_path,
+                            timeout=90, rss_limit=1024**3, report=report, interpreter='/owned/python') is None
+    assert report['status'] == 'BLOCKED' and report['production_qualified'] is False
+    assert not (tmp_path/'stock-templates').exists()
+
+
+def test_stock_numpy_tu_flags_follow_original_distinct_meson_targets(monkeypatch):
+    from scripts import numpy_source_config as config
+    monkeypatch.setattr(config, "host_supported", lambda: True)
+    source, lock = private_config_inputs()
+    c = frontier.stock_tu_cpp_args(source, lock, "c", lock["translation_units"]["c"])
+    cxx = frontier.stock_tu_cpp_args(source, lock, "cxx", lock["translation_units"]["cxx"])
+    assert c == ("-DNPY_INTERNAL_BUILD", "-DHAVE_NPY_CONFIG_H", "-D_FILE_OFFSET_BITS=64",
+                 "-D_LARGEFILE_SOURCE=1", "-D_LARGEFILE64_SOURCE=1")
+    assert cxx == ()
+    cmd = frontier.compile_command(source/lock["translation_units"]["c"], Path("out.o"), [],
+                                   interpreter="/owned/python", cpp_args=c)
+    assert [arg for arg in cmd if arg.startswith("--cpp-arg=")] == ["--cpp-arg="+flag for flag in c]
+    with pytest.raises(ValueError, match="unrecognized original"):
+        frontier.stock_tu_cpp_args(source, lock, "cxx", lock["translation_units"]["c"])
+    lock["sha256"]["numpy/meson.build"] = "0"*64
+    with pytest.raises(ValueError, match="source pin mismatch"):
+        frontier.stock_tu_cpp_args(source, lock, "c", lock["translation_units"]["c"])

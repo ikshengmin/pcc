@@ -12,7 +12,8 @@ from pcc.backend.x86_64_asm_driver import assemble_file
 from pcc.driver.project import TranslationUnit
 from pcc.frontends.c.codegen.c_declaration_state import CodegenError
 from pcc.frontends.c.evaluator.c_evaluator import CEvaluator
-from tests.python.test_freestanding_inverse_trig import TARGETS, _owned_c, _stock_template
+from tests.python.test_freestanding_inverse_trig import TARGETS, _numeric, _owned_c, _stock_template
+from tests.python.test_freestanding_complex_trig import COMPLEX_DEPS, PRIVATE_SERVICES, ERRNO_SINK
 from tests.owned_runtime_c_fixture import runtime_ir
 from pcc.backend.owned_object_emit import emit_owned_object
 
@@ -52,7 +53,13 @@ def test_direct_double_complex_actual_provider_and_c_caller(tmp_path,target):
     obj=parse_relocatable(provider)
     defined={s.name for s in obj.symbols if s.section_index}
     undefined={s.name for s in obj.symbols if s.name and not s.section_index}
-    assert {"creal","cimag","conj"}<=defined and not undefined
+    assert {"creal","cimag","conj"}<=defined and undefined == COMPLEX_DEPS
+    # The same complete original provider now owns the six complex trig
+    # functions; retain exact private dependency accounting on both targets.
+    _, numeric = _numeric(tmp_path, target)
+    numeric_obj = parse_relocatable(numeric)
+    assert PRIVATE_SERVICES <= {s.name for s in numeric_obj.symbols if s.section_index}
+    assert {s.name for s in numeric_obj.symbols if s.name and not s.section_index} == {"pcc_errno_set"}
     assert "{ double, double }" in text
     payload=_owned_c(CALLER,"component-caller.c",target)
     obj=parse_relocatable(payload)
@@ -166,18 +173,22 @@ exit:
 @pytest.mark.pcc_gate(probe=lambda:sys.platform.startswith("linux") and platform.machine() in ("x86_64","amd64"))
 def test_direct_complex_bidirectional_independent_native_and_stock_link(tmp_path,monkeypatch):
     _,provider=_provider(tmp_path,TARGETS[0])
+    _,numeric=_numeric(tmp_path,TARGETS[0])
     with monkeypatch.context() as strict:
         def forbidden(*args,**kwargs):pytest.fail("owned complex route used host tools")
         strict.setattr(subprocess,"Popen",forbidden)
         caller=_owned_c(CALLER,"component-caller.c")
         bridge=_owned_c(HOST_BRIDGE,"host-bridge.c")
+        # Existing test-only errno observer; all numerical code is the real
+        # owned freestanding numeric sibling, never a stub or system libm.
+        errno=_owned_c(ERRNO_SINK,"component-errno-observer.c")
         startup=emit_relocatable(assemble_file(STARTUP))
-        image=link_static_executable([parse_relocatable(x) for x in (startup,caller,provider)])
+        image=link_static_executable([parse_relocatable(x) for x in (startup,caller,provider,numeric,errno)])
         for func in ("creal","cimag","conj"):
             source=_stock_template().format(prefix="#include <complex.h>",func=func)
             stock=_owned_c(source,"stock_"+func+".c")
             stock_start=emit_relocatable(assemble_file(".intel_syntax noprefix\n.text\n.globl _start\n_start:\n call main\n mov edi,eax\n mov eax,60\n syscall\n"))
-            stock_image=link_static_executable([parse_relocatable(x) for x in (stock_start,stock,provider)])
+            stock_image=link_static_executable([parse_relocatable(x) for x in (stock_start,stock,provider,numeric,errno)])
             (tmp_path/("stock_"+func)).write_bytes(stock_image)
     static=tmp_path/"owned-complex"
     static.write_bytes(image);static.chmod(0o755)
@@ -187,13 +198,50 @@ def test_direct_complex_bidirectional_independent_native_and_stock_link(tmp_path
     # neither the owned static output nor Meson proof used the host compiler.
     cc=shutil.which("gcc")
     assert cc is not None
-    for name,payload in (("provider.o",provider),("caller.o",caller),("bridge.o",bridge)):
+    for name,payload in (("provider.o",provider),("caller.o",caller),("bridge.o",bridge),
+                         ("numeric.o",numeric),("errno.o",errno)):
         (tmp_path/name).write_bytes(payload)
     source=tmp_path/"reference.c";source.write_text(HOST_REFERENCE)
     exe=tmp_path/"reference"
     built=subprocess.run([cc,"-std=c17","-pedantic-errors","-fno-builtin","-O0",str(source),
-        str(tmp_path/"provider.o"),str(tmp_path/"caller.o"),str(tmp_path/"bridge.o"),"-o",str(exe)],
+        str(tmp_path/"provider.o"),str(tmp_path/"caller.o"),str(tmp_path/"bridge.o"),
+        str(tmp_path/"numeric.o"),str(tmp_path/"errno.o"),"-o",str(exe)],
         capture_output=True,timeout=30)
     assert built.returncode==0,(built.stdout,built.stderr)
     result=subprocess.run([str(exe)],capture_output=True,timeout=20)
     assert (result.returncode,result.stdout,result.stderr)==(0,b"COMPLEX_ABI_121_PASS\n",b"")
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_unused_complex_typedef_chain_preserves_ordinary_c_execution_shape(tmp_path, target):
+    source = """#include <complex.h>
+    typedef double _Complex npy_cdouble;
+    typedef float _Complex npy_cfloat;
+    typedef long double _Complex npy_clongdouble;
+    typedef npy_cdouble npy_complex128;
+    typedef npy_cfloat npy_complex64;
+    typedef npy_clongdouble npy_complex256;
+    int ordinary(void) { return 42; }
+    """
+    payload = _owned_c(source, "unused-complex-typedef.c", target)
+    obj = parse_relocatable(payload)
+    names = {s.name for s in obj.symbols if s.name and s.section_index}
+    assert "ordinary" in names
+    # The original typedefs do not emit externally addressable objects.
+    assert not any(name.startswith("npy_c") for name in names)
+
+
+@pytest.mark.parametrize("source", [
+    "typedef float _Complex C; C value;",
+    "typedef long double _Complex C; typedef C A; A *p;",
+    "typedef double _Complex C; C f(C z){return z;}",
+    "typedef float _Complex C; int f(void){return sizeof(C);}",
+    "typedef float _Complex C; int f(void){if(0){C z;}return 2;}",
+    "typedef double _Complex C; struct S { C z; };",
+    "int f(void){typedef float _Complex C;return 1;}",
+])
+def test_complex_typedef_value_routes_remain_fail_closed(source):
+    evaluator = CEvaluator(target_triple=TARGETS[0], backend="self")
+    with pytest.raises(CodegenError, match="C complex types are not implemented"):
+        evaluator.compile_translation_units([TranslationUnit("unsupported.c",None,source)],
+            use_compile_cache=False,use_system_cpp=False,frontend_opt_level=2)

@@ -3,9 +3,9 @@
 
 The host-PCC lane compiles two complete unchanged upstream translation units,
 including their original headers. It is intentionally independent of native
-pcc1 readiness. Generated public configuration is a separate, bounded compile-only source
-proof; remaining generated inputs are still an input frontier, not language
-coverage. No typedef extraction, source rewriting, host cc or C++ stdlib is used.
+pcc1 readiness. Public configuration, explicit admitted-runtime private
+configuration and original stock template/API generation are bounded
+development proofs, not language or whole-project coverage. No typedef extraction, source rewriting, host cc or C++ stdlib is used.
 The production stages stay separate and cannot be promoted by this lane.
 """
 from __future__ import annotations
@@ -228,18 +228,62 @@ def environment(root, out):
     return env
 
 
-def compile_command(source, output, includes, *, interpreter):
+def stock_tu_cpp_args(source, manifest, language, relative):
+    """Authenticate the original Linux Meson target-specific macro arguments.
+
+    alloc.c is built by _multiarray_umath with c_args_common. The npymath
+    static library's halffloat.cpp uses staticlib_cppflags instead; do not
+    accidentally apply the internal extension macro to that different TU.
+    These are the stock preprocessor macros, not a complete Meson build.
+    """
+    from scripts.numpy_source_config import _input, host_supported
+    if not host_supported():
+        raise ValueError("stock NumPy source macro proof requires Linux x86-64")
+    core = _input(source, manifest, "numpy/_core/meson.build").decode()
+    build = _input(source, manifest, "numpy/meson.build").decode()
+    if language == "c" and relative == "numpy/_core/src/multiarray/alloc.c":
+        common = "c_args_common = [\n  '-DNPY_INTERNAL_BUILD',\n  '-DHAVE_NPY_CONFIG_H',\n  cflags_large_file_support,\n]"
+        large = ("cflags_large_file_support = []\nif host_machine.system() == 'aix'\n"
+                 "  cflags_large_file_support += '-D_LARGE_FILES'\nelse\n"
+                 "  cflags_large_file_support += [\n    '-D_FILE_OFFSET_BITS=64',\n"
+                 "    '-D_LARGEFILE_SOURCE=1',\n    '-D_LARGEFILE64_SOURCE=1',\n  ]\nendif")
+        if (core.count(common) != 1 or build.count(large) != 1
+                or "src_multiarray = multiarray_gen_headers + [" not in core
+                or "'src/multiarray/alloc.c'," not in core.split("src_multiarray = multiarray_gen_headers + [", 1)[1].split("\n]", 1)[0]
+                or "py.extension_module('_multiarray_umath'," not in core):
+            raise ValueError("stock multiarray macro route changed")
+        target = core.split("py.extension_module('_multiarray_umath',", 1)[1].split("\n)", 1)[0]
+        if "src_multiarray," not in target or "c_args: c_args_common," not in target:
+            raise ValueError("stock alloc.c extension target changed")
+        return ("-DNPY_INTERNAL_BUILD", "-DHAVE_NPY_CONFIG_H", "-D_FILE_OFFSET_BITS=64",
+                "-D_LARGEFILE_SOURCE=1", "-D_LARGEFILE64_SOURCE=1")
+    if language == "cxx" and relative == "numpy/_core/src/npymath/halffloat.cpp":
+        if ("staticlib_cppflags = []" not in core
+                or "npymath_sources = [" not in core
+                or "'src/npymath/halffloat.cpp'," not in core.split("npymath_sources = [", 1)[1].split("\n]", 1)[0]
+                or "npymath_lib = static_library('npymath'," not in core):
+            raise ValueError("stock npymath macro route changed")
+        target = core.split("npymath_lib = static_library('npymath',", 1)[1].split("\n)", 1)[0]
+        if "npymath_sources," not in target or "cpp_args: staticlib_cppflags," not in target:
+            raise ValueError("stock halffloat.cpp static-library target changed")
+        return ()
+    raise ValueError("unrecognized original NumPy translation unit macro route")
+
+
+def compile_command(source, output, includes, *, interpreter, cpp_args=()):
     return [str(interpreter), "-m", "pcc", "--backend=self", "--no-cache", "--emit-obj", str(output),
-            *("--cpp-arg=-I" + str(path) for path in includes), str(source)]
+            *("--cpp-arg=-I" + str(path) for path in includes),
+            *("--cpp-arg=" + flag for flag in cpp_args), str(source)]
 
 
-def attempt_host_units(root, manifest, out, report):
+def attempt_host_units(root, manifest, out, report, *, runtime_archive=None):
     from pcc.package.build_exec import (
         _materialize_pcc_capi_include,
         _pcc_runtime_include_dir,
     )
     from scripts.platform_process_watchdog import run
-    from scripts import numpy_source_config, numpy_source_api
+    from scripts import (numpy_source_config, numpy_source_api, numpy_source_private_config,
+                         numpy_source_templates)
 
     source = source_path(root, manifest["directory"])
     capi = _materialize_pcc_capi_include(out / "headers", execute=True)
@@ -269,20 +313,58 @@ def attempt_host_units(root, manifest, out, report):
         )
         if api is not None:
             includes.insert(3, api)
+    private = templates = None
+    private_report, template_report = {}, {}
+    report["host_pcc_generated_private_config"] = private_report
+    report["host_pcc_generated_templates"] = template_report
+    if generated is not None:
+        # Optional explicit archive is independently admitted by the private
+        # config producer. The ordinary five-minute source lane has none.
+        private = numpy_source_private_config.produce(
+            source, manifest, out, includes, runtime_archive=runtime_archive,
+            run=run, env=env, cwd=root, timeout=TIMEOUT, rss_limit=RSS_LIMIT,
+            report=private_report, interpreter=sys.executable,
+        )
+        if private is not None:
+            includes.insert(3, private)
+        templates = numpy_source_templates.produce(
+            source, manifest, out, run=run, env=env, cwd=root, timeout=TIMEOUT,
+            rss_limit=RSS_LIMIT, report=template_report, interpreter=sys.executable,
+        )
+        if templates is not None:
+            includes.insert(3, templates)
+    else:
+        for generated_report in (private_report, template_report):
+            generated_report.update(status="BLOCKED", production_qualified=False,
+                                    reason="proved public config prerequisite absent")
+    generated_names = []
+    if generated is not None:
+        generated_names.append("proved public _numpyconfig.h")
+    if api is not None:
+        generated_names.append("original stock multiarray API")
+    if private is not None:
+        generated_names.append("proved stock private and scalar CPU config")
+    if templates is not None:
+        generated_names.append("original stock templ_common.h")
     for language, relative in manifest["translation_units"].items():
         unit = source_path(source, relative)
         output = out / (language + ".o")
         row = {"language": language, "source": relative, "sha256": digest(unit),
                "mode": "host-pcc/self/object-only/development", "status": "UNRUN",
-               "generated_inputs": ("proved public _numpyconfig.h and original stock multiarray API; private config and other generated inputs absent"
-                   if api is not None else "proved public _numpyconfig.h only; private config and other generated inputs absent"
-                   if generated is not None else "none; clean original source and owned PCC C-API headers"),
+               "generated_inputs": ", ".join(generated_names) if generated_names else
+                   "none; clean original source and owned PCC C-API headers",
                "target_build_qualified": False, "object_emitted": False}
         if generated is not None:
             row["public_config_sha256"] = config_report["header_sha256"]
         if api is not None:
             row["multiarray_api_sha256"] = api_report["generated_sha256"]["__multiarray_api.h"]
-        row["command"] = compile_command(unit, output, includes, interpreter=sys.executable)
+        if private is not None:
+            row["private_config_sha256"] = private_report["generated_sha256"]
+        if templates is not None:
+            row["stock_template_sha256"] = template_report["generated_sha256"]
+        row["stock_compile_flags"] = list(stock_tu_cpp_args(source, manifest, language, relative))
+        row["command"] = compile_command(unit, output, includes, interpreter=sys.executable,
+                                         cpp_args=row["stock_compile_flags"])
         row["log"] = str(out / (language + ".log"))
         report["host_pcc_development"].append(row)
         try:
@@ -309,6 +391,10 @@ def attempt_host_units(root, manifest, out, report):
             if api is not None and any(digest(api / name) != expected
                                        for name, expected in api_report["generated_sha256"].items()):
                 raise ValueError("compiler changed original stock generated API outputs")
+            for path, generated_report in ((private, private_report), (templates, template_report)):
+                if path is not None and any(digest(path / name) != expected
+                                            for name, expected in generated_report["generated_sha256"].items()):
+                    raise ValueError("compiler changed generated private stock header")
 
 
 def check_native(compiler, receipt_path, report):
@@ -335,9 +421,13 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--host-pcc-development", action="store_true")
+    parser.add_argument("--runtime-archive", type=Path,
+                        help="optional strictly admitted archive for bounded host private config probes")
     parser.add_argument("--pcc1", type=Path)
     parser.add_argument("--bootstrap-receipt", type=Path)
     args = parser.parse_args(argv)
+    if args.runtime_archive is not None and not args.host_pcc_development:
+        parser.error("--runtime-archive requires --host-pcc-development")
     out = args.output_dir.resolve()
     # Fresh output prevents stale .o/receipt reuse and keeps original sources intact.
     if out.exists():
@@ -354,7 +444,7 @@ def main(argv=None):
         report["compiler_source"] = source_identity(allow_dirty=True)
         check_native(args.pcc1, args.bootstrap_receipt, report)
         if args.host_pcc_development:
-            attempt_host_units(ROOT, manifest, out, report)
+            attempt_host_units(ROOT, manifest, out, report, runtime_archive=args.runtime_archive)
         after = verify_source(ROOT, manifest)
         if after != report["source"]:
             raise ValueError("NumPy source changed during frontier")

@@ -165,10 +165,63 @@ def _check_body(definition, signature, functions, admitted):
         _reject(definition)
 
 
+
+def _admit_unused_file_scope_typedefs(ast, admitted):
+    """Keep genuine complex typedef spellings without admitting value uses.
+
+    CCodegen.codegen_Typedef records a TypeDecl/IdentifierType alias as its
+    original AST and spelling; it does not project this declaration to an
+    IR value. Thus a file-scope unused alias chain is a type declaration,
+    not a claim about unsupported float/long-double complex value ABI.
+    Reject every use outside this exact chain before AST passes can erase it.
+    """
+    from pcc.frontends.c.c_abi_layout import complex_real_type_names
+    aliases = set()
+    alias_nodes = set()
+    definitions = set()
+    for ext in ast.ext:
+        if not isinstance(ext, c_ast.Typedef):
+            continue
+        decl = ext.type
+        if (not isinstance(decl, c_ast.TypeDecl)
+                or not isinstance(decl.type, c_ast.IdentifierType)):
+            continue
+        names = decl.type.names
+        raw = "_Complex" in names
+        chained = len(names) == 1 and names[0] in aliases
+        if not raw and not chained:
+            continue
+        if (not ext.name or ext.name in aliases or ext.quals or decl.quals
+                or ext.attributes or tuple(ext.storage) != ("typedef",)):
+            _reject(ext)
+        if raw:
+            try:
+                complex_real_type_names(names)
+            except ValueError:
+                _reject(ext)
+            admitted.add(id(decl.type))
+        aliases.add(ext.name)
+        alias_nodes.add(id(decl.type))
+        definitions.add(id(ext))
+    if not aliases:
+        return
+    for node in _nodes(ast):
+        # Ordinary variable shadowing is not needed for this deliberately
+        # bounded declaration-only route; fail closed rather than mistaking
+        # such an identifier for a proved unused type.
+        if (isinstance(node, (c_ast.Typedef, c_ast.Decl))
+                and node.name in aliases and id(node) not in definitions):
+            _reject(node)
+        if (isinstance(node, c_ast.IdentifierType) and any(name in aliases for name in node.names)
+                and id(node) not in alias_nodes):
+            _reject(node)
+
+
 def admit_direct_complex_unit(ast, complex_types, target):
     if target not in TARGETS:
         _reject(complex_types[0])
     admitted = set()
+    _admit_unused_file_scope_typedefs(ast, admitted)
     functions = {}
     for ext in ast.ext:
         decl = ext.decl if isinstance(ext, c_ast.FuncDef) else ext

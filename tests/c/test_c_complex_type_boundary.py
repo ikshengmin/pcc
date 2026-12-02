@@ -2,8 +2,9 @@
 
 C11 N1570 6.2.5p13: a complex type has the representation and alignment
 of a two-element array of its corresponding real type. Direct builtin
-sizeof/alignof are supported; no complex value, declaration, call ABI,
-or NumPy generated-header admission is claimed.
+sizeof/alignof are supported. An unused file-scope typedef declaration
+may retain its original source spelling; no additional complex value or
+call ABI is claimed.
 """
 from pathlib import Path
 import platform
@@ -90,6 +91,21 @@ SOURCES = (
 @pytest.mark.parametrize("name,source", SOURCES, ids=[row[0] for row in SOURCES])
 def test_complex_rejected_by_public_owner_before_ast_passes(name, source, tmp_path, monkeypatch):
     from pcc.frontends.c.passes import PassPipeline
+    if name == "typedef-unused":
+        # Preserve this historical node ID but flip its stale assertion:
+        # declaration-only file-scope aliases are now explicitly admitted.
+        from pcc.backend.owned_object_emit import emit_owned_object
+        from pcc.backend.elf_x86_64 import parse_relocatable
+        path = tmp_path / (name + ".c")
+        path.write_text(source)
+        compiler = CEvaluator(backend="self", target_triple=TARGET)
+        units = compiler.compile_translation_units(
+            [TranslationUnit(path.name, str(path), source)],
+            use_system_cpp=False, use_compile_cache=False, frontend_opt_level=2)
+        obj = parse_relocatable(emit_owned_object(units[0][1], TARGET))
+        assert "f" in {symbol.name for symbol in obj.symbols if symbol.section_index}
+        assert not any(symbol.name == "Value" for symbol in obj.symbols)
+        return
     # A dead declaration must be denied before an optimization can drop it.
     def forbidden(*args, **kwargs):
         pytest.fail("complex type reached AST optimization")
@@ -109,6 +125,12 @@ def test_complex_rejected_by_direct_codegen_owner(name, source):
     ast = make_c_parser().parse(source, name + ".c")
     generator = CCodeGenerator(translation_unit_name=name + ".c")
     generator.set_target_text(TARGET, "")
+    if name == "typedef-unused":
+        generator.generate_code(ast)
+        # The alias is still a genuine C declaration, not a fake scalar.
+        declared = generator._lookup_typedef_ast_type("Value")
+        assert tuple(sorted(declared.type.names)) == ("_Complex", "double", "long")
+        return
     with pytest.raises(CodegenError, match=GAP):
         generator.generate_code(ast)
 
