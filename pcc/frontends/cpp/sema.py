@@ -12,7 +12,7 @@ from pcc.frontends.cpp.types import (
     ConstType, ReferenceType, array_type, is_enum_type, mangle_function, mangle_object, pointer_type, unqualified,
 )
 from pcc.frontends.cpp.templates import (
-    deduce, mangle_instance, same_type, signature_key, substitute,
+    TypeParameter, deduce, mangle_instance, same_type, signature_key, substitute,
 )
 
 
@@ -663,8 +663,25 @@ def resolve_overload(group, arguments, types, coord, null_constants=None, lvalue
     if (any(pointer_type(t) or t == "nullptr" for t in arguments)
             and any(candidate.template_parameters and len(candidate.parameters) == len(arguments)
                     for candidate in group.overloads)):
-        raise CppDiagnostic("cpp.unsupported.pointer-templates",
-                            "pointer-involving template overload sets are not implemented", coord)
+        # Admit a single by-value function template with a direct type
+        # parameter for each pointer argument. There is no template
+        # partial ordering, reference binding, or explicit pointer
+        # declarator deduction in this lane. Concrete scalar pointees
+        # use the existing type/mangling and checked Pattern replay.
+        direct = len(group.overloads) == 1 and explicit_arguments is None
+        if direct:
+            selected = group.overloads[0]
+            direct = all(isinstance(p, TypeParameter) for p in selected.template_parameters)
+            for source, formal in zip(arguments, selected.parameters):
+                if source == "nullptr":
+                    direct = False
+                elif pointer_type(source):
+                    direct = (direct and isinstance(formal, TypeParameter)
+                              and types.arithmetic_operand(unqualified(source.pointee))
+                              and not is_enum_type(unqualified(source.pointee)))
+        if not direct:
+            raise CppDiagnostic("cpp.unsupported.pointer-templates",
+                                "pointer-involving template overload sets are not implemented", coord)
     viable = []
     binding_errors = []
     for candidate in group.overloads:

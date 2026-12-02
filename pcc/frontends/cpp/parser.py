@@ -2433,6 +2433,24 @@ class CppParser:
             node = self._convert(expression, target, coord)
             return Expression(node, target, constant_fact=not_constant(
                 target, "pointer conversion is not a supported constant expression", coord))
+        # [expr.cast] considers reinterpret_cast after const/static cast
+        # forms. For two distinct arithmetic object pointees there is no
+        # base adjustment or other earlier object conversion. Admit that
+        # single-level, cv-preserving representation lane only; void
+        # recovery, const removal and class/nested-pointer combinations
+        # retain their previous capability diagnostics.
+        if (style == "C-style" and pointer_type(target) and pointer_type(source)
+                and unqualified(target.pointee) != unqualified(source.pointee)
+                and self.types.arithmetic_operand(unqualified(target.pointee))
+                and self.types.arithmetic_operand(unqualified(source.pointee))
+                and not is_enum_type(unqualified(target.pointee))
+                and not is_enum_type(unqualified(source.pointee))
+                and (not const_qualified(source.pointee)
+                     or const_qualified(target.pointee))
+                and not self.parsing_template and self.template_function is None
+                and not self.instantiating_template):
+            from pcc.frontends.cpp.reinterpret_casts import convert
+            return convert(self, target, expression, coord)
         same_enum = is_enum_type(target) and source is target
         if is_enum_type(target) and not same_enum:
             raise CppDiagnostic("cpp.unsupported.enum-casts",
@@ -2720,8 +2738,14 @@ class CppParser:
         self._require_value(expression, allow_class=operator == "&", object_address=operator == "&")
         if operator in ("&", "*"):
             if (self.parsing_template and getattr(self, 'class_template_method', None) is None
-                    and not getattr(self.template_function, 'ordinary_member_template', False)):
+                    and not getattr(self.template_function, 'ordinary_member_template', False)
+                    and not (operator == "*" and self.template_function is not None
+                             and dependent(expression.dtype))):
                 raise CppDiagnostic("cpp.unsupported.pointer-templates", "pointer template expressions are not implemented", coord)
+            # A dependent dereference is replayed against the concrete
+            # pointer. The ordinary checked path still rejects void and
+            # non-object pointees, callbacks, and const mutation. Do not
+            # admit dependent address-taking or pointer declarations here.
             if operator == "&":
                 if expression.assignment_result:
                     raise CppDiagnostic("cpp.unsupported.syntax", "assignment-result lvalue lowering", coord)

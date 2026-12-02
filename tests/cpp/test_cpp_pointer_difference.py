@@ -65,6 +65,10 @@ CASES = (
     ('target-ptrdiff-overload-identity',
      'int pick(long n){if(n==-3)return 42;return 1;}int pick(long long n){return 2;}'
      'int cpp_test_entry(){int a[4]{};return pick(a-(a+3));}'),
+    ('former-direct-pointer-template-gap',
+     'template<class T>long distance(T first,T last){return last-first;}'
+     'int cpp_test_entry(){int a[4]{};int*p=a;if(distance(p,p+4)!=4)return 1;'
+     'if(distance(7,4)!=-3)return 2;return 42;}'),
     ('class-template-replay',
      'template<class T>struct Span{T*first;long count(T*last){return last-first;}};'
      'int cpp_test_entry(){int a[4]{};Span<int>s{a};'
@@ -123,9 +127,6 @@ def test_pointer_difference_uses_target_ptrdiff_overload(target, expected):
     ('template<class T>long distance(T first,T last){return last-first;}'
      'int cpp_test_entry(){int a[4]{};if(distance(a,a+4)!=4)return 1;'
      'if(distance(7,4)!=-3)return 2;return 42;}', 'cpp.unsupported.array-templates'),
-    ('template<class T>long distance(T first,T last){return last-first;}'
-     'int cpp_test_entry(){int a[4]{};int*p=a;if(distance(p,p+4)!=4)return 1;'
-     'if(distance(7,4)!=-3)return 2;return 42;}', 'cpp.unsupported.pointer-templates'),
 ))
 def test_pointer_difference_rejects_invalid_or_unmodeled_forms(source, code):
     with pytest.raises(CppDiagnostic) as error:

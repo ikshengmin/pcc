@@ -71,8 +71,6 @@ NEGATIVE_CASES = (
     ("int (*fp)();", "cpp.unsupported.function-pointers"),
     # The allocating `new int` original moved verbatim to test_cpp_heap_allocation's MOVED_ORIGINALS.
     ("template<class T>T *f(T *p){return p;}", "cpp.unsupported.pointer-templates"),
-    ("template<class T>T f(T p){return p;}int g(){int x=1;f(&x);return 0;}",
-     "cpp.unsupported.pointer-templates"),
     ("int f(int *);int f(const int *);int g(){return f(nullptr);}", "cpp.ambiguous-overload"),
     ("int f(int *);int f(void *);int g(){return f(0);}", "cpp.ambiguous-overload"),
     ("int f(int *,long);int f(const int *,int);"
@@ -107,3 +105,17 @@ FORMER_UNSUPPORTED_COMPOUND_SOURCE = "int f(){int x=1;int *p=&x;*p+=2;return x;}
 
 def test_original_pointer_compound_assignment_is_now_supported():
     CppParser().parse(FORMER_UNSUPPORTED_COMPOUND_SOURCE, "compound-now-supported.cpp")
+
+
+# Exact former frontier source; actual same-original execution is retained
+# in test_cpp_algorithm_copy, and this Sema check preserves its original input.
+FORMER_UNSUPPORTED_POINTER_TEMPLATE_SOURCE = "template<class T>T f(T p){return p;}int g(){int x=1;f(&x);return 0;}"
+
+
+def test_original_pointer_template_by_value_now_has_concrete_pointer_instance():
+    parser = CppParser("x86_64-unknown-linux-gnu")
+    parser.parse(FORMER_UNSUPPORTED_POINTER_TEMPLATE_SOURCE, "pointer-template-now-supported.cpp")
+    function = parser.scope.lookup("f").overloads[0]
+    assert tuple(function.instances) == ((PointerType("int"),),)
+    instance = next(iter(function.instances.values()))
+    assert instance.dtype == PointerType("int") and instance.parameters == (PointerType("int"),)
