@@ -68,7 +68,7 @@ def test_real_collect_shape_reclaims_unused_spill_holes(monkeypatch):
 
 
 @pytest.mark.parametrize("dense", (False, True))
-def test_rebuilt_managed_derived_reload_moves_both_endpoints(dense):
+def test_rebuilt_managed_derived_reload_moves_both_endpoints(dense, tmp_path, monkeypatch):
     module = prepare(_stale_managed_ssa_ir("arm64-apple-darwin"), dense)
     function, = module.functions
     kernel = get_indexed_function_kernel(function)
@@ -95,6 +95,8 @@ def test_rebuilt_managed_derived_reload_moves_both_endpoints(dense):
         layout.restore(function)
         old_plan.packed_records.close()
     assert [kernel.slot_scalars.get_unchecked(i) for i in range(len(kernel.slot_scalars))] == old_slots
+    if dense:
+        _assert_indexed_frame_remap(_stale_managed_ssa_ir("arm64-apple-darwin"), tmp_path, monkeypatch)
 
 
 def test_whole_addressable_alloca_and_hidden_sret_remain_disjoint():
@@ -174,7 +176,7 @@ entry:
         assert "str x7, [sp, #56]" in assembly
 
 
-def test_branch_root_groups_and_array_interior_slots_rebuild():
+def test_branch_root_groups_and_array_interior_slots_rebuild(tmp_path, monkeypatch):
     source = TRIPLE + '''
 @frame_map = internal constant i32 2
 declare void @pcc_gc_frame_enter(ptr, ptr)
@@ -220,6 +222,7 @@ join:
         layout.restore(function)
         old_plan.packed_records.close()
     assert "_branch:" in backend.emit_aarch64_darwin_asm(source)
+    _assert_indexed_frame_remap(source, tmp_path, monkeypatch)
 
 
 def test_emission_failure_restores_nominal_layout(monkeypatch):
@@ -290,3 +293,67 @@ entry:
     output.chmod(0o755)
     result = subprocess.run([str(output)], text=True, capture_output=True, timeout=10)
     assert (result.returncode, result.stdout, result.stderr) == (0, "", "")
+
+
+def _assert_indexed_frame_remap(source, tmp_path, monkeypatch):
+    from pcc.backend import self_backend_aarch64_frame as frame
+    from pcc.backend.self_backend_indexed_codec import encode_indexed_module_file, decode_indexed_module_file
+    from pcc.backend.self_backend_parse import parse_self_backend_module
+    from pcc.backend.self_backend_verify import verify_parsed_module
+    from pcc.backend.self_backend_prepare import prepare_parsed_module_for_target
+    parsed=parse_self_backend_module(source)
+    verify_parsed_module(parsed)
+    wire=tmp_path/"frame-remap.pidx"
+    encode_indexed_module_file(str(wire),parsed)
+    decoded=decode_indexed_module_file(str(wire))
+    prepared=prepare_parsed_module_for_target(decoded,aggregate_returned_indirect=aggregate_returned_indirect,
+        aggregate_returned_indirect_indexed=aggregate_returned_indirect_indexed,materialize_legacy_slots=False)
+    func,=prepared.functions
+    assert not func.blocks and func.indexed_slot_projection
+    kernel=get_indexed_function_kernel(func)
+    original_size=func.frame_size
+    original_slots=kernel.slot_scalars.diagnostic_values()
+    try:
+        for case in ("geometry","cached","public","allocation","success"):
+            previous=plan(func,prepared)
+            note_aarch64_reload_destinations(func,previous)
+            allocate_aarch64_block_registers(func)
+            layout=compact_aarch64_frame(func,previous,_capture_remaps=True)
+            assert layout.moved
+            packed=previous.packed_records
+            loc, reload=packed.location_scalars,packed.reload_scalars
+            before=(loc._values,reload._values)
+            snapshot=tuple(list(values) for values in before)
+            with monkeypatch.context() as patch:
+                if case=="geometry":layout._owned_physical_remaps=[(0,8,-func.frame_size)]
+                elif case=="cached":packed.location_group_keys.append("already observed")
+                elif case=="public":patch.setattr(func,"indexed_slot_projection",False)
+                elif case=="allocation":
+                    def fail(*a,**k):raise MemoryError("proof")
+                    patch.setattr(frame,"replace",fail)
+                result=frame.try_remap_owned_stack_map_plan(func,previous,layout)
+                if case=="success":
+                    assert result is not None and result.packed_records is packed
+                    reference=plan(func,prepared)
+                    try:
+                        for name in ("function_name","function_id","frame_size","end_label","records",
+                                     "block_entry_labels","instruction_suffix_labels","terminator_prefix_labels","target"):
+                            assert getattr(result,name)==getattr(reference,name),name
+                        other=reference.packed_records
+                        for name in ("scalars","spans","location_scalars","location_group_spans",
+                                     "reload_scalars","entry_routes","suffix_routes","terminator_routes",
+                                     "entry_route_spans","suffix_route_spans","terminator_route_spans"):
+                            assert getattr(packed,name).diagnostic_values()==getattr(other,name).diagnostic_values(),name
+                        for name in ("labels","exceptional_blocks","block_names","location_group_keys",
+                                     "location_identity_index","location_content_index"):
+                            assert getattr(packed,name)==getattr(other,name),name
+                    finally:reference.packed_records.close()
+                else:
+                    assert result is None
+                    assert loc._values is before[0] and reload._values is before[1]
+                    assert (loc._values,reload._values)==snapshot
+            layout.restore(func)
+            packed.close()
+            assert func.frame_size==original_size and kernel.slot_scalars.diagnostic_values()==original_slots
+    finally:
+        kernel.close_native_tables()

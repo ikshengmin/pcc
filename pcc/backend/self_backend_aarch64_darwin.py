@@ -1269,6 +1269,15 @@ def _emit_prepared_aarch64_darwin_lines_active(
     _emit_trace("stack map plans begin funcs=" + str(len(functions)))
     if phase_timing is not None:
         phase_start = phase_timing.start()
+    reuse_frame_plan = False
+    if sys.implementation.name == "cpython":
+        from .self_backend_aarch64_host_flat_sequence import flat_methods_stable
+        if (type(native_sink) is _NativeAArch64Emission and native_sink._owns_window_mask
+                and native_sink._span_owner_transfer is not None
+                and native_sink.fragments.semantics is not None
+                and not native_sink.fragments.semantics.verify_each):
+            transfer = native_sink._span_owner_transfer
+            reuse_frame_plan = transfer.valid and transfer.flat_sequence and flat_methods_stable()
     stack_map_plans = {
         plan.function_name: plan
         for plan in build_stack_map_plans(
@@ -1333,16 +1342,30 @@ def _emit_prepared_aarch64_darwin_lines_active(
                 )
             note_aarch64_reload_destinations(func, stack_map_plans[func.name])
             allocate_aarch64_block_registers(func)
-            frame_layout = compact_aarch64_frame(func, stack_map_plans[func.name])
+            if sys.implementation.name == "cpython":
+                if reuse_frame_plan and flat_methods_stable():
+                    frame_layout = compact_aarch64_frame(func, stack_map_plans[func.name], _capture_remaps=True)
+                else:
+                    frame_layout = compact_aarch64_frame(func, stack_map_plans[func.name])
+            else:
+                frame_layout = compact_aarch64_frame(func, stack_map_plans[func.name])
             try:
                 if frame_layout.moved:
                     previous_plan = stack_map_plans[func.name]
-                    stack_map_plans[func.name] = build_function_stack_map_plan(
-                        func, globals_, target="aarch64-darwin",
-                        identity_name=_function_symbol(func.name),
-                    )
-                    if previous_plan.packed_records is not None:
-                        previous_plan.packed_records.close()
+                    remapped = None
+                    if sys.implementation.name == "cpython":
+                        if reuse_frame_plan and flat_methods_stable():
+                            from .self_backend_aarch64_frame import try_remap_owned_stack_map_plan
+                            remapped = try_remap_owned_stack_map_plan(func, previous_plan, frame_layout)
+                    if remapped is None:
+                        stack_map_plans[func.name] = build_function_stack_map_plan(
+                            func, globals_, target="aarch64-darwin",
+                            identity_name=_function_symbol(func.name),
+                        )
+                        if previous_plan.packed_records is not None:
+                            previous_plan.packed_records.close()
+                    else:
+                        stack_map_plans[func.name] = remapped
                 note_aarch64_reload_destinations(func, stack_map_plans[func.name])
                 if phase_timing is not None:
                     phase_start = phase_timing.start()
@@ -4018,4 +4041,7 @@ if sys.implementation.name == "cpython":
         "_emit_prepared_aarch64_darwin_lines_active",
         "_emit_prepared_aarch64_darwin_lines", "emit_aarch64_darwin_indexed_transport",
         "append_copied_semantic_instruction", "append_semantic_event",
+        "compact_aarch64_frame", "build_stack_map_plans", "build_function_stack_map_plan",
+        "plan_aarch64_tail_calls", "note_aarch64_reload_destinations", "allocate_aarch64_block_registers",
+        "plan_aarch64_madd_fusions", "plan_aarch64_canonical_error_fallthroughs", "_emit_function",
     ))

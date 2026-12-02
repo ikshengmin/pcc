@@ -7343,3 +7343,23 @@ __all__ = [
     "render_aarch64_stack_map_section",
     "render_x86_64_stack_map_section",
 ]
+
+
+# Private host frame-plan remapping depends on these original semantic
+# producers, not on a caller-supplied plan or observer replacement.
+import sys
+if sys.implementation.name == "cpython":
+    from .self_backend_aarch64_host_flat_sequence import register_flat_methods
+    register_flat_methods(sys.modules[__name__], (
+        "build_stack_map_plans", "build_function_stack_map_plan",
+        "_build_function_stack_map_plan_native", "_native_pointer_aliases",
+        "_native_root_states", "_native_managed_origins", "_native_managed_liveness",
+        "_native_plan_reloads",
+    ))
+    register_flat_methods(PackedPlannedSafepoints, (
+        "append_native", "adopt_root_state_locations", "finish_build",
+    ))
+    register_flat_methods(PackedRootStatePlane, (
+        "intern_group", "transition", "materialize_state_locations", "registered_root_offset",
+    ))
+    register_flat_methods(PackedReloadScratch, ("add", "sort"))
