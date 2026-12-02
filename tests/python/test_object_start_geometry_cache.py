@@ -28,10 +28,10 @@ def main():
             assert is_object(ptr_add(pointer, 1)) == -1
             assert is_object(ptr_add(pointer, 8)) == -1
             index += 1
-        live = load_i64(pointer, -48)
-        store_i64(pointer, -48, 123)
+        live = load_i64(pointer, -8)
+        store_i64(pointer, -8, 123)
         assert is_object(pointer) == -1
-        store_i64(pointer, -48, live)
+        store_i64(pointer, -8, live)
         assert retire(pointer) == 1
         assert is_object(pointer) == -1
         free(pointer)

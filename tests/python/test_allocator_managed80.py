@@ -34,20 +34,21 @@ def test_managed80_selector_and_geometry_preserve_all_preexisting_indices():
 @pytest.mark.parametrize('register_ok',[True,False])
 def test_refill_managed80_or_exact_raw128_fallback(register_ok):
     words={};raw=[];managed=[];mapped=[];calls=[];base=0x100000
-    ns=model({'pcc_allocator_refill_small_object','_object_magazine_class'},
+    ns=model({'pcc_allocator_refill_small_object','_object_magazine_class','pcc_allocator_size_class','pcc_allocator_object_size_class'},
         ptr_is_null=lambda p:p==0,null=lambda:0,ptr_add=lambda p,n:p+n,
         load_ptr=lambda p,n=0:0,global_addr=lambda n:n,page_alloc=lambda n:base,
         atomic_rmw_i64=lambda op,p,o,n,order:mapped.append(n),
         pcc_allocator_initialize_small=lambda p,b,u:words.__setitem__(p,u),
+        _initialize_compact_object=lambda p,u:words.__setitem__(p,u),
         store_i64=lambda *a:None,_span_list_slot=lambda i,w:0,
-        _granule_register_slab_locked=lambda b,k,s:(calls.append((b,k,s)) or (1 if register_ok else -1)),
+        _granule_register_slab_layout_locked=lambda b,k,s,p:(calls.append((b,k,s,p)) or (1 if register_ok else -1)),
         pcc_allocator_put_small=lambda p,u:raw.append((p,u)),pcc_allocator_put_small_object=lambda p,u:managed.append((p,u)))
-    assert ns['pcc_allocator_refill_small_object'](80)==base+48
-    assert mapped==[65536] and calls==[(base,1,128)]
-    usable,stride,count=(80,128,512) if register_ok else (128,176,372)
+    assert ns['pcc_allocator_refill_small_object'](80)==base+(32 if register_ok else 48)
+    assert mapped==[65536] and calls==[(base,1,112,32)]
+    usable,stride,count=(80,112,585) if register_ok else (128,176,372)
     entries=managed if register_ok else raw
     assert (raw if register_ok else managed)==[]
-    expected=[base+48+i*stride for i in range(count)]
+    expected=[base+(32 if register_ok else 48)+i*stride for i in range(count)]
     assert entries==[(p,usable) for p in expected[1:]]
     assert all(words[p]==usable for p in expected)
     assert expected[-1]+usable<=base+65536
@@ -62,8 +63,9 @@ def test_managed80_alloc_charges_actual_carve(actual_usable):
        pcc_allocator_take_small_object=lambda usable:(chosen.append(usable) or 0),
        pcc_allocator_refill_small_object=lambda usable:0x100030,
        atomic_store_i64=lambda *a:pub.append(a),store_i64=lambda *a:requested.append(a),
-       load_i64=lambda p,o:actual_usable,pcc_allocator_account_allocate=lambda *a:acc.append(a),
+       load_i64=lambda p,o:(-3 if actual_usable==80 else -2) if o==-32 else actual_usable,pcc_allocator_account_allocate=lambda *a:acc.append(a),
        global_addr=lambda n:n,atomic_rmw_i64=lambda *a:counted.append(a))
     assert ns['pcc_allocator_alloc_object'](72)==0x100030
     assert chosen==[80] and acc==[(72,actual_usable,0)] and len(pub)==len(requested)==1
     assert counted==[('add','pcc_allocator_object_allocations',0,1,'relaxed')]
+    assert pub[0][1] == (-8 if actual_usable==80 else -48)

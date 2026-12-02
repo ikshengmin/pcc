@@ -94,7 +94,7 @@ class Snapshot:
         self.store(obj, self.ns["GRANULE_MAPPING_SIZE_OFFSET"], marker)
         self.store(obj, self.ns["GRANULE_REQUESTED_SIZE_OFFSET"], requested)
         self.store(obj, self.ns["GRANULE_USABLE_SIZE_OFFSET"], usable)
-        self.store(obj, self.ns["GRANULE_STATE_OFFSET"], state)
+        self.store(obj, self.ns["COMPACT_STATE_OFFSET"] if marker==-3 else self.ns["GRANULE_STATE_OFFSET"], state)
         self.objects.append(obj)
         return obj
 
@@ -155,6 +155,13 @@ def test_inconsistent_object_family_prefix_fails_closed(requested,usable,marker)
     m.object(requested,usable=usable,marker=marker)
     assert m.sample() == -1
     assert (m.starts,m.resumes,m.owns) == (1,1,False)
+
+
+def test_legacy_and_compact_live_cells_are_counted_together():
+    m=Snapshot()
+    m.object(40,marker=-1)
+    m.object(40,marker=-3)
+    assert m.sample()==0 and m.rows()==expected([40,40])
 
 
 def test_empty_receipt_is_all_zero_and_restores_world():

@@ -246,9 +246,10 @@ def test_managed_index_counts_new_publications_not_reregistration_or_scratch():
 @pytest.mark.parametrize('publisher', [
     'pcc_gc_granule_object_publish', 'pcc_allocator_object_publish_fresh',
 ])
+@pytest.mark.parametrize('prefix', [32, 48])
 @pytest.mark.parametrize('state,expected_count,status', [(7, 1, 1), (8, 0, 1), (9, 0, -1)])
 def test_object_granule_counts_only_successful_reserved_to_live(
-    publisher, state, expected_count, status,
+    publisher, state, expected_count, status, prefix,
 ):
     p = Pressure(1)
     current = [state]
@@ -256,7 +257,7 @@ def test_object_granule_counts_only_successful_reserved_to_live(
 
     def compare(slot, offset, expected, replacement, success, failure):
         assert (slot, offset, expected, replacement, success, failure) == (
-            4096, -48, 7, 8, 'release', 'relaxed',
+            4096, (-8 if prefix==32 else -48), 7, 8, 'release', 'relaxed',
         )
         events.append('cas')
         old = current[0]
@@ -272,16 +273,20 @@ def test_object_granule_counts_only_successful_reserved_to_live(
         p.ns['pcc_gc_pressure_note_publication']()
 
     def cache(slot, offset, value, order):
-        assert (slot, value, order) == ('pcc_allocator_exact_object_cache', 4096, 'relaxed')
+        assert (slot, value, order) == (('pcc_allocator_exact_object_cache' if prefix==32 else 'pcc_allocator_legacy_exact_object_cache'), 4096, 'relaxed')
         events.append('cache')
 
     def origin(slot, offset):
+        if (slot, offset) == (8192, 120):
+            return prefix
         assert (slot, offset) == (4096, -32)
-        return -1
+        return -3 if prefix==32 else -1
 
     ns = dict(i64=int, GC_STATE_RESERVED=7, GC_STATE_LIVE=8, GRANULE_STATE_OFFSET=-48,
-              GRANULE_MAPPING_SIZE_OFFSET=-32, load_i64=origin,
-              _granule_object_slot=lambda value: value,
+              GRANULE_MAPPING_SIZE_OFFSET=-32, COMPACT_OBJECT_MARKER=-3,
+              COMPACT_STATE_OFFSET=-8, SPAN_PREFIX_OFFSET=120,
+              OBJECT_PREFIX_COMPACT=32, load_i64=origin,
+              _granule_exact_object_span=lambda value:8192,
               ptr_is_null=lambda value: value == 0, null=lambda: 0,
               ptr_diff=lambda left, right: left - right, global_addr=lambda name: name,
               logical_shift_right_i64=lambda value, bits: value >> bits,
@@ -303,7 +308,7 @@ def test_object_granule_counts_only_successful_reserved_to_live(
         assert p.calls == 0
 
 
-@pytest.mark.parametrize('mapping_size', [0, 4096])
+@pytest.mark.parametrize('mapping_size', [-2, 0, 4096])
 def test_fresh_publication_leaves_non_cell_fallback_uncounted(mapping_size):
     p = Pressure(1)
 
@@ -314,7 +319,8 @@ def test_fresh_publication_leaves_non_cell_fallback_uncounted(mapping_size):
     def unexpected(*args):
         pytest.fail('a non-cell publication must return before the lifecycle CAS or cache seed')
 
-    ns = dict(i64=int, GRANULE_MAPPING_SIZE_OFFSET=-32, load_i64=origin,
+    ns = dict(i64=int, GRANULE_MAPPING_SIZE_OFFSET=-32, GRANULE_STATE_OFFSET=-48,
+              COMPACT_OBJECT_MARKER=-3, COMPACT_STATE_OFFSET=-8, load_i64=origin,
               atomic_cas_i64=unexpected, atomic_store_i64=unexpected,
               pcc_gc_pressure_note_publication=p.ns['pcc_gc_pressure_note_publication'])
     text = transform.instrument_source(

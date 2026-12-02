@@ -116,13 +116,20 @@ def test_object_cell_fast_paths_publish_and_retire_exact_cells(
     source = tmp_path / "cell_fast_paths.c"
     output = tmp_path / "cell_fast_paths"
     source.write_text(textwrap.dedent(HARNESS), encoding="utf-8")
-    built = subprocess.run(
-        [os.environ.get("CC", "cc"), "-std=c11", "-pthread",
-         f"-I{RUNTIME_DIR / 'include'}", f"-I{RUNTIME_DIR / 'src'}",
-         str(source), str(pcc_runtime_archive), "-lm", "-o", str(output)],
-        capture_output=True, text=True, timeout=60,
-    )
-    assert built.returncode == 0, built.stdout + built.stderr
+    import sys
+    if sys.platform.startswith("linux"):
+        # The owned Linux runtime provides its own entry/thread substrate.
+        # A hosted gcc CRT link duplicates _start and omits the owned stubs.
+        from tests.owned_c_execution import compile_owned_c_with_runtime
+        compile_owned_c_with_runtime(source, output, runtime_archive=Path(pcc_runtime_archive), cpp_args=[f"-I{RUNTIME_DIR / 'src'}"])
+    else:
+        built = subprocess.run(
+            [os.environ.get("CC", "cc"), "-std=c11", "-pthread",
+             f"-I{RUNTIME_DIR / 'include'}", f"-I{RUNTIME_DIR / 'src'}",
+             str(source), str(pcc_runtime_archive), "-lm", "-o", str(output)],
+            capture_output=True, text=True, timeout=60,
+        )
+        assert built.returncode == 0, built.stdout + built.stderr
     for backend in (0,):
         ran = subprocess.run(
             [str(output)], capture_output=True, text=True, timeout=10,

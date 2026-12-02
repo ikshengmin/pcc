@@ -57,6 +57,7 @@ def test_granule_cache_survives_raw_address_reuse(
         extern void pcc_allocator_lock_acquire(void);
         extern void pcc_allocator_lock_release(void);
         extern int64_t pcc_allocator_exact_object_cache[8192];
+        extern int64_t pcc_allocator_legacy_exact_object_cache[256];
 
         int main(void) {
 
@@ -78,6 +79,10 @@ def test_granule_cache_survives_raw_address_reuse(
             if (pcc_gc_granule_object_publish(object) != 1) return 6;
             for (int slot = 0; slot < 8192; slot++) {
                 __atomic_store_n(&pcc_allocator_exact_object_cache[slot],
+                                 0, __ATOMIC_RELAXED);
+            }
+            for (int slot = 0; slot < 256; slot++) {
+                __atomic_store_n(&pcc_allocator_legacy_exact_object_cache[slot],
                                  0, __ATOMIC_RELAXED);
             }
             int64_t granule = pcc_gc_granule_is_object_start(object);
@@ -383,7 +388,7 @@ def test_granule_object_raw_preflight_and_exact_set_fallback(
                 exact_contains(managed_corrupt),
                 pointer_is_managed(managed_corrupt),
             )
-            store_i64(managed_corrupt, -48, 123)
+            store_i64(managed_corrupt, -8, 123)
             py_object_free(managed_corrupt)
             after_managed_corrupt = alloc_obj(72)
             managed_corrupt_was_quarantined = 0
@@ -401,7 +406,7 @@ def test_granule_object_raw_preflight_and_exact_set_fallback(
             # The unmanaged branch must likewise fail closed instead of
             # recycling a corrupted RESERVED object-family cell.
             corrupt = alloc_obj(56)
-            store_i64(corrupt, -48, 123)
+            store_i64(corrupt, -8, 123)
             print(
                 pointer_unregister(corrupt),
                 is_obj(corrupt),
