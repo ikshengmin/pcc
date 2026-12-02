@@ -188,9 +188,30 @@ def test_mixed_explicit_source_call_still_rejects_conflicting_deductions():
     assert error.value.code == 'cpp.no-viable-overload'
 
 
-@pytest.mark.parametrize('parameter', ('T& x', 'const T& x'))
+def test_mutable_scalar_reference_template_source_is_admitted_and_instantiated():
+    # Former T& negative: the exact original declaration is now supported by
+    # the generic mutable scalar reference owner used by std::swap. Keep its
+    # source admission and exercise the actual typed instance, not just parse.
+    from pcc.frontends.cpp import CppParser
+    parser = CppParser('x86_64-unknown-linux-gnu')
+    parser.parse('template<class T> int f(T& x){return 1;}', 'reference.cpp')
+    template, = parser.scope.lookup('f').overloads
+    assert template.scalar_reference_template
+    parser = CppParser('x86_64-unknown-linux-gnu')
+    unit = parser.parse('template<class T> int f(T& x){x=42;return x;}'
+                        'int run(){int n=0;f(n);return n;}', 'reference.cpp')
+    template, = parser.scope.lookup('f').overloads
+    instance, = template.instances.values()
+    assert instance.parameters == (ReferenceType('int'),)
+    assert instance.template_arguments == ('int',)
+    assert any(getattr(getattr(item, 'decl', None), 'name', None) == instance.c_name for item in unit.ext)
+
+
+@pytest.mark.parametrize('parameter', ('const T& x',))
 def test_reference_template_source_remains_explicitly_unimplemented(parameter):
-    # Typed deduction support does not remove the parser/replay admission gate.
+    # The mutable scalar admission does not enable const-reference template
+    # replay or richer reference/category/lifetime shapes. Preserve the
+    # existing const-reference negative and its original source/nodeid.
     from pcc.frontends.cpp import CppParser
     source = 'template<class T> int f(' + parameter + '){return 1;}'
     with pytest.raises(CppDiagnostic) as error:
