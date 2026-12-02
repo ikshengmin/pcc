@@ -192,6 +192,29 @@ def test_local_import_binding_does_not_change_namespace_ownership():
         assert not live_import_name_binding(host, "pipeline")
         setattr(host, mode, False)
 
+    # Builtin-provider aliases have the same executing-local ownership as
+    # ordinary compiled module aliases, and must never invent a global slot.
+    host._native_builtin_module_aliases = {"words": "shlex"}
+    host.env["words"] = (local, None)
+    assert live_import_name_binding(host, "words")
+    host._module_globals["words"] = (global_slot, None)
+    assert live_import_name_binding(host, "words")
+    host.env["words"] = (global_slot, None)
+    assert not live_import_name_binding(host, "words")
+    host.env.pop("words")
+    assert not live_import_name_binding(host, "words")
+    host.env["words"] = (local, None)
+    host.current_func_def = None
+    assert not live_import_name_binding(host, "words")
+    host.current_func_def = object()
+    for mode in ("_runtime_port_module", "_freestanding_module"):
+        setattr(host, mode, True)
+        assert not live_import_name_binding(host, "words")
+        setattr(host, mode, False)
+    host._native_extension_module_env["words"] = global_slot
+    host.env["words"] = (global_slot, None)
+    assert live_import_name_binding(host, "words")
+
 
 INITIALIZING_WIRING = '''import functools
 

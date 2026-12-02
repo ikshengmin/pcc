@@ -64,7 +64,8 @@ def live_import_name_binding(host, name):
             or getattr(host, "_freestanding_module", False)
             or getattr(host, "current_func_def", None) is None):
         return False
-    if name not in getattr(host, "_native_module_aliases", {}):
+    if (name not in getattr(host, "_native_module_aliases", {})
+            and name not in getattr(host, "_native_builtin_module_aliases", {})):
         return False
     local = getattr(host, "env", {}).get(name)
     if local is None:
