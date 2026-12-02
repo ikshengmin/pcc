@@ -75,7 +75,11 @@ def value_dependent(expression):
     pattern = expression.node
     if not isinstance(pattern, Pattern):
         return False
-    return (pattern.kind == "template-value"
+    if pattern.kind == "variable-template-value":
+        return any(dependent(argument) for argument in pattern.value[1])
+    if pattern.kind == "trivially-copyable-query":
+        return dependent(pattern.value)
+    return (pattern.kind in ("template-value", "dependent-qualified-value")
             or pattern.kind == 'sizeof' and dependent(pattern.value)
             or any(value_dependent(child) for child in pattern.children))
 

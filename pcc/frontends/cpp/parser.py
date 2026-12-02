@@ -204,6 +204,7 @@ class CppParser:
                                     "undefined internal objects need ODR-use tracking", symbol.coord)
         from pcc.frontends.cpp.class_templates import ClassTemplatePattern, emit_instance
         from pcc.frontends.cpp.class_template_members import MethodInstance, instantiate_body
+        from pcc.frontends.cpp.variable_templates import VariableTemplateInstance, finish_instance
         from pcc.frontends.cpp.default_constructors import DefaultedConstructorDefinition, emit_definition
         from pcc.frontends.cpp.default_destructors import (
             DefaultedDestructorDefinition,
@@ -212,6 +213,7 @@ class CppParser:
         instances = self.instance_registry.drain(
             lambda entry: emit_instance(self, entry) if isinstance(entry.context, ClassTemplatePattern)
             else instantiate_body(self, entry.context) if isinstance(entry.context, MethodInstance)
+            else finish_instance(entry.context) if isinstance(entry.context, VariableTemplateInstance)
             else emit_definition(self, entry.context) if isinstance(entry.context, DefaultedConstructorDefinition)
             else emit_defaulted_destructor(self, entry.context) if isinstance(entry.context, DefaultedDestructorDefinition)
             else self._instantiate_body(entry.value, entry.context),
@@ -1245,6 +1247,11 @@ class CppParser:
             check_result(result_type, name.coord,
                          allow_class=not template_parameters and ordinary_class_result_context(self))
         if not is_function:
+            if (constexpr is not None and template_parameters and inline_specifiers
+                    and member_owner is None and namespace_owner is None and storage is None
+                    and self.language_linkage is None and not implicit_extern and not noreturn):
+                from pcc.frontends.cpp.variable_templates import parse_definition
+                return parse_definition(self, declaration_scope, template_parameters, name, result_type)
             if constexpr is not None:
                 raise CppDiagnostic("cpp.unsupported.constexpr-templates",
                                     "constexpr variable template semantics are not implemented", constexpr.coord)
@@ -3068,6 +3075,9 @@ class CppParser:
 
     def _primary(self, address_operand=False):
         token = self.cursor.take()
+        if token.value == "__is_trivially_copyable":
+            from pcc.frontends.cpp.type_traits_queries import parse_trivially_copyable
+            return parse_trivially_copyable(self, token.coord)
         if token.value == "__pcc_cpp_assert_fail":
             from pcc.frontends.cpp.assertions import parse_failure
             return parse_failure(self, token)
@@ -3139,8 +3149,13 @@ class CppParser:
                 raise CppDiagnostic("cpp.unsupported.template-static-assert",
                                     "dependent static assertions require instantiation-time assertion checking", token.coord)
             self._unsupported(token)
-        if (symbol is not None and symbol.kind == "class-template" and self._peek().value == "<"
-                and self.template_function is None):
+        if symbol is not None and symbol.kind == "variable-template":
+            from pcc.frontends.cpp.variable_templates import parse_use
+            return parse_use(self, symbol, token.coord)
+        if symbol is not None and symbol.kind == "class-template" and self._peek().value == "<":
+            if self.template_function is not None:
+                from pcc.frontends.cpp.dependent_template_values import parse_member
+                return parse_member(self, symbol, token.coord)
             from pcc.frontends.cpp.template_id_members import member_expression
             return member_expression(self, symbol, token.coord)
         if token.value in TYPE_WORDS or symbol is not None and symbol.kind in ("type", "template-type", "class-template"):
@@ -3397,6 +3412,15 @@ class CppParser:
             typename = c_ast.Typename(None, [], self._scalar_type(None, argument.dtype, coord), coord)
             return Expression(c_ast.Cast(typename, node, coord), argument.dtype,
                               constant_fact=known(argument.dtype, argument.value, coord))
+        if kind == "dependent-qualified-value":
+            from pcc.frontends.cpp.dependent_template_values import replay_member
+            return replay_member(self, pattern.value, bindings, coord)
+        if kind == "variable-template-value":
+            from pcc.frontends.cpp.variable_templates import replay_use
+            return replay_use(self, pattern.value, bindings, coord)
+        if kind == "trivially-copyable-query":
+            from pcc.frontends.cpp.type_traits_queries import replay_trivially_copyable
+            return replay_trivially_copyable(self, pattern.value, bindings, coord)
         if kind in ("member-static-constant", "concrete-static-constant"):
             from pcc.frontends.cpp.class_template_static_constants import replay_constant
             return replay_constant(self, pattern.value, coord)
