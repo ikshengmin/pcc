@@ -21,12 +21,14 @@ from pcc.frontends.python.py_ast import (
     DictType,
     DynType,
     Expr,
+    FloatLit,
     FloatType,
     IntLit,
     IntType,
     ListType,
     MemoryViewType,
     Name,
+    NoneLit,
     NoneType,
     SetType,
     StrLit,
@@ -1061,8 +1063,38 @@ class MethodCallExpressionLoweringMixin:
                     sink_requires_object or live_annotation,
                 ):
                     if binding_fn is not None:
+                        # Keep runtime signature binding, but do not create an
+                        # escaping method object for an immediate positional
+                        # call whose operands stay in this invocation.
+                        loaded_positional = (
+                            class_object is None and kind == "instance"
+                            and binding_fd is not None and not binding_fd.is_async
+                            and not expr.kwargs
+                            and not self._has_unpacked_operands(expr.args, expr.kwargs)
+                            and not self._resumable_may_park_method(binding_owner, attr.name)
+                            and attr.name not in getattr(binding_owner, "may_park_methods", set())
+                            and isinstance(attr.obj, Name)
+                            and not self._expr_looks_cpython(attr.obj)
+                            and not self._expr_returns_unsafe_raw_pointer(attr.obj)
+                            # The original bound signature is a lookup-time
+                            # snapshot. Do not move binder selection across
+                            # arbitrary argument callbacks in this first lane.
+                            and all(isinstance(arg, (IntLit, FloatLit, BoolLit, NoneLit, StrLit))
+                                    or isinstance(arg, Name) and arg.ident in self.env
+                                    for arg in expr.args)
+                            and not any(self._expr_returns_unsafe_raw_pointer(arg) for arg in expr.args)
+                        )
+                        if loaded_positional and getattr(self, "_generator_ctx_stack", ()):
+                            from pcc.frontends.python.codegen.generator_lowering import (
+                                _spill_function, generator_expr_suspends,
+                            )
+                            context = _spill_function(self)
+                            loaded_positional = context is not None and not generator_expr_suspends(
+                                self, expr, context[0], context[1],
+                            )
                         return self._emit_runtime_bound_user_call(
                             expr, binding_owner.name + "." + attr.name, binding_fn,
+                            loaded_positional_method=loaded_positional,
                         )
 
         if attr.name in ("format", "format_map"):

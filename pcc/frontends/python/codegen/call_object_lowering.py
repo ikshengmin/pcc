@@ -2030,7 +2030,7 @@ class CallObjectLoweringMixin:
         return arguments, tuple(keywords)
 
     def _emit_slot_call_object(self, expr, label="object.call", module_name=None, attr_name=None,
-                               receiver_slot=None, result_slot=None):
+                               receiver_slot=None, result_slot=None, *, loaded_positional_method=False):
         """Native callable dispatch with authoritative inputs and output."""
         previous = self._current_try_err_block()
         target = previous if previous is not None else self._ensure_fn_err_exit()
@@ -2062,7 +2062,19 @@ class CallObjectLoweringMixin:
                     lexical_context["lexical_slot_operands"] = True
             self._try_err_block = self._slot_call_cleanup_block(tuple(roots), target)
             self._cpy_operand_cleanup_block = self._try_err_block
-            if receiver_slot is not None:
+            bound_self = None
+            if loaded_positional_method:
+                if (receiver_slot is not None or module_name is not None
+                        or not isinstance(expr.func, Attr) or expr.kwargs
+                        or self._has_unpacked_operands(expr.args, expr.kwargs)):
+                    raise L1CodegenError("invalid loaded positional method request")
+                callable_root, bound_self = self._emit_slot_call_method_target(
+                    expr.func, label + ".callable",
+                )
+                roots.append(callable_root)
+                if bound_self is not None:
+                    roots.append(bound_self)
+            elif receiver_slot is not None:
                 callable_root = self._new_slot_call_root(label + ".callable")
                 roots.append(callable_root)
                 self._try_err_block = self._slot_call_cleanup_block(tuple(roots), target)
@@ -2086,7 +2098,7 @@ class CallObjectLoweringMixin:
                 callable_root = self._emit_slot_call_module_value(
                     module_name, attr_name, expr.span, label + ".callable",
                 )
-            if receiver_slot is None:
+            if receiver_slot is None and not loaded_positional_method:
                 roots.append(callable_root)
             self._try_err_block = self._slot_call_cleanup_block(tuple(roots), target)
             self._cpy_operand_cleanup_block = self._try_err_block
@@ -2105,6 +2117,26 @@ class CallObjectLoweringMixin:
             self._cpy_operand_cleanup_block = self._try_err_block
             if deferred_star is not None:
                 self._finish_slot_call_deferred_star(args, expr.span, label + ".star")
+            loaded_ready = None
+            if bound_self is not None:
+                # The target helper owns the optional self separately; it
+                # releases fallback receivers at the original lookup boundary.
+                # A descriptor or shadowed attribute must invoke through the
+                # exact old slot ABI, not the raw loaded-method fallback.
+                loaded = self.current_function.append_basic_block(self._fresh(label + ".loaded.invoke"))
+                ordinary = self.current_function.append_basic_block(self._fresh(label + ".ordinary.invoke"))
+                loaded_ready = self.current_function.append_basic_block(self._fresh(label + ".invoke.ready"))
+                has_self = self.builder.icmp_unsigned(
+                    "!=", self.builder.load(bound_self), ir.Constant(_CSTR, None),
+                )
+                self.builder.cbranch(has_self, loaded, ordinary)
+                self.builder.position_at_end(loaded)
+                self._slot_call_runtime_call(
+                    "py_obj_call_method", (callable_root, bound_self, args),
+                    result_slot=output, span=expr.span,
+                )
+                self.builder.branch(loaded_ready)
+                self.builder.position_at_end(ordinary)
             status = self.builder.call(
                 self.runtime["py_obj_call_slots"],
                 [self._as_gc_ptr(callable_root), self._as_gc_ptr(args),
@@ -2114,6 +2146,9 @@ class CallObjectLoweringMixin:
             self._slot_call_note_published(output)
             self._slot_call_check_status(status, "object call", expr.span)
             self._emit_post_call_err_check(expr.span)
+            if loaded_ready is not None:
+                self.builder.branch(loaded_ready)
+                self.builder.position_at_end(loaded_ready)
             self._release_slot_call_roots(tuple(roots[1:]) if sink is None else tuple(roots))
         finally:
             self._try_err_block = previous

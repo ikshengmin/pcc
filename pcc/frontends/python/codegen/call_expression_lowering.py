@@ -914,12 +914,12 @@ class CallExpressionLoweringMixin:
         """Compatibility entry for the shared, side-effect-free classifier."""
         return self._ordinary_call_needs_runtime_binding(expr, ast_func_def)
 
-    def _emit_runtime_bound_user_call(self, expr: Call, name: str, fn, return_type=None) -> ir.Value:
+    def _emit_runtime_bound_user_call(self, expr: Call, name: str, fn, return_type=None, *, loaded_positional_method=False) -> ir.Value:
         """Bind once from the original Call, retaining the direct return ABI."""
         # An enclosing object consumer owns its output slot and deliberately
         # wants the boxed callable ABI, even when the native body is scalar.
         if self._slot_call_result_sink(expr) is not None:
-            return self._emit_slot_call_object(expr, name + ".bound")
+            return self._emit_slot_call_object(expr, name + ".bound", loaded_positional_method=loaded_positional_method)
         ret_ty = return_type
         if ret_ty is None:
             ret_ty = fn.function_type.return_type
@@ -931,7 +931,7 @@ class CallExpressionLoweringMixin:
         elif isinstance(ret_ty, ir.IntType):
             scalar_ty = IntType(name="int")
         if scalar_ty is None:
-            result = self._emit_slot_call_object(expr, name + ".bound")
+            result = self._emit_slot_call_object(expr, name + ".bound", loaded_positional_method=loaded_positional_method)
             self._note_owned_dynamic_call_value(result)
             return result
         output = self._new_slot_call_root(name + ".bound.scalar")
@@ -944,7 +944,7 @@ class CallExpressionLoweringMixin:
             self._slot_call_result_sinks = []
         self._slot_call_result_sinks.append((expr, output, False))
         try:
-            self._emit_slot_call_object(expr, name + ".bound")
+            self._emit_slot_call_object(expr, name + ".bound", loaded_positional_method=loaded_positional_method)
             if isinstance(scalar_ty, FloatType):
                 value = self._slot_call_runtime_call("py_float_to_f64", (output,), span=expr.span)
             elif isinstance(scalar_ty, BoolType):
