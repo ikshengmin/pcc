@@ -8,6 +8,7 @@ the report does not build, link, run, or qualify any target.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -100,9 +101,10 @@ class RuntimeReport:
     source_codegen_identity: str = "unknown"
     common_runtime_modules: tuple[str, ...] = ()
     targets: tuple[TargetPolicy, ...] = ()
+    archive_evidence: dict[str, Any] | None = None
 
     def to_json(self) -> dict[str, Any]:
-        return {
+        payload = {
             "schema": self.schema,
             "basis": "source-policy",
             "source_codegen_identity": self.source_codegen_identity,
@@ -118,6 +120,13 @@ class RuntimeReport:
             "targets": [target.to_json() for target in self.targets],
             "capabilities": [cap.to_json() for cap in self.capabilities],
         }
+        if self.archive_evidence is not None:
+            payload["archive_evidence"] = self.archive_evidence
+            if self.archive_evidence["source_status"] == "current-source":
+                for target in payload["targets"]:
+                    if target["target"] == self.archive_evidence["target"]:
+                        target["artifact_emitted"] = "verified-pinned-archive"
+        return payload
 
     def format_json(self) -> str:
         return json.dumps(self.to_json(), indent=2, sort_keys=True)
@@ -156,6 +165,17 @@ class RuntimeReport:
                 lines.append(f"    source: {item}")
             for item in target.test_references:
                 lines.append(f"    test reference: {item}")
+        if self.archive_evidence is not None:
+            evidence = self.archive_evidence
+            lines.extend((
+                "", "Pinned runtime archive evidence:",
+                f"  {evidence['target']}: {evidence['source_status']}; "
+                f"integrity={evidence['integrity']}; members={evidence['member_count']}",
+                f"  archive SHA-256: {evidence['archive_sha256']}",
+                f"  recorded codegen: {evidence['source_codegen_identity']}",
+                f"  current-source mismatch: {evidence['current_source_mismatch_reason'] or 'none'}",
+                "  No per-optimization emission, native semantics or benchmark qualification inferred.",
+            ))
         lines.append("")
         for cap in self.capabilities:
             lines.append(f"[{cap.status}] {cap.name}: {cap.summary}")
@@ -337,7 +357,146 @@ def _target_policies() -> tuple[tuple[str, ...], tuple[TargetPolicy, ...]]:
     return common_ordered, tuple(targets)
 
 
-def build_runtime_report() -> RuntimeReport:
+
+_ARCHIVE_EVIDENCE_SCHEMA = "pcc.diagnostics.runtime_archive_evidence.v1"
+_ORDINARY_ARCHIVE_CONFIG = {"refcount": "atomic", "threads": True}
+
+
+def _pinned_bytes(path: Path, expected: str) -> bytes:
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != expected:
+        raise ValueError(f"runtime evidence SHA-256 mismatch: {path.name}")
+    return data
+
+
+def _archive_source_identity(root: Path) -> str:
+    """Compute the existing codegen identity formula at an explicit root.
+
+    Do not import or execute the alternate source tree, change the ambient
+    source selector, or relabel a historical archive as current.
+    """
+    from pcc.driver.bootstrap_cache_identity import bootstrap_source_sha256
+    from pcc.tools.runtime_archive_provenance import _runtime_emitter_source_identity
+
+    if not (root / "pcc/__init__.py").is_file() or not (root / "scripts/bootstrap.py").is_file():
+        raise ValueError("runtime evidence compiler source tree is incomplete")
+    return hashlib.sha256(
+        (bootstrap_source_sha256(root) + ":" + _runtime_emitter_source_identity(root)).encode("ascii")
+    ).hexdigest()
+
+
+def _read_archive_evidence(
+    evidence_path: Path, root: Path, current_identity: str, targets: tuple[TargetPolicy, ...],
+) -> dict[str, Any]:
+    """Verify only an explicitly pinned ordinary runtime archive triplet.
+
+    Archive integrity is not proof of past execution or optimization. Pins
+    come from the caller's official receipt, not from self-reported PASS labels.
+    """
+    from pcc.frontends.python.owned_runtime_build import runtime_modules
+    from pcc.tools.runtime_archive_provenance import (
+        _is_sha256, manifest_path_for_archive, capi_inventory_path_for_archive,
+        verify_runtime_archive_manifest,
+    )
+
+    evidence_bytes = evidence_path.read_bytes()
+    requested = json.loads(evidence_bytes)
+    fields = {
+        "schema", "target", "archive", "source_root", "source_codegen_identity",
+        "archive_sha256", "manifest_sha256", "capi_sha256",
+    }
+    if not isinstance(requested, dict) or set(requested) != fields:
+        raise ValueError("invalid runtime archive evidence fields")
+    if requested["schema"] != _ARCHIVE_EVIDENCE_SCHEMA:
+        raise ValueError("invalid runtime archive evidence schema")
+    for key in ("source_codegen_identity", "archive_sha256", "manifest_sha256", "capi_sha256"):
+        if not _is_sha256(requested[key]):
+            raise ValueError(f"invalid runtime archive evidence SHA-256: {key}")
+    for key in ("target", "archive", "source_root"):
+        if not isinstance(requested[key], str) or not requested[key].strip():
+            raise ValueError(f"invalid runtime archive evidence field: {key}")
+    target = next((row for row in targets if row.target == requested["target"]), None)
+    if target is None:
+        raise ValueError("unsupported runtime evidence target")
+    source_root = (evidence_path.parent / requested["source_root"]).resolve()
+    archive = (evidence_path.parent / requested["archive"]).resolve()
+    runtime_root = source_root / "pcc/runtime"
+    archive_identity = _archive_source_identity(source_root)
+    if archive_identity != requested["source_codegen_identity"]:
+        raise ValueError("runtime evidence source codegen identity differs")
+    # The parser implements the current inventory contract. If the historical
+    # inventory selector is different, decline rather than simulate old code.
+    selector = "pcc/frontends/python/owned_runtime_build.py"
+    if (source_root / selector).read_bytes() != (root / selector).read_bytes():
+        raise ValueError("runtime evidence archive inventory selector differs")
+    manifest_path = manifest_path_for_archive(archive)
+    capi_path = capi_inventory_path_for_archive(archive)
+    manifest_bytes = _pinned_bytes(manifest_path, requested["manifest_sha256"])
+    _pinned_bytes(capi_path, requested["capi_sha256"])
+    receipt = verify_runtime_archive_manifest(
+        archive, runtime_root=runtime_root, manifest_path=manifest_path,
+        capi_inventory_path=capi_path, expected_archive_sha256=requested["archive_sha256"],
+    )
+    # Compare the returned structured manifest to the pinned bytes as well as
+    # rechecking sidecar bytes; do not label unrelated receipt contents.
+    if receipt != json.loads(manifest_bytes):
+        raise ValueError("runtime evidence manifest changed during verification")
+    _pinned_bytes(manifest_path, requested["manifest_sha256"])
+    _pinned_bytes(capi_path, requested["capi_sha256"])
+    if receipt["target_triple"] != target.target:
+        raise ValueError("runtime evidence target differs from archive")
+    expected = runtime_modules(str(runtime_root), target.target, threads=True, gc_stress_every=0)
+    records = receipt["members"]
+    if [row["member"] for row in records] != [name + ".o" for name in expected]:
+        raise ValueError("runtime evidence ordered member inventory differs")
+    for name, row in zip(expected, records, strict=True):
+        if row["source"] != "pcc/runtime/py/" + name + ".py":
+            raise ValueError("runtime evidence member source identity differs")
+        if row.get("runtime_build_config") != _ORDINARY_ARCHIVE_CONFIG:
+            raise ValueError("runtime evidence supports only the ordinary atomic threaded archive")
+        if row.get("codegen_checksum") != archive_identity:
+            raise ValueError("runtime evidence member codegen identity differs")
+        if row.get("object_emitter") != "pcc-self-backend-object-writer":
+            raise ValueError("runtime evidence member is not owned emitter output")
+    # Runtime source members are deliberately excluded from codegen_checksum;
+    # bind their actual byte hashes independently before calling this current.
+    same_runtime = list(target.modules) == expected
+    if same_runtime:
+        for row in records:
+            path = root / row["source"]
+            if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != row["source_sha256"]:
+                same_runtime = False
+                break
+    current = current_identity == archive_identity and same_runtime
+    source_status = "current-source" if current else "historical-source"
+    mismatch = None
+    if not _is_sha256(current_identity):
+        source_status = "current-identity-unknown"
+        mismatch = "current source codegen identity unavailable"
+    elif current_identity != archive_identity:
+        mismatch = "current source codegen identity differs"
+    elif not same_runtime:
+        mismatch = "current runtime source bytes or ordered inventory differ"
+    return {
+        "schema": _ARCHIVE_EVIDENCE_SCHEMA,
+        "evidence_sha256": hashlib.sha256(evidence_bytes).hexdigest(),
+        "target": target.target,
+        "source_status": source_status,
+        "current_source_mismatch_reason": mismatch,
+        "source_codegen_identity": archive_identity,
+        "archive_sha256": requested["archive_sha256"],
+        "manifest_sha256": requested["manifest_sha256"],
+        "capi_sha256": requested["capi_sha256"],
+        "integrity": "verified-pinned-archive",
+        "runtime_build_config": dict(_ORDINARY_ARCHIVE_CONFIG),
+        "member_count": len(records),
+        "member_inventory_sha256": receipt["members_sha256"],
+        "native_correctness": "not-run",
+        "benchmark_measured": "not-run",
+    }
+
+
+def build_runtime_report(evidence_path: Path | None = None) -> RuntimeReport:
     env = {
         "PCC_WITH_THREADS": os.environ.get("PCC_WITH_THREADS", "1"),
         "PCC_REFCOUNT_KIND": os.environ.get("PCC_REFCOUNT_KIND", "atomic"),
@@ -414,12 +573,14 @@ def build_runtime_report() -> RuntimeReport:
     )
     return RuntimeReport(capabilities=capabilities, environment=env,
                          source_codegen_identity=identity,
-                         common_runtime_modules=common, targets=targets)
+                         common_runtime_modules=common, targets=targets,
+                         archive_evidence=(_read_archive_evidence(Path(evidence_path), root, identity, targets)
+                                           if evidence_path is not None else None))
 
 
-def format_runtime_report(fmt: str = "text") -> str:
+def format_runtime_report(fmt: str = "text", *, evidence_path: Path | None = None) -> str:
     normalized = fmt.strip().lower()
-    report = build_runtime_report()
+    report = build_runtime_report(evidence_path=evidence_path)
     if normalized == "text":
         return report.format_text()
     if normalized == "json":

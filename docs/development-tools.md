@@ -18,6 +18,20 @@ macOS ARM64 and Windows x64. The source report intentionally records artifact
 emission as unknown, native correctness and benchmarks as not run. It reports
 one current collector; retired labels are not selectors.
 
+For an existing pinned ordinary atomic threaded archive, opt in with
+`python scripts/pcc_runtime_report.py --format json --archive-evidence PATH`.
+PATH is a JSON object with schema `pcc.diagnostics.runtime_archive_evidence.v1`,
+`target`, `archive`, `source_root`, `source_codegen_identity`,
+`archive_sha256`, `manifest_sha256`, and `capi_sha256`. File paths may
+be absolute or relative to PATH's parent. Use independently obtained pins
+from the artifact's official receipt, not a manually asserted success.
+The existing verifier streams the exact archive bytes and checks its adjacent
+provenance/C-API inventory, per-member source, codegen, configuration and
+ordered module inventory. Historical source is never current emission.
+Even verified current archive presence leaves all per-optimization emission,
+native correctness and benchmark statuses unknown/not-run. The report never
+builds, executes, or qualifies binaries.
+
 For every optimization, maintain an evidence chain before calling a target
 qualified:
 
