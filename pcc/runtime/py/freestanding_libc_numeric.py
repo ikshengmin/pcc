@@ -1820,6 +1820,153 @@ def _acosh_log(value: float) -> float:
     )
 
 
+@c_abi_export("pcc_numeric_expm1_reduced")
+def _expm1_reduced(value: float) -> float:
+    # Horner form of expm1(r)/r on |r| <= log(2)/2; eighteen
+    # Taylor terms have a truncation bound below binary64 noise.
+    polynomial: float = 1.0
+    divisor: i64 = 18
+    while divisor >= 2:
+        polynomial = 1.0 + f64_div(value * polynomial, i64_to_float(divisor))
+        divisor = divisor - 1
+    return value * polynomial
+
+
+@c_abi_export("expm1")
+def pcc_expm1(value: float) -> float:
+    if _is_nan(value):
+        return _nan_result(value)
+    if _is_infinite(value):
+        if f64_signbit(value) != 0:
+            return -1.0
+        return value
+    if value == 0.0:
+        return value
+    magnitude: float = _absolute(value)
+    if magnitude < 2.2250738585072014e-308:
+        # The product raises underflow for the inexact tiny result. Under
+        # upward rounding it can round to +minsubnormal and cancel the
+        # smallest negative input; retain that input's sign/value rather
+        # than manufacture a positive zero.
+        tiny: float = value + value * value
+        if tiny == 0.0:
+            return value
+        return tiny
+    if magnitude < 5.551115123125783e-17:
+        return value
+    if value < -37.5:
+        return -1.0
+    if value > 709.782712893384:
+        return _math_overflow(0)
+
+    nearest: float = _round_ties_even(value * 1.4426950408889634)
+    exponent: i64 = float_to_i64(nearest)
+    reduced: float = (value - nearest * 0.6931471803691238) - nearest * 1.9082149292705877e-10
+    delta: float = _expm1_reduced(reduced)
+    # Reconstruction in the original expm1 domain avoids cancellation
+    # around zero and the two adjoining power-of-two intervals.
+    if exponent == 0:
+        return delta
+    if exponent == 1:
+        return 1.0 + 2.0 * delta
+    if exponent == -1:
+        return 0.5 * (delta - 1.0)
+    if exponent >= -53 and exponent <= 53:
+        factor: float = pcc_scalbn(1.0, exponent)
+        return (factor - 1.0) + factor * delta
+    return pcc_scalbn(1.0 + delta, exponent) - 1.0
+
+
+@c_abi_export("pcc_numeric_hyperbolic_overflow")
+def _hyperbolic_overflow(negative: i64) -> float:
+    # Overflow still raises FE_OVERFLOW/INEXACT under directed rounding,
+    # but glibc's sinh/cosh range errno is reported only for an infinity,
+    # not a finite saturated result.
+    result: float = _math_overflow_value(negative)
+    if _is_infinite(result):
+        pcc_errno_set(34)
+    return result
+
+
+@c_abi_export("pcc_numeric_hyperbolic_large")
+def _hyperbolic_large(magnitude: float) -> float:
+    # sinh/cosh are approximately exp(x)/2 here. The squared half
+    # argument avoids forming the overflowing exp(x) intermediate.
+    half: float = 1.0 + pcc_expm1(0.5 * magnitude)
+    return (0.5 * half) * half
+
+
+@c_abi_export("sinh")
+def pcc_sinh(value: float) -> float:
+    if _is_nan(value):
+        return _nan_result(value)
+    if _is_infinite(value) or value == 0.0:
+        return value
+    magnitude: float = _absolute(value)
+    result: float = magnitude
+    if magnitude < 2.2250738585072014e-308:
+        result = magnitude + magnitude * magnitude
+    elif magnitude < 3.725290298461914e-9:
+        result = magnitude
+    elif magnitude > 710.4758600739439:
+        return _hyperbolic_overflow(f64_signbit(value))
+    elif magnitude >= 22.0:
+        # Keep the signed overflow's rounding direction at the actual multiply.
+        half: float = 1.0 + pcc_expm1(0.5 * magnitude)
+        result = pcc_copysign(0.5 * half, value) * half
+        if _is_infinite(result):
+            pcc_errno_set(34)
+        return result
+    else:
+        delta: float = pcc_expm1(magnitude)
+        result = 0.5 * (delta + f64_div(delta, 1.0 + delta))
+    return pcc_copysign(result, value)
+
+
+@c_abi_export("cosh")
+def pcc_cosh(value: float) -> float:
+    if _is_nan(value):
+        return _nan_result(value)
+    magnitude: float = _absolute(value)
+    if _is_infinite(magnitude):
+        return magnitude
+    if magnitude < 7.450580596923828e-9:
+        return 1.0
+    if magnitude > 710.4758600739439:
+        return _hyperbolic_overflow(0)
+    if magnitude >= 22.0:
+        result: float = _hyperbolic_large(magnitude)
+        if _is_infinite(result):
+            pcc_errno_set(34)
+        return result
+    delta: float = pcc_expm1(magnitude)
+    return 1.0 + f64_div(delta * delta, 2.0 * (1.0 + delta))
+
+
+@c_abi_export("tanh")
+def pcc_tanh(value: float) -> float:
+    if _is_nan(value):
+        return _nan_result(value)
+    if value == 0.0:
+        return value
+    magnitude: float = _absolute(value)
+    result: float = magnitude
+    if magnitude < 2.2250738585072014e-308:
+        result = magnitude - magnitude * magnitude
+    elif magnitude < 5.551115123125783e-17:
+        # A signed tiny multiplication preserves the rounding-dependent
+        # underflow at -DBL_MIN; the result differs by at most one ulp.
+        return value * (1.0 + value)
+    elif magnitude < 3.725290298461914e-9:
+        result = magnitude
+    elif magnitude >= 20.0:
+        result = 1.0
+    else:
+        delta: float = pcc_expm1(-2.0 * magnitude)
+        result = f64_div(0.0 - delta, 2.0 + delta)
+    return pcc_copysign(result, value)
+
+
 @c_abi_export("log1p")
 def pcc_log1p(value: float) -> float:
     if _is_nan(value):
