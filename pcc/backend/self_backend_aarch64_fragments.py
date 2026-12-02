@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+
 from .arm64_encode import (
     EMITTED_INSTRUCTION_CALL,
     EMITTED_INSTRUCTION_MOVE,
@@ -261,15 +263,34 @@ class AArch64EmissionFragments:
         instruction-only projection.
         """
         self._require_open()
-        source = CompilerIntArena()
+        if sys.implementation.name == "cpython":
+            from .self_backend_aarch64_host_flat_sequence import flat_fallthrough_source
+            source = flat_fallthrough_source(self, fragment)
+            flat_source = source is not None
+            if source is None:
+                source = CompilerIntArena()
+        else:
+            source = CompilerIntArena()
         try:
             kept = CompilerIntArena()
         except Exception:
-            source.close()
+            if sys.implementation.name == "cpython":
+                if flat_source:
+                    from .self_backend_aarch64_host_flat_sequence import detach_and_close
+                    detach_and_close(source)
+                else:
+                    source.close()
+            else:
+                source.close()
             raise
         try:
-            self.spans.copy_ids(fragment, source)
-            result = self.new_fragment()
+            if sys.implementation.name == "cpython":
+                if not flat_source:
+                    self.spans.copy_ids(fragment, source)
+                    result = self.new_fragment()
+            else:
+                self.spans.copy_ids(fragment, source)
+                result = self.new_fragment()
             count = len(source)
             index = 0
             while index < count:
@@ -332,11 +353,22 @@ class AArch64EmissionFragments:
                 if next_index > index + 1:
                     kept.extend_from(source, index + 1, next_index - index - 1)
                 index = next_index
+            if sys.implementation.name == "cpython":
+                if flat_source:
+                    from .self_backend_aarch64_host_flat_sequence import flat_fallthrough_finish
+                    return flat_fallthrough_finish(fragment, kept)
             self.spans.append_ids(result, kept)
             return result
         finally:
             kept.close()
-            source.close()
+            if sys.implementation.name == "cpython":
+                if flat_source:
+                    from .self_backend_aarch64_host_flat_sequence import detach_and_close
+                    detach_and_close(source)
+                else:
+                    source.close()
+            else:
+                source.close()
 
     def append_nop(self, fragment: CompilerInt2) -> None:
         if self.semantics is None:
@@ -450,6 +482,9 @@ class AArch64EmissionFragments:
     def close(self) -> None:
         if self.closed:
             return
+        if sys.implementation.name == "cpython":
+            from .self_backend_aarch64_host_flat_sequence import close_flat_owner
+            close_flat_owner(self)
         if self.semantics is not None:
             self.semantics.close()
         self.cursor.close()
@@ -458,3 +493,16 @@ class AArch64EmissionFragments:
         self.symbol_names.clear()
         self.symbol_ids.clear()
         self.closed = True
+
+
+if sys.implementation.name == "cpython":
+    from .self_backend_aarch64_host_flat_sequence import register_flat_methods
+    register_flat_methods(AArch64EmissionFragments, (
+        "copy_record_ids", "new_fragment", "extend_fragment", "drop_fallthrough_branches",
+        "_append_record", "_require_open", "close",
+    ))
+    register_flat_methods(CompilerIntArena, (
+        "__init__", "__len__", "append", "get_unchecked", "extend_from", "truncate", "close",
+    ))
+    register_flat_methods(CompilerRecordSpanArena, ("length", "copy_ids", "append", "append_ids", "_root"))
+    register_flat_methods(AArch64InstructionSemantics, ("require_complete", "append_header", "append_token"))

@@ -223,6 +223,59 @@ def specialize_default(function):
 def _same(node, source):
     return ast.dump(node, include_attributes=False) == ast.dump(ast.parse(source).body[0], include_attributes=False)
 
+def _project_exact_flat_fallback(tree, function):
+    scope = function.body[1]
+    old = 'if not changed and fragments.spans.length(span) == len(p.ids):\n    result = fragments.new_fragment()\n    fragments.extend_fragment(result, span)\n    return result'
+    if _same(scope.body[-2], old):
+        return
+    new = 'if not changed and _typed_span_length(fragments, span) == len(p.ids):\n    return _typed_unchanged_span(fragments, span)'
+    assert _same(scope.body[-2], new)
+    expected = {
+        '_typed_span_length': """def _typed_span_length(fragments, span):
+    if sys.implementation.name == "cpython":
+        from .self_backend_aarch64_host_flat_sequence import flat_span_length
+        return flat_span_length(fragments, span)
+    return fragments.spans.length(span)""",
+        '_typed_unchanged_span': """def _typed_unchanged_span(fragments, span):
+    if sys.implementation.name == "cpython":
+        from .self_backend_aarch64_host_flat_sequence import flat_alias
+        return flat_alias(fragments, span)
+    result = fragments.new_fragment()
+    fragments.extend_fragment(result, span)
+    return result""",
+    }
+    for name, body in expected.items():
+        nodes = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and n.name == name]
+        assert len(nodes) == 1 and nodes[0] in tree.body and _same(nodes[0], body)
+        assert not any(isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, (ast.Store, ast.Del)) for n in ast.walk(tree))
+        assert not any(isinstance(n, (ast.Import, ast.ImportFrom)) and any((a.asname or a.name.split('.')[0]) == name for a in n.names) for n in ast.walk(tree))
+    from pathlib import Path
+    host_source = (Path(__file__).resolve().parents[2] / 'pcc/backend/self_backend_aarch64_host_flat_sequence.py').read_text()
+    host_tree = ast.parse(host_source)
+    guards = [n for n in host_tree.body if isinstance(n, ast.If) and ast.unparse(n.test) == "sys.implementation.name == 'cpython'"]
+    assert len(guards) == 1 and not guards[0].orelse
+    host_expected = {
+        'flat_span_length': """def flat_span_length(fragments, span):
+    if type(span) is FlatReference:
+        span.owner._require(span)
+        return span.length
+    return fragments.spans.length(span)""",
+        'flat_alias': """def flat_alias(fragments, span):
+    if type(span) is FlatReference:
+        return span.owner.alias(span)
+    result = fragments.new_fragment()
+    fragments.extend_fragment(result, span)
+    return result""",
+    }
+    for name, body in host_expected.items():
+        nodes = [n for n in ast.walk(host_tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and n.name == name]
+        assert len(nodes) == 1 and nodes[0] in guards[0].body and _same(nodes[0], body)
+        assert not any(isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, (ast.Store, ast.Del)) for n in ast.walk(host_tree))
+    # Only the verified non-flat helper branches are projected; the historical
+    # snapshot validator and full frozen AST comparison remain unchanged.
+    scope.body[-2] = ast.parse(old).body[0]
+
+
 def _validate_snapshot_projection(function):
     # The historical stripper is intentionally retained, but its broader
     # matching rules must never erase unrelated statements or side effects.
@@ -272,6 +325,7 @@ def assert_frozen_default(source_text, frozen_test_text, *, corrected=False, run
                           if isinstance(value, CodeType) and value.co_name == '_run']
         assert len(expected_codes) == 1 and runtime_function.__code__ == expected_codes[0]
     restored = specialize_default(functions[0])
+    _project_exact_flat_fallback(tree, restored)
     _validate_snapshot_projection(restored)
     frozen = ast.parse(frozen_test_text)
     original_test = next(n for n in frozen.body if isinstance(n, ast.FunctionDef)

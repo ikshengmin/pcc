@@ -1,6 +1,8 @@
 """Adjacent memory pairing with exact source-form and barrier eligibility."""
 from __future__ import annotations
 
+import sys
+
 from . import BackendUnavailable
 from .self_backend_aarch64_semantics import (
     TOKEN_ADDRESS, TOKEN_IMMEDIATE, TOKEN_REGISTER,
@@ -97,4 +99,15 @@ def pair_adjacent_aarch64_64bit_memory_ops_records(ctx, records, *, enabled=True
 def pair_adjacent_aarch64_64bit_memory_ops(fragments, semantics, span, *, enabled=True):
     from .self_backend_aarch64_typed_pass_context import TypedPassContext
     ctx = TypedPassContext(fragments, semantics)
-    return ctx.write_span(pair_adjacent_aarch64_64bit_memory_ops_records(ctx, ctx.read_span(span), enabled=enabled))
+    records = ctx.read_span(span)
+    if sys.implementation.name == "cpython":
+        from .self_backend_aarch64_host_flat_sequence import try_flat_pair
+        flat = try_flat_pair(ctx, records, enabled)
+        if flat is not None:
+            return ctx.write_span(flat)
+    return ctx.write_span(pair_adjacent_aarch64_64bit_memory_ops_records(ctx, records, enabled=enabled))
+
+
+if sys.implementation.name == "cpython":
+    from .self_backend_aarch64_host_flat_sequence import register_flat_methods
+    register_flat_methods(sys.modules[__name__], ("_pair", "pair_adjacent_aarch64_64bit_memory_ops", "pair_adjacent_aarch64_64bit_memory_ops_records"))

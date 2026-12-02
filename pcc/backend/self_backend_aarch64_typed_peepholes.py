@@ -6,6 +6,8 @@ proofs; all other new instructions use the canonical typed encoders.
 """
 from __future__ import annotations
 
+import sys
+
 from . import self_backend_aarch64_semantics as sem
 from .arm64_encode import (
     EMITTED_INSTRUCTION_MOVE, EMITTED_INSTRUCTION_SCALAR, EMITTED_INSTRUCTION_UNSCALED,
@@ -108,6 +110,11 @@ _HOST_PATTERNS: dict = {}
 
 def _host_positions(p, opcodes: tuple):
     """Sorted positions of P.ids whose header opcode is in OPCODES, or None."""
+    if sys.implementation.name == "cpython":
+        from .self_backend_aarch64_host_flat_sequence import flat_positions
+        flat = flat_positions(p, opcodes)
+        if flat is not None:
+            return flat
     fragments = p.fragments
     semantics = p.semantics
     if (p.ids._address != 0 or fragments.records._address != 0
@@ -164,10 +171,14 @@ class _SpanOwnerTransfer:
     def __init__(self, owner: CompilerRecordSpanArena) -> None:
         self.owner: CompilerRecordSpanArena | None = owner
         self.valid: bool = True
+        if sys.implementation.name == "cpython":
+            self.flat_sequence: bool = False
 
     def revoke(self) -> None:
         self.valid = False
         self.owner = None
+        if sys.implementation.name == "cpython":
+            self.flat_sequence = False
 
 
 class _PeepholeBoundaryRetirement:
@@ -197,6 +208,11 @@ def _retire_owned_peephole_span(fragments, span, permission, phase_timing, run_k
     cursors retain their original generation and sequence. Public/custom paths
     retain the existing persistent owner and validation behavior.
     """
+    if sys.implementation.name == "cpython":
+        from .self_backend_aarch64_host_flat_sequence import flat_retire
+        flat = flat_retire(fragments, span, permission, phase_timing, run_kind)
+        if flat is not None:
+            return flat
     _observe_peephole_boundary_permission(permission, phase_timing)
     if permission is None or not permission.valid:
         return span
@@ -267,6 +283,10 @@ class _Pass:
     window_mask: NecessaryWindowMask | None = None
 
     def __init__(self, fragments, semantics, span, window_mask: NecessaryWindowMask | None = None):
+        if sys.implementation.name == "cpython":
+            from .self_backend_aarch64_host_flat_sequence import init_flat_pass
+            if init_flat_pass(self, fragments, semantics, span, window_mask):
+                return
         self.window_mask = window_mask
         self.fragments = fragments
         self.semantics = semantics
@@ -334,6 +354,9 @@ class _Pass:
             raise
 
     def close(self):
+        if sys.implementation.name == "cpython":
+            from .self_backend_aarch64_host_flat_sequence import detach_flat_pass
+            detach_flat_pass(self)
         self.output.close()
         self.ids.close()
 
@@ -606,6 +629,11 @@ class _Pass:
         return self.new(op, t, word, fixup=kind, symbol=symbol.second)
 
     def finish(self):
+        if sys.implementation.name == "cpython":
+            from .self_backend_aarch64_host_flat_sequence import finish_flat_pass
+            flat = finish_flat_pass(self)
+            if flat is not None:
+                return flat
         if self.window_mask is not None:
             self.window_mask.finish_edits(self.output, self.semantics.headers)
         # New records were transactionally staged on result; the returned root
@@ -874,13 +902,11 @@ def _run(fragments, semantics, span, mode, owned_matcher_only: bool = False, win
                 if retained_start < 0:
                     p.output.append(a)
                 index += 1
-        if not changed and fragments.spans.length(span) == len(p.ids):
+        if not changed and _typed_span_length(fragments, span) == len(p.ids):
             # No rewrite selected: keep a distinct mutable root, but snapshot
             # the immutable input tree instead of copying every record ID.
             # A corrupted root count still takes the old rebuilding path.
-            result = fragments.new_fragment()
-            fragments.extend_fragment(result, span)
-            return result
+            return _typed_unchanged_span(fragments, span)
         if retained_start >= 0 and retained_start < index:
             p.output.extend_from(p.ids, retained_start, index - retained_start)
         return p.finish()
@@ -1015,10 +1041,8 @@ def fold_sign_extending_load(fragments, semantics, span, *, _window_mask: Necess
             else:
                 p.output.append(a)
                 index += 1
-        if not changed and fragments.spans.length(span) == len(p.ids):
-            result = fragments.new_fragment()
-            fragments.extend_fragment(result, span)
-            return result
+        if not changed and _typed_span_length(fragments, span) == len(p.ids):
+            return _typed_unchanged_span(fragments, span)
         return p.finish()
     finally:
         p.close()
@@ -1077,12 +1101,26 @@ def _observe_window_mask(summary: NecessaryWindowMask | None, phase_timing) -> N
     return summary
 
 
-def _snapshot_unchanged_window_span(fragments, span):
-    # The private owner established complete live validation. Preserve the
-    # old no-rewrite distinct-root result without re-reading every event.
+def _typed_span_length(fragments, span):
+    if sys.implementation.name == "cpython":
+        from .self_backend_aarch64_host_flat_sequence import flat_span_length
+        return flat_span_length(fragments, span)
+    return fragments.spans.length(span)
+
+
+def _typed_unchanged_span(fragments, span):
+    if sys.implementation.name == "cpython":
+        from .self_backend_aarch64_host_flat_sequence import flat_alias
+        return flat_alias(fragments, span)
     result = fragments.new_fragment()
     fragments.extend_fragment(result, span)
     return result
+
+
+def _snapshot_unchanged_window_span(fragments, span):
+    # The private owner established complete live validation. Preserve the
+    # old no-rewrite distinct-root result without re-reading every event.
+    return _typed_unchanged_span(fragments, span)
 
 
 def _run_aarch64_typed_peepholes(
@@ -1431,6 +1469,11 @@ def _compact_stack_record_snapshot(records) -> bool:
 
 def _run_owned_stack(fragments, semantics, span, mode, transfer: _SpanOwnerTransfer | None = None, window_mask: NecessaryWindowMask | None = None):
     from .self_backend_aarch64_owned_stack import decide
+    if sys.implementation.name == "cpython":
+        from .self_backend_aarch64_host_flat_sequence import try_flat_stack
+        flat = try_flat_stack(fragments, semantics, span, mode, transfer, window_mask)
+        if flat is not None:
+            return flat
     # Only the private driver selects this route. Native arena storage retains
     # the original implementation until the owned carrier is independently qualified.
     if fragments.records._address != 0 or semantics.headers._address != 0 or semantics.tokens._address != 0:
@@ -1501,7 +1544,7 @@ def _run_owned_stack(fragments, semantics, span, mode, transfer: _SpanOwnerTrans
                     if mode != 2 or changed:
                         p.output.append(a)
                     index += 1
-            if not changed and fragments.spans.length(span) == len(p.ids):
+            if not changed and _typed_span_length(fragments, span) == len(p.ids):
                 result = fragments.new_fragment()
                 fragments.extend_fragment(result, span)
                 if transfer is not None:
@@ -1571,7 +1614,12 @@ def _run_owned_cset(fragments, semantics, span, window_mask: NecessaryWindowMask
         return _run(fragments, semantics, span, 12, window_mask=window_mask) if window_mask is not None else _run(fragments, semantics, span, 12)
     p = _Pass(fragments, semantics, span, window_mask) if window_mask is not None else _Pass(fragments, semantics, span)
     try:
-        view = (list(fragments.records._values), list(semantics.headers._values), list(semantics.tokens._values))
+        view = None
+        if sys.implementation.name == "cpython":
+            from .self_backend_aarch64_host_flat_sequence import flat_scalar_view
+            view = flat_scalar_view(p)
+        if view is None:
+            view = (list(fragments.records._values), list(semantics.headers._values), list(semantics.tokens._values))
         index = 0
         changed = False
         candidates = _host_positions(p, (CSET,))
@@ -1600,10 +1648,8 @@ def _run_owned_cset(fragments, semantics, span, window_mask: NecessaryWindowMask
             else:
                 p.output.append(a)
                 index += 1
-        if not changed and fragments.spans.length(span) == len(p.ids):
-            result = fragments.new_fragment()
-            fragments.extend_fragment(result, span)
-            return result
+        if not changed and _typed_span_length(fragments, span) == len(p.ids):
+            return _typed_unchanged_span(fragments, span)
         return p.finish()
     finally:
         p.close()
@@ -1615,7 +1661,12 @@ def _run_owned_arith(fragments, semantics, span, window_mask: NecessaryWindowMas
         return _run(fragments, semantics, span, 8, window_mask=window_mask) if window_mask is not None else _run(fragments, semantics, span, 8)
     p = _Pass(fragments, semantics, span, window_mask) if window_mask is not None else _Pass(fragments, semantics, span)
     try:
-        view = (list(fragments.records._values), list(semantics.headers._values), list(semantics.tokens._values))
+        view = None
+        if sys.implementation.name == "cpython":
+            from .self_backend_aarch64_host_flat_sequence import flat_scalar_view
+            view = flat_scalar_view(p)
+        if view is None:
+            view = (list(fragments.records._values), list(semantics.headers._values), list(semantics.tokens._values))
         index = 0
         changed = False
         candidates = _host_positions(p, (MOV,))
@@ -1641,10 +1692,8 @@ def _run_owned_arith(fragments, semantics, span, window_mask: NecessaryWindowMas
             else:
                 p.output.append(a)
                 index += 1
-        if not changed and fragments.spans.length(span) == len(p.ids):
-            result = fragments.new_fragment()
-            fragments.extend_fragment(result, span)
-            return result
+        if not changed and _typed_span_length(fragments, span) == len(p.ids):
+            return _typed_unchanged_span(fragments, span)
         return p.finish()
     finally:
         p.close()
@@ -1656,7 +1705,12 @@ def _run_owned_zero_compare(fragments, semantics, span, window_mask: NecessaryWi
         return _run(fragments, semantics, span, 5, window_mask=window_mask) if window_mask is not None else _run(fragments, semantics, span, 5)
     p = _Pass(fragments, semantics, span, window_mask) if window_mask is not None else _Pass(fragments, semantics, span)
     try:
-        view = (list(fragments.records._values), list(semantics.headers._values), list(semantics.tokens._values))
+        view = None
+        if sys.implementation.name == "cpython":
+            from .self_backend_aarch64_host_flat_sequence import flat_scalar_view
+            view = flat_scalar_view(p)
+        if view is None:
+            view = (list(fragments.records._values), list(semantics.headers._values), list(semantics.tokens._values))
         index = 0
         changed = False
         candidates = _host_positions(p, (MOVZ,))
@@ -1682,10 +1736,8 @@ def _run_owned_zero_compare(fragments, semantics, span, window_mask: NecessaryWi
             else:
                 p.output.append(a)
                 index += 1
-        if not changed and fragments.spans.length(span) == len(p.ids):
-            result = fragments.new_fragment()
-            fragments.extend_fragment(result, span)
-            return result
+        if not changed and _typed_span_length(fragments, span) == len(p.ids):
+            return _typed_unchanged_span(fragments, span)
         return p.finish()
     finally:
         p.close()
@@ -1697,7 +1749,12 @@ def _run_owned_zero_branch(fragments, semantics, span, window_mask: NecessaryWin
         return _run(fragments, semantics, span, 11, window_mask=window_mask) if window_mask is not None else _run(fragments, semantics, span, 11)
     p = _Pass(fragments, semantics, span, window_mask) if window_mask is not None else _Pass(fragments, semantics, span)
     try:
-        view = (list(fragments.records._values), list(semantics.headers._values), list(semantics.tokens._values))
+        view = None
+        if sys.implementation.name == "cpython":
+            from .self_backend_aarch64_host_flat_sequence import flat_scalar_view
+            view = flat_scalar_view(p)
+        if view is None:
+            view = (list(fragments.records._values), list(semantics.headers._values), list(semantics.tokens._values))
         index = 0
         changed = False
         candidates = _host_positions(p, (MOVZ,))
@@ -1726,10 +1783,8 @@ def _run_owned_zero_branch(fragments, semantics, span, window_mask: NecessaryWin
             else:
                 p.output.append(a)
                 index += 1
-        if not changed and fragments.spans.length(span) == len(p.ids):
-            result = fragments.new_fragment()
-            fragments.extend_fragment(result, span)
-            return result
+        if not changed and _typed_span_length(fragments, span) == len(p.ids):
+            return _typed_unchanged_span(fragments, span)
         return p.finish()
     finally:
         p.close()
@@ -1752,3 +1807,14 @@ def _run_owned_sparse(fragments, semantics, span, mode, window_mask: NecessaryWi
     if fragments.records._address != 0 or semantics.headers._address != 0 or semantics.tokens._address != 0:
         return _run(fragments, semantics, span, mode, window_mask=window_mask) if window_mask is not None else _run(fragments, semantics, span, mode)
     return _run(fragments, semantics, span, mode, True, window_mask) if window_mask is not None else _run(fragments, semantics, span, mode, True)
+
+
+if sys.implementation.name == "cpython":
+    from .self_backend_aarch64_host_flat_sequence import register_flat_methods
+    register_flat_methods(sys.modules[__name__], (
+        "_run", "_run_owned_stack", "_run_owned_cset", "_run_owned_arith",
+        "_run_owned_zero_compare", "_run_owned_zero_branch", "_host_positions",
+        "_retire_owned_peephole_span", "_snapshot_unchanged_window_span",
+        "_run_aarch64_typed_peepholes",
+    ))
+    register_flat_methods(_Pass, ("__init__", "finish", "close", "rid", "new", "new_move"))

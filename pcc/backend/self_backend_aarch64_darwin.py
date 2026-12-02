@@ -603,9 +603,15 @@ class _NativeAArch64Emission:
             if phase_timing is not None:
                 started = phase_timing.begin_backend_finalize("typed_publish")
             self.collecting_optimized = False
+            if sys.implementation.name == "cpython":
+                from .self_backend_aarch64_host_flat_sequence import seal_flat_publication
+                seal_flat_publication(span)
             if self._owned_stack_windows and _owned_publish_semantics_can_retire(self, phase_timing):
                 self.fragments.semantics.close()
             self.publish_fragment(span)
+            if sys.implementation.name == "cpython":
+                from .self_backend_aarch64_host_flat_sequence import close_flat_publication
+                close_flat_publication(span)
             require_closed_aarch64_memory_pair_barrier(self.barrier_depth)
             # The builder now owns words, fixups and symbols. Retire module
             # provenance storage before final layout and PC-based metadata allocate.
@@ -660,9 +666,17 @@ class _NativeAArch64Emission:
             return
         fragments: AArch64EmissionFragments = self.fragments
         records: CompilerIntArena = fragments.records
-        fragments.start_cursor(fragment)
+        flat_ids = None
+        if sys.implementation.name == "cpython":
+            from .self_backend_aarch64_host_flat_sequence import flat_publication_ids
+            flat_ids = flat_publication_ids(fragments, fragment)
+        flat_index = 0
+        if flat_ids is None:
+            fragments.start_cursor(fragment)
+            record_id = fragments.next_record_id()
+        else:
+            record_id = flat_ids[0] if flat_ids else -1
         record_count = len(records) // 4
-        record_id = fragments.next_record_id()
         while record_id >= 0:
             if record_id >= record_count:
                 raise BackendUnavailable("emission fragment record ID is invalid")
@@ -744,7 +758,11 @@ class _NativeAArch64Emission:
                 elif family == EMITTED_INSTRUCTION_CALL:
                     self.call_count += 1
             self.fragment_record_count += 1
-            record_id = fragments.next_record_id()
+            if flat_ids is None:
+                record_id = fragments.next_record_id()
+            else:
+                flat_index += 1
+                record_id = flat_ids[flat_index] if flat_index < len(flat_ids) else -1
 
     def extend(self, lines: list[str]) -> None:
         for raw in lines:
@@ -1165,6 +1183,8 @@ def _emit_prepared_aarch64_darwin_lines(
                         and native_sink.fragments.spans.nodes._address == 0
                         and native_sink.fragments.spans.spans._address == 0):
                     native_sink._span_owner_transfer = _SpanOwnerTransfer(native_sink.fragments.spans)
+                    if sys.implementation.name == "cpython":
+                        native_sink._span_owner_transfer.flat_sequence = native_sink._owns_window_mask
                     native_sink._peephole_boundary_retirement = _PeepholeBoundaryRetirement(native_sink.fragments)
             return _emit_prepared_aarch64_darwin_lines_active(
                 prepared,
@@ -3976,3 +3996,14 @@ def _emit_dense_indexed_function_blocks(
                 edge_offset += 1
             block_position += 1
     return lines
+
+
+if sys.implementation.name == "cpython":
+    from .self_backend_aarch64_host_flat_sequence import register_flat_methods
+    register_flat_methods(_NativeAArch64Emission, (
+        "__init__", "finish_optimized_instructions", "publish_fragment", "close",
+    ))
+    register_flat_methods(sys.modules[__name__], (
+        "_emit_prepared_aarch64_darwin_lines_active",
+        "_emit_prepared_aarch64_darwin_lines", "emit_aarch64_darwin_indexed_transport",
+    ))

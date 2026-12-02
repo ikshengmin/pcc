@@ -168,6 +168,11 @@ class TypedPassContext:
         self.read_span(span)
 
     def read_span(self, span):
+        if sys.implementation.name == "cpython":
+            from .self_backend_aarch64_host_flat_sequence import flat_read_span
+            flat = flat_read_span(self, span)
+            if flat is not None:
+                return flat
         # One bulk span copy; every record is still validated by record().
         ids = CompilerIntArena()
         try:
@@ -205,6 +210,11 @@ class TypedPassContext:
             ids.close()
 
     def write_span(self, records):
+        if sys.implementation.name == "cpython":
+            from .self_backend_aarch64_host_flat_sequence import flat_write_span
+            flat = flat_write_span(self, records)
+            if flat is not None:
+                return flat
         # The captured output becomes one run node, never a node per record.
         span = self.fragments.new_fragment()
         self.fragments.spans.append_id_list(span, records)
@@ -215,3 +225,8 @@ class TypedPassContext:
 # observers. Native pcc skips this import and the guarded route above.
 if _HOST_READSPAN_SCALAR:
     from .self_backend_aarch64_host_readspan import _copy_exact_host_span_slice
+
+
+if sys.implementation.name == "cpython":
+    from .self_backend_aarch64_host_flat_sequence import register_flat_methods
+    register_flat_methods(TypedPassContext, ("__init__", "read_span", "write_span", "validate_span", "record", "emit"))

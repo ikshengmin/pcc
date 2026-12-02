@@ -747,7 +747,11 @@ def test_unknown_left_operand_is_retained(expression):
     ('changed = False', 'changed = True'),
     ('        changed = False\n', ''),
     ('changed = True', 'changed = fragments.closed = True'),
-    ('            return result\n        if retained_start >= 0', '            return result\n        else:\n            observed()\n        if retained_start >= 0'),
+    ('            return _typed_unchanged_span(fragments, span)\n        if retained_start >= 0', '            return _typed_unchanged_span(fragments, span)\n        else:\n            observed()\n        if retained_start >= 0'),
+    ('if sys.implementation.name == "cpython":\n        from .self_backend_aarch64_host_flat_sequence import flat_span_length', 'if True:\n        from .self_backend_aarch64_host_flat_sequence import flat_span_length'),
+    ('return flat_span_length(fragments, span)', 'return 0'),
+    ('return flat_alias(fragments, span)', 'return span'),
+    ('return _typed_unchanged_span(fragments, span)', 'return span'),
 ])
 def test_snapshot_projection_rejects_extra_effects(old,new):
     text=SOURCE.read_text();assert old in text

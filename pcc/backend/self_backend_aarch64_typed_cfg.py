@@ -5,6 +5,8 @@ Event indices, including blanks and directives, intentionally define the old
 """
 from __future__ import annotations
 
+import sys
+
 from .self_backend_aarch64_fragments import EMISSION_RECORD_LABEL
 from .self_backend_aarch64_typed_pass_context import _HOST_READSPAN_SCALAR
 from .self_backend_aarch64_semantics import (
@@ -119,6 +121,11 @@ _CFG_BRANCH_OPCODE_IDS = frozenset(
 
 def _host_cfg_candidates(ctx, records):
     """Ordered event/branch positions for the immutable compact host owner."""
+    if sys.implementation.name == "cpython":
+        from .self_backend_aarch64_host_flat_sequence import flat_cfg_candidates
+        flat = flat_cfg_candidates(ctx, records, _CFG_BRANCH_OPCODE_IDS)
+        if flat is not None:
+            return flat
     headers = ctx.semantics.headers
     if ctx.decoded_limit == 0 or headers._address != 0:
         return None
@@ -570,6 +577,11 @@ def drop_loop_separator_nops(fragments, semantics, span):
     from .self_backend_aarch64_fragments import EMISSION_RECORD_EMPTY, EMISSION_RECORD_LABEL
     ctx = TypedPassContext(fragments, semantics)
     records = ctx.read_span(span)
+    if sys.implementation.name == "cpython":
+        from .self_backend_aarch64_host_flat_sequence import try_flat_nops
+        flat = try_flat_nops(ctx, records)
+        if flat is not None:
+            return ctx.write_span(flat)
     raw = fragments.records
     names = fragments.symbol_names
     out = []
@@ -782,3 +794,12 @@ def run_aarch64_typed_cfg_passes(
         phase_timing.complete_backend_finalize("typed_drop_loop_separator_nops", started)
         _window_mask = _observe_window_mask(_window_mask, phase_timing)
     return result
+
+
+if sys.implementation.name == "cpython":
+    from .self_backend_aarch64_host_flat_sequence import register_flat_methods
+    register_flat_methods(sys.modules[__name__], (
+        "thread_trampoline_branches", "fold_cond_branch_to_fallthrough",
+        "drop_fallthrough_uncond_branches", "drop_unreferenced_empty_local_labels",
+        "drop_loop_separator_nops", "_host_cfg_candidates", "run_aarch64_typed_cfg_passes",
+    ))
