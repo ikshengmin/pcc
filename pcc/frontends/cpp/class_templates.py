@@ -476,7 +476,18 @@ def parse_declaration(parser, parameters, parent):
     # parameters still substitute by their stable mixed-list ordinal.
     pattern.members = tuple(members)
     if partial:
-        if pattern.base is not None or pattern.members or pattern.methods or pattern.nested_classes:
+        # The existing empty-base owner proves offset zero and requires no
+        # constructor/destructor actions. Admit just one completed, trivial
+        # concrete template-id base; other partial storage/lifetime shapes
+        # retain the original explicit capability diagnostic.
+        if pattern.base is not None:
+            from pcc.frontends.cpp.classes import trivial_special_members
+            from pcc.frontends.cpp.inheritance import is_empty_class
+            base_type = pattern.base.dtype
+            if (getattr(base_type, 'template_origin', None) is None
+                    or not is_empty_class(base_type) or not trivial_special_members(base_type)):
+                unsupported(name.coord, 'partial class template base requires a trivial empty template specialization')
+        if pattern.members or pattern.methods or pattern.nested_classes:
             unsupported(name.coord, 'partial class templates with object storage or lifetime are not implemented')
         previous.dtype.partial_patterns.append(pattern)
     pattern.class_key = keyword.value

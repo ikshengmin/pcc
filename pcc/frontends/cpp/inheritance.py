@@ -102,19 +102,44 @@ def parse_base_clause(parser, definition_keyword, dtype):
         if parser._peek().value == "virtual":
             unsupported("virtual base classes are not implemented", parser._peek().coord)
     name = parser._name()
-    if (name.template_arguments if hasattr(name, "template_arguments") else False) or parser._peek().value == "<":
-        unsupported("class template-id bases are not implemented", name.coord)
     symbol = parser.scope.resolve_name(name)
     from pcc.frontends.cpp.templates import TypeParameter
     from pcc.frontends.cpp.class_templates import InjectedClassPattern
-    if symbol is not None and (symbol.kind == "class-template"
-                               or isinstance(unqualified(symbol.dtype), (TypeParameter, InjectedClassPattern))):
-        raise CppDiagnostic("cpp.unsupported.class-templates",
-                            "dependent base classes require dependent name lookup", name.coord)
     from pcc.frontends.cpp.classes import ClassType, require_complete
-    base = None if symbol is None else unqualified(symbol.dtype)
-    if symbol is None or symbol.kind != "type" or not isinstance(base, ClassType):
-        raise CppDiagnostic("cpp.invalid-base", "a base specifier requires a class name", name.coord)
+    if (name.template_arguments if hasattr(name, "template_arguments") else False) or parser._peek().value == "<":
+        # [temp.dep]/3: a concrete simple-template-id base has the same
+        # definition-point binding as an ordinary nondependent named base.
+        # This bounded owner admits only class-template declarations; the
+        # existing ordinary-class and dependent base boundaries stay closed.
+        if (not isinstance(dtype, InjectedClassPattern) or symbol is None
+                or symbol.kind != "class-template" or parser._peek().value != "<"):
+            unsupported("class template-id bases are not implemented", name.coord)
+        from pcc.frontends.cpp.class_templates import specialize
+        previous = getattr(parser, 'class_template_member_declaration', False)
+        parser.class_template_member_declaration = True
+        try:
+            try:
+                base = specialize(parser, symbol, name.coord)
+            except CppDiagnostic as error:
+                if error.code != 'cpp.unsupported.class-templates':
+                    raise
+                unsupported("dependent class template-id bases require dependent lookup", name.coord)
+        finally:
+            parser.class_template_member_declaration = previous
+        if not isinstance(base, ClassType):
+            unsupported("dependent class template-id bases require dependent lookup", name.coord)
+        require_complete(base, name.coord)
+        from pcc.frontends.cpp.classes import trivial_special_members
+        if not is_empty_class(base) or not trivial_special_members(base):
+            unsupported("concrete template-id bases currently require trivial empty specializations", name.coord)
+    else:
+        if symbol is not None and (symbol.kind == "class-template"
+                                   or isinstance(unqualified(symbol.dtype), (TypeParameter, InjectedClassPattern))):
+            raise CppDiagnostic("cpp.unsupported.class-templates",
+                                "dependent base classes require dependent name lookup", name.coord)
+        base = None if symbol is None else unqualified(symbol.dtype)
+        if symbol is None or symbol.kind != "type" or not isinstance(base, ClassType):
+            raise CppDiagnostic("cpp.invalid-base", "a base specifier requires a class name", name.coord)
     if base is dtype:
         raise CppDiagnostic("cpp.invalid-base", "a class cannot be its own base", name.coord)
     require_complete(base, name.coord)

@@ -24,16 +24,23 @@ def member_expression(parser, symbol, coord):
                             "class temporary materialization is not implemented", coord)
     member = parser._identifier()
     require_complete(owner, member.coord)
-    group = owner.definition.scope.names.get(member.value)
+    from pcc.frontends.cpp.inheritance import find_member, require_member_access
+    group, declaring = find_member(owner, member.value)
     if group is None:
         raise CppDiagnostic("cpp.no-member", "class '" + owner.name + "' has no member '" + member.value + "'",
                             member.coord)
     from pcc.frontends.cpp.members import call_static_member, is_static_group
     if group.kind == "enumerator":
-        parser.scope.check_member_access(group, member.coord)
+        if declaring is owner:
+            parser.scope.check_member_access(group, member.coord)
+        else:
+            require_member_access(parser.scope, group, owner, None, member.coord)
         result = parser._enum_constant_expression(group.dtype, group.enum_value, member.coord)
         result.decltype_entity = group.dtype
         return result
+    if declaring is not owner:
+        raise CppDiagnostic("cpp.unsupported.class-templates",
+                            "inherited template-id value members require a separate static/object owner", member.coord)
     if group.kind == "function" and not is_static_group(group) and parser._peek().value == "(":
         current = parser.member_function
         if current is None or getattr(current, "class_owner", None) is not owner:
@@ -54,10 +61,14 @@ def member_type_if_present(parser, owner, coord):
         raise CppDiagnostic('cpp.unsupported.class-templates', 'dependent qualified template member types require typed substitution', coord)
     member = parser._identifier()
     require_complete(owner, member.coord)
-    symbol = owner.definition.scope.names.get(member.value)
+    from pcc.frontends.cpp.inheritance import find_member, require_member_access
+    symbol, declaring = find_member(owner, member.value)
     if symbol is None:
         raise CppDiagnostic('cpp.no-member', 'class template specialization has no member ' + member.value, member.coord)
     if symbol.kind != 'type':
         raise CppDiagnostic('cpp.template-member-not-type', 'qualified template member does not name a type', member.coord)
-    parser.scope.check_member_access(symbol, member.coord)
+    if declaring is owner:
+        parser.scope.check_member_access(symbol, member.coord)
+    else:
+        require_member_access(parser.scope, symbol, owner, None, member.coord)
     return symbol.dtype

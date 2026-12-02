@@ -2280,10 +2280,12 @@ def test_cpp_reference_partial_owner_exact_two_worker_batch_and_prior_lanes():
     workers, compile_files = run.compile_worker_policy(config)
     assert workers == 2 and run.CPP_REFERENCE_PARTIAL_OWNER_FILE not in compile_files
     authored = []
-    for node in run.CPP_REFERENCE_PARTIAL_OWNER_NODES:
-        entry = row(run.CPP_REFERENCE_PARTIAL_OWNER_FILE, 0, lane="reference")
-        entry.update(nodeid=node, canonical_nodeid=node, function=run.CPP_REFERENCE_PARTIAL_OWNER_FUNCTION)
-        authored.append(entry)
+    for _label, file, function, nodes in run.CPP_REFERENCE_EXACT_OWNERS:
+        assert file not in compile_files
+        for node in nodes:
+            entry = row(file, 0, lane="reference")
+            entry.update(nodeid=node, canonical_nodeid=node, function=function)
+            authored.append(entry)
     authored += [row(run.CPP_REFERENCE_PARTIAL_OWNER_FILE, 99),
                  row("tests/cpp/test_cpp_assert_header.py", 0, lane="reference"),
                  row("tests/cpp/test_cpp_class_template_enums.py", 0, lane="reference")]
@@ -2291,7 +2293,8 @@ def test_cpp_reference_partial_owner_exact_two_worker_batch_and_prior_lanes():
     before = run.batches(authored,"reference",compile_files=compile_files)
     assert [x for batch in plan for x in batch] == [x for batch in before for x in batch]
     scheduled = {x["canonical_nodeid"]:run.campaign_batch_workers(batch,"cpp","reference",compile_files,workers,platform="linux-x86_64") for batch in plan for x in batch}
-    assert all(scheduled[x] == 2 for x in run.CPP_REFERENCE_PARTIAL_OWNER_NODES)
+    assert all(scheduled[x] == 2 for _label, _file, _function, nodes in run.CPP_REFERENCE_EXACT_OWNERS for x in nodes)
+    assert len([batch for batch in plan if len(batch) == 6 and all(x["canonical_nodeid"] in (run.CPP_REFERENCE_PARTIAL_OWNER_NODES + run.CPP_REFERENCE_BASE_OWNER_NODES) for x in batch)]) == 2
     assert scheduled[authored[-2]["canonical_nodeid"]] == 6
     assert scheduled[authored[-1]["canonical_nodeid"]] == 2  # old compile owner unchanged
     assert run.campaign_batches(authored,"cpp","reference",compile_files=compile_files,platform="macos-arm64") == before
@@ -2299,20 +2302,24 @@ def test_cpp_reference_partial_owner_exact_two_worker_batch_and_prior_lanes():
 
 
 @pytest.mark.parametrize("fault", ("missing","extra","group","deselected","wrong-function","mixed-width"))
-def test_cpp_reference_partial_owner_fails_closed_on_inventory_drift(fault):
+@pytest.mark.parametrize("owner", (0, 1))
+def test_cpp_reference_partial_owner_fails_closed_on_inventory_drift(fault, owner):
     entries=[]
-    for node in run.CPP_REFERENCE_PARTIAL_OWNER_NODES:
-        entry=row(run.CPP_REFERENCE_PARTIAL_OWNER_FILE,0,lane="reference")
-        entry.update(nodeid=node,canonical_nodeid=node,function=run.CPP_REFERENCE_PARTIAL_OWNER_FUNCTION)
-        entries.append(entry)
-    if fault=="missing":entries.pop()
-    elif fault=="extra":entries.append(row(run.CPP_REFERENCE_PARTIAL_OWNER_FILE,99,lane="reference"))
-    elif fault=="group":entries[0]["groups"]=["unexpected"]
-    elif fault=="deselected":entries[0]["selected_by_repository"]=False
-    elif fault=="wrong-function":entries[0]["function"]="test_wrong"
+    label, file, function, nodes = run.CPP_REFERENCE_EXACT_OWNERS[owner]
+    for _label, f, fn, nodeids in run.CPP_REFERENCE_EXACT_OWNERS:
+        for node in nodeids:
+            entry=row(f,0,lane="reference")
+            entry.update(nodeid=node,canonical_nodeid=node,function=fn)
+            entries.append(entry)
+    target=[entry for entry in entries if entry["file"]==file]
+    if fault=="missing":entries.remove(target[-1])
+    elif fault=="extra":entries.append(row(file,99,lane="reference"))
+    elif fault=="group":target[0]["groups"]=["unexpected"]
+    elif fault=="deselected":target[0]["selected_by_repository"]=False
+    elif fault=="wrong-function":target[0]["function"]="test_wrong"
     elif fault=="mixed-width":
         with pytest.raises(ValueError,match="exact compile-worker batch"):
-            run.campaign_batch_workers(entries[:-1],"cpp","reference",(),2,platform="linux-x86_64")
+            run.campaign_batch_workers(target[:-1],"cpp","reference",(),2,platform="linux-x86_64")
         return
-    with pytest.raises(ValueError,match="partial owner inventory changed"):
+    with pytest.raises(ValueError,match=label + " owner inventory changed"):
         run.campaign_batches(entries,"cpp","reference",platform="linux-x86_64")
