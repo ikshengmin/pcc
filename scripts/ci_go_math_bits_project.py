@@ -288,7 +288,7 @@ def internal_cpu_scalar_slice_proof_request(units):
 def analyze_bound_test_instances(bindings, plan, project_files, generated):
     from pcc.frontends.go.native_cpu import CPUID_PACKAGE, cpu_bindings_from_plan
     from pcc.frontends.go.packages import SourceInstance, analyze_source_instances
-    from pcc.frontends.go.slice_proof import StaticOptionCatalogRequest
+    from pcc.frontends.go.slice_proof import BoundedByteCallerRequest, StaticOptionCatalogRequest
     from pcc.frontends.go.source_plan import runtime_owner
     from pcc.frontends.go.syntax import GoDiagnostic
 
@@ -303,6 +303,7 @@ def analyze_bound_test_instances(bindings, plan, project_files, generated):
             key, row["sources"], plan, project_files, generated)
         owners = {}
         catalogs = ()
+        byte_callers = ()
         if key == CPUID_PACKAGE:
             if logical != CPUID_PACKAGE or (plan.release, plan.target, plan.goamd64) != (RELEASE, "x86_64-unknown-linux-gnu", "v1"):
                 raise ValueError("internal/cpu source proof requires its exact normal target plan")
@@ -312,11 +313,14 @@ def analyze_bound_test_instances(bindings, plan, project_files, generated):
             source_proof_requests[key]["static_option_catalog_requests"] = [
                 {"slot": request.slot, "builder": request.builder, "level": request.level}
                 for request in catalogs]
+            byte_callers = (BoundedByteCallerRequest("Name", "data"),)
+            source_proof_requests[key]["bounded_byte_caller_requests"] = [
+                {"function": request.function, "local": request.local} for request in byte_callers]
             owners = cpu_bindings_from_plan(plan)
             native_objects[key] = {name: {"symbol": owner.symbol, "object_sha256": owner.object_sha256}
                                    for name, owner in owners.items()}
         instances[key] = SourceInstance(logical, units, row["imports"], owners,
-                                        static_option_catalogs=catalogs,
+                                        static_option_catalogs=catalogs, bounded_byte_callers=byte_callers,
                                         prove_scalar_slice_owners=key in source_proof_requests)
     try:
         result = analyze_source_instances(instances, main_instance=root, target_triple=plan.target)

@@ -27,7 +27,8 @@ def test_complete_original_package_and_license_are_locked_without_slices():
 
 def test_internal_cpu_scalar_slice_proof_requires_exact_pinned_normal_sources():
     from pcc.frontends.go.packages import parse_package
-    from pcc.frontends.go.slice_proof import bounded_static_option_builder, scalar_slice_owner_group
+    from pcc.frontends.go.slice_proof import (BoundedByteCallerRequest, bounded_byte_caller_from_source,
+                                             bounded_static_option_builder, scalar_slice_owner_group)
     plan = json.loads((project.FIXTURE / "pcc-linux-amd64-math-bits-normal-plan.json").read_text())
     package = plan["packages"]["internal/cpu"]
     filenames = ["src/internal/cpu/" + name for name in package["files"]["go"]]
@@ -45,6 +46,13 @@ def test_internal_cpu_scalar_slice_proof_requires_exact_pinned_normal_sources():
     assert catalog.capacity == 23 and [catalog.count_at(level) for level in (1, 2, 3, 4)] == [23, 18, 13, 8]
     assert catalog.unbound_exports == ("X86",)
     assert len(catalog.feature_fields) == 23
+    byte_span = bounded_byte_caller_from_source(parse_package(units, require_main=False),
+                                               BoundedByteCallerRequest("Name", "data"))
+    assert byte_span is not None and byte_span.capacity == 48
+    assert byte_span.append_lengths == (16, 32, 48)
+    assert byte_span.views == 2 and byte_span.string_copies == 1
+    assert bounded_byte_caller_from_source(parse_package(units, require_main=False),
+                                           BoundedByteCallerRequest("Name", "unknown")) is None
     for bad in (units[:-1], units + units[:1], ((units[0][0], units[0][1] + "\n"), *units[1:]),
                 (("foreign.go", units[0][1]), *units[1:])):
         with pytest.raises(ValueError, match="exact original normal source selection"):
