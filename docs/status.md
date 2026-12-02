@@ -14,9 +14,11 @@ existing identities for requests such as “推进 3” or “推进 Go”.
 
 ### CI and guard blockers
 
+**2026-12-02 checkpoint:** [#685](https://github.com/ikshengmin/pcc/actions/runs/46856230308) terminal: 21 success, 31 failure, 1 cancelled, 2 skipped (55 jobs). Exact internal cold Stage1: Mac ARM64 3752.807 s, Linux ARM64 1763.773 s, Linux x64 2221.970 s, Windows x64 2006.815 s; all 756 modules and canary passed. These cross-runner observations are not controlled speedups. Stage2 timed out on every platform, before link; neither time nor peak RSS parity is qualified. The accumulated exact-source gate corrections, AArch64 frame remap (host frozen-input A/B CPU -8.28%, exact PCO), C++ algorithm support and native math providers require a new cumulative CI. One trial enables the existing Mac backend-only worker prior marker; retrospective #684/#685 replay is not measured speedup, no default change. NumPy original `halffloat.cpp` now reaches the missing `<utility>` header; no object or whole build claim.
+
 | Target | Observable outcome |
 | --- | --- |
-| Native Stage1 on macOS and Linux ARM64 | Produce and admit the compiler on the affected host so downstream jobs receive their Stage1 input. Investigate the first producer error once for all dependent jobs. |
+| Native self-hosting on all four targets | #685 produced and admitted all four Stage1 compilers. Stage2 still timed out before link. Reduce the first measured producer bottlenecks; retain the exact fixed-point and resource obligations. |
 | Source-language CI | Fix the first failing assertion or compiler diagnostic on the unchanged input. Java reference failures include single-static-import method selection. The complete Go math/bits test still fails on the owned path. |
 | Stage1 RSS observation | A temporarily late snapshot pauses new worker launches. Active work survives and scheduling resumes after a valid fresh sample. The tree cap, process identity checks and overall deadline still apply. |
 | Performance-arm memory preflight | Size the default reserve for the host. A 16 GiB machine with sufficient headroom can admit the capped arm. Insufficient memory, disk space or unsafe swap pressure still prevents launch. |
