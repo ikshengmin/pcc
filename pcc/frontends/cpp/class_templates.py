@@ -65,6 +65,8 @@ class ClassTemplatePattern:
         self.method_definition = None
         self.base = None
         self.nested_classes = []
+        self.partial_patterns = []
+        self.aliases = []
 
 
 class NestedClassPattern:
@@ -296,10 +298,12 @@ def parse_declaration(parser, parameters, parent):
         raise CppDiagnostic('cpp.template-parameter-shadowing', 'a template parameter cannot have the template name', name.coord)
     if parent.kind != 'namespace':
         unsupported(keyword.coord, 'nested/local class templates are not implemented')
-    if parser._peek().value == '<':
-        unsupported(name.coord, 'class template specializations are not implemented')
     previous = parent.names.get(name.value)
-    if previous is None:
+    partial = parser._peek().value == '<'
+    if partial:
+        from pcc.frontends.cpp.class_template_partials import parse_partial
+        pattern = parse_partial(parser, previous, parameters, parent, keyword, name)
+    elif previous is None:
         seen_default = False
         for parameter in parameters:
             has_default = isinstance(parameter, TypeParameter) and parameter.default_type is not None
@@ -322,6 +326,8 @@ def parse_declaration(parser, parameters, parent):
             raise CppDiagnostic('cpp.unsupported.template-default-arguments',
                                 'class template default redeclarations require a merge owner', name.coord)
     if parser._accept(';'):
+        if partial:
+            unsupported(name.coord, 'partial class template declarations require a definition')
         return
     if pattern.members is not None:
         raise CppDiagnostic('cpp.class-redefinition', 'class template is already defined', name.coord)
@@ -353,6 +359,11 @@ def parse_declaration(parser, parameters, parent):
                 continue
             if parser._accept(';'):
                 continue
+            if token.value == 'using':
+                parse_alias_pattern(parser, pattern, access)
+                continue
+            if partial and token.value != 'enum':
+                unsupported(token.coord, 'partial class templates currently admit only compile-time aliases and member enums')
             if token.value == 'enum':
                 from pcc.frontends.cpp.class_template_enums import parse_enum_pattern
                 parse_enum_pattern(parser, pattern, access)
@@ -464,9 +475,28 @@ def parse_declaration(parser, parameters, parent):
     # in the specialization's use-site namespace. Renamed redeclaration
     # parameters still substitute by their stable mixed-list ordinal.
     pattern.members = tuple(members)
+    if partial:
+        if pattern.base is not None or pattern.members or pattern.methods or pattern.nested_classes:
+            unsupported(name.coord, 'partial class templates with object storage or lifetime are not implemented')
+        previous.dtype.partial_patterns.append(pattern)
     pattern.class_key = keyword.value
     from pcc.frontends.cpp.class_template_members import bind_patterns
     bind_patterns(parser, pattern)
+
+
+def parse_alias_pattern(parser, owner, access):
+    keyword = parser._expect('using')
+    name = parser._identifier()
+    if name.value == owner.name or name.value in owner.member_scope.names or any(p.name == name.value for p in owner.parameters):
+        raise CppDiagnostic('cpp.redeclaration', 'duplicate or shadowing class template alias', name.coord)
+    parser._expect('=')
+    dtype = parser._abstract_pointer_type(member_declaration_type(parser))
+    if getattr(dtype, 'cpp_template_id_pattern', False):
+        unsupported(keyword.coord, 'dependent template-id aliases require a separate qualified substitution owner')
+    parser._expect(';')
+    symbol = owner.member_scope.declare(Symbol(name.value, 'type', name.coord, dtype=dtype))
+    symbol.class_owner, symbol.access = owner.injected, access
+    owner.aliases.append(symbol)
 
 
 class TemplateIdPattern:
@@ -566,6 +596,8 @@ def specialization(parser, symbol, arguments, coord):
     entry = parser.instance_registry.get(key)
     if entry is not None:
         return entry.value
+    from pcc.frontends.cpp.class_template_partials import select
+    selected, selected_arguments = select(pattern, arguments, coord)
     dtype = ClassType(pattern.name, pattern.qualified_name, coord,
                       internal_linkage=pattern.scope.internal_linkage,
                       declaration_scope=pattern.scope)
@@ -576,8 +608,8 @@ def specialization(parser, symbol, arguments, coord):
     dtype.c_tag = '__pcc_cpp_class_template_' + _mangle_type(dtype, [])
     dtype.layout_state = 'incomplete'
     dtype.layout_failure = None
-    dtype.complete_layout = lambda at: complete_layout(parser, dtype, pattern, arguments, at)
-    parser.instance_registry.request(key, dtype, pattern)
+    dtype.complete_layout = lambda at: complete_layout(parser, dtype, selected, selected_arguments, at)
+    parser.instance_registry.request(key, dtype, selected)
     return dtype
 
 
@@ -649,6 +681,13 @@ def complete_layout(parser, dtype, pattern, arguments, coord):
         from pcc.frontends.cpp.class_template_enums import instantiate_enums
         instantiate_enums(parser, pattern, definition, arguments)
         instantiate_nested_classes(parser, pattern, definition, dtype, arguments)
+        for alias in pattern.aliases:
+            value = substitute_member(alias.dtype, arguments, dtype, alias.coord, parser)
+            if dependent(value):
+                unsupported(alias.coord, 'class template member alias remains dependent after substitution')
+            symbol = Symbol(alias.name, 'type', alias.coord, dtype=value)
+            symbol.class_owner, symbol.access = dtype, alias.access
+            definition.scope.declare(symbol)
         for name, member_type, at, access, mutable in pattern.members:
             template_id_member = contains_template_id_pattern(member_type)
             member_type = substitute_member(member_type, arguments, dtype, at, parser)

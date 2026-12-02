@@ -444,7 +444,7 @@ class CppParser:
         return self.cursor.take()
 
     def _is_type(self, token):
-        if token.value in TYPE_WORDS or token.value in ("const", "volatile", "decltype"):
+        if token.value in TYPE_WORDS or token.value in ("const", "volatile", "decltype", "typename"):
             return True
         if token.kind == "ID" and token.value not in _KEYWORDS or token.value in (":", "::"):
             symbol = self._type_symbol()
@@ -492,6 +492,7 @@ class CppParser:
         words = []
         qualifiers = []
         dtype = None
+        requires_typename = self._accept("typename") is not None
         while True:
             value = self._peek().value
             if inline_specifiers is not None and value == "inline":
@@ -520,10 +521,17 @@ class CppParser:
                 if symbol.kind == "class-template":
                     from pcc.frontends.cpp.class_templates import specialize
                     dtype = specialize(self, symbol, name.coord)
+                    from pcc.frontends.cpp.template_id_members import member_type_if_present
+                    member = member_type_if_present(self, dtype, name.coord)
+                    if member is not None:
+                        dtype = member
+                        requires_typename = False
                 else:
                     dtype = symbol.dtype
             else:
                 break
+        if requires_typename:
+            self._unsupported(token, "typename requires an implemented qualified class template member type")
         if dtype is None:
             try:
                 dtype = canonical_type(words)
@@ -2976,22 +2984,30 @@ class CppParser:
             coord = self._peek().coord
             is_type_argument = False
             if self._is_type(self._peek()):
-                with self.cursor.tentative():
-                    self._abstract_pointer_type(self._type(check_lowering=False))
-                    is_type_argument = self._peek().value in (",", ">", ">>")
-                    if self._peek().value == "[":
-                        raise CppDiagnostic("cpp.unsupported.template-type-arguments",
-                                            "array template type arguments are not implemented", coord)
-                    if self._peek().value == "(":
-                        while self._accept("("):
-                            pass
-                        if (self._peek().value in ("*", "&", "&&", ")", "[")
-                                or self._is_type(self._peek())):
-                            # [temp.arg]/2 resolves int() to a function type-id,
-                            # irrespective of whether the parameter is a value.
-                            # Do not reinterpret it as integer value-initialization.
+                try:
+                    with self.cursor.tentative():
+                        self._abstract_pointer_type(self._type(check_lowering=False))
+                        is_type_argument = self._peek().value in (",", ">", ">>")
+                        if self._peek().value == "[":
                             raise CppDiagnostic("cpp.unsupported.template-type-arguments",
-                                                "function/grouped template type arguments are not implemented", coord)
+                                                "array template type arguments are not implemented", coord)
+                        if self._peek().value == "(":
+                            while self._accept("("):
+                                pass
+                            if (self._peek().value in ("*", "&", "&&", ")", "[")
+                                    or self._is_type(self._peek())):
+                                # [temp.arg]/2 resolves int() to a function type-id,
+                                # irrespective of whether the parameter is a value.
+                                # Do not reinterpret it as integer value-initialization.
+                                raise CppDiagnostic("cpp.unsupported.template-type-arguments",
+                                                    "function/grouped template type arguments are not implemented", coord)
+                except CppDiagnostic as error:
+                    # A known specialization's enumerator/function can begin
+                    # with a class-template type token but is a value argument.
+                    # The normal expression owner must still check its lookup.
+                    if error.code != 'cpp.template-member-not-type':
+                        raise
+                    is_type_argument = False
             if is_type_argument:
                 dtype = self._abstract_pointer_type(self._type(check_lowering=False))
                 if (not allow_class_types and (

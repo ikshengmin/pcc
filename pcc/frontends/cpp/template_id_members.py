@@ -45,3 +45,19 @@ def member_expression(parser, symbol, coord):
                             "only static member calls through a class template-id are implemented", member.coord)
     parser._expect("(")
     return call_static_member(parser, group, parser._call_arguments(), member.coord)
+
+
+def member_type_if_present(parser, owner, coord):
+    if _scope_separator(parser.cursor) is None:
+        return None
+    if getattr(owner, 'cpp_dependent_type', False):
+        raise CppDiagnostic('cpp.unsupported.class-templates', 'dependent qualified template member types require typed substitution', coord)
+    member = parser._identifier()
+    require_complete(owner, member.coord)
+    symbol = owner.definition.scope.names.get(member.value)
+    if symbol is None:
+        raise CppDiagnostic('cpp.no-member', 'class template specialization has no member ' + member.value, member.coord)
+    if symbol.kind != 'type':
+        raise CppDiagnostic('cpp.template-member-not-type', 'qualified template member does not name a type', member.coord)
+    parser.scope.check_member_access(symbol, member.coord)
+    return symbol.dtype

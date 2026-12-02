@@ -779,6 +779,14 @@
         ]
       }
     },
+    "tests/cpp/test_cpp_compile_time_class_partials.py": {
+      "test_compile_time_class_partial_same_original_execution": {
+        "activity": "external-reference",
+        "reason": [
+          "Direct C++17 reference compiler subprocess on the identical source; the same test also executes the owned PCC image before invoking the selected oracle."
+        ]
+      }
+    },
     "tests/cpp/test_cpp_class_template_virtuals.py": {
       "test_virtual_class_template_originals_execute_against_explicit_cpp17_reference": {
         "activity": "external-reference",
