@@ -361,6 +361,11 @@ def freestanding_allowed_external_symbols(source: str) -> set[str]:
     # become a general escape hatch for arbitrary runtime externs.
     freestanding_machine_abis = {
         "pcc_errno_set": ("(c_int32,)", "c_void"),
+        # Private owned numeric services writing two f64 values into the
+        # caller's 16-byte raw buffer. The exact PCC symbols are implemented
+        # by freestanding_libc_numeric; no public sin/exp/libm extern is admitted.
+        "pcc_numeric_complex_hyperbolic_into": ("(c_double,c_double,c_int64,c_ptr)", "c_void"),
+        "pcc_numeric_complex_tanh_into": ("(c_double,c_double,c_ptr)", "c_void"),
         # Process-control signals are an explicitly named platform ABI.  They
         # are available to Darwin's libSystem-owned gateway control and to
         # libc-labeled Linux deployments; they do not satisfy Linux zero-libc.

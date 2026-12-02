@@ -2355,3 +2355,322 @@ def pcc_pow(base: float, exponent: float) -> float:
     if base < 0.0:
         return _math_invalid(base)
     return pcc_exp(exponent * pcc_log(base))
+
+
+# Shared owned raw complex numeric services. The public Linux pair ABI
+# calls these two finite caller-buffer boundaries, not public host libm.
+@c_abi_export("pcc_numeric_complex_neg")
+def _complex_neg(value: float) -> float:
+    return _float_from_bits(f64_bits(value) ^ -9223372036854775808)
+
+
+
+@c_abi_export("pcc_numeric_complex_invalid")
+def _complex_invalid(value: float) -> float:
+    # An actual nonfinite operand owns the invalid exception; do not fold
+    # a literal zero/zero into a precomputed quiet NaN.
+    zero: float = value - value
+    return f64_div(zero, zero)
+
+
+
+@c_abi_export("pcc_numeric_complex_infinity")
+def _complex_infinity(sign: float) -> float:
+    return pcc_copysign(_float_from_bits(9218868437227405312), sign)
+
+
+
+@c_abi_export("pcc_numeric_complex_sin_component")
+def _complex_sin(value: float) -> float:
+    # Keep tiny phase components unscaled until the final complex product;
+    # the real sin helper's low powers can underflow even when that product
+    # is normal (e.g. sin(minsubnormal)*cosh(700)).
+    if _absolute(value) < 7.450580596923828e-9:
+        return value
+    # The nearest binary64 magnitude is exactly one at a trig
+    # extremum when |reduced+tail| < 2**-27. Do not introduce a
+    # spurious tiny final product by rounding 1-x*x/2 prematurely.
+    reduction = stack_alloc(16)
+    quadrant: i64 = _trig_reduce(value, reduction)
+    reduced: float = load_f64(reduction, 0)
+    tail: float = load_f64(reduction, 8)
+    lane: i64 = quadrant & 3
+    if lane == 0:
+        return _kernel_sin(reduced, tail)
+    if lane == 2:
+        return _complex_neg(_kernel_sin(reduced, tail))
+    cosine: float = 1.0
+    if _absolute(reduced) + _absolute(tail) >= 7.450580596923828e-9:
+        cosine = _kernel_cos(reduced, tail)
+    return cosine if lane == 1 else _complex_neg(cosine)
+
+
+@c_abi_export("pcc_numeric_complex_cos_component")
+def _complex_cos(value: float) -> float:
+    if _absolute(value) < 7.450580596923828e-9:
+        return 1.0
+    # The nearest binary64 magnitude is exactly one at a trig
+    # extremum when |reduced+tail| < 2**-27. Do not introduce a
+    # spurious tiny final product by rounding 1-x*x/2 prematurely.
+    reduction = stack_alloc(16)
+    quadrant: i64 = _trig_reduce(value, reduction)
+    reduced: float = load_f64(reduction, 0)
+    tail: float = load_f64(reduction, 8)
+    lane: i64 = quadrant & 3
+    if lane == 1:
+        return _complex_neg(_kernel_sin(reduced, tail))
+    if lane == 3:
+        return _kernel_sin(reduced, tail)
+    cosine: float = 1.0
+    if _absolute(reduced) + _absolute(tail) >= 7.450580596923828e-9:
+        cosine = _kernel_cos(reduced, tail)
+    return cosine if lane == 0 else _complex_neg(cosine)
+
+
+@c_abi_export("pcc_numeric_complex_exp_component")
+def _complex_exp(value: float) -> float:
+    # Reuse the stable Horner reducer rather than accumulate 18 full
+    # magnitude terms under directed rounding. Scale exactly by powers two.
+    if value < -745.1332191019411:
+        return _math_underflow_value(0)
+    nearest: float = _round_ties_even(value * 1.4426950408889634)
+    exponent: i64 = float_to_i64(nearest)
+    reduced: float = (value - nearest * 0.6931471803691238) - nearest * 1.9082149292705877e-10
+    return _scale_binary64(1.0 + _expm1_reduced(reduced), exponent, False)
+
+
+@c_abi_export("pcc_numeric_complex_finish_component")
+def _complex_finish_component(value: float) -> float:
+    # A genuinely tiny nonzero final transcendental component is inexact.
+    # Raise underflow here, not in normalized or pre-scaled phase powers.
+    magnitude: i64 = f64_bits(value) & 9223372036854775807
+    if magnitude != 0 and magnitude < 4503599627370496:
+        tiny: float = value + value * value
+        if tiny == 0.0:
+            return value
+        return tiny
+    return value
+
+
+@c_abi_export("pcc_numeric_complex_scale_hyperbolic_tail")
+def _complex_scaled_hyperbolic(magnitude: float, coefficient: float) -> float:
+    # For x >= 22, sinh(x) and cosh(x) are exp(x)/2 to binary64
+    # relative precision. Multiply the coefficient before the final scale:
+    # an overflowing exp(x) alone may still have a finite scaled component.
+    if coefficient == 0.0:
+        return coefficient
+    if magnitude <= 700.0:
+        return coefficient * (0.5 * _complex_exp(magnitude))
+    if magnitude <= 1400.0:
+        factor: float = _complex_exp(magnitude * 0.5)
+        return (coefficient * factor) * (0.5 * factor)
+    if magnitude <= 1456.0:
+        # A quarter is exact binary scaling, unlike dividing x by three.
+        factor = _complex_exp(magnitude * 0.25)
+        return (((coefficient * factor) * factor) * factor) * (0.5 * factor)
+    return _math_overflow_value(f64_signbit(coefficient))
+
+
+
+@c_abi_typed_export("pcc_numeric_complex_store_pair", "void", ("ptr","f64","f64"))
+def _complex_store_pair(out, real: float, imag: float) -> None:
+    store_f64(out, 0, _complex_finish_component(real))
+    store_f64(out, 8, _complex_finish_component(imag))
+
+
+
+@c_abi_typed_export("pcc_numeric_complex_hyperbolic_into", "void", ("f64","f64","i64","ptr"))
+def _complex_hyperbolic_into(a: float, b: float, cosine: i64, out) -> None:
+    # csinh(a+ib) and ccosh(a+ib) share the exact same real trig
+    # reductions and scale magnitudes. Special values are handled before
+    # any 0*infinity, spurious domain error or invalid comparison.
+    if _is_nan(a):
+        q: float = _nan_result(a)
+        if _is_nan(b):
+            other: float = _nan_result(b)
+            _complex_store_pair(out, q, other)
+            return
+        if b == 0.0:
+            _complex_store_pair(out, q, b)
+            return
+        _complex_store_pair(out, q, q)
+        return
+    if _is_infinite(a):
+        if _is_nan(b):
+            q = _nan_result(b)
+            _complex_store_pair(out, _absolute(a), q)
+            return
+        if _is_infinite(b):
+            q = _complex_invalid(b)
+            _complex_store_pair(out, _absolute(a), q)
+            return
+        if b == 0.0:
+            if cosine != 0:
+                _complex_store_pair(out, _absolute(a), _complex_neg(b) if f64_signbit(a) else b)
+                return
+            _complex_store_pair(out, a, b)
+            return
+        sine: float = _complex_sin(b)
+        cos_b: float = _complex_cos(b)
+        if cosine != 0:
+            _complex_store_pair(out, _complex_infinity(cos_b), _complex_infinity(_complex_neg(sine) if f64_signbit(a) else sine))
+            return
+        _complex_store_pair(out, _complex_infinity(_complex_neg(cos_b) if f64_signbit(a) else cos_b), _complex_infinity(sine))
+        return
+    if _is_nan(b):
+        q = _nan_result(b)
+        if a == 0.0:
+            if cosine != 0:
+                _complex_store_pair(out, q, 0.0)
+                return
+            _complex_store_pair(out, a, q)
+            return
+        if cosine == 0:
+            q = _complex_invalid(a)
+        _complex_store_pair(out, q, q)
+        return
+    if _is_infinite(b):
+        q = _complex_invalid(b)
+        if a == 0.0:
+            if cosine != 0:
+                _complex_store_pair(out, q, 0.0)
+                return
+            _complex_store_pair(out, a, q)
+            return
+        _complex_store_pair(out, q, q)
+        return
+
+    magnitude: float = _absolute(a)
+    if b == 0.0:
+        if cosine != 0:
+            imag: float = _complex_neg(b) if f64_signbit(a) else b
+            if magnitude != 0.0 and magnitude < 2.2250738585072014e-308:
+                imag = pcc_sinh(a) * b
+            _complex_store_pair(out, pcc_cosh(a), imag)
+            return
+        if magnitude < 7.450580596923828e-9:
+            _complex_store_pair(out, a, b)
+            return
+        _complex_store_pair(out, pcc_sinh(a), b)
+        return
+    sine = _complex_sin(b)
+    cos_b = _complex_cos(b)
+    if magnitude >= 22.0:
+        if cosine != 0:
+            _complex_store_pair(out, _complex_scaled_hyperbolic(magnitude, cos_b), _complex_scaled_hyperbolic(magnitude, _complex_neg(sine) if f64_signbit(a) else sine))
+            return
+        _complex_store_pair(out, _complex_scaled_hyperbolic(magnitude, _complex_neg(cos_b) if f64_signbit(a) else cos_b), _complex_scaled_hyperbolic(magnitude, sine))
+        return
+    sinh_a: float = a
+    cosh_a: float = 1.0
+    if magnitude >= 7.450580596923828e-9:
+        sinh_a = pcc_sinh(a)
+        cosh_a = pcc_cosh(a)
+    if cosine != 0:
+        _complex_store_pair(out, cosh_a * cos_b, sinh_a * sine)
+        return
+    _complex_store_pair(out, sinh_a * cos_b, cosh_a * sine)
+    return
+
+
+
+@c_abi_typed_export("pcc_numeric_complex_tanh_into", "void", ("f64","f64","ptr"))
+def _complex_tanh_into(a: float, b: float, out) -> None:
+    if _is_nan(a):
+        q: float = _nan_result(a)
+        if _is_nan(b):
+            other: float = _nan_result(b)
+            _complex_store_pair(out, q, other)
+            return
+        if b == 0.0:
+            _complex_store_pair(out, q, b)
+            return
+        if _is_infinite(b):
+            q = _complex_invalid(b)
+        _complex_store_pair(out, q, q)
+        return
+    if _is_infinite(a):
+        if _is_nan(b):
+            q = _nan_result(b)
+            _complex_store_pair(out, pcc_copysign(1.0, a), pcc_copysign(0.0, q))
+            return
+        if _is_infinite(b):
+            _complex_store_pair(out, pcc_copysign(1.0, a), pcc_copysign(0.0, b))
+            return
+        if b == 0.0:
+            _complex_store_pair(out, pcc_copysign(1.0, a), b)
+            return
+        sine: float = _complex_sin(b)
+        cos_b: float = _complex_cos(b)
+        sign: i64 = (f64_bits(sine) ^ f64_bits(cos_b)) & -9223372036854775808
+        _complex_store_pair(out, pcc_copysign(1.0, a), _float_from_bits(sign))
+        return
+    if _is_nan(b):
+        q = _nan_result(b)
+        if a == 0.0:
+            _complex_store_pair(out, a, q)
+            return
+        _complex_store_pair(out, q, q)
+        return
+    if _is_infinite(b):
+        q = _complex_invalid(b)
+        if a == 0.0:
+            _complex_store_pair(out, a, q)
+            return
+        _complex_store_pair(out, q, q)
+        return
+    if b == 0.0:
+        if _absolute(a) < 7.450580596923828e-9:
+            _complex_store_pair(out, a, b)
+        else:
+            _complex_store_pair(out, pcc_tanh(a), b)
+        return
+    if a == 0.0:
+        if _absolute(b) < 7.450580596923828e-9:
+            _complex_store_pair(out, a, b)
+        else:
+            _complex_store_pair(out, a, pcc_tan(b))
+        return
+
+    magnitude: float = _absolute(a)
+    sine = _complex_sin(b)
+    cos_b = _complex_cos(b)
+    if magnitude >= 20.0:
+        # The omitted denominator correction is O(exp(-2|a|)) < 2**-57.
+        # Compute sin(2*b) through the reduced components, never overflow
+        # the phase by forming 2*b for a large finite b.
+        coefficient: float = (4.0 * sine) * cos_b
+        if coefficient == 0.0:
+            _complex_store_pair(out, pcc_copysign(1.0, a), coefficient)
+            return
+        if magnitude > 745.0:
+            _complex_store_pair(out, pcc_copysign(1.0, a), _math_underflow_value(f64_signbit(coefficient)))
+            return
+        factor: float = _complex_exp(_complex_neg(magnitude))
+        _complex_store_pair(out, pcc_copysign(1.0, a), coefficient * factor * factor)
+        return
+
+    # tanh(a+ib) = (sinh(a)cosh(a) + i*sin(b)cos(b)) /
+    #               (sinh(a)^2 + cos(b)^2).
+    # Normalize both denominator components to avoid a false zero at
+    # a pole, and don't square a normalized fraction too small to matter.
+    sinh_a: float = a
+    cosh_a: float = 1.0
+    if magnitude >= 3.725290298461914e-9:
+        sinh_a = pcc_sinh(a)
+        cosh_a = pcc_cosh(a)
+    scale: float = _absolute(sinh_a)
+    if _absolute(cos_b) > scale:
+        scale = _absolute(cos_b)
+    u: float = f64_div(sinh_a, scale)
+    v: float = f64_div(cos_b, scale)
+    denominator: float = 0.0
+    if _absolute(u) >= 7.450580596923828e-9:
+        denominator = u * u
+    if _absolute(v) >= 7.450580596923828e-9:
+        denominator = denominator + v * v
+    real_part: float = f64_div(f64_div(u * cosh_a, denominator), scale)
+    imag_part: float = f64_div(f64_div(v * sine, denominator), scale)
+    _complex_store_pair(out, real_part, imag_part)
+    return
+
