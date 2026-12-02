@@ -10518,6 +10518,14 @@ def _bootstrap_cli_main_impl(
         except Exception as error:
             _write_text("Error: Python multi IR worker: " + str(error), err=True)
             return 1
+    if raw_argv and raw_argv[0] == "--pcc-owned-pass-worker":
+        from pcc.frontends.python.pipeline_pass_driver import run_owned_pass_worker
+
+        try:
+            return run_owned_pass_worker(raw_argv[1:])
+        except Exception as error:
+            _write_text("Error: owned pass worker: " + str(error), err=True)
+            return 1
     if raw_argv and raw_argv[0] == "--pcc-c-unit-artifact-worker":
         if len(raw_argv) != 3:
             _write_text("Error: C artifact worker requires request and output paths", err=True)

@@ -189,23 +189,100 @@ _OWNED_BATCH_HOST_CODE = (
 # Below this much IR a fresh interpreter's start-up outweighs the pool.
 OWNED_PARALLEL_MIN_BYTES = 1000000
 
+# pcc1's own worker for the owned passes: PASSES IN OUT [IN OUT ...].
+OWNED_PASS_WORKER_ARG = "--pcc-owned-pass-worker"
+# Worker commands per job: the pool hands out whole commands, so a few per
+# job even out modules whose passes take longer than their size suggests.
+OWNED_PASS_COMMANDS_PER_JOB = 2
+
+
+def _native_execution() -> bool:
+    return sys.implementation.name == "pcc"
+
+
+def run_owned_pass_worker(args) -> int:
+    """Run the owned passes for ``--pcc-owned-pass-worker PASSES IN OUT ...``.
+
+    PASSES is the comma-separated pass list; each IN text is optimized as
+    the host pool's ``_run_one`` does and written to its OUT path.
+    """
+    if len(args) < 3 or len(args) % 2 != 1:
+        raise PassDriverError(
+            OWNED_PASS_WORKER_ARG + " requires PASSES followed by IN OUT pairs"
+        )
+    pass_names = [name for name in str(args[0]).split(",") if name]
+    index = 1
+    while index < len(args):
+        with open(args[index], "r", encoding="utf-8") as stream:
+            text = stream.read()
+        out = run_owned_passes(text, pass_names)
+        with open(args[index + 1], "w", encoding="utf-8") as stream:
+            stream.write(out)
+        index += 2
+    return 0
+
+
+def owned_pass_worker_commands(
+    prefix: list[str],
+    pass_names: list[str],
+    items: list[tuple[int, str, str]],
+    jobs: int,
+) -> list[str]:
+    """Shell commands that run ``items`` (size, IN, OUT) in worker processes.
+
+    The items are dealt largest first to whichever command holds the fewest
+    bytes so far, into up to ``OWNED_PASS_COMMANDS_PER_JOB * jobs``
+    commands, returned largest first for the pool.
+    """
+    import shlex
+
+    count = min(len(items), max(1, jobs * OWNED_PASS_COMMANDS_PER_JOB))
+    loads = [0 for _ in range(count)]
+    groups: list[list[str]] = [[] for _ in range(count)]
+    for size, in_path, out_path in sorted(items, key=lambda item: -item[0]):
+        target = 0
+        for position in range(1, count):
+            if loads[position] < loads[target]:
+                target = position
+        loads[target] += size
+        groups[target].append(in_path)
+        groups[target].append(out_path)
+    order = sorted(range(count), key=lambda position: -loads[position])
+    csv = join_strings(pass_names, ",")
+    return [
+        shlex.join(list(prefix) + [OWNED_PASS_WORKER_ARG, csv] + groups[position])
+        for position in order
+    ]
+
 
 def run_owned_passes_parallel(
     module_ir_texts: list[tuple[str, str]],
     pass_names: list[str],
     host_python_command,
     pcc_source_root,
+    native_worker_prefix=None,
 ) -> Optional[list[tuple[str, str]]]:
-    """Run the owned passes of several modules in a host process pool.
+    """Run the owned passes of several modules in a process pool.
 
     Each module's passes depend only on that module's text, so the result is
-    the serial loop's, module for module. Returns None where the serial loop
-    applies: inside pcc1 (no host interpreter), for fewer than two modules
-    to optimize, below ``OWNED_PARALLEL_MIN_BYTES`` or with one job. A worker
-    failure raises; there is no fallback.
+    the serial loop's, module for module. A host (CPython) build runs one
+    interpreter with a fork pool; pcc1 has no host interpreter and runs its
+    own executable (``native_worker_prefix()``) with OWNED_PASS_WORKER_ARG
+    in its worker pool. pcc1 ran the serial loop instead: Stage2 spent
+    several minutes on one core here while Stage1 used every core. Returns
+    None where the serial loop applies: pcc1 without a worker executable,
+    fewer than two modules to optimize, below ``OWNED_PARALLEL_MIN_BYTES``
+    or one job. A worker failure raises; there is no fallback. The host
+    pool's timeout bounds one interpreter; pcc1's pool, like its serial
+    loop, has none.
     """
-    if sys.implementation.name == "pcc":
-        return None
+    native = _native_execution()
+    prefix: list[str] = []
+    if native:
+        if native_worker_prefix is not None:
+            prefix = list(native_worker_prefix() or [])
+        if not prefix:
+            return None
     texts: list[str] = []
     order: list[tuple[int, int]] = []
     total_bytes = 0
@@ -223,6 +300,33 @@ def run_owned_passes_parallel(
         return None
     order.sort()
     results = list(texts)
+    if native:
+        with tempfile.TemporaryDirectory(prefix="pcc_owned_passes_") as tmp:
+            items: list[tuple[int, str, str]] = []
+            out_paths = []
+            for negative_size, index in order:
+                stem = os.path.join(tmp, "module_" + small_int_decimal(index))
+                in_path = stem + ".in.ll"
+                out_path = stem + ".out.ll"
+                with open(in_path, "w", encoding="utf-8") as stream:
+                    stream.write(texts[index])
+                items.append((-negative_size, in_path, out_path))
+                out_paths.append((index, out_path))
+            commands = owned_pass_worker_commands(prefix, pass_names, items, jobs)
+            from pcc.frontends.python.worker_process_pool import run_worker_processes
+
+            try:
+                run_worker_processes(commands, min(jobs, len(commands)))
+            except (OSError, subprocess.CalledProcessError) as exc:
+                detail = f" (exit {exc.returncode})" if hasattr(exc, "returncode") else ""
+                raise PassDriverError("owned pass workers failed" + detail) from exc
+            for index, out_path in out_paths:
+                with open(out_path, "r", encoding="utf-8") as stream:
+                    results[index] = stream.read()
+        return [
+            (module_name, results[position])
+            for position, (module_name, _ir_text) in enumerate(module_ir_texts)
+        ]
     with tempfile.TemporaryDirectory(prefix="pcc_owned_passes_") as tmp:
         command = [host_python_command(), "-c", _OWNED_BATCH_HOST_CODE]
         command.append(pcc_source_root())
@@ -385,6 +489,7 @@ def apply_passes_many(
     logger=None,
     verbose: bool = False,
     default_raw: Optional[str] = None,
+    native_worker_prefix=None,
 ) -> list[tuple[str, str]]:
     pass_names = resolve_python_ir_pass_names(default_raw=default_raw)
     if not pass_names:
@@ -394,6 +499,7 @@ def apply_passes_many(
     if _compiled_default_requested(pass_names, default_raw):
         parallel = run_owned_passes_parallel(
             module_ir_texts, pass_names, host_python_command, pcc_source_root,
+            native_worker_prefix=native_worker_prefix,
         )
         out: list[tuple[str, str]] = []
         if parallel is not None:
@@ -425,6 +531,7 @@ def apply_passes_many(
             )
         parallel_results = run_owned_passes_parallel(
             module_ir_texts, pass_names, host_python_command, pcc_source_root,
+            native_worker_prefix=native_worker_prefix,
         )
         if parallel_results is not None:
             return parallel_results

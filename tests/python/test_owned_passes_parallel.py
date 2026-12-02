@@ -1,11 +1,18 @@
-"""The owned IR passes of a host build run module by module in a process pool.
+"""The owned IR passes run module by module in a process pool.
 
 Each module's passes read only that module's text, so the pool's result must
 be the serial loop's byte for byte, in the input order, with skipped modules
-untouched. pcc1 has no host interpreter and keeps the serial loop.
+untouched. A host build forks one interpreter's pool. pcc1 has no host
+interpreter: it ran the serial loop, which kept Stage2 on one core for
+minutes while Stage1 used them all, and now runs its own executable with
+``--pcc-owned-pass-worker`` in its worker pool. Under CPython the native
+branch is exercised with ``python -m pcc`` as the worker executable, which
+reaches the same CLI entry.
 """
 from __future__ import annotations
 
+import shlex
+import subprocess
 import sys
 from pathlib import Path
 
@@ -73,8 +80,8 @@ def test_apply_passes_many_uses_the_pool_and_keeps_order(monkeypatch):
     calls = []
     original = driver.run_owned_passes_parallel
 
-    def recording(*args):
-        result = original(*args)
+    def recording(*args, **kwargs):
+        result = original(*args, **kwargs)
         calls.append(result is not None)
         return result
 
@@ -128,3 +135,94 @@ def test_a_failing_worker_raises(monkeypatch):
         driver.run_owned_passes_parallel(
             modules, ["no-such-pass"], lambda: sys.executable, lambda: str(ROOT),
         )
+
+
+def _native(monkeypatch, jobs: str):
+    monkeypatch.setattr(driver, "OWNED_PARALLEL_MIN_BYTES", 1)
+    monkeypatch.setattr(driver, "_native_execution", lambda: True)
+    monkeypatch.setenv("PCC_PYTHON_IR_PASS_JOBS", jobs)
+    return lambda: [sys.executable, "-m", "pcc"]
+
+
+def test_native_pool_matches_the_serial_loop_byte_for_byte(monkeypatch):
+    prefix = _native(monkeypatch, "2")
+    modules = _modules()
+    names = _passes()
+    parallel = driver.run_owned_passes_parallel(
+        modules, names, None, None, native_worker_prefix=prefix,
+    )
+    assert parallel == _serial(modules, names)
+
+
+def test_apply_passes_many_hands_pcc1_its_worker_executable(monkeypatch):
+    prefix = _native(monkeypatch, "3")
+    seen = []
+    original = driver.run_owned_passes_parallel
+
+    def recording(*args, **kwargs):
+        seen.append(kwargs.get("native_worker_prefix"))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(driver, "run_owned_passes_parallel", recording)
+    modules = _modules()
+    out = driver.apply_passes_many(
+        modules, apply_one=None, host_python_command=None, pcc_source_root=None,
+        default_raw="default", native_worker_prefix=prefix,
+    )
+    assert seen == [prefix]
+    assert out == _serial(modules, _passes())
+
+
+def test_native_without_a_worker_executable_keeps_the_serial_loop(monkeypatch):
+    _native(monkeypatch, "2")
+    assert driver.run_owned_passes_parallel(
+        _modules(), _passes(), None, None, native_worker_prefix=lambda: [],
+    ) is None
+    assert driver.run_owned_passes_parallel(_modules(), _passes(), None, None) is None
+
+
+def test_a_failing_native_worker_raises(monkeypatch):
+    prefix = _native(monkeypatch, "2")
+    modules = [("bad", "define i64 @broken( {\n"), ("good", _module(0, 2))]
+    with pytest.raises(driver.PassDriverError):
+        driver.run_owned_passes_parallel(
+            modules, ["no-such-pass"], None, None, native_worker_prefix=prefix,
+        )
+
+
+def test_worker_commands_deal_largest_first_to_the_lightest_command():
+    items = [(40, "d.in", "d.out"), (100, "a.in", "a.out"), (10, "e.in", "e.out"),
+             (90, "b.in", "b.out"), (50, "c.in", "c.out")]
+    commands = driver.owned_pass_worker_commands(["pcc1"], ["mem2reg", "dce"], items, 1)
+    argvs = [shlex.split(command) for command in commands]
+    # Two commands for one job; ties go to the first command.
+    assert argvs == [
+        ["pcc1", driver.OWNED_PASS_WORKER_ARG, "mem2reg,dce",
+         "a.in", "a.out", "d.in", "d.out", "e.in", "e.out"],
+        ["pcc1", driver.OWNED_PASS_WORKER_ARG, "mem2reg,dce",
+         "b.in", "b.out", "c.in", "c.out"],
+    ]
+    assert len(driver.owned_pass_worker_commands(["pcc1"], ["dce"], items[:1], 8)) == 1
+
+
+def test_worker_entry_rewrites_each_pair_and_rejects_bad_arguments(tmp_path):
+    names = _passes()
+    pairs = []
+    for index in range(2):
+        source = tmp_path / f"m{index}.in.ll"
+        source.write_text(_module(index, 2), encoding="utf-8")
+        pairs += [str(source), str(tmp_path / f"m{index}.out.ll")]
+    ran = subprocess.run(
+        [sys.executable, "-m", "pcc", driver.OWNED_PASS_WORKER_ARG, ",".join(names)] + pairs,
+        cwd=str(ROOT), capture_output=True, text=True, timeout=120,
+    )
+    assert (ran.returncode, ran.stderr) == (0, "")
+    for index in range(2):
+        out = (tmp_path / f"m{index}.out.ll").read_text(encoding="utf-8")
+        assert out == run_owned_passes(_module(index, 2), names)
+    bad = subprocess.run(
+        [sys.executable, "-m", "pcc", driver.OWNED_PASS_WORKER_ARG, "dce", pairs[0]],
+        cwd=str(ROOT), capture_output=True, text=True, timeout=120,
+    )
+    assert bad.returncode == 1
+    assert "owned pass worker" in bad.stderr

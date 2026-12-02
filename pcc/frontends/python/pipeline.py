@@ -946,9 +946,16 @@ def _apply_python_ir_pass_pipeline_many(
             logger=lambda message: _log(verbose, message),
             verbose=verbose,
             default_raw=default_raw,
+            native_worker_prefix=_owned_pass_worker_prefix,
         )
     except _pipeline_pass_driver.PassDriverError as exc:
         raise PyPipelineError(str(exc) or type(exc).__name__) from exc
+
+
+def _owned_pass_worker_prefix() -> list[str]:
+    # pcc1's own executable, selected as for its frontend workers.
+    exe = _python_frontend_worker_executable()
+    return [exe] if exe else []
 
 
 _default_python_ir_pass_raw_for_backend = (
