@@ -60,7 +60,7 @@ def test_default_command_retains_project_xdist(tmp_path):
     assert gate.HOST_FILES[7] == "tests/python/test_owned_mem2reg_frontiers.py"
     assert gate.HOST_FILES[8] == "tests/c/test_self_backend_text_index.py"
     assert gate.HOST_FILES[9] == "tests/c/test_self_backend_type_parser.py"
-    assert gate.HOST_COUNTS[:72] == (133, 3, 348, 0, 6, 29, 28, 7, 25, 49, 19, 21, 454, 17, 4, 5, 61, 67, 26, 13, 100, 76, 16, 136, 19, 117, 23, 55, 89, 12, 51, 115, 34, 1, 17, 1, 8, 1, 9, 1, 8, 1, 116, 43, 10, 1, 38, 43, 41, 46, 43, 31, 25, 43, 24, 6, 44, 8, 1, 11, 153, 232, 9, 12, 3, 11, 30, 9, 76, 54, 35, 23)
+    assert gate.HOST_COUNTS[:72] == (133, 3, 349, 0, 6, 29, 28, 7, 25, 49, 19, 21, 454, 17, 4, 5, 61, 67, 26, 13, 100, 76, 16, 136, 19, 117, 23, 55, 89, 12, 51, 115, 34, 1, 17, 1, 8, 1, 9, 1, 8, 1, 116, 43, 10, 1, 38, 43, 41, 46, 43, 31, 25, 43, 24, 6, 44, 8, 1, 11, 153, 232, 9, 12, 3, 11, 30, 9, 76, 54, 35, 23)
     assert gate.HOST_FILES[14:17] == (gate.X87_PREFIX_TEST, gate.X87_ENCODING_TEST, gate.ASSEMBLY_PROFILE_TEST)
     assert gate.HOST_FILES[17] == gate.REGALLOC_FACTS_TEST
     assert gate.HOST_FILES[18:20] == (gate.RSS_READER_TEST, gate.RSS_PUBLICATION_TEST)
@@ -131,41 +131,41 @@ def test_default_command_retains_project_xdist(tmp_path):
     assert (ROOT / ".github/workflows/pcc1-package-parity.yml").read_text().count(
         '      - "tests/python/test_runtime_abi_chunking.py"') == 2
     assert len(gate.HOST_FILES) == len(set(gate.HOST_FILES)) == len(gate.HOST_COUNTS) == 87
-    assert sum(gate.HOST_COUNTS) == 3847 and sum(gate.HOST_COUNTS[:85]) == 3787
-    assert sum(gate.HOST_COUNTS[:72]) == 3426
-    assert sum(gate.HOST_COUNTS[:70]) == 3368
-    assert sum(gate.HOST_COUNTS[:65]) == 3188
-    assert sum(gate.HOST_COUNTS[:63]) == 3173
-    assert sum(gate.HOST_COUNTS[:62]) == 3164
-    assert sum(gate.HOST_COUNTS[:61]) == 2932
-    assert sum(gate.HOST_COUNTS[:60]) == 2779
-    assert sum(gate.HOST_COUNTS[:59]) == 2768
-    assert sum(gate.HOST_COUNTS[:58]) == 2767
-    assert sum(gate.HOST_COUNTS[:57]) == 2759
-    assert sum(gate.HOST_COUNTS[:53]) == 2642
-    assert sum(gate.HOST_COUNTS[:52]) == 2617
-    assert sum(gate.HOST_COUNTS[:51]) == 2586
-    assert sum(gate.HOST_COUNTS[:50]) == 2543 and sum(gate.HOST_COUNTS[:49]) == 2497
-    assert sum(gate.HOST_COUNTS[:48]) == 2456
-    assert sum(gate.HOST_COUNTS[:47]) == 2413
-    assert sum(gate.HOST_COUNTS[:43]) == 2321
-    assert sum(gate.HOST_COUNTS[:42]) == 2205
-    assert sum(gate.HOST_COUNTS[:40]) == 2196
-    assert sum(gate.HOST_COUNTS[:38]) == 2186
-    assert sum(gate.HOST_COUNTS[:36]) == 2177
-    assert sum(gate.HOST_COUNTS[:34]) == 2159
-    assert sum(gate.HOST_COUNTS[:32]) == 2124
-    assert sum(gate.HOST_COUNTS[:30]) == 1958
-    assert sum(gate.HOST_COUNTS[:28]) == 1857
-    assert sum(gate.HOST_COUNTS[:27]) == 1802
-    assert sum(gate.HOST_COUNTS[:25]) == 1662
-    assert sum(gate.HOST_COUNTS[:23]) == 1507
-    assert sum(gate.HOST_COUNTS[:22]) == 1491
-    assert sum(gate.HOST_COUNTS[:21]) == 1415
-    assert sum(gate.HOST_COUNTS[:20]) == 1315
-    assert sum(gate.HOST_COUNTS[:18]) == 1276
-    assert sum(gate.HOST_COUNTS[:17]) == 1209 and sum(gate.HOST_COUNTS[:16]) == 1148
-    assert sum(gate.HOST_COUNTS[:14]) == 1139
+    assert sum(gate.HOST_COUNTS) == 3848 and sum(gate.HOST_COUNTS[:85]) == 3788
+    assert sum(gate.HOST_COUNTS[:72]) == 3427
+    assert sum(gate.HOST_COUNTS[:70]) == 3369
+    assert sum(gate.HOST_COUNTS[:65]) == 3189
+    assert sum(gate.HOST_COUNTS[:63]) == 3174
+    assert sum(gate.HOST_COUNTS[:62]) == 3165
+    assert sum(gate.HOST_COUNTS[:61]) == 2933
+    assert sum(gate.HOST_COUNTS[:60]) == 2780
+    assert sum(gate.HOST_COUNTS[:59]) == 2769
+    assert sum(gate.HOST_COUNTS[:58]) == 2768
+    assert sum(gate.HOST_COUNTS[:57]) == 2760
+    assert sum(gate.HOST_COUNTS[:53]) == 2643
+    assert sum(gate.HOST_COUNTS[:52]) == 2618
+    assert sum(gate.HOST_COUNTS[:51]) == 2587
+    assert sum(gate.HOST_COUNTS[:50]) == 2544 and sum(gate.HOST_COUNTS[:49]) == 2498
+    assert sum(gate.HOST_COUNTS[:48]) == 2457
+    assert sum(gate.HOST_COUNTS[:47]) == 2414
+    assert sum(gate.HOST_COUNTS[:43]) == 2322
+    assert sum(gate.HOST_COUNTS[:42]) == 2206
+    assert sum(gate.HOST_COUNTS[:40]) == 2197
+    assert sum(gate.HOST_COUNTS[:38]) == 2187
+    assert sum(gate.HOST_COUNTS[:36]) == 2178
+    assert sum(gate.HOST_COUNTS[:34]) == 2160
+    assert sum(gate.HOST_COUNTS[:32]) == 2125
+    assert sum(gate.HOST_COUNTS[:30]) == 1959
+    assert sum(gate.HOST_COUNTS[:28]) == 1858
+    assert sum(gate.HOST_COUNTS[:27]) == 1803
+    assert sum(gate.HOST_COUNTS[:25]) == 1663
+    assert sum(gate.HOST_COUNTS[:23]) == 1508
+    assert sum(gate.HOST_COUNTS[:22]) == 1492
+    assert sum(gate.HOST_COUNTS[:21]) == 1416
+    assert sum(gate.HOST_COUNTS[:20]) == 1316
+    assert sum(gate.HOST_COUNTS[:18]) == 1277
+    assert sum(gate.HOST_COUNTS[:17]) == 1210 and sum(gate.HOST_COUNTS[:16]) == 1149
+    assert sum(gate.HOST_COUNTS[:14]) == 1140
     # Exercise the complete fixed inventory through its real consumer. These
     # are synthetic all-passed report controls, not collection/run evidence.
     inventory_nodes = [path + "::test_inventory[" + str(index) + "]"
@@ -193,7 +193,7 @@ def test_default_command_retains_project_xdist(tmp_path):
     assert gate.verify_pytest(tmp_path, gate.HOST_FILES, gate.HOST_COUNTS,
                               collection_witness=True) == inventory_nodes
     assert json.loads((tmp_path / "collection-accounting.json").read_text()) == {
-        "universe_count": 3847, "selected_passed_count": 3847,
+        "universe_count": 3848, "selected_passed_count": 3848,
         "platform_unrun": [], "worker_witnesses": 6,
     }
     # A complete report cannot pass stale counts or omit the new module. Dropping
@@ -2474,7 +2474,7 @@ def test_platform_gates_follow_verified_runtime_and_stop_on_failure(tmp_path, mo
                 assert name == "linux-elf-owner"
                 assert nodes == [gate.ELF_OWNER_NODE] and counts is None
         elif name == "default-xdist":
-            assert nodes == gate.HOST_FILES and counts == (133, 3, 348, 0, 6, 29, 28, 7, 25, 49, 19, 21, 454, 17, 4, 5, 61, 67, 26, 13, 100, 76, 16, 136, 19, 117, 23, 55, 89, 12, 51, 115, 34, 1, 17, 1, 8, 1, 9, 1, 8, 1, 116, 43, 10, 1, 38, 43, 41, 46, 43, 31, 25, 43, 24, 6, 44, 8, 1, 11, 153, 232, 9, 12, 3, 11, 30, 9, 76, 54, 35, 23) + (36, 36, 5, 41, 11, 23, 10, 65, 7, 92, 20, 2, 13, 33, 27) and not integration
+            assert nodes == gate.HOST_FILES and counts == (133, 3, 349, 0, 6, 29, 28, 7, 25, 49, 19, 21, 454, 17, 4, 5, 61, 67, 26, 13, 100, 76, 16, 136, 19, 117, 23, 55, 89, 12, 51, 115, 34, 1, 17, 1, 8, 1, 9, 1, 8, 1, 116, 43, 10, 1, 38, 43, 41, 46, 43, 31, 25, 43, 24, 6, 44, 8, 1, 11, 153, 232, 9, 12, 3, 11, 30, 9, 76, 54, 35, 23) + (36, 36, 5, 41, 11, 23, 10, 65, 7, 92, 20, 2, 13, 33, 27) and not integration
         else:
             assert name == "strict-closure" and integration
         if name == failing:
