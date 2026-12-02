@@ -61,7 +61,9 @@ class LimitOverrunError(Exception):
         self.consumed = consumed
 
 
-_TASKS = []
+# Private strong identity registry in creation order. Using integer identity
+# keys avoids Task subclasses' user-defined equality/hash during lifecycle.
+_TASKS = {}
 _LOOP_BOX = [None]
 _RUNNING_LOOP_BOX = [None]
 _SERVERS = []
@@ -228,7 +230,7 @@ class Task(Future):
         self._cancel_message = None
         self._cancel_count = 0
         self._queued = False
-        _TASKS.append(self)
+        _TASKS[id(self)] = self
         if eager_start and self._loop.is_running():
             self._step()
         else:
@@ -292,8 +294,7 @@ class Task(Future):
         self._waiter = None
         self._coro = None
         self._pending_error = None
-        if self in _TASKS:
-            _TASKS.remove(self)
+        _TASKS.pop(id(self), None)
         self._run_callbacks()
 
     def _step(self):
@@ -1446,7 +1447,7 @@ def run(awaitable, *, debug=None, loop_factory=None):
     try:
         return loop.run_until_complete(awaitable)
     finally:
-        pending = [task for task in _TASKS if task.get_loop() is loop and not task.done()]
+        pending = [task for task in _TASKS.values() if task.get_loop() is loop and not task.done()]
         for task in pending:
             task.cancel()
         for task in pending:
@@ -1503,7 +1504,7 @@ def create_task(coro, *, name=None, context=None, eager_start=False):
 def all_tasks(loop=None):
     if loop is None:
         loop = get_running_loop()
-    return set(task for task in _TASKS if task.get_loop() is loop and not task.done())
+    return set(task for task in _TASKS.values() if task.get_loop() is loop and not task.done())
 
 
 def current_task(loop=None):
