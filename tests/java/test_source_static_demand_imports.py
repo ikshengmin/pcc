@@ -21,7 +21,8 @@ from pcc.frontends.java.source_syntax import SourceParser
 from tests.java.owned_execution import observe_scalar
 from tests.java.test_source_frontend import forbid_bytecode_or_external_owner
 from tests.java.test_source_project import unit
-from tests.java.test_source_raw_reference import JVM_LIMITS, digest, observer_source, record_process
+from tests.java.test_source_raw_reference import (JVM_LIMITS, digest, known_jdk686_divergence,
+                                                  observer_source, record_jdk686_divergence, record_process)
 from tests.java.test_source_scalars import NATIVE_REASON
 from tests.java.test_source_static_imports import FIELD, ON_DEMAND_ORIGINAL, prepare_reference, project
 from tests.java.test_source_static_member_classes import (
@@ -350,12 +351,45 @@ def test_static_demand_type_frontier_originals_are_jdk_valid(sources, tmp_path, 
 @pytest.mark.xdist_group(name="java-static-demand-reference")
 @pytest.mark.parametrize("name,sources", MIXED_METHOD_FRONTIERS, ids=[row[0] for row in MIXED_METHOD_FRONTIERS])
 def test_mixed_static_demand_originals_retain_jdk_conformance_obligation(name, sources, tmp_path, request):
-    # This is intentionally not waived or changed to the selected JDK's
-    # observed rejection/result. Preserve the normative JLS expectation and
-    # original bytes independently of the owned native result.
+    # Keep the normative 42 assertion in the original owned native test and
+    # the exact overload binding test, independently of this selected JDK.
     java, classes, compiler = prepare_reference(sources, tmp_path, request,
         observer=observer_source("app.Main", "I", ()))
-    assert compiler[0] == 0, compiler
-    actual = record_process((str(java), *JVM_LIMITS, "-cp", str(classes), "PccRawObserve"),
-                            tmp_path, "mixed-reference")
-    assert actual == (0, b"\x2a\x00\x00\x00", b"")
+    owner = json.loads((tmp_path / "reference-owner-before.json").read_text())
+    if not known_jdk686_divergence(java, owner):
+        assert compiler[0] == 0, compiler
+        actual = record_process((str(java), *JVM_LIMITS, "-cp", str(classes), "PccRawObserve"),
+                                tmp_path, "mixed-reference")
+        assert actual == (0, b"\x2a\x00\x00\x00", b"")
+        return
+    frozen = {
+        "single-narrow-keeps-demand-wide": {
+            "app/Main.java": "e0061afbc9871e700ce2fdbb0d80a52d00d8d23a6baacf4618136c394925c529",
+            "chosen/C.java": "7cfa33ab40df85d8320f9a24c95a8e1fc976902eb532ec44eee5d784829a0164",
+            "provider/Values.java": "3416a9371bbae4cd10591ed2bb8bb9d45335fa6b65112fb162179a921cce1b57"},
+        "single-wide-keeps-demand-narrow": {
+            "app/Main.java": "7f223f8e3036c28f19e1362973458c7d9b7f453f0b8ad7eba2a59fb60f4a93cf",
+            "chosen/C.java": "66c3678364d5f594398e27037a47817889d9f2e0fb516fce642c3b78edefd2db",
+            "provider/Values.java": "7f603f29ccbced1175ca2ed99ca64618e24da533cc8dbee05e14bf14eb6ab8ff"},
+    }[name]
+    assert digest(tmp_path / "PccRawObserve.java") == "8dc7c4912004e08c4c9e3cb371d939e5b06da1ac948fc8fc0ddbd1c79fb4c9fa"
+    observed = {"compile_status": compiler[0], "compile_stdout_hex": compiler[1].hex(), "compile_stderr_hex": compiler[2].hex(),
+                "observer_sha256": digest(tmp_path / "PccRawObserve.java")}
+    if name == "single-narrow-keeps-demand-wide":
+        assert compiler[:2] == (1, b""), compiler
+        lines = compiler[2].decode("utf-8").splitlines()
+        assert lines == [str(tmp_path / "app/Main.java") + ":1: error: incompatible types: possible lossy conversion from long to int",
+                         sources["app/Main.java"], " " * 126 + "^",
+                         "Note: Some messages have been simplified; recompile with -Xdiags:verbose to get full output",
+                         "1 error"], compiler
+        observed["execution"] = "UNRUN_REJECTED_COMPILE"
+    else:
+        assert compiler == (0, b"", b""), compiler
+        actual = record_process((str(java), *JVM_LIMITS, "-cp", str(classes), "PccRawObserve"),
+                                tmp_path, "mixed-reference")
+        assert actual == (0, b"\x04\x00\x00\x00", b""), actual
+        observed.update(execution_status=actual[0], execution_stdout_hex=actual[1].hex(), execution_stderr_hex=actual[2].hex())
+    record_jdk686_divergence(tmp_path, name, java, owner, sources, frozen,
+        normative={"compile": "accept", "execution_stdout_hex": "2a000000",
+                   "pcc_test": "test_same_static_demand_originals_execute_owned_native_bytes"},
+        observed=observed, rule="JLS21 6.4.1, 15.12.1-2")

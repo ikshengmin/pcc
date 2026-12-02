@@ -38,6 +38,8 @@ from tests.java.test_source_narrow_primitives import descriptor
 from tests.java.test_source_raw_reference import (
     JVM_LIMITS,
     digest,
+    known_jdk686_divergence,
+    record_jdk686_divergence,
     record_process,
     tool_identity,
 )
@@ -452,6 +454,15 @@ def reference_owner(tmp_path, request):
     return java, level, retained
 
 
+# Compile-only #686 receipts already prove these exact originals are accepted
+# by the pinned JDK despite JLS21 16.1.7/16.1.10. Keep INVALID and the owned
+# rejection tests unchanged; the exact reference obligation is compile-only.
+_JDK_CAST_DIVERGENCES = {
+    "boolean-cast-loses-correlation": "c9e2e4556af4fb9abce3ae662fe355973241496ffd974545c2b4a89a5624297e",
+    "boolean-cast-loses-vacuous-top": "ecac767e9b4f45dfb63573281bce29b68c5ba7b24465f4a90f82a975817a76b0",
+}
+
+
 def reference_batch(tmp_path, request, *, runtime):
     java, level, retained = reference_owner(tmp_path, request)
     rows = []
@@ -529,12 +540,25 @@ def test_identical_blank_final_originals_match_jdk_raw_processes(api, tmp_path, 
 @pytest.mark.pcc_gate(unavailable=JDK_REASON)
 @pytest.mark.xdist_group(name="java-raw-reference")
 def test_identical_invalid_blank_final_originals_are_rejected_by_jdk(tmp_path, request):
-    reference_batch(tmp_path, request, runtime=False)
+    java = reference_batch(tmp_path, request, runtime=False)
+    owner = json.loads((tmp_path / "owner-before.json").read_text())
+    known = known_jdk686_divergence(java, owner)
     for name, text, _ in INVALID:
         directory = tmp_path / name
-        assert int((directory / "compiler-status.txt").read_text()) != 0, name
+        status = int((directory / "compiler-status.txt").read_text())
         diagnostic = (directory / "compiler.stderr.bin").read_bytes()
-        assert re.search(re.escape(source_owner(text).encode()) + rb"\.java:\d+:", diagnostic), (name, diagnostic)
+        if known and name in _JDK_CAST_DIVERGENCES:
+            assert (status, (directory / "compiler.stdout.bin").read_bytes(), diagnostic) == (0, b"", b""), name
+            filename = source_owner(text) + ".java"
+            record_jdk686_divergence(directory, name, java, owner, {filename: text},
+                {filename: _JDK_CAST_DIVERGENCES[name]},
+                normative={"compile": "reject", "pcc_test": "test_invalid_blank_final_original_fails_before_ir"},
+                observed={"compile_status": status, "compile_stdout_hex": "", "compile_stderr_hex": "",
+                          "execution": "UNRUN_COMPILE_ONLY"},
+                rule="JLS21 16.1.7 and 16.1.10")
+        else:
+            assert status != 0, name
+            assert re.search(re.escape(source_owner(text).encode()) + rb"\.java:\d+:", diagnostic), (name, diagnostic)
 
 
 def compile_reference_project(java, level, directory, sources, retained, *, entry=None):

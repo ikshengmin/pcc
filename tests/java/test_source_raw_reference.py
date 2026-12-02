@@ -47,6 +47,44 @@ def tool_identity(java):
     return {str(path): {"size": path.stat().st_size, "sha256": digest(path)} for path in files}
 
 
+# Actual Temurin 21.0.13.1+2 Linux x64 selected JDK, #686 attempt 1.
+# No version-only allow-list: the executed JDK module image and VM must match
+# the bytes authenticated by the original reference owner before/after.
+_JDK686_TOOL_FINGERPRINT = {
+    "bin/java": {"size": 12328, "sha256": "75fc4bd3b528a2058a94fa2249a620c73c0717d652e9a072be1e13ba2fcc10dc"},
+    "release": {"size": 1628, "sha256": "6e5af5fd8dd18811f37933a8f9be2d27ef64884b32f6f63a1df24d7a6c1299e0"},
+    "lib/modules": {"size": 142530386, "sha256": "ce298990407d3a6e79ba7f9e158b5ce77614dc53dce6b1ca6a156be187969e92"},
+    "lib/server/libjvm.so": {"size": 27056488, "sha256": "a2f4ca487a33caa19010634e0cbdb7930de26414baabb8195a8d5bb0aac40029"},
+}
+
+
+def known_jdk686_divergence(java, owner):
+    if (owner.get("version"), owner.get("source_level"), owner.get("target_level")) != ("21.0.13.1", "21", "21"):
+        return False
+    tools = owner.get("tools", owner.get("tools_before"))
+    if not isinstance(tools, dict):
+        return False
+    home = java.parent.parent
+    expected = {str(home / name): identity for name, identity in _JDK686_TOOL_FINGERPRINT.items()}
+    return tools == expected
+
+
+def record_jdk686_divergence(directory, name, java, owner, sources, frozen, *, normative, observed, rule):
+    assert known_jdk686_divergence(java, owner), "unrecognized reference JDK divergence"
+    actual = {filename: hashlib.sha256(text.encode("utf-8")).hexdigest() for filename, text in sources.items()}
+    assert actual == frozen, (name, "original source bytes differ")
+    assert all((directory / filename).read_bytes() == text.encode("utf-8") for filename, text in sources.items())
+    (directory / "jdk-implementation-divergence.json").write_text(json.dumps({
+        "case": name, "source_sha256": actual, "source_rewritten": False,
+        "normative_jls_rule": rule, "normative": normative, "observed_reference": observed,
+        "reference_owner": owner, "reference_conformance_gap": True,
+        "pcc_normative_obligation_preserved": True, "pcc_execution_claim": False,
+        "full_jdk_equivalence_claim": False,
+        "prior_observation": {"run_id": 46886138869, "attempt": 1, "artifact_id": 15608615843,
+                              "artifact_sha256": "e5bc8de8f42451392d0a9ae5c32f256bcf71e5affd32266782a2f3c48788940d"},
+    }, indent=2) + "\n")
+
+
 def record_process(command, directory, name, timeout=10):
     result = subprocess.run(command, capture_output=True, timeout=timeout, check=False)
     (directory / (name + ".stdout.bin")).write_bytes(result.stdout)

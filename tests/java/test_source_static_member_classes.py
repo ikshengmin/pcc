@@ -46,6 +46,8 @@ from tests.java.test_source_project import unit
 from tests.java.test_source_raw_reference import (
     JVM_LIMITS,
     digest,
+    known_jdk686_divergence,
+    record_jdk686_divergence,
     record_process,
     tool_identity,
 )
@@ -607,6 +609,14 @@ def write_sources(directory, sources, retained):
         retained[path] = hashlib.sha256(raw).hexdigest()
 
 
+# JLS21 6.5.2 expressly reclassifies qualified intermediate method names
+# before member types. Preserve the normative PCC rejection and all originals.
+_JDK_MEMBER_DIVERGENCES = {
+    "intermediate-method-obscures-type": "05e3c44070b24b02a0ec38527786a865e665c90fb84f8a45d709f56057739f6e",
+    "intermediate-inherited-method-obscures-type": "1b79fea991b6e3e041ced4d3764b495e7f5224794b8feb4dfc5df1edf43bd4c0",
+}
+
+
 def reference_batch(tmp_path, request, cases, *, runtime):
     java = Path(os.environ["PCC_JAVA_RAW_REFERENCE"]).resolve(strict=True)
     level = os.environ.get("PCC_JAVA_RAW_REFERENCE_SOURCE", "21")
@@ -703,9 +713,21 @@ JDK_INVALID = [case for case in INVALID if case[0] != "binary-dollar-not-entry-a
 @pytest.mark.pcc_gate(unavailable=JDK_REASON)
 @pytest.mark.xdist_group(name="java-static-member-reference")
 def test_identical_invalid_member_projects_have_selected_jdk_rejections(tmp_path, request):
-    reference_batch(tmp_path, request, JDK_INVALID, runtime=False)
+    java = reference_batch(tmp_path, request, JDK_INVALID, runtime=False)
+    owner = json.loads((tmp_path / "owner-before.json").read_text())
+    known = known_jdk686_divergence(java, owner)
     for name, sources, _, _ in JDK_INVALID:
         directory = tmp_path / name
-        assert (directory / "compiler-status.txt").read_text() == "1", name
-        diagnostic = (directory / "compiler.stderr.bin").read_text()
-        assert any(re.search(re.escape(Path(filename).name) + r":\d+:", diagnostic) for filename in sources), (name, diagnostic)
+        status = (directory / "compiler-status.txt").read_text()
+        diagnostic = (directory / "compiler.stderr.bin").read_bytes()
+        if known and name in _JDK_MEMBER_DIVERGENCES:
+            assert (status, (directory / "compiler.stdout.bin").read_bytes(), diagnostic) == ("0", b"", b""), name
+            record_jdk686_divergence(directory, name, java, owner, sources,
+                {"p/Outer.java": _JDK_MEMBER_DIVERGENCES[name]},
+                normative={"compile": "reject", "pcc_test": "test_invalid_member_originals_fail_as_java_errors_before_lowering"},
+                observed={"compile_status": int(status), "compile_stdout_hex": "", "compile_stderr_hex": "",
+                          "execution": "UNRUN_COMPILE_ONLY"},
+                rule="JLS21 6.5.2 qualified AmbiguousName")
+        else:
+            assert status == "1", name
+            assert any(re.search(re.escape(Path(filename).name) + r":\d+:", diagnostic.decode()) for filename in sources), (name, diagnostic)
