@@ -176,6 +176,8 @@ def runtime_modules(runtime_dir: str, target: str, threads: bool = True,
         if threads:
             names.append("freestanding_windows_threads")
     elif target_os_name(target) == "linux":
+        if target in ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"):
+            names.append("freestanding_linux_complex")
         if threads:
             names.append("freestanding_linux_threads")
         names.append("freestanding_c_linux_start")

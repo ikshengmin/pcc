@@ -1989,7 +1989,7 @@ class CCodeGenerator(
     def codegen_FileAST(self, node):
         # Every GNU attribute is honored, inert or an explicit gap before IR.
         from pcc.frontends.c.codegen.c_gnu_attributes import check_translation_unit
-        check_translation_unit(node)
+        self._admitted_complex_double = check_translation_unit(node, str(self.module.triple))
         # Collect names of functions that have definitions (FuncDef)
         funcdef_names = set()
         for ext in node.ext:
@@ -2992,6 +2992,12 @@ class CCodeGenerator(
         resolved = self._resolve_type_str(type_str)
         if isinstance(resolved, ir.Type):
             return resolved
+        if getattr(self, "_admitted_complex_double", False):
+            names = resolved.split() if isinstance(resolved, str) else resolved
+            if (isinstance(names, (list, tuple)) and len(names) == 2
+                    and all(isinstance(name, str) for name in names)
+                    and sorted(names) == ["_Complex", "double"]):
+                return ir.LiteralStructType([ir.DoubleType(), ir.DoubleType()])
         return get_ir_type(resolved, str(self.module.triple))
 
     def _is_unsigned_type_names(self, type_str):

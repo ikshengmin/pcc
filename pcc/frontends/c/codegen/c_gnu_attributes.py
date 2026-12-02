@@ -180,25 +180,25 @@ def function_definition_attributes(ast):
 _CHECKED_UNITS = weakref.WeakSet()
 
 
-def check_translation_unit(ast):
+def check_translation_unit(ast, target_triple=""):
     """Reject unmodeled attributes and unsupported complex types before IR.
 
     The evaluator checks right after parsing and codegen checks again for
-    direct callers; an AST already checked is not walked twice. Complex
-    syntax remains in the parser AST but may not be dropped by optimization
-    or projected as a real scalar, even in unused declarations. Only a
-    direct builtin type spelling inside an unevaluated sizeof/alignof
-    operand may consult the separately owned complex storage layout.
+    direct callers; an AST already checked is not walked twice. Complex syntax remains in the parser AST and may not be dropped by
+    optimization or projected as a real scalar. Direct builtin queries retain
+    the layout-only owner; a separate target-bound direct-value grammar
+    admits only the proved double-complex pair ABI and rejects other uses.
     """
     try:
         if ast in _CHECKED_UNITS:
-            return
+            return False
     except TypeError:
         pass
     propagate_typedef_alignment(ast)
     definition_declarations = function_definition_attributes(ast)
     from pcc.frontends.c.codegen.c_types import direct_complex_query_names
 
+    complex_types = []
     pending = [ast]
     while pending:
         node = pending.pop()
@@ -222,10 +222,15 @@ def check_translation_unit(ast):
         elif isinstance(node, c_ast.PtrDecl):
             _check(getattr(node, "attributes", ()), "a pointer declarator", frozenset())
         elif isinstance(node, c_ast.IdentifierType) and "_Complex" in node.names:
-            location = f"{node.coord}: " if node.coord else ""
-            raise CodegenError(location + "C complex types are not implemented")
+            complex_types.append(node)
         pending.extend(child for _name, child in node.children())
+    if complex_types:
+        from pcc.frontends.c.codegen.c_direct_complex import admit_direct_complex_unit
+        # Recheck these units for each target/actual AST, never cache an
+        # admission across target changes or transformations.
+        return admit_direct_complex_unit(ast, complex_types, target_triple)
     try:
         _CHECKED_UNITS.add(ast)
     except TypeError:
         pass
+    return False

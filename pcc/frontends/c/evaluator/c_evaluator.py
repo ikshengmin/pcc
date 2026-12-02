@@ -895,7 +895,17 @@ def _compile_preprocessed_translation_unit_artifact(
         ast = make_c_parser().parse(codestr)
         # Decide every GNU attribute before AST passes may drop unused nodes.
         from pcc.frontends.c.codegen.c_gnu_attributes import check_translation_unit
-        check_translation_unit(ast)
+        admitted_complex = check_translation_unit(ast, selected_target)
+        if admitted_complex:
+            if evaluation_entry in admitted_complex:
+                from pcc.frontends.c.codegen.c_declaration_state import CodegenError
+                raise CodegenError("direct complex ABI evaluation requires an owned C caller")
+            if pass_pipeline is not None:
+                from pcc.frontends.c.codegen.c_declaration_state import CodegenError
+                raise CodegenError("direct complex ABI requires the analysis-only AST pipeline")
+            # The bounded type/value proof is for the original AST. Existing
+            # scalar SSA rewrites do not model complex pairs as source values.
+            pass_pipeline = PassPipeline.minimal()
         # Empty-template asm becomes the C it means before any AST pass.
         from pcc.frontends.c.codegen.c_asm import rewrite_empty_templates
         rewrite_empty_templates(ast)
