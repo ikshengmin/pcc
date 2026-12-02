@@ -51,6 +51,8 @@ def link_go_program(module, target):
     from pcc.frontends.go import GO_MAIN_SYMBOL
     if module.globals.get(GO_MAIN_SYMBOL) is None:
         raise ValueError("package main declares no func main")
+    if any(name.startswith("pcc_rt_managed_") for name in module.globals):
+        raise ValueError("managed Go program requires the owned runtime startup and companion")
     obj = emit_owned_object(str(module), target)
     if is_aarch64_darwin_triple(target):
         from pcc.backend import macho_exec
@@ -59,6 +61,52 @@ def link_go_program(module, target):
         from pcc.backend.elf_x86_64 import link_static_executable, parse_relocatable
         return link_static_executable([_startup(target, GO_MAIN_SYMBOL), parse_relocatable(obj)], entry="_start")
     raise ValueError("no owned Go program link for " + target)
+
+
+def _managed_main_adapter(symbol):
+    """Ordinary owned runtime calls this C ABI main after TLS/init setup."""
+    return (".intel_syntax noprefix\n.text\n.globl main\n.type main, @function\n"
+            "main:\n  push rbp\n  mov rbp, rsp\n  call " + symbol +
+            "\n  xor eax, eax\n  pop rbp\n  ret\n.size main, .-main\n")
+
+
+def link_managed_go_program(compilation, target, *, archive, companion):
+    """Real Linux runtime _start -> C ABI main -> ordinary Go main."""
+    import tempfile
+    from pcc.frontends.go import GO_MAIN_SYMBOL
+    from pcc.frontends.go.scalar_slice_group import ManagedGoProgram
+    from pcc.runtime.shared_managed_build import admit_managed_runtime_artifacts
+    from pcc.driver.paths import resolve_pcc_dir_from_environment
+    from pcc.backend.owned_object_emit import emit_owned_object
+    from pcc.backend.owned_elf_link import link_inputs
+
+    if (type(compilation) is not ManagedGoProgram or target != LINUX
+            or compilation.target != target or compilation.gc_backend != 0
+            or compilation.module.globals.get(GO_MAIN_SYMBOL) is None):
+        raise ValueError("no qualified managed Go program for this target")
+    if not archive or not companion:
+        raise ValueError("managed Go requires explicit PCC_RUNTIME_ARCHIVE and PCC_GO_MANAGED_OBJECT")
+    runtime_dir = os.path.join(resolve_pcc_dir_from_environment(__file__), "runtime")
+    admitted, digest, payload = admit_managed_runtime_artifacts(
+        runtime_dir, archive, companion, target, gc_backend=compilation.gc_backend)
+    with tempfile.TemporaryDirectory(prefix="pcc-go-managed-") as working:
+        program = os.path.join(working, "go-program.o")
+        managed = os.path.join(working, "py_shared_managed.o")
+        adapter = os.path.join(working, "main.s")
+        output = os.path.join(working, "program")
+        with open(program, "wb") as stream:
+            stream.write(emit_owned_object(str(compilation.module), target))
+        with open(managed, "wb") as stream:
+            stream.write(payload)
+        with open(adapter, "w", encoding="utf-8") as stream:
+            stream.write(_managed_main_adapter(GO_MAIN_SYMBOL))
+        # No generated _start and no host linker: the ordinary archive
+        # provides its actual TLS/env/initializers/carrier/exit owner.
+        link_inputs(target=target, output=output, entry="_start",
+                    assembly=[adapter], objects=[program, managed], archives=[admitted],
+                    expected_archive_identity=(admitted, digest))
+        with open(output, "rb") as stream:
+            return stream.read()
 
 
 def compile_go_program(path, output, write_error):
@@ -74,8 +122,22 @@ def compile_go_program(path, output, write_error):
     with open(path, encoding="utf-8") as stream:
         source = stream.read()
     try:
-        module = compile_go_sources(((os.path.basename(path), source),), target_triple=target)
-        image = link_go_program(module, target)
+        units = ((os.path.basename(path), source),)
+        try:
+            module = compile_go_sources(units, target_triple=target)
+        except UnsupportedGo as ordinary_error:
+            if ordinary_error.code != "go.unsupported.slice-storage":
+                raise
+            from pcc.frontends.go.scalar_slice_group import compile_ordinary_managed_go_program
+            try:
+                compilation = compile_ordinary_managed_go_program(units, target_triple=target)
+            except UnsupportedGo:
+                raise ordinary_error
+            image = link_managed_go_program(compilation, target,
+                    archive=os.environ.get("PCC_RUNTIME_ARCHIVE", ""),
+                    companion=os.environ.get("PCC_GO_MANAGED_OBJECT", ""))
+        else:
+            image = link_go_program(module, target)
     except (GoDiagnostic, UnsupportedGo, ValueError) as error:
         write_error("Error: " + str(error))
         return 1

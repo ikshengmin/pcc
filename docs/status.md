@@ -6912,8 +6912,51 @@ in the relevant section or issue and removes the entry.
    remaining []option/interface/runtime closure are separate pending work, no
    source-only/guard/fake hosted pass or extra CI. Release scope.
 
+   **2026-12-02, ordinary same-package managed Go CLI startup (actual owned
+   Linux x86-64 executable, bounded scalar slice subset).** #682 exact
+   run46776634150 Go integration artifact15556215637 SHA25632cc96dd:
+   878/880 passed, unchanged enry original errors/join.go:8:2 `unsafe`
+   frontier and math/bits original internal/cpu/datacache_x86.go:15:23
+   ordinary slice backing frontier. Previously merged205268e6 supplies
+   actual ordinary exclusive producer/scalar consumer but not CLI startup.
+   New exact closed same-package typed producer + one scalar observer +
+   ordinary Go main; private status/handle/length only for selected slice
+   producer, ordinary scalar ABI elsewhere, no alias/mutation/escape or
+   unproved call, no source_only or raw variadic/default scalar changes.
+   CLI routes only actual slice-storage diagnostic to the narrow proof.
+   Explicit admitted same-source ordinary runtime and companion required;
+   raw linker rejects managed imports. Owned C ABI main adapter calls Go
+   main via genuine archive _start (TLS/env/constructors/owned exit), no
+   bare managed _start, host compiler/linker, or implicit provisioning.
+   Exact c8256ff2 source root + five test/source overlays1649 files,
+   source receipt276afa3f, codegen5ff3d4f0; fresh 194 source/config/member
+   runtime180.562s/358612992B (480s/1GiB +2GiB reserve), archivef18a3d03,
+   companion1.313s/62820352B (90s/1GiB), object17eb2f8e; old source artifact
+   refused. Actual pcc0 CLI dispatch with Popen forbidden during compilation:
+   native Linux ELF7,096,716B executed nil/len/cap/index/growth to65536,
+   exact stderr0,0,7,77,128,7,83,212,65542 status0; dynamic negative and
+   equal-len terminal panic status2, independent scalar ELF5546B result42
+   without runtime inputs status0. Missing runtime, unproved alias, stale
+   companion and prior archive source mismatch fail before output (status1).
+   Initial launcher-only missing pytest and stale-archive expected diagnostic
+   mismatches corrected in witness without source/gate changes; final
+   witness22939efe guard COMPLETE6.010s/102756352B. Durable exact new source
+   tests9 plus one appended real existing shared integration test (existing
+   marker/group, no changed policy/guard/old nodes); further true identical
+   object/archive bytes with only stale codegen receipts rejected, originals
+   retained. Actual durable10/10 PASS4.10s, guard COMPLETE5.156s/131006464B
+   SHA e7150b6d, unchanged90s/1GiB +2GiB reserve. Exact production preimages
+   cbc3a87b/2d3e7182/99e7ff41/dc8f0a53→1afa9766/fac1c5e1/d4e6082f/653cd529;
+   new source test de1abd52, existing shared test7e52d1a8→8b3d1c86.
+   This is real host-PCC frontend/self object/link and native generated
+   program execution, not a rebuilt source-matched native pcc1 CLI, full
+   package dependency graph, Go math/bits/internal/cpu/enry or hosted CI
+   acceptance. Next: ordinary real CPU feature global linkname and exact
+   assembly layout/relocation witness, then appendBytes/Name immutable owned
+   return and []option, followed by package graph startup. No additional CI.
+   Release this narrow claim.
+
    Claims:
-   - Ordinary same-package managed Go CLI startup and durable witness: Codex, Linux, 2026-12-02T01:49Z, area frontend-go
    - Frontends into native pcc1 (the user, 2026-11-30: "Frontends into pcc1"): C++ done for the README example (cold Stage1 of 311c323d1, local Mac, exit 0: pcc1 compiles hello.cpp, the binary prints 42 like the host build; C still prints 42). Fixes: 3d84a5e5b (a None-typed native receiver takes the slot method call: CppParser.parse was a strict stub) and 311c323d1 (bytearray += bytes keeps the bytearray). Go, Rust and Java: cli_core now imports their program routes directly, so the Stage1 closure holds the three frontends (747 modules with fractions, numbers and decimal). Closed-world strict compile (local Mac) of the 101 new modules, fractions, numbers, decimal and every edited compiler module: all compile; the only stubs left are pcc.frontends.go.source_plan._read_original and load_go_source_plan (os.dup, os.open(dir_fd=), os.fdopen, os.fstat and os.supports_dir_fd have no owned provider; no CLI route calls them). Fixed for that: tuple-unpacked instance fields, builtin list/set/bytes unbound methods, the owned fractions port, float.as_integer_ratio, ir.Function's positional name, the tag-guarded dynamic container method result owner, and attribute reads on scalar receivers. Then bbc0ef72b: the owned os.fstat/os.dup/os.stat_result/os.supports_dir_fd the Go source plan needed, classes deriving from list and set, dataclass eq/repr/unsafe_hash, builtin generic aliases and X | Y unions (types.py), and base-class fields kept at their slots under multiple inheritance (a cold Stage1 pcc1 of the os revision failed Main.java with "'SourceAnalyzer' object has no attribute 'program'"); host pcc0 native programs match CPython (local Mac). Next: a cold Stage1 of bbc0ef72b (running) and pcc1 on hello.go, hello.rs, Main.java, hello.cpp and C. Open: frozenset/bytes/bytearray bases (explicit PCC-PY-BUILTIN-CONTAINER-BASE-UNIMPLEMENTED), dataclass init=False fields, a dynamic bytearray.append needs a growable bytearray layout, an in-place operator TypeError says "+" for "+=": Claude, macOS, 2026-11-30T20:41Z, area frontends-pcc1
    - 2026-11-30 accepted Java native fresh singleton int[] LAST same-class named static call argument: exact original GenericGF new int[]{0/1} source tokens, authored ordinary callers, earlier scalar evaluation order and exact selected overload/typed AST revalidation; existing fresh owner allocation→borrowed call→drop, returned borrowed owner cloned by existing result ABI, allocation fatal boundary unchanged. Actual RED→23PASS1deselected (15 negatives/7 stale AST), 605adjacentPASS41deselected incl same47 diagnostic ledger, actual independent JDK1PASS. Both old archives refused stale, fresh current194 jobs2 archive e6dd8ad7 independently rebuilt same bytes codegen5a9c5f18 provenancef1c1b7c2 companioneeff5706 new receiptc01ea754, guard125.908s/316MB. Actual native7 PASS15.077s/113MB incl four distinct singleton owners/full signed values, scalar order12, scalar+void retirement, 8GC root restoration, prior6 controls. Exact8-file patchf0d21354; full Poly cycle/arbitrary new/this/constructor/JDK external binding remains HOLD. Release scope.
    - 2026-11-30 accepted C++ ordinary class-head contextual final and canonical inheritance enforcement: authentic NumPy2.4.4 half.hpp SHA26269db1 exact class Half final head/private uint16_t field, authored bounded body explicitly not original complete header/config. Canonical flag retained through forward/redecl/alias; direct/alias/namespace/nested/ordinary template base rejects final before layout, contextual class name and valid final derived/union unchanged ABI. Actual baseline RED at final→13 focused PASS2deselected, 320 adjacentPASS117deselected; independent real G++14.2 C++17 and owned static native2 PASS, all five exact positive programs raw2a000000 rc0 match incl union, eight invalid exact sources G++ rejects and PCC before emission. Exact4-file patch497983ea, no runtime/whole Half/NumPy/template-head/virtual qualification. Release scope.

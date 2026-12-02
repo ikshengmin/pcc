@@ -474,3 +474,68 @@ def compile_locked_data_cache_consumer(data_cache, declarations, assembly, consu
                      target_triple=target_triple, gc_backend=gc_backend,
                      producer_path=CPUID_PACKAGE, native={"cpuid": binding})
     return module, symbol, obj
+
+
+class ManagedGoProgram:
+    """Typed closed Go main with an explicit ordinary managed carrier ABI."""
+
+    def __init__(self, module, target, gc_backend):
+        self.module = module
+        self.target = target
+        self.gc_backend = gc_backend
+
+
+def compile_ordinary_managed_go_program(units, *, target_triple, gc_backend=0):
+    """Compile the first same-package ordinary managed main, not source-only.
+
+    One exclusive caller consumes a proved direct []uintptr producer in
+    the same package. All other functions, including main, have the ordinary
+    scalar ABI and cannot access or escape the owner. No imports/globals/
+    native declarations are admitted by this unit.
+    """
+    from .lowering import GO_MAIN_SYMBOL
+    from .slice_proof import scalar_slice_consumer
+
+    program = parse_package(units, require_main=True)
+    proof = scalar_slice_owner_group(program)
+    if (not proof or program.imports or program.types or program.variables
+            or program.linknames or any(fn.receiver is not None or fn.type_parameters
+                or fn.variadic or fn.declaration_only for fn in program.functions)):
+        _gap(program.token, "managed Go program requires a closed same-package producer and caller")
+    observed = [fn for fn in program.functions if fn.token.text not in proof
+                and scalar_slice_consumer(fn) is not None]
+    if len(observed) != 1 or observed[0].token.text == "main":
+        _gap(program.token, "managed Go program requires one scalar consumer helper")
+    observed_fn = observed[0]
+    if observed_fn.body[0].exprs[0].qualifier is not None:
+        _gap(observed_fn.token, "managed Go program requires a direct same-package acquisition")
+    checker = Analyzer(program, require_main=True, managed_scalar_execution=True)
+    checker.analyze()
+    checker.generics.materialize()
+    validate_value_types(program, managed_scalar_execution=True)
+    checker.generics.validate_abstract([program])
+    for fn in program.functions:
+        if (fn.scalar_slice_owner_proof != proof.get(fn.token.text)
+                or any(not _scalar(dtype) or dtype == "void" for _, dtype in fn.params)
+                or (fn.token.text in proof and fn.result != _SLICE)
+                or (fn.token.text not in proof and not (
+                    _scalar(fn.result) or isinstance(fn.result, Results)
+                    and all(_scalar(dtype) and dtype != "void" for dtype in fn.result.elements)))):
+            _gap(fn.token, "unproved managed Go function carrier")
+        if fn is not observed_fn and fn.scalar_slice_consumer_proof is not None:
+            _gap(fn.token, "managed Go function has an additional owner")
+    consumer = observed_fn.scalar_slice_consumer_proof
+    if consumer is None:
+        _gap(observed_fn.token, "managed Go consumer proof disappeared")
+    acquisition = consumer.acquisition
+    if (acquisition.type != _SLICE or acquisition.symbol is None
+            or not any(acquisition.symbol is fn for fn in program.functions)
+            or acquisition.symbol.scalar_slice_owner_proof is None
+            or observed_fn.result == "void" or not _scalar(observed_fn.result)):
+        _gap(observed_fn.token, "managed Go program requires the actual typed local producer")
+    main = checker.functions["main"]
+    if main.abi_symbol != GO_MAIN_SYMBOL:
+        _gap(main.token, "managed Go main identity differs")
+    lowerer = _ScalarGroupLowerer(program, target_triple, "main", main, proof, {},
+                                  gc_backend=gc_backend)
+    return ManagedGoProgram(lowerer.lower(), target_triple, gc_backend)

@@ -865,7 +865,8 @@ def scalar_slice_consumer(function):
     owner = declaration.names[0].text
     acquire = declaration.exprs[0]
     if (owner == "_" or owner in {"len", "cap", "uintptr", "int"}
-            or acquire.kind != "call" or acquire.qualifier is None
+            or acquire.kind != "call" or acquire.callee is None
+            or acquire.callee.kind not in ("name", "selector")
             or acquire.spread is not None
             or any(t is not None and t.text == owner for t, _ in function.params)):
         return None
