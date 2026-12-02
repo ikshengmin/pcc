@@ -8989,6 +8989,7 @@ in the relevant section or issue and removes the entry.
 
    Claims:
    - Stage2 complementary same-IR container/TLS backend static attribution: Codex, Linux, 2026-11-27T01:41Z, area selfhost-cross-backend
+   - Native AArch64 Stage1 fault in aarch64_prepare/typed_prepare (Mac smoke "refcount operation on an unmanaged pointer" RC97, Linux ARM canary RC1; x64 pcc1 cross-target passes): reproduce on the local Mac, locate the miscompiled function, fix it (the maintainer, 2026-12-02: "Fix Stage1 first"): Claude, macOS, 2026-12-02T04:44Z, area selfhost
 9. **Then: review this mechanism.** Maintainer decision of 2026-11-22: once
    pcc's kernel is stable, the "推进" mechanism in AGENTS.md and this work
    order are reviewed again. The trigger is the fixed point meeting its
