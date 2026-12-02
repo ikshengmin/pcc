@@ -14,6 +14,7 @@ from pcc.runtime.py.py_abi_constants import (
 )
 
 from pcc.frontends.python.py_ast import (
+    Assign,
     Attr,
     BinOp,
     BoolExpr,
@@ -135,6 +136,100 @@ def _guarded_import_payload_result(host, expr, name, fn, fd):
             or not _pointer_free_valueclass_layout_matches(actual, expected)):
         return None
     return target
+
+
+def _same_qualified_valueclass(left, right) -> bool:
+    return (isinstance(left, ClassType) and isinstance(right, ClassType)
+            and left.valueclass and right.valueclass
+            and bool(left.module) and left.module == right.module
+            and left.name == right.name and left.fields == right.fields)
+
+
+def _explicit_lexical_valueclass_argument(host, expr, declared, layout):
+    """Return the actual local slot only for a source-declared raw binding."""
+    if (not isinstance(expr, Name)
+            or not _same_qualified_valueclass(expr.ty, declared)
+            or host.current_func_def is None
+            or expr.ident in host._current_global_names
+            or expr.ident in host._module_globals
+            or live_import_name_slot(host, expr.ident) is not None
+            or host._cpy_env_flags.get(expr.ident, False)):
+        return None
+    entry = host.env.get(expr.ident)
+    if (entry is None or not _same_qualified_valueclass(entry[2], declared)
+            or not isinstance(entry[1], ir.LiteralStructType)
+            or not _pointer_free_valueclass_layout_matches(entry[1], layout)):
+        return None
+    # A typed formal or an explicit top-level local declaration admits a
+    # lexical value. Inferred/intermediate object projections do not. Nested
+    # declarations are deliberately not inferred from a branch.
+    explicit = False
+    for formal in host.current_func_def.args:
+        if formal.name == expr.ident:
+            if not _same_qualified_valueclass(formal.annotation, declared):
+                return None
+            explicit = True
+    for statement in host.current_func_def.body:
+        if not isinstance(statement, Assign) or statement.annotation is None:
+            continue
+        for target in statement.targets:
+            if isinstance(target, Name) and target.ident == expr.ident:
+                if not _same_qualified_valueclass(statement.annotation, declared):
+                    return None
+                explicit = True
+    return entry[0] if explicit else None
+
+
+def _guarded_import_payload_arguments(host, expr, name, fn, fd):
+    """Classify explicit pointer-free valueclass arguments of live imports."""
+    if (not isinstance(expr.func, Name) or expr.func.ident != name
+            or live_import_name_slot(host, name) is None
+            or host._cross_module_func_defs.get(name) is not fd
+            or host.functions.get(name) is not fn
+            or getattr(host, "_generator_ctx_stack", ())
+            or getattr(host, "_hoisted_capture_params", {}).get(name)
+            or fd.decorators or expr.kwargs or fn.function_type.var_arg
+            or len(expr.args) != len(fd.args)
+            or len(fd.args) != len(fn.function_type.args)):
+        return None
+    # This unit adds arguments only. The independent result path owns raw
+    # aggregate returns and its explicit target intent.
+    ret = fn.function_type.return_type
+    if not (isinstance(ret, (ir.PointerType, ir.DoubleType, ir.VoidType))
+            or isinstance(ret, ir.IntType) and ret.width in (1, 64)):
+        return None
+    payloads = {}
+    preceding_lexical_reads = True
+    for index, formal in enumerate(fd.args):
+        if (not formal.name or formal.kind not in ("pos", "pos_only")
+                or formal.default is not None or formal.has_default
+                or isinstance(formal.annotation, RawPointerType)):
+            return None
+        abi = fn.function_type.args[index]
+        if isinstance(abi, ir.LiteralStructType):
+            # Do not retain a compile-time slot across an earlier expression
+            # that can create/rebind a local (e.g. a walrus). Plain lexical
+            # Names and literal values do not rewrite the function's env.
+            if not preceding_lexical_reads:
+                return None
+            declared = formal.annotation
+            if not host._is_valueclass_payload_type(declared):
+                return None
+            expected = host._valueclass_payload_ir_type(declared)
+            if not _pointer_free_valueclass_layout_matches(abi, expected):
+                return None
+            slot = _explicit_lexical_valueclass_argument(host, expr.args[index], declared, abi)
+            if slot is None:
+                return None
+            payloads[index] = (declared, slot)
+        elif not (isinstance(abi, (ir.PointerType, ir.DoubleType))
+                  or isinstance(abi, ir.IntType) and abi.width in (1, 64)):
+            return None
+        elif host._is_valueclass_payload_type(formal.annotation):
+            return None
+        if not isinstance(expr.args[index], (Name, IntLit, BoolLit, FloatLit, NoneLit, StrLit)):
+            preceding_lexical_reads = False
+    return payloads if payloads else None
 
 
 def _is_known_success(status) -> bool:
@@ -2339,10 +2434,13 @@ class CallObjectLoweringMixin:
                 or fn.name in self._manual_pointer_abi_functions):
             return None
         payload_ty = None
+        payload_arguments = None
         if not self._static_import_call_abi(fn):
             payload_ty = _guarded_import_payload_result(self, expr, name, fn, fd)
             if payload_ty is None:
-                return None
+                payload_arguments = _guarded_import_payload_arguments(self, expr, name, fn, fd)
+                if payload_arguments is None:
+                    return None
         if self._ordinary_call_needs_runtime_binding(expr, fd):
             return None
         try:
@@ -2404,13 +2502,42 @@ class CallObjectLoweringMixin:
             self._cpy_operand_cleanup_block = self._try_err_block
             positional = []
             positional_roots = []
-            for argument in expr.args:
-                root = self._emit_slot_call_operand(argument, label + ".arg")
-                roots.append(root)
-                self._try_err_block = self._slot_call_cleanup_block(tuple(roots), target)
-                self._cpy_operand_cleanup_block = self._try_err_block
-                positional.append(bind(root))
-                positional_roots.append(root)
+            payload_snapshots = None
+            if payload_arguments is None:
+                for argument in expr.args:
+                    root = self._emit_slot_call_operand(argument, label + ".arg")
+                    roots.append(root)
+                    self._try_err_block = self._slot_call_cleanup_block(tuple(roots), target)
+                    self._cpy_operand_cleanup_block = self._try_err_block
+                    positional.append(bind(root))
+                    positional_roots.append(root)
+            else:
+                payload_snapshots = {}
+                for index, argument in enumerate(expr.args):
+                    payload = payload_arguments.get(index)
+                    if payload is not None:
+                        declared, source = payload
+                        # Capture the value now, not from the original Name on
+                        # the direct or fallback arm after later arguments ran.
+                        # The late native-entry guard remains after all operands.
+                        check_local_bound(self, argument)
+                        abi = fn.function_type.args[index]
+                        snapshot = self._alloca_in_entry(abi, name=self._fresh(label + ".payload.arg"))
+                        raw = self.builder.load(source, name=self._fresh(label + ".payload.arg.value"))
+                        self.builder.store(raw, snapshot)
+                        placeholder = self._fresh(".import.payload.operand")
+                        self.env[placeholder] = (snapshot, abi, declared)
+                        placeholders.append(placeholder)
+                        positional.append(Name(span=span, ty=declared, ident=placeholder))
+                        positional_roots.append(None)
+                        payload_snapshots[index] = (snapshot, declared)
+                        continue
+                    root = self._emit_slot_call_operand(argument, label + ".arg")
+                    roots.append(root)
+                    self._try_err_block = self._slot_call_cleanup_block(tuple(roots), target)
+                    self._cpy_operand_cleanup_block = self._try_err_block
+                    positional.append(bind(root))
+                    positional_roots.append(root)
             keywords = []
             keyword_roots = []
             for keyword, argument in expr.kwargs:
@@ -2469,10 +2596,36 @@ class CallObjectLoweringMixin:
                     self._emit_post_call_err_check(span)
             self.builder.branch(done_bb)
             self.builder.position_at_end(dynamic_bb)
-            self._emit_slot_call_from_roots(
-                callable_root, positional_roots, keyword_roots, output,
-                tuple(roots), target, span, label,
-            )
+            if payload_snapshots is None:
+                self._emit_slot_call_from_roots(
+                    callable_root, positional_roots, keyword_roots, output,
+                    tuple(roots), target, span, label,
+                )
+            else:
+                dynamic_roots = list(roots)
+                # Only the dynamic callable needs object materialization. A
+                # valueclass has no identity/finalizer/weakref and these payloads
+                # contain only scalar leaves. Box the captured values in source
+                # argument order, never reread a mutable lexical slot.
+                for index in range(len(positional_roots)):
+                    snapshot = payload_snapshots.get(index)
+                    if snapshot is None:
+                        continue
+                    self._try_err_block = self._slot_call_cleanup_block(tuple(dynamic_roots), target)
+                    self._cpy_operand_cleanup_block = self._try_err_block
+                    slot, declared = snapshot
+                    root = self._emit_slot_call_valueclass_field(
+                        slot, (), declared, False, label + ".payload.arg.box", span,
+                    )
+                    dynamic_roots.append(root)
+                    positional_roots[index] = root
+                self._try_err_block = self._slot_call_cleanup_block(tuple(dynamic_roots), target)
+                self._cpy_operand_cleanup_block = self._try_err_block
+                self._emit_slot_call_from_roots(
+                    callable_root, positional_roots, keyword_roots, output,
+                    tuple(dynamic_roots), target, span, label,
+                )
+                self._release_slot_call_roots(tuple(dynamic_roots[len(roots):]))
             self._try_err_block = self._slot_call_cleanup_block(tuple(roots), target)
             self._cpy_operand_cleanup_block = self._try_err_block
             self.builder.branch(done_bb)

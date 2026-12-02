@@ -444,3 +444,167 @@ def test_live_import_pointer_free_valueclass_result_native(tmp_path, pcc_runtime
     result = subprocess.run([str(output)], env=environment, capture_output=True,
                             text=True, timeout=20)
     assert (result.returncode, result.stdout, result.stderr) == (0, VALUECLASS_EXPECTED, "")
+
+
+ARGUMENT_PROVIDER = VALUECLASS_PROVIDER + """
+def score(pair: Pair, n: int) -> int:
+    if n < 0:
+        raise ValueError("negative score")
+    return pair.first * 100 + pair.second * 10 + n
+
+
+def alternate_score(pair: Pair, n: int) -> int:
+    return pair.first * 1000 + pair.second * 100 + n
+
+
+def managed_score(value: Managed, n: int) -> int:
+    return value.code + n
+
+
+def default_score(pair: Pair, n: int = 2) -> int:
+    return pair.first + n
+"""
+
+ARGUMENT_MAIN = """
+from sicall_value_prov import (
+    Pair, Managed, score, score as original_score,
+    alternate_score, managed_score, default_score, relay,
+)
+
+events = []
+
+
+def use_formal(pair: Pair, n: int) -> int:
+    return score(pair, n)
+
+
+def use_local(x: int, y: int, n: int) -> int:
+    pair: Pair = Pair(x, y)
+    return score(pair, n)
+
+
+def use_inferred_arg(x: int, y: int, n: int) -> int:
+    pair = Pair(x, y)
+    return score(pair, n)
+
+
+def use_object_arg(x: int, y: int, n: int) -> int:
+    pair: object = Pair(x, y)
+    return score(pair, n)
+
+
+def use_managed_arg(value: Managed, n: int) -> int:
+    return managed_score(value, n)
+
+
+def use_default_arg(pair: Pair) -> int:
+    return default_score(pair)
+
+
+def use_aggregate_result_arg(pair: Pair) -> int:
+    result: Pair = relay(pair)
+    return result.first
+
+
+def switch(n: int) -> int:
+    events.append(n)
+    globals()["score"] = alternate_score
+    return n
+
+
+def use_rebind_arg() -> int:
+    pair: Pair = Pair(3, 4)
+    return score(pair, switch(5))
+
+
+def use_snapshot_arg() -> int:
+    pair: Pair = Pair(6, 7)
+    # Later operand stores a new value into the same lexical slot. The
+    # earlier argument must retain the value observed at its source position.
+    return score(pair, (pair := Pair(8, 9)).first)
+
+
+def main():
+    print(use_formal(Pair(1, 2), 3))
+    print(use_local(1, 2, 3))
+    print(use_inferred_arg(1, 2, 3), use_object_arg(1, 2, 3))
+    print(use_managed_arg(Managed("owned", 7), 2), use_default_arg(Pair(4, 5)))
+    print(use_rebind_arg(), events)
+    print(use_local(1, 2, 3))
+    print(use_snapshot_arg())
+    globals()["score"] = original_score
+    print(use_snapshot_arg())
+    try:
+        use_local(1, 2, -1)
+    except ValueError as exc:
+        print("caught", exc)
+    del globals()["score"]
+    try:
+        use_rebind_arg()
+    except NameError:
+        print("unbound", events)
+
+
+main()
+"""
+
+ARGUMENT_EXPECTED = (
+    "123\n123\n123 123\n9 6\n345 [5]\n1203\n6708\n678\n"
+    "caught negative score\nunbound [5]\n"
+)
+
+
+def _write_valueclass_argument_import(tmp_path):
+    (tmp_path / "sicall_value_prov.py").write_text(ARGUMENT_PROVIDER)
+    main = tmp_path / "sicall_value_args_main.py"
+    main.write_text(ARGUMENT_MAIN)
+    return main
+
+
+def test_live_import_pointer_free_valueclass_arguments_keep_snapshot_and_fallback(tmp_path, monkeypatch):
+    monkeypatch.setenv("PCC_PYTHON_IR_PASSES", "off")
+    main = _write_valueclass_argument_import(tmp_path)
+    paths = [str(tmp_path / "sicall_value_prov.py"), str(main)]
+    names = ["sicall_value_prov", "sicall_value_args_main"]
+    modules, exports, derived = build_closed_world_context(paths, names)
+    assert exports[names[0]]["score"]["needs_object"]
+    module = next(module for module in modules if module.name == names[1])
+    external = {name: value for name, value in exports.items() if name != module.name}
+    typed = infer_module(module, external_exports=external, derived_class_map=derived)
+    codegen = L1CodeGen(typed, emit_cpy_main_exitcode=False, ir_scaffold_mode="on")
+    codegen._strict_no_libpython = True
+    codegen._native_module_exports = exports
+    codegen._sibling_module_inits = tuple(external)
+    text = str(codegen.generate(typed))
+    for name in ("use_formal", "use_local", "use_rebind_arg", "use_snapshot_arg"):
+        body = _function_body(text, name)
+        assert "@py_func_slot_has_native_entry(" in body, name
+        assert re.search(r"call [^\n]*@user_sicall_value_prov_score\(\{ i64, i64 \}", body), name
+        assert "@py_obj_call_slots(" in body, name
+        assert "score.import.payload.arg" in body, name
+        assert "@py_valuebox_new(" in body, name
+        # Snapshot before the late guard, materialization only in its
+        # dynamic branch. Both direct and fallback share argument effects.
+        assert re.search(r"store \{ i64, i64 \}[^\n]*score\.import\.payload\.arg", body)
+        guard = body.index("@py_func_slot_has_native_entry(")
+        assert body.index("score.import.payload.arg.value") < guard
+        fallback = body.index("score.import.payload.arg.box", guard)
+        assert guard < fallback < body.index("@py_valuebox_new(", fallback)
+    for name in ("use_inferred_arg", "use_object_arg", "use_managed_arg",
+                 "use_default_arg", "use_aggregate_result_arg"):
+        assert ".import.payload.arg" not in _function_body(text, name), name
+    assert "strict.nolib.stub" not in text
+
+
+@pytest.mark.integration
+def test_live_import_pointer_free_valueclass_arguments_native(tmp_path, pcc_runtime_archive):
+    main = _write_valueclass_argument_import(tmp_path)
+    output = tmp_path / "sicall_value_args_main"
+    compile_python(str(main), str(output), backend="self", ir_scaffold_mode="on",
+                   runtime_archive=str(pcc_runtime_archive))
+    environment = dict(os.environ, PATH="", PCC_HOST_PYTHON="/usr/bin/false",
+                       PCC_HOST_PCC="/usr/bin/false")
+    environment.pop("LC_ALL", None)
+    result = subprocess.run([str(output)], env=environment, capture_output=True,
+                            text=True, timeout=20)
+    assert (result.returncode, result.stdout, result.stderr) == (0, ARGUMENT_EXPECTED, "")
