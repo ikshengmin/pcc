@@ -2255,7 +2255,10 @@ def py_str_contains_codepoint(t, cp: int) -> int:
     """``c in t`` for a one-character ``c`` with code point ``cp``.
 
     UTF-8 is self-synchronizing, so a byte-sequence match of ``cp``'s encoding
-    always starts on a code point boundary; ASCII is a plain byte scan.
+    always starts on a code point boundary; ASCII is a plain byte scan. That
+    scan is memchr's (eight bytes per test): a compiled byte loop with its
+    back-edge safepoint made ``text[i] in _NAME_CHARS`` in pcc1's text
+    mem2reg the leading cost of the serial pass phase.
     """
     if ptr_is_null(t) != 0 or cp < 0:
         return 0
@@ -2263,11 +2266,9 @@ def py_str_contains_codepoint(t, cp: int) -> int:
     data = ptr_add(t, PYSTROBJECT_DATA_OFFSET)
     i: int = 0
     if cp < 128:
-        while i < n:
-            if (load_i8(data, i) & 255) == cp:
-                return 1
-            i = i + 1
-        return 0
+        if ptr_is_null(_memchr(data, cp, n)) != 0:
+            return 0
+        return 1
     b0: int = 0
     b1: int = 0
     b2: int = 0

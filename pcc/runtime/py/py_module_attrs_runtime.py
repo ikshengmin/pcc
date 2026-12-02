@@ -11,6 +11,8 @@ from pcc.extern import c_abi_export, c_int32, c_int64, c_ptr, c_void, extern
 from pcc.unsafe import (
     atomic_cas_i64,
     atomic_load_i64,
+    atomic_rmw_i64,
+    atomic_store_i64,
     cstr,
     define_global_i32,
     define_global_i64,
@@ -79,22 +81,32 @@ pcc_mutex_unlock = extern("pcc_mutex_unlock", (c_ptr,), c_int64)
 
 
 define_global_ptr_null("pcc_module_attrs_cache")
-# Name-key entries are immutable after publication, never evicted, and own
-# registered pinned keys. At most 4096 names of at most 256 bytes are retained.
-# A name probes up to _NAME_CACHE_PROBES slots from its home slot
-# (_name_cache_home): a direct-mapped table made two pooled literals whose
-# addresses shared a slot rebuild, hash and free a key on every lookup, so
-# throughput followed the image layout. The home slot folds the address's
-# higher bits in: with the address alone, literals that agree modulo a page
-# shared one neighbourhood, and once eight of them filled it a layout change
-# again made one primitive rebuild keys on every call. A full neighbourhood,
-# changed C buffers and allocation failures still use per-call keys.
+# The name-key cache holds one pinned str per distinct name of at most
+# _NAME_CACHE_MAX_LENGTH bytes, found by the name's bytes. It was indexed by
+# the C string's address in a fixed 4096-slot table; compiled images keep a
+# private copy of each name literal per function (one module name appeared
+# 274 times in native pcc1), so pcc1 offered tens of thousands of addresses,
+# the table filled, and most module global and attribute reads in a Stage2
+# codegen worker built, hashed and freed a str per name instead. Entries are
+# immutable after publication, never evicted, and own registered pinned
+# keys. The table doubles once half full; see _name_table_grow.
 define_global_i64("pcc_threaded_name_key_cache_bits", 0)
-_NAME_CACHE_CAPACITY = 4096
-_NAME_CACHE_PROBES = 16
-# Literal slot indices are initialized in the runtime image even for owned
-# C entrypoints, which do not execute this Python module's initializer.
-_NAME_CACHE_TEXT = 0
+# One thread at a time migrates the table to its successor.
+define_global_i64("pcc_name_key_table_growing", 0)
+# Literal constants and slot indices are initialized in the runtime image
+# even for owned C entrypoints, which do not execute this Python module's
+# initializer.
+_NAME_CACHE_MAX_LENGTH = 256
+_NAME_TABLE_INITIAL_CAPACITY = 1024
+# Table layout, in pointer-sized words: capacity (a power of two), published
+# entries, then the entry slots.
+_NAME_TABLE_CAPACITY = 0
+_NAME_TABLE_USED = 1
+_NAME_TABLE_SLOTS = 2
+# A slot a migration closed while empty; entries are aligned allocations.
+_NAME_SLOT_MOVED = 1
+# Entry layout, in pointer-sized words.
+_NAME_CACHE_HASH = 0
 _NAME_CACHE_KEY = 1
 _NAME_CACHE_HANDLE = 2
 # A module's namespace dictionary once found under this name (see _module_find).
@@ -370,18 +382,18 @@ def _module_name_key(module_name):
 
 
 _memcmp = extern("memcmp", (c_ptr, c_ptr, c_int64), c_int32)
+# freestanding_mem_str.pcc_name_bytes_hash: raw i64 word arithmetic.
+_name_bytes_hash = extern("pcc_name_bytes_hash", (c_ptr, c_int64), c_int64)
 
 
-def _str_matches_cstr(key, text) -> int:
-    """Whether str ``key`` holds exactly the bytes of the C string ``text``.
+def _key_holds_bytes(key, text, length: int) -> int:
+    """Whether str ``key`` holds exactly the ``length`` bytes at ``text``.
 
-    strlen stops at the C string's terminator, so neither call reads past
-    it; equal lengths then bound the comparison. Both are the platform C
+    The caller measured ``text`` with strlen. memcmp is the platform C
     library's: a compiled byte loop made every module attribute read pay a
     load, compare and branch per byte of each name.
     """
-    length: int = load_i64(key, PYSTROBJECT_BYTE_LEN_OFFSET)
-    if strlen(text) != length:
+    if load_i64(key, PYSTROBJECT_BYTE_LEN_OFFSET) != length:
         return 0
     if length == 0:
         return 1
@@ -390,82 +402,98 @@ def _str_matches_cstr(key, text) -> int:
     return 1
 
 
-def _threaded_name_key_match(entry, text):
-    # The C address is an opaque key; never dereference an earlier caller's
-    # buffer. Verify against the current bytes even when its address matches.
-    if ptr_is_null(entry) or not ptr_eq(load_ptr(entry, _NAME_CACHE_TEXT * C_POINTER_SIZE), text):
-        return null()
-    key = load_ptr(entry, _NAME_CACHE_KEY * C_POINTER_SIZE)
-    if _str_matches_cstr(key, text) != 0:
-        return key
-    return null()
+def _name_entry_holds(entry, text, length: int, hash: int) -> int:
+    if load_i64(entry, _NAME_CACHE_HASH * C_POINTER_SIZE) != hash:
+        return 0
+    return _key_holds_bytes(load_ptr(entry, _NAME_CACHE_KEY * C_POINTER_SIZE), text, length)
 
 
-def _name_cache_home(text) -> int:
-    """The first slot a C string's address probes (masked by the caller).
-
-    Bits 3-14 of the address alone select a slot; folding in bits 15 and 27
-    upward separates literals whose addresses agree in those bits."""
-    address: int = ptr_to_int(text)
-    return (address >> 3) ^ (address >> 15) ^ (address >> 27)
-
-
-def _threaded_name_entry(text):
-    """The published name-cache entry for this C string, or NULL."""
-    bits: int = atomic_load_i64(global_addr("pcc_threaded_name_key_cache_bits"), 0, "acquire")
-    if bits == 0:
-        return null()
-    start: int = _name_cache_home(text)
+def _name_table_find(table, text, length: int, hash: int):
+    """The entry of ``table`` holding these bytes, or NULL."""
+    mask: int = load_i64(table, _NAME_TABLE_CAPACITY * C_POINTER_SIZE) - 1
+    index: int = hash & mask
     probe: int = 0
-    while probe < _NAME_CACHE_PROBES:
-        offset: int = ((start + probe) & (_NAME_CACHE_CAPACITY - 1)) * C_POINTER_SIZE
-        current: int = atomic_load_i64(int_to_ptr(bits), offset, "acquire")
-        if current == 0:
-            # Insertion fills the first empty slot of the run: none follows.
+    while probe <= mask:
+        current: int = atomic_load_i64(table, (_NAME_TABLE_SLOTS + index) * C_POINTER_SIZE, "acquire")
+        if current == 0 or current == _NAME_SLOT_MOVED:
+            # Insertion fills the first empty slot of a run: none follows.
+            # A closed slot sends the caller to publication, which waits for
+            # the successor table.
             return null()
-        entry = int_to_ptr(current)
-        if ptr_eq(load_ptr(entry, _NAME_CACHE_TEXT * C_POINTER_SIZE), text):
-            # This address's entry: its name, or a changed buffer (NULL).
-            if ptr_is_null(_threaded_name_key_match(entry, text)):
-                return null()
-            return entry
+        if _name_entry_holds(int_to_ptr(current), text, length, hash) != 0:
+            return int_to_ptr(current)
+        index = (index + 1) & mask
         probe = probe + 1
     return null()
 
 
-def _threaded_cached_name_key(text):
+def _name_table_new(capacity: int):
+    table = malloc((_NAME_TABLE_SLOTS + capacity) * C_POINTER_SIZE)
+    if ptr_is_null(table):
+        return null()
+    memset(table, 0, (_NAME_TABLE_SLOTS + capacity) * C_POINTER_SIZE)
+    store_i64(table, _NAME_TABLE_CAPACITY * C_POINTER_SIZE, capacity)
+    return table
+
+
+def _name_table_current():
+    """The published table, installing the first one when none is."""
     table_slot = global_addr("pcc_threaded_name_key_cache_bits")
     bits: int = atomic_load_i64(table_slot, 0, "acquire")
-    if bits == 0:
-        candidate = malloc(_NAME_CACHE_CAPACITY * C_POINTER_SIZE)
-        if ptr_is_null(candidate):
-            return null()
-        memset(candidate, 0, _NAME_CACHE_CAPACITY * C_POINTER_SIZE)
-        prior: int = atomic_cas_i64(table_slot, 0, 0, ptr_to_int(candidate), "acq_rel", "acquire")
-        if prior != 0:
-            free(candidate)
-            bits = prior
-        else:
-            bits = ptr_to_int(candidate)
-    table = int_to_ptr(bits)
-    start: int = _name_cache_home(text)
-    offset: int = 0
-    probe: int = 0
-    while probe < _NAME_CACHE_PROBES:
-        offset = ((start + probe) & (_NAME_CACHE_CAPACITY - 1)) * C_POINTER_SIZE
-        current: int = atomic_load_i64(table, offset, "acquire")
-        if current == 0:
-            break
-        if ptr_eq(load_ptr(int_to_ptr(current), _NAME_CACHE_TEXT * C_POINTER_SIZE), text):
-            # This address's entry: its key, or NULL for a changed buffer,
-            # which keeps using per-call keys instead of a second entry.
-            return _threaded_name_key_match(int_to_ptr(current), text)
-        probe = probe + 1
-    if probe == _NAME_CACHE_PROBES:
+    if bits != 0:
+        return int_to_ptr(bits)
+    candidate = _name_table_new(_NAME_TABLE_INITIAL_CAPACITY)
+    if ptr_is_null(candidate):
         return null()
-    length: int = strlen(text)
-    if length > 256:
-        return null()
+    prior: int = atomic_cas_i64(table_slot, 0, 0, ptr_to_int(candidate), "acq_rel", "acquire")
+    if prior != 0:
+        free(candidate)
+        return int_to_ptr(prior)
+    return candidate
+
+
+def _name_table_grow(table):
+    """Publish a successor of twice ``table``'s capacity holding its entries.
+
+    One thread migrates at a time; the others keep reading ``table``
+    meanwhile. The migration closes each empty slot it passes with
+    _NAME_SLOT_MOVED, so an insertion either lands before the migration
+    reaches its slot and is copied, or finds the slot closed and waits for
+    the successor (_name_table_successor). Each name therefore keeps one
+    entry and one key. A replaced table is never freed, since a reader may
+    still be probing it; the replaced tables of a run total less than the
+    live one.
+    """
+    claim = global_addr("pcc_name_key_table_growing")
+    if atomic_cas_i64(claim, 0, 0, 1, "acq_rel", "acquire") != 0:
+        return
+    table_slot = global_addr("pcc_threaded_name_key_cache_bits")
+    if atomic_load_i64(table_slot, 0, "acquire") == ptr_to_int(table):
+        capacity: int = load_i64(table, _NAME_TABLE_CAPACITY * C_POINTER_SIZE)
+        successor = _name_table_new(capacity * 2)
+        if not ptr_is_null(successor):
+            mask: int = capacity * 2 - 1
+            used: int = 0
+            index: int = 0
+            while index < capacity:
+                offset: int = (_NAME_TABLE_SLOTS + index) * C_POINTER_SIZE
+                current: int = atomic_load_i64(table, offset, "acquire")
+                if current == 0:
+                    # A successful close returns the empty value: nothing to copy.
+                    current = atomic_cas_i64(table, offset, 0, _NAME_SLOT_MOVED, "acq_rel", "acquire")
+                if current != 0:
+                    slot: int = load_i64(int_to_ptr(current), _NAME_CACHE_HASH * C_POINTER_SIZE) & mask
+                    while load_i64(successor, (_NAME_TABLE_SLOTS + slot) * C_POINTER_SIZE) != 0:
+                        slot = (slot + 1) & mask
+                    store_i64(successor, (_NAME_TABLE_SLOTS + slot) * C_POINTER_SIZE, current)
+                    used = used + 1
+                index = index + 1
+            store_i64(successor, _NAME_TABLE_USED * C_POINTER_SIZE, used)
+            atomic_store_i64(table_slot, 0, ptr_to_int(successor), "release")
+    atomic_store_i64(claim, 0, 0, "release")
+
+
+def _name_entry_new(text, length: int, hash: int):
     entry = malloc(_NAME_CACHE_ENTRY_SLOTS * C_POINTER_SIZE)
     if ptr_is_null(entry):
         return null()
@@ -483,41 +511,108 @@ def _threaded_cached_name_key(text):
         pcc_gc_scheduler_root_unregister_handle(handle)
         free(entry)
         return null()
-    store_ptr(entry, _NAME_CACHE_TEXT * C_POINTER_SIZE, text)
+    store_i64(entry, _NAME_CACHE_HASH * C_POINTER_SIZE, hash)
     store_ptr(entry, _NAME_CACHE_HANDLE * C_POINTER_SIZE, handle)
-    prior = atomic_cas_i64(table, offset, 0, ptr_to_int(entry), "acq_rel", "acquire")
-    if prior == 0:
-        return fresh
-    # The winner is permanent; the loser retires only its private owner and
-    # handle. No published key can disappear while a caller borrows it.
-    pcc_gc_store_root(key_slot, null())
-    pcc_gc_scheduler_root_unregister_handle(handle)
+    return entry
+
+
+def _name_entry_retire(entry):
+    # An unpublished entry retires only its private owner and handle. No
+    # published key can disappear while a caller borrows it.
+    pcc_gc_store_root(ptr_add(entry, _NAME_CACHE_KEY * C_POINTER_SIZE), null())
+    pcc_gc_scheduler_root_unregister_handle(load_ptr(entry, _NAME_CACHE_HANDLE * C_POINTER_SIZE))
     free(entry)
-    return _threaded_name_key_match(int_to_ptr(prior), text)
+
+
+def _name_table_successor(table):
+    """The table that replaced ``table``, once its migration publishes it."""
+    table_slot = global_addr("pcc_threaded_name_key_cache_bits")
+    bits: int = atomic_load_i64(table_slot, 0, "acquire")
+    while bits == ptr_to_int(table):
+        bits = atomic_load_i64(table_slot, 0, "acquire")
+    return int_to_ptr(bits)
+
+
+def _name_entry_publish(entry, text, length: int, hash: int):
+    """``entry`` once published, the entry another thread published first
+    for the same bytes, or NULL when the current table has no free slot."""
+    table = _name_table_current()
+    while not ptr_is_null(table):
+        mask: int = load_i64(table, _NAME_TABLE_CAPACITY * C_POINTER_SIZE) - 1
+        index: int = hash & mask
+        probe: int = 0
+        closed: int = 0
+        while probe <= mask and closed == 0:
+            offset: int = (_NAME_TABLE_SLOTS + index) * C_POINTER_SIZE
+            current: int = atomic_load_i64(table, offset, "acquire")
+            if current == 0:
+                current = atomic_cas_i64(table, offset, 0, ptr_to_int(entry), "acq_rel", "acquire")
+                if current == 0:
+                    used: int = atomic_rmw_i64("add", table, _NAME_TABLE_USED * C_POINTER_SIZE, 1, "acq_rel") + 1
+                    if used * 2 > mask + 1:
+                        _name_table_grow(table)
+                    return entry
+            if current == _NAME_SLOT_MOVED:
+                closed = 1
+            elif _name_entry_holds(int_to_ptr(current), text, length, hash) != 0:
+                return int_to_ptr(current)
+            else:
+                index = (index + 1) & mask
+                probe = probe + 1
+        if closed == 0:
+            return null()
+        table = _name_table_successor(table)
+    return null()
+
+
+def _name_entry(text):
+    """The cache entry whose pinned key equals the C string ``text``, or NULL.
+
+    NULL means no entry is available: a name longer than
+    _NAME_CACHE_MAX_LENGTH bytes, an allocation failure, or a table that
+    filled while another thread migrated it. Callers then build a key per
+    call. Entries are found by the bytes, never by the address, so a reused
+    or rewritten buffer finds the entry of its current bytes.
+    """
+    length: int = strlen(text)
+    if length > _NAME_CACHE_MAX_LENGTH:
+        return null()
+    hash: int = _name_bytes_hash(text, length)
+    bits: int = atomic_load_i64(global_addr("pcc_threaded_name_key_cache_bits"), 0, "acquire")
+    if bits != 0:
+        found = _name_table_find(int_to_ptr(bits), text, length, hash)
+        if not ptr_is_null(found):
+            return found
+    entry = _name_entry_new(text, length, hash)
+    if ptr_is_null(entry):
+        return null()
+    published = _name_entry_publish(entry, text, length, hash)
+    if not ptr_eq(published, entry):
+        _name_entry_retire(entry)
+    return published
 
 
 def _cached_name_key(text):
     """A pinned str equal to the C string ``text``, owned by the cache.
 
-    Module and attribute names arrive as C strings, nearly always the same
-    pooled constants. Building a key per lookup allocated, hashed and
-    released one str per name, twice per module global read, which was most
-    of py_module_attr_get in a pcc1 codegen worker. An entry is reused only
-    when its address and its bytes both match, so a reused buffer address
-    cannot return another name. Entries are never evicted; an address whose
-    home slot is taken probes up to _NAME_CACHE_PROBES slots before it falls
-    back to the per-call allocation path.
+    Module and attribute names arrive as C strings, nearly always pooled
+    constants. Building a key per lookup allocated, hashed and released one
+    str per name, twice per module global read, which was most of
+    py_module_attr_get in a pcc1 codegen worker.
     """
-    return _threaded_cached_name_key(text)
+    entry = _name_entry(text)
+    if ptr_is_null(entry):
+        return null()
+    return load_ptr(entry, _NAME_CACHE_KEY * C_POINTER_SIZE)
 
 
 @c_abi_export("pcc_cached_name_key")
 def pcc_cached_name_key(text):
     """A borrowed pinned str equal to C string ``text``, or NULL.
 
-    NULL means no cached key is available (a full probe run, changed buffer,
-    bounded capacity or allocation failure); the caller builds its own key as
-    before.
+    NULL means no cached key is available (a name longer than
+    _NAME_CACHE_MAX_LENGTH bytes, an allocation failure or a full table
+    during migration); the caller builds its own key as before.
     """
     if ptr_is_null(text):
         return null()
@@ -542,21 +637,16 @@ def _module_find(module_name):
         # A namespace is registered once, never replaced or removed, and
         # pinned: the name's cache entry publishes it, and later lookups skip
         # the locked dictionary lookup. Values are still read from it.
-        entry = _threaded_name_entry(module_name)
+        entry = _name_entry(module_name)
         if not ptr_is_null(entry):
             known: int = atomic_load_i64(entry, _NAME_CACHE_MODULE * C_POINTER_SIZE, "acquire")
             if known != 0:
                 return int_to_ptr(known)
-        cached = _cached_name_key(module_name)
-        if not ptr_is_null(cached):
-            attrs = py_dict_get(cache, cached)
+            attrs = py_dict_get(cache, load_ptr(entry, _NAME_CACHE_KEY * C_POINTER_SIZE))
             if not ptr_is_null(attrs):
                 py_decref(attrs)
-                if ptr_is_null(entry):
-                    entry = _threaded_name_entry(module_name)
-                if not ptr_is_null(entry):
-                    atomic_cas_i64(entry, _NAME_CACHE_MODULE * C_POINTER_SIZE,
-                                   0, ptr_to_int(attrs), "acq_rel", "acquire")
+                atomic_cas_i64(entry, _NAME_CACHE_MODULE * C_POINTER_SIZE,
+                               0, ptr_to_int(attrs), "acq_rel", "acquire")
             return attrs
     key = _module_name_key(module_name)
     if ptr_is_null(key):

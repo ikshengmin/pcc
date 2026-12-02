@@ -12,6 +12,8 @@ from pcc.unsafe import (
     load_i32,
     load_i64,
     load_i8,
+    logical_shift_left_i64,
+    logical_shift_right_i64,
     null,
     ptr_add,
     ptr_diff,
@@ -334,3 +336,38 @@ def pcc_strncmp(lhs, rhs, size: i64) -> i64:
             return 0
         i = i + 1
     return 0
+
+
+@c_abi_export("pcc_name_bytes_hash")
+def pcc_name_bytes_hash(text, length: i64) -> i64:
+    # The name-key cache's hash (py_module_attrs_runtime._name_entry) of the
+    # length bytes at text, which the caller measured with strlen, so every
+    # load stays inside the name: 8 bytes or more are read in 8-byte words,
+    # the last one ending at the final byte (it overlaps its predecessor
+    # unless the length is a multiple of 8); fewer as two overlapping 4-byte
+    # words or byte by byte. A product's bit k depends only on input bits up
+    # to k, so each round folds the high half back down, and the two closing
+    # rounds carry the last word's high bytes into the low bits a slot index
+    # uses. Constants stay inline: module-level ints are zeroed in stripped
+    # freestanding objects.
+    h: i64 = length + 1
+    if length >= 8:
+        offset: i64 = 0
+        while offset + 8 < length:
+            h = wrapping_mul_i64(h ^ load_i64(text, offset), -7046029254386353131)
+            h = h ^ logical_shift_right_i64(h, 32)
+            offset = offset + 8
+        h = h ^ load_i64(text, length - 8)
+    elif length >= 4:
+        low: i64 = load_i32(text, 0) & 4294967295
+        high: i64 = load_i32(text, length - 4) & 4294967295
+        h = h ^ low ^ logical_shift_left_i64(high, 32)
+    else:
+        index: i64 = 0
+        while index < length:
+            h = h ^ logical_shift_left_i64(load_i8(text, index) & 255, index * 8)
+            index = index + 1
+    h = wrapping_mul_i64(h, -7046029254386353131)
+    h = h ^ logical_shift_right_i64(h, 32)
+    h = wrapping_mul_i64(h, -7046029254386353131)
+    return h ^ logical_shift_right_i64(h, 32)

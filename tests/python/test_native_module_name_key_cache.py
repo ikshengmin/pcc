@@ -2,9 +2,9 @@
 
 py_module_attr_get built a fresh str for the module name and another for the
 attribute name on every module global read. Both now come from a cache of
-pinned keys indexed by the C string's address and verified by its bytes. The
-program below reads more distinct globals than the cache has slots, so
-entries collide and are replaced; it rebinds a global, deletes one and
+pinned keys found by the name's bytes. The program below reads more distinct
+globals than half the cache's first table, so the table grows while reads
+continue; it rebinds a global, deletes one and
 expects NameError, and reads and rebinds names of a second module. Native
 output under every collector must match CPython. (Writes through
 ``globals()`` are not yet seen by compiled reads; docs/status.md tracks it.)
