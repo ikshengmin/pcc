@@ -55,6 +55,7 @@ L1_CODEGEN_HOST_ATTRS = (
     "_slot_call_borrowed_operands",
     "_exact_list_parameter_guards",
     "_slot_call_result_sinks",
+    "_slot_call_payload_sinks",
     "_vthread_forward_return",
     "_cross_module_func_defs",
     "_cross_module_identity_decorators",

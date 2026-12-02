@@ -1233,7 +1233,34 @@ class AssignmentStatementLoweringMixin:
             valueclass_target_ty
         ) and self._is_valueclass_payload_type(stmt.value.ty):
             valueclass_target_ty = stmt.value.ty
-        valueclass_payload = self._emit_valueclass_payload_expr(stmt.value, valueclass_target_ty)
+        # Only a source-annotated local valueclass assignment requests the
+        # guarded native-result join. Inferred valueclass intermediates
+        # (including object slots and object returns) retain the old boxed
+        # import route. The intent is scoped to this exact RHS identity.
+        payload_sinks = getattr(self, "_slot_call_payload_sinks", None)
+        explicit_payload_result = (
+            payload_sinks is not None
+            and self.current_func_def is not None
+            and isinstance(target, Name)
+            and target.ident not in self._current_global_names
+            and stmt.has_value
+            and isinstance(stmt.value, Call)
+            and isinstance(stmt.annotation, ClassType)
+            and isinstance(target_ty, ClassType)
+            and stmt.annotation.valueclass
+            and target_ty.valueclass
+            and stmt.annotation.module == target_ty.module
+            and stmt.annotation.name == target_ty.name
+            and stmt.annotation.fields == target_ty.fields
+            and self._is_valueclass_payload_type(target_ty)
+        )
+        if explicit_payload_result:
+            payload_sinks.append((stmt.value, target_ty))
+        try:
+            valueclass_payload = self._emit_valueclass_payload_expr(stmt.value, valueclass_target_ty)
+        finally:
+            if explicit_payload_result:
+                payload_sinks.pop()
         if valueclass_payload is not None:
             value = valueclass_payload
             local_target_ty = valueclass_target_ty

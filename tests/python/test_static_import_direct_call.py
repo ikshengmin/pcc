@@ -223,3 +223,224 @@ def test_exported_function_adapter_exists_when_module_execution_stops_early(tmp_
     tag = BUILTIN_EXC_TAG["ModuleNotFoundError"]
     assert f"@py_exc_new(i64 {tag}," in top and "pcc.def.binding.publish" not in top
     assert re.search(r"^define [^\n]*@user_sicall_stopped_stopped_native_adapter\(", text, re.M)
+
+
+VALUECLASS_PROVIDER = '''def valueclass(cls):
+    return cls
+
+
+@valueclass
+class Pair:
+    first: int
+    second: int
+
+
+@valueclass
+class Other:
+    first: int
+    second: int
+
+
+@valueclass
+class Managed:
+    name: str
+    code: int
+
+
+def make(x: int, y: int) -> Pair:
+    if x < 0:
+        raise ValueError("negative")
+    return Pair(x, y)
+
+
+def alternate(x: int, y: int) -> Pair:
+    return Pair(x + 10, y + 20)
+
+
+def wrong_tuple(x: int, y: int):
+    return (x, y)
+
+
+def wrong_class(x: int, y: int) -> Other:
+    return Other(x, y)
+
+
+def defaulted(x: int, y: int = 2) -> Pair:
+    return Pair(x, y)
+
+
+def relay(pair: Pair) -> Pair:
+    return pair
+
+
+def managed(x: int) -> Managed:
+    return Managed("owned", x)
+'''
+
+VALUECLASS_MAIN = '''from sicall_value_prov import (
+    Pair, Other, Managed, make, make as original_make, alternate,
+    wrong_tuple, wrong_class, defaulted, relay, managed,
+)
+
+events = []
+
+
+def use_typed(x: int, y: int) -> int:
+    result: Pair = make(x, y)
+    return result.first * 100 + result.second
+
+
+def use_boxed(x: int, y: int) -> object:
+    return make(x, y)
+
+
+def use_inferred(x: int, y: int) -> int:
+    result = make(x, y)
+    return result.first
+
+
+def use_object_assignment(x: int, y: int) -> object:
+    result: object = make(x, y)
+    return result
+
+
+def use_default() -> int:
+    result: Pair = defaulted(1)
+    return result.second
+
+
+def use_relay(pair: Pair) -> int:
+    result: Pair = relay(pair)
+    return result.first
+
+
+def use_managed(x: int) -> int:
+    result: Managed = managed(x)
+    return result.code
+
+
+def switch(x: int) -> int:
+    events.append(x)
+    globals()["make"] = alternate
+    return x
+
+
+def touch(y: int) -> int:
+    events.append(y)
+    return y
+
+
+def use_rebind() -> int:
+    result: Pair = make(switch(3), touch(4))
+    return result.first * 100 + result.second
+
+
+def main():
+    print(use_typed(1, 2))
+    print(use_rebind(), events)
+    print(use_typed(1, 2))
+    print(use_default(), use_relay(Pair(5, 6)), use_managed(7))
+    globals()["make"] = wrong_tuple
+    try:
+        use_typed(1, 2)
+    except TypeError:
+        print("tuple rejected")
+    globals()["make"] = wrong_class
+    try:
+        use_typed(1, 2)
+    except TypeError:
+        print("wrong class rejected")
+    globals()["make"] = original_make
+    try:
+        use_typed(-1, 2)
+    except ValueError as exc:
+        print("caught", exc)
+    del globals()["make"]
+    try:
+        use_typed(1, 2)
+    except NameError:
+        print("unbound")
+
+
+main()
+'''
+
+VALUECLASS_EXPECTED = (
+    "102\n304 [3, 4]\n1122\n2 5 7\n"
+    "tuple rejected\nwrong class rejected\n"
+    "caught negative\nunbound\n"
+)
+
+
+def _write_valueclass_import(tmp_path):
+    (tmp_path / "sicall_value_prov.py").write_text(VALUECLASS_PROVIDER)
+    main = tmp_path / "sicall_value_main.py"
+    main.write_text(VALUECLASS_MAIN)
+    return main
+
+
+def _valueclass_import_ir(tmp_path, extra_source=""):
+    main = _write_valueclass_import(tmp_path)
+    if extra_source:
+        main.write_text(VALUECLASS_MAIN + extra_source)
+    paths = [str(tmp_path / "sicall_value_prov.py"), str(tmp_path / "sicall_value_main.py")]
+    names = ["sicall_value_prov", "sicall_value_main"]
+    modules, exports, derived = build_closed_world_context(paths, names)
+    assert exports[names[0]]["make"]["needs_object"]
+    module = next(module for module in modules if module.name == names[1])
+    external = {name: value for name, value in exports.items() if name != module.name}
+    typed = infer_module(module, external_exports=external, derived_class_map=derived)
+    codegen = L1CodeGen(typed, emit_cpy_main_exitcode=False, ir_scaffold_mode="on")
+    codegen._strict_no_libpython = True
+    codegen._native_module_exports = exports
+    codegen._sibling_module_inits = tuple(external)
+    return str(codegen.generate(typed))
+
+
+def test_live_import_pointer_free_valueclass_result_keeps_guard_and_dynamic_projection(tmp_path, monkeypatch):
+    monkeypatch.setenv("PCC_PYTHON_IR_PASSES", "off")
+    text = _valueclass_import_ir(tmp_path)
+    for name in ("use_typed", "use_rebind"):
+        body = _function_body(text, name)
+        assert "@py_func_slot_has_native_entry(" in body, name
+        assert "@user_sicall_value_prov_make_native_adapter" in body, name
+        assert re.search(r"call \{ i64, i64 \}[^\n]*@user_sicall_value_prov_make\(", body), name
+        assert "@py_obj_call_slots(" in body, name
+        assert "make.import.payload.dynamic" in body, name
+        assert "make.import.payload.done" in body, name
+        assert "@py_valuebox_get_field(" in body, name
+        assert "@py_obj_isinstance(" in body, name
+    # Only the explicitly annotated local consumer may opt into the raw
+    # result. Preserve object returns/assignments, inferred intermediates,
+    # defaults, aggregate arguments and managed leaves.
+    for name in ("use_boxed", "use_inferred", "use_object_assignment",
+                 "use_default", "use_relay", "use_managed"):
+        body = _function_body(text, name)
+        assert ".import.payload.dynamic" not in body, name
+    assert "strict.nolib.stub" not in text
+
+    # The frontend already rejects a different declared class even when its
+    # layout happens to match. Preserve that stronger static rejection.
+    from pcc.frontends.python.types import PyFrontendError
+    wrong = tmp_path / "wrong_target"
+    wrong.mkdir()
+    with pytest.raises(PyFrontendError, match="cannot assign value of type 'Pair'.*'Other'"):
+        _valueclass_import_ir(wrong, """
+def use_wrong_target(x: int, y: int) -> int:
+    result: Other = make(x, y)
+    return result.first
+""")
+
+
+@pytest.mark.integration
+def test_live_import_pointer_free_valueclass_result_native(tmp_path, pcc_runtime_archive):
+    main = _write_valueclass_import(tmp_path)
+    output = tmp_path / "sicall_value_main"
+    compile_python(str(main), str(output), backend="self", ir_scaffold_mode="on",
+                   runtime_archive=str(pcc_runtime_archive))
+    environment = dict(os.environ, PATH="", PCC_HOST_PYTHON="/usr/bin/false",
+                       PCC_HOST_PCC="/usr/bin/false")
+    environment.pop("LC_ALL", None)
+    result = subprocess.run([str(output)], env=environment, capture_output=True,
+                            text=True, timeout=20)
+    assert (result.returncode, result.stdout, result.stderr) == (0, VALUECLASS_EXPECTED, "")

@@ -20,6 +20,7 @@ from pcc.frontends.python.py_ast import (
     BoolLit,
     BytesLit,
     Call,
+    ClassType,
     DictExpr,
     DictType,
     DynType,
@@ -67,6 +68,73 @@ _I8 = ir.IntType(8)
 _I32 = ir.IntType(32)
 _I64 = ir.IntType(64)
 _CSTR = _I8.as_pointer()
+
+
+def _pointer_free_valueclass_layout_matches(actual, expected) -> bool:
+    """Exact scalar-only aggregate layout; no pointer can cross the join."""
+    if isinstance(actual, ir.LiteralStructType):
+        if not isinstance(expected, ir.LiteralStructType):
+            return False
+        if actual.packed != expected.packed or len(actual.elements) != len(expected.elements):
+            return False
+        if not actual.elements:
+            return False
+        for index, child in enumerate(actual.elements):
+            if not _pointer_free_valueclass_layout_matches(child, expected.elements[index]):
+                return False
+        return True
+    if isinstance(actual, ir.IntType):
+        return (isinstance(expected, ir.IntType)
+                and actual.width == expected.width and actual.width in (1, 64))
+    return isinstance(actual, ir.DoubleType) and isinstance(expected, ir.DoubleType)
+
+
+def _guarded_import_payload_result(host, expr, name, fn, fd):
+    """Admit only a typed consumer and the live provider's exact valueclass result.
+
+    No name-based stability assumption: the ordinary native-entry guard still
+    selects between the evaluated function and the dynamic callable. Aggregate
+    arguments, pointers inside payloads, defaults, and suspensions remain on
+    the existing route until they have their own ownership protocol.
+    """
+    sinks = getattr(host, "_slot_call_payload_sinks", None)
+    if not sinks or sinks[-1][0] is not expr:
+        return None
+    if (not isinstance(expr.func, Name) or expr.func.ident != name
+            or live_import_name_slot(host, name) is None
+            or host._cross_module_func_defs.get(name) is not fd
+            or host.functions.get(name) is not fn
+            or host._slot_call_result_sink(expr) is None
+            or getattr(host, "_generator_ctx_stack", ())
+            or getattr(host, "_hoisted_capture_params", {}).get(name)
+            or not fd.has_return_annotation
+            or fd.decorators or expr.kwargs or fn.function_type.var_arg):
+        return None
+    target = sinks[-1][1]
+    declared = fd.return_ty
+    if (not isinstance(target, ClassType) or not isinstance(declared, ClassType)
+            or not target.valueclass or not declared.valueclass
+            or not target.module or target.module != declared.module
+            or target.name != declared.name or target.fields != declared.fields):
+        return None
+    if len(expr.args) != len(fd.args) or len(fd.args) != len(fn.function_type.args):
+        return None
+    for index, arg in enumerate(fd.args):
+        if (not arg.name or arg.kind not in ("pos", "pos_only")
+                or arg.default is not None or arg.has_default
+                or isinstance(arg.annotation, RawPointerType)
+                or host._is_valueclass_payload_type(arg.annotation)):
+            return None
+        argument_type = fn.function_type.args[index]
+        if not (isinstance(argument_type, (ir.PointerType, ir.DoubleType))
+                or isinstance(argument_type, ir.IntType) and argument_type.width in (1, 64)):
+            return None
+    expected = host._valueclass_payload_ir_type(target)
+    actual = fn.function_type.return_type
+    if (not isinstance(actual, ir.LiteralStructType)
+            or not _pointer_free_valueclass_layout_matches(actual, expected)):
+        return None
+    return target
 
 
 def _is_known_success(status) -> bool:
@@ -2268,9 +2336,14 @@ class CallObjectLoweringMixin:
                 or self._has_unpacked_operands(expr.args, expr.kwargs)
                 or fd.is_async
                 or isinstance(fd.return_ty, RawPointerType)
-                or fn.name in self._manual_pointer_abi_functions
-                or not self._static_import_call_abi(fn)
-                or self._ordinary_call_needs_runtime_binding(expr, fd)):
+                or fn.name in self._manual_pointer_abi_functions):
+            return None
+        payload_ty = None
+        if not self._static_import_call_abi(fn):
+            payload_ty = _guarded_import_payload_result(self, expr, name, fn, fd)
+            if payload_ty is None:
+                return None
+        if self._ordinary_call_needs_runtime_binding(expr, fd):
             return None
         try:
             self._resolve_call_kwargs(expr.args, expr.kwargs, fd.args)
@@ -2304,6 +2377,13 @@ class CallObjectLoweringMixin:
         if output is None:
             output = self._new_slot_call_root(label + ".result")
             roots.append(output)
+        payload_slot = None
+        if payload_ty is not None:
+            # The two paths write an identical pointer-free payload. No
+            # managed pointer or object owner may be hidden in this slot.
+            payload_slot = self._alloca_in_entry(
+                fn.function_type.return_type, name=self._fresh(label + ".payload"),
+            )
         placeholders = []
         if lexical_context is not None:
             lexical_context["lexical_slot_operands"] = True
@@ -2354,32 +2434,39 @@ class CallObjectLoweringMixin:
             direct_bb = function.append_basic_block(self._fresh(label + ".direct"))
             dynamic_bb = function.append_basic_block(self._fresh(label + ".dynamic"))
             done_bb = function.append_basic_block(self._fresh(label + ".done"))
-            self.builder.cbranch(
-                self.builder.icmp_signed("!=", is_static, ir.Constant(_I64, 0)),
-                direct_bb, dynamic_bb,
-            )
+            static_condition = self.builder.icmp_signed("!=", is_static, ir.Constant(_I64, 0))
+            self.builder.cbranch(static_condition, direct_bb, dynamic_bb)
             if not hasattr(self, "_slot_call_result_sinks"):
                 self._slot_call_result_sinks = []
-            # Both branches publish one owner into the same output root.
+            # Ordinary calls join one object owner; a typed pointer-free
+            # result keeps its raw payload while the fallback uses the sink.
             self.builder.position_at_end(direct_bb)
             direct = Call(span=span, ty=expr.ty, func=expr.func,
                           args=tuple(positional), kwargs=tuple(keywords))
-            self._slot_call_result_sinks.append((direct, output, False))
-            try:
+            if payload_ty is not None:
+                # The synthetic direct Call is not an object-sink consumer.
+                # Keep its native result and its ordinary call error edge.
                 raw = self._emit_static_user_function_call(direct, name, fn, fd)
-            finally:
-                _candidate, _slot, published = self._slot_call_result_sinks.pop()
-            if not published:
-                # Pointer results were published at the call; a scalar or void
-                # result boxes from the callee's declared return type.
-                if isinstance(raw.type, ir.PointerType):
-                    raise L1CodegenError("direct import call left its result unpublished: " + name)
-                result_ty = NoneType(name="None") if isinstance(raw.type, ir.VoidType) else fd.return_ty
-                boxed = marshal.marshal_to_object(
-                    self.builder, self.module, self.runtime, raw, result_ty,
-                )
-                self._publish_slot_call_owned(output, boxed, label="direct import result")
-                self._emit_post_call_err_check(span)
+                if not _pointer_free_valueclass_layout_matches(raw.type, fn.function_type.return_type):
+                    raise L1CodegenError("direct import call changed valueclass payload ABI: " + name)
+                self.builder.store(raw, payload_slot)
+            else:
+                self._slot_call_result_sinks.append((direct, output, False))
+                try:
+                    raw = self._emit_static_user_function_call(direct, name, fn, fd)
+                finally:
+                    _candidate, _slot, published = self._slot_call_result_sinks.pop()
+                if not published:
+                    # Pointer results were published at the call; a scalar or void
+                    # result boxes from the callee's declared return type.
+                    if isinstance(raw.type, ir.PointerType):
+                        raise L1CodegenError("direct import call left its result unpublished: " + name)
+                    result_ty = NoneType(name="None") if isinstance(raw.type, ir.VoidType) else fd.return_ty
+                    boxed = marshal.marshal_to_object(
+                        self.builder, self.module, self.runtime, raw, result_ty,
+                    )
+                    self._publish_slot_call_owned(output, boxed, label="direct import result")
+                    self._emit_post_call_err_check(span)
             self.builder.branch(done_bb)
             self.builder.position_at_end(dynamic_bb)
             self._emit_slot_call_from_roots(
@@ -2390,7 +2477,8 @@ class CallObjectLoweringMixin:
             self._cpy_operand_cleanup_block = self._try_err_block
             self.builder.branch(done_bb)
             self.builder.position_at_end(done_bb)
-            self._slot_call_note_published(output)
+            if payload_ty is None:
+                self._slot_call_note_published(output)
             self._release_slot_call_roots(tuple(roots[1:]) if sink is None else tuple(roots))
         finally:
             self._try_err_block = previous
@@ -2401,6 +2489,21 @@ class CallObjectLoweringMixin:
                 lexical_context["lexical_slot_operands"] = previous_lexical
                 if lexical_context["next_state"] != lexical_state:
                     raise L1CodegenError("guarded synchronous call introduced a resume edge")
+        if payload_ty is not None:
+            # The old boxed path releases the callable and arguments before
+            # the typed consumer unboxes. Do the dynamic projection only
+            # after the common cleanup and restoration of its error target.
+            # The original outer source root remains live on both branches;
+            # the caller retires it, empty on the raw path.
+            project_bb = function.append_basic_block(self._fresh(label + ".payload.dynamic"))
+            payload_done = function.append_basic_block(self._fresh(label + ".payload.done"))
+            self.builder.cbranch(static_condition, payload_done, project_bb)
+            self.builder.position_at_end(project_bb)
+            projected = self._emit_valueclass_payload_from_root(output, payload_ty)
+            self.builder.store(projected, payload_slot)
+            self.builder.branch(payload_done)
+            self.builder.position_at_end(payload_done)
+            return self.builder.load(payload_slot, name=self._fresh(label + ".payload.result"))
         if sink is not None:
             return self.builder.load(output, name=self._fresh(label + ".output"))
         return self._take_slot_call_root(output, source_expr=expr)
