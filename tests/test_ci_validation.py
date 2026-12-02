@@ -2224,6 +2224,54 @@ def test_cpp_integration_compiler_owners_keep_default_ordinary_and_exact_batch_u
             assert scheduled[entry["canonical_nodeid"]] == (2 if lane == "integration" and entry["file"] in extra else 6)
 
 
+def test_cpp_algorithm_copy_original_integration_uses_bounded_workers_only():
+    import tomllib
+
+    path = "tests/cpp/test_cpp_algorithm_copy.py"
+    function = "test_algorithm_copy_owned_original_matches_cpp17"
+    # #688 batch-000 hit 1,389,293,568 bytes under the unchanged 1-GiB
+    # guard before any original-source owned+oracle pair completed. The
+    # integration-only admission policy covers exactly these ten nodes.
+    names = (
+        "copy-return-and-bounds", "copy-n-negative-zero", "copy-n-actual-numpy-expression",
+        "copy-n-unsigned-wide", "copy-empty", "c-style-representation-roundtrip-once",
+        "exact-former-pointer-template-frontier", "exact-former-pointer-difference-frontier",
+        "generic-pointer-identity", "generic-pointer-difference",
+    )
+    source_tree = ast.parse((ROOT / path).read_text())
+    positives = next(ast.literal_eval(node.value) for node in source_tree.body
+                     if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name)
+                         and target.id == "POSITIVE" for target in node.targets))
+    assert tuple(original[0] for original in positives) == names
+    integrations = [node.name for node in source_tree.body if isinstance(node, ast.FunctionDef)
+                    and any(ast.unparse(mark) == "pytest.mark.integration" for mark in node.decorator_list)]
+    assert integrations == [function]
+    assert _cpp_integration_compiler_evidence(ROOT / path) == {"direct-cpp17-compiler"}
+    config = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    workers, prior_files = run.compile_worker_policy(config)
+    assert workers == 2 and path not in prior_files
+    _, integration_files = run.campaign_compile_worker_policy(config, "cpp", "integration")
+    assert path in integration_files
+    assert run.campaign_compile_worker_policy(config, "cpp", "ordinary") == (workers, prior_files)
+    authored = []
+    for name in names:
+        entry = row(path, 0, lane="integration")
+        node = f"{path}::{function}[{name}]"
+        entry.update(nodeid=node, canonical_nodeid=node, function=function)
+        authored.append(entry)
+    other_file = "tests/cpp/test_cpp_assert_header.py"
+    authored.extend([row(other_file, 0, lane="integration"), row(path, 0, lane="ordinary")])
+    for lane, policy in (("integration", integration_files), ("ordinary", prior_files)):
+        batches = run.campaign_batches(authored, "cpp", lane, compile_files=policy,
+                                       platform="linux-x86_64")
+        scheduled = {entry["canonical_nodeid"]: run.campaign_batch_workers(batch, "cpp", lane, policy,
+                        workers, platform="linux-x86_64") for batch in batches for entry in batch}
+        expected = {entry["canonical_nodeid"]: (2 if lane == "integration" and entry["file"] == path else 6)
+                    for entry in authored if entry["lane"] == lane}
+        assert scheduled == expected
+    assert run.RSS == 1073741824 and run.TIMEOUT == 90
+
+
 @pytest.mark.parametrize("extra", (
     {"files": []}, {"files": ["tests/python/test_a.py"]},
     {"files": ["tests/cpp/test_b.py", "tests/cpp/test_a.py"]},

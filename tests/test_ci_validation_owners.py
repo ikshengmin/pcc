@@ -470,6 +470,11 @@ def test_mocked_campaign_transfers_never_pass_or_mask_local_failures(tmp_path, m
     monkeypatch.setattr(run, "ROOT", root)
     monkeypatch.setattr(run, "identity", lambda: identity)
     monkeypatch.setattr(run, "modules", lambda _: [MODULE])
+    # This authored one-module fixture has no real compiler-owner modules.
+    # Keep the fixture's closed owner registry consistent with its mocked
+    # inventory; the production exact-owner guards remain unchanged and
+    # independently tested for missing/extra/deselected/wrong-width rows.
+    monkeypatch.setattr(run, "CPP_REFERENCE_EXACT_OWNERS", ())
     tool_path = tmp_path / "tools.json"
     executable = tmp_path / "clang"
     executable.write_bytes(b"audited tool fixture")

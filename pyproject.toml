@@ -205,6 +205,7 @@ files = [
 # their ordinary nodes and every other default campaign unchanged.
 [tool.pcc-ci.cpp_integration_worker_batches]
 files = [
+    "tests/cpp/test_cpp_algorithm_copy.py",
     "tests/cpp/test_cpp_character_literals_execution.py",
     "tests/cpp/test_cpp_class_reference_arguments_execution.py",
     "tests/cpp/test_cpp_class_reference_results_execution.py",
