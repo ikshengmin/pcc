@@ -816,7 +816,8 @@ def _allocator_stat_sum(field: i64) -> i64:
     while index < 64:
         total = total + atomic_load_i64(shards, index * 128 + field, "relaxed")
         index = index + 1
-    return total
+    # Cells a thread cache serves are counted in that thread's page.
+    return total + _magazine_stat_sum(MAGAZINE_STAT_REQUESTED + field)
 
 
 @c_abi_export("pcc_allocator_account_allocate")
@@ -3038,9 +3039,96 @@ OBJECT_MAGAZINE_PAGE_BYTES = 4096
 RAW_MAGAZINE_BASE = 208
 RAW_MAGAZINE_CLASSES = 8
 RAW_MAGAZINE_MAX_USABLE = 2048
+# The page also keeps the live-byte and object-allocation counts of the
+# allocations and frees its thread serves through it. Only that thread
+# writes them, with plain stores on a line it already holds: the central
+# shards cost a frame-address call and two atomic adds on every
+# allocation and every free. Readers add every registered page to the
+# shards under the allocator lock; a draining thread folds its page into
+# the shards and unlinks it. One thread may free what another allocated,
+# so a single page's counts can be negative; only the sum is meaningful.
+MAGAZINE_STAT_REQUESTED = 384
+MAGAZINE_STAT_USABLE = 392
+MAGAZINE_STAT_OBJECT_ALLOCATIONS = 400
+MAGAZINE_LINK_NEXT = 408
+MAGAZINE_LINK_PREVIOUS = 416
 
 define_thread_local_ptr_null("pcc_allocator_object_magazine")
 define_thread_local_i32("pcc_allocator_object_magazine_enabled", 0)
+# Registered pages, linked under pcc_allocator_lock.
+define_global_ptr_null("pcc_allocator_magazine_list")
+# Object-family allocations made without a thread page.
+define_global_i64("pcc_allocator_object_allocations", 0)
+
+
+@c_abi_export("pcc_allocator_magazine_account")
+def _magazine_account(state, requested: i64, usable: i64) -> None:
+    # The owner's plain read-modify-write; readers load the word whole.
+    atomic_store_i64(
+        state, MAGAZINE_STAT_REQUESTED,
+        load_i64(state, MAGAZINE_STAT_REQUESTED) + requested, "relaxed",
+    )
+    atomic_store_i64(
+        state, MAGAZINE_STAT_USABLE,
+        load_i64(state, MAGAZINE_STAT_USABLE) + usable, "relaxed",
+    )
+
+
+@c_abi_export("pcc_allocator_magazine_stat_sum")
+def _magazine_stat_sum(offset: i64) -> i64:
+    total: i64 = 0
+    pcc_allocator_lock_acquire()
+    state = global_load_ptr("pcc_allocator_magazine_list")
+    while ptr_is_null(state) == 0:
+        total = total + atomic_load_i64(state, offset, "relaxed")
+        state = load_ptr(state, MAGAZINE_LINK_NEXT)
+    pcc_allocator_lock_release()
+    return total
+
+
+@c_abi_export("pcc_gc_metric_allocation_count")
+def pcc_gc_metric_allocation_count() -> i64:
+    """Object-family allocations served so far, by every thread.
+
+    Every managed allocation takes one such cell, so this is the managed
+    runtime's allocation count too; the allocator keeps it because its
+    thread pages are where the count costs nothing.
+    """
+    return (
+        atomic_load_i64(global_addr("pcc_allocator_object_allocations"), 0, "relaxed")
+        + _magazine_stat_sum(MAGAZINE_STAT_OBJECT_ALLOCATIONS)
+    )
+
+
+@c_abi_export("pcc_allocator_magazine_register_locked")
+def _magazine_register_locked(state) -> None:
+    head = global_load_ptr("pcc_allocator_magazine_list")
+    store_ptr(state, MAGAZINE_LINK_NEXT, head)
+    store_ptr(state, MAGAZINE_LINK_PREVIOUS, null())
+    if ptr_is_null(head) == 0:
+        store_ptr(head, MAGAZINE_LINK_PREVIOUS, state)
+    global_store_ptr("pcc_allocator_magazine_list", state)
+
+
+@c_abi_export("pcc_allocator_magazine_retire_locked")
+def _magazine_retire_locked(state) -> None:
+    # Fold the page's counts into the shared words, then unlink it: a
+    # reader holding the lock sees them in exactly one place.
+    shards = global_addr("pcc_allocator_stat_shards")
+    atomic_rmw_i64("add", shards, 0, load_i64(state, MAGAZINE_STAT_REQUESTED), "relaxed")
+    atomic_rmw_i64("add", shards, 8, load_i64(state, MAGAZINE_STAT_USABLE), "relaxed")
+    atomic_rmw_i64(
+        "add", global_addr("pcc_allocator_object_allocations"), 0,
+        load_i64(state, MAGAZINE_STAT_OBJECT_ALLOCATIONS), "relaxed",
+    )
+    previous = load_ptr(state, MAGAZINE_LINK_PREVIOUS)
+    following = load_ptr(state, MAGAZINE_LINK_NEXT)
+    if ptr_is_null(previous) == 0:
+        store_ptr(previous, MAGAZINE_LINK_NEXT, following)
+    else:
+        global_store_ptr("pcc_allocator_magazine_list", following)
+    if ptr_is_null(following) == 0:
+        store_ptr(following, MAGAZINE_LINK_PREVIOUS, previous)
 
 
 @c_abi_export("pcc_allocator_thread_cache_enter")
@@ -3118,6 +3206,9 @@ def _object_magazine_current() -> c_ptr:
         "add", global_addr("pcc_allocator_mapped"), 0,
         OBJECT_MAGAZINE_PAGE_BYTES, "relaxed",
     )
+    pcc_allocator_lock_acquire()
+    _magazine_register_locked(state)
+    pcc_allocator_lock_release()
     global_store_ptr("pcc_allocator_object_magazine", state)
     return state
 
@@ -3317,6 +3408,7 @@ def pcc_allocator_thread_cache_drain() -> None:
         _object_magazine_drain_locked(state, index, _object_magazine_usable(index), 0)
         index = index + 1
     _raw_magazine_drain_all_locked(state)
+    _magazine_retire_locked(state)
     pcc_allocator_lock_release()
     if page_free(state, OBJECT_MAGAZINE_PAGE_BYTES) == 0:
         atomic_rmw_i64(
@@ -3356,8 +3448,17 @@ def pcc_allocator_alloc_object(size: i64) -> c_ptr:
         # next raw class. Debit the actual usable size free() will see.
         if usable == 48 or usable == 80:
             usable = load_i64(user, GRANULE_USABLE_SIZE_OFFSET)
-        pcc_allocator_account_allocate(size, usable, 0)
+        if ptr_is_null(magazine) == 0:
+            _magazine_account(magazine, size, usable)
+            atomic_store_i64(
+                magazine, MAGAZINE_STAT_OBJECT_ALLOCATIONS,
+                load_i64(magazine, MAGAZINE_STAT_OBJECT_ALLOCATIONS) + 1, "relaxed",
+            )
+        else:
+            pcc_allocator_account_allocate(size, usable, 0)
+            atomic_rmw_i64("add", global_addr("pcc_allocator_object_allocations"), 0, 1, "relaxed")
         return user
+    atomic_rmw_i64("add", global_addr("pcc_allocator_object_allocations"), 0, 1, "relaxed")
     return pcc_allocator_allocate_raw(size, 16)
 
 
@@ -3379,7 +3480,10 @@ def pcc_malloc(size: i64) -> c_ptr:
         if ptr_is_null(user):
             return null()
         store_i64(user, GRANULE_REQUESTED_SIZE_OFFSET, size)
-        pcc_allocator_account_allocate(size, usable, 0)
+        if ptr_is_null(magazine) == 0:
+            _magazine_account(magazine, size, usable)
+        else:
+            pcc_allocator_account_allocate(size, usable, 0)
         return user
     return pcc_allocator_allocate_raw(size, 16)
 
@@ -3391,10 +3495,19 @@ def pcc_free(ptr) -> None:
     requested: i64 = load_i64(ptr, GRANULE_REQUESTED_SIZE_OFFSET)
     usable: i64 = load_i64(ptr, GRANULE_USABLE_SIZE_OFFSET)
     mapping_size: i64 = load_i64(ptr, GRANULE_MAPPING_SIZE_OFFSET)
-    pcc_allocator_account_free(requested, usable)
+    # The two cell origins a thread cache can take back read the cache once;
+    # the debit goes to its page, or to the shards without one.
+    magazine = null()
+    if mapping_size == -1 or (
+        mapping_size == RAW_SLAB_CACHE_MARKER and usable <= RAW_MAGAZINE_MAX_USABLE
+    ):
+        magazine = _object_magazine_current()
+    if ptr_is_null(magazine) == 0:
+        _magazine_account(magazine, 0 - requested, 0 - usable)
+    else:
+        pcc_allocator_account_free(requested, usable)
     if mapping_size <= 0:
         if mapping_size == RAW_SLAB_CACHE_MARKER and usable <= RAW_MAGAZINE_MAX_USABLE:
-            magazine = _object_magazine_current()
             if ptr_is_null(magazine) == 0:
                 _raw_magazine_put(magazine, ptr, usable)
                 return
@@ -3402,7 +3515,6 @@ def pcc_free(ptr) -> None:
         # Raw and externally registered, unmarked cells keep the original
         # locked granule lookup below; PyObject flags do not admit this path.
         if mapping_size == -1:
-            magazine = _object_magazine_current()
             if ptr_is_null(magazine) == 0:
                 # Retire before replacing any payload. Atomically claim the
                 # poison so concurrent duplicate frees cannot cache it twice.

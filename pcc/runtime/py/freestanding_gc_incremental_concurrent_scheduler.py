@@ -34,7 +34,6 @@ __pcc_freestanding__ = True
 
 
 
-pcc_gc_metric_shard = extern("pcc_gc_metric_shard", (), c_int64)
 pcc_gc_config_ensure = extern("pcc_gc_config_ensure", (), c_int64)
 
 
@@ -144,8 +143,4 @@ def pcc_gc_note_alloc(bytes: i64) -> None:
         pass
     else:
         backend = pcc_gc_config_ensure()
-    if bytes < 0:
-        bytes: i64 = 0
-    atomic_rmw_i64(
-        "add", global_addr("pcc_gc_metric_shards"), pcc_gc_metric_shard() + 8, 1, "relaxed"
-    )
+    # The allocation count is the allocator's (pcc_gc_metric_allocation_count).

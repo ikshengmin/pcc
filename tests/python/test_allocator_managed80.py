@@ -55,13 +55,15 @@ def test_refill_managed80_or_exact_raw128_fallback(register_ok):
 
 @pytest.mark.parametrize('actual_usable',[80,128])
 def test_managed80_alloc_charges_actual_carve(actual_usable):
-    acc=[];chosen=[];pub=[];requested=[]
+    acc=[];chosen=[];pub=[];requested=[];counted=[]
     ns=model({'pcc_allocator_alloc_object','pcc_allocator_size_class','pcc_allocator_object_size_class'},
        ptr_is_null=lambda p:p==0,null=lambda:0,_object_magazine_current=lambda:0,
        pcc_allocator_lock_acquire=lambda:None,pcc_allocator_lock_release=lambda:None,
        pcc_allocator_take_small_object=lambda usable:(chosen.append(usable) or 0),
        pcc_allocator_refill_small_object=lambda usable:0x100030,
        atomic_store_i64=lambda *a:pub.append(a),store_i64=lambda *a:requested.append(a),
-       load_i64=lambda p,o:actual_usable,pcc_allocator_account_allocate=lambda *a:acc.append(a))
+       load_i64=lambda p,o:actual_usable,pcc_allocator_account_allocate=lambda *a:acc.append(a),
+       global_addr=lambda n:n,atomic_rmw_i64=lambda *a:counted.append(a))
     assert ns['pcc_allocator_alloc_object'](72)==0x100030
     assert chosen==[80] and acc==[(72,actual_usable,0)] and len(pub)==len(requested)==1
+    assert counted==[('add','pcc_allocator_object_allocations',0,1,'relaxed')]

@@ -897,9 +897,9 @@ def pcc_gc_metric_pin_balance() -> i64:
     return pcc_gc_metric_shard_sum(0)
 
 
-@c_abi_export("pcc_gc_metric_allocation_count")
-def pcc_gc_metric_allocation_count() -> i64:
-    return pcc_gc_metric_shard_sum(8)
+# pcc_gc_metric_allocation_count is the allocator's: every managed
+# allocation takes an object-family cell, counted in the allocating
+# thread's cache page (freestanding_allocator.py).
 
 
 @c_abi_export("pcc_gc_metric_store_count")

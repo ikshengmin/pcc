@@ -30,7 +30,7 @@ def _function_source(name: str, path: Path) -> str:
 def test_note_alloc_reuses_ready_config_and_initializes_once(initialized):
     memory = {
         "pcc_gc_config_initialized": int(initialized),
-        # The allocation count is the offset-8 field of the caller's shard.
+        # The allocation count belongs to the allocator now: no shard write.
         ("pcc_gc_metric_shards", 3 * 128 + 8): 7,
         "pcc_gc_debt_bytes": 100,
         "pcc_gc_backend4_auto_step_pending": 0,
@@ -66,7 +66,7 @@ def test_note_alloc_reuses_ready_config_and_initializes_once(initialized):
     namespace["pcc_gc_note_alloc"](37)
     expected = [] if initialized else ["initialize"]
     assert events == expected
-    assert memory[("pcc_gc_metric_shards", 3 * 128 + 8)] == 8
+    assert memory[("pcc_gc_metric_shards", 3 * 128 + 8)] == 7
     assert memory["pcc_gc_backend4_auto_step_pending"] == 0
 
 

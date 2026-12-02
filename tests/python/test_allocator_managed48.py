@@ -65,7 +65,7 @@ def test_refill_managed_48_or_exact_raw64_fallback(register_ok):
 
 @pytest.mark.parametrize('actual_usable', [48,64])
 def test_managed48_allocation_charges_actual_carve(actual_usable):
-    account = []; published = []; requested = []; chosen = []
+    account = []; published = []; requested = []; chosen = []; counted = []
     ns = model({'pcc_allocator_alloc_object', 'pcc_allocator_size_class',
                 'pcc_allocator_object_size_class'},
         ptr_is_null=lambda p:p==0, null=lambda:0,
@@ -77,10 +77,14 @@ def test_managed48_allocation_charges_actual_carve(actual_usable):
         atomic_store_i64=lambda *a:published.append(a),
         store_i64=lambda *a:requested.append(a),
         load_i64=lambda ptr,off:actual_usable,
-        pcc_allocator_account_allocate=lambda *a:account.append(a))
+        pcc_allocator_account_allocate=lambda *a:account.append(a),
+        global_addr=lambda n:n,
+        atomic_rmw_i64=lambda *a:counted.append(a))
     assert ns['pcc_allocator_alloc_object'](40) == 0x100030
     assert chosen == [48]
+    # Without a thread page both the bytes and the count go to shared words.
     assert account == [(40,actual_usable,0)]
+    assert counted == [('add','pcc_allocator_object_allocations',0,1,'relaxed')]
     assert len(published) == len(requested) == 1
 
 
@@ -93,9 +97,11 @@ def test_explicit_reverse_mapping_drains_all_object_classes_then_raw():
         pcc_allocator_lock_release=lambda:None,
         _object_magazine_drain_locked=lambda *a:calls.append(a),
         _raw_magazine_drain_all_locked=lambda state:calls.append(('raw',state)),
+        _magazine_retire_locked=lambda state:calls.append(('retire',state)),
         page_free=lambda state,size:0,atomic_rmw_i64=lambda *a:None)
     ns['pcc_allocator_thread_cache_drain']()
-    assert calls==[(1234,i,16<<i,0) for i in range(11)]+[(1234,11,48,0),(1234,12,80,0),('raw',1234)]
+    # The page's counts fold into the shared words before it is unmapped.
+    assert calls==[(1234,i,16<<i,0) for i in range(11)]+[(1234,11,48,0),(1234,12,80,0),('raw',1234),('retire',1234)]
 
 
 def test_central_list_and_sparse_queue_capacity_matches_new_index():

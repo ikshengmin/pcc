@@ -285,7 +285,7 @@ def _native_slice_source():
     shard_functions = [
         _function(ROOT_OPERATIONS, name) for name in (
             "pcc_gc_metric_shard_sum", "pcc_gc_metric_pin_balance",
-            "pcc_gc_metric_allocation_count", "pcc_gc_metric_store_count",
+            "pcc_gc_metric_store_count",
             "pcc_gc_metric_shard",
         )
     ]
@@ -338,7 +338,14 @@ def _native_slice_source():
     )
 
 
-_NATIVE_PROBE = '''@c_abi_export("gc_phase_width_probe")
+_NATIVE_PROBE = '''@c_abi_export("pcc_gc_metric_allocation_count")
+def pcc_gc_metric_allocation_count() -> i64:
+    # The allocator owns the production count and is outside this slice;
+    # here it reads a seeded wide shard word.
+    return pcc_gc_metric_shard_sum(8)
+
+
+@c_abi_export("gc_phase_width_probe")
 def gc_phase_width_probe() -> i64:
     if pcc_gc_telemetry(5) != 0 or pcc_gc_telemetry(7) != 0:
         return 1

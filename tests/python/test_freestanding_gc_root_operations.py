@@ -47,7 +47,6 @@ OWNED_SYMBOLS = {
     "pcc_gc_gray_count_increment_acq_rel",
     "pcc_gc_init_admitted_ptr_locked",
     "pcc_gc_mark_root_gray_if_known",
-    "pcc_gc_metric_allocation_count",
     "pcc_gc_metric_pin_balance",
     "pcc_gc_metric_shard",
     "pcc_gc_metric_shard_sum",
