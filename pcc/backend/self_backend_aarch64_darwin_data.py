@@ -130,7 +130,9 @@ def emit_globals(
     module_symbols: PreparedModuleSymbols,
 ) -> list[str]:
     lines: list[str] = []
+    from .definition_linkage import checked_external_odr_data
     for global_ in globals_:
+        checked_external_odr_data(global_, module_symbols.target_triple)
         if not global_.initializer:
             if is_aarch64_linux_triple(module_symbols.target_triple):
                 symbol = asm_symbol(global_.name, module_symbols)

@@ -49,6 +49,17 @@ def _function_lifetime_vla_declarations(definition):
 class CDeclarationLoweringMixin:
     def codegen_Decl(self, node):
         """Lower a declaration, then apply C17 6.7.5 object alignment to its storage."""
+        odr_data = node.definition_linkage == "external_odr_data"
+        if odr_data:
+            from pcc.backend.definition_linkage import supports_external_odr_data_definitions
+            if not supports_external_odr_data_definitions(str(self.module.triple)):
+                raise CodegenError("external_odr data definitions unavailable for target: " + str(self.module.triple))
+            if (not self.in_global or not node.name or node.storage or node.funcspec or
+                    node.align or node.attributes or node.init is None or
+                    not isinstance(node.type, c_ast.TypeDecl) or
+                    not isinstance(node.type.type, c_ast.IdentifierType) or
+                    node.type.quals != ["const"]):
+                raise CodegenError("external_odr data requires public initialized const scalar")
         requested = self._declared_alignment(node)
         is_local = (not self.in_global and node.name is not None
                     and not (node.storage and any(word in node.storage for word in ("static", "extern", "typedef"))))
@@ -67,6 +78,14 @@ class CDeclarationLoweringMixin:
         binding = self.env.get(node.name)
         storage = binding[1] if isinstance(binding, tuple) and len(binding) > 1 else None
         ir_type = binding[0] if isinstance(binding, tuple) else None
+        if odr_data:
+            if (not isinstance(storage, ir.GlobalVariable) or not isinstance(ir_type, ir.IntType) or
+                    ir_type.width not in (1, 8, 16, 32, 64) or
+                    not isinstance(storage.initializer, ir.Constant) or
+                    not isinstance(storage.initializer.value, int)):
+                raise CodegenError("external_odr data requires concrete integer storage")
+            storage.linkage = "weak_odr"
+            storage.global_constant = True
         if storage is None or ir_type is None or isinstance(ir_type, ir.FunctionType):
             return result
         natural = self._ir_type_align(ir_type)

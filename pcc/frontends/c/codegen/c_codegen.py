@@ -905,7 +905,9 @@ class CCodeGenerator(
                 state.linkage == "external"
                 and state.definition_kind in ("tentative", "definition")
             ):
-                defs.append(("object", state.symbol_name, name))
+                obj = self.module.globals.get(state.symbol_name)
+                odr_data = isinstance(obj, ir.GlobalVariable) and obj.linkage == "weak_odr"
+                defs.append(("weak object" if odr_data else "object", state.symbol_name, name))
         return defs
 
     def _is_global_extern_decl(self, node):

@@ -2399,6 +2399,10 @@ def _parse_globals(ir_text: str, *, type_context=None) -> list[GlobalDef]:
             )
         tls_model = tls_models[0] if tls_models else ""
         declaration = "external" in prefix.split()
+        if declaration:
+            from .definition_linkage import has_weak_data_linkage
+            if has_weak_data_linkage(prefix):
+                raise BackendUnavailable("external_odr data cannot be an external declaration")
         if declaration and not tls_model:
             continue
         name = decode_global_name(match.group("name"))

@@ -377,7 +377,9 @@ def emit_globals(
     globals_: list[GlobalDef], module_symbols: PreparedModuleSymbols
 ) -> list[str]:
     lines: list[str] = []
+    from .definition_linkage import checked_external_odr_data
     for global_ in globals_:
+        weak_odr = checked_external_odr_data(global_, module_symbols.target_triple)
         if not global_.initializer:
             validate_x86_tls_global(global_)
             symbol = asm_symbol(global_.name, module_symbols)
@@ -421,6 +423,8 @@ def emit_globals(
         symbol = asm_symbol(global_.name, module_symbols)
         if not global_.is_internal:
             lines.append(f".globl {symbol}")
+        if weak_odr:
+            lines.append(f".weak {symbol}")
         lines.append(f".type {symbol}, @object")
         lines.append(f".size {symbol}, {global_.type.slot_size}")
         lines.append(f"{symbol}:")

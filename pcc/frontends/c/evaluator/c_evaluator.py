@@ -1137,7 +1137,7 @@ def _raise_if_duplicate_external_definitions(compiled_units):
     seen = {}
     for unit_name, _, _, external_defs in compiled_units:
         for kind, symbol_name, display_name in external_defs:
-            if kind == "weak function":
+            if kind in ("weak function", "weak object"):
                 continue
             previous = seen.get(symbol_name)
             if previous is None:
