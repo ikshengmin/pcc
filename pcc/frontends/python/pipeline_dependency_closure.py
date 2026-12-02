@@ -864,6 +864,10 @@ def _append_pcc_package_dir_candidate(paths: list[str], path: Optional[str]) -> 
     if not path:
         return
     path = os.path.abspath(path)
+    _append_pcc_package_dir_candidate_absolute(paths, path)
+
+
+def _append_pcc_package_dir_candidate_absolute(paths: list[str], path: str) -> None:
     _append_unique_path(paths, path)
     _append_unique_path(paths, os.path.join(path, "pcc"))
     if os.path.basename(path) == "stdlib":
@@ -891,7 +895,7 @@ def _pcc_package_dir_has_native_stdlib(path: str) -> bool:
     return os.path.isfile(os.path.join(path, "stdlib", "__init__.py"))
 
 
-def _pcc_package_dir_candidates() -> list[str]:
+def _pcc_package_dir_candidates_uncached() -> list[str]:
     candidates: list[str] = []
     _append_pcc_package_dir_candidate(
         candidates,
@@ -922,6 +926,125 @@ def _pcc_package_dir_candidates() -> list[str]:
     for candidate in candidates:
         if _pcc_package_dir_has_native_stdlib(candidate):
             _append_unique_path(out, candidate)
+    return out
+
+
+# Cache only bounded lexical path work, never a filesystem observation or a
+# provider answer. Normalize every dynamic anchor and recheck each initial
+# ancestor's file-versus-directory status on EVERY call. Every candidate's
+# stdlib/__init__.py existence is also checked on EVERY call. This makes a
+# cwd, environment, argv, executable, drive-relative spelling, or file/status
+# change visible without a process-wide filesystem snapshot or mtime heuristic.
+_PCC_PACKAGE_PATH_JOIN = os.path.join
+_PCC_PACKAGE_PATH_ABSPATH = os.path.abspath
+_PCC_PACKAGE_PATH_BASENAME = os.path.basename
+_PCC_PACKAGE_PATH_DIRNAME = os.path.dirname
+_PCC_PACKAGE_PATH_ISFILE = os.path.isfile
+_PCC_PACKAGE_APPEND_CANDIDATE = _append_pcc_package_dir_candidate
+_PCC_PACKAGE_APPEND_ABSOLUTE = _append_pcc_package_dir_candidate_absolute
+_PCC_PACKAGE_APPEND_ANCESTORS = _append_pcc_package_dir_ancestors
+_PCC_PACKAGE_APPEND_UNIQUE = _append_unique_path
+_PCC_PACKAGE_HAS_STDLIB = _pcc_package_dir_has_native_stdlib
+
+
+def _pcc_package_lexical_anchor(path: Optional[str], ancestor: bool = False) -> str:
+    if path is None:
+        return ""
+    path = str(path or "").strip()
+    if not path:
+        return ""
+    path = os.path.abspath(path)
+    if ancestor and os.path.isfile(path):
+        path = os.path.dirname(path)
+    return path
+
+
+def _pcc_package_lexical_key() -> list[str]:
+    key = [
+        _pcc_package_lexical_anchor(os.environ.get("PCC_PY_STDLIB_ROOT")),
+        _pcc_package_lexical_anchor(os.environ.get("PCC_SOURCE_ROOT")),
+        _pcc_package_lexical_anchor(os.environ.get("PCC_REPO_ROOT")),
+        _pcc_package_lexical_anchor(_PCC_DIR),
+        _pcc_package_lexical_anchor(_PIPELINE_DIR),
+        _pcc_package_lexical_anchor(os.path.dirname(_PY_RUNTIME_DIR)),
+    ]
+    argv = ""
+    try:
+        if len(sys.argv) > 0:
+            argv = _pcc_package_lexical_anchor(sys.argv[0], ancestor=True)
+    except Exception:
+        pass
+    executable = ""
+    try:
+        executable = _pcc_package_lexical_anchor(sys.executable, ancestor=True)
+    except Exception:
+        pass
+    key.append(argv)
+    key.append(executable)
+    key.append(_pcc_package_lexical_anchor(os.getcwd(), ancestor=True))
+    return key
+
+
+def _build_pcc_package_lexical_plan(key: list[str]) -> tuple[list[str], list[str]]:
+    candidates: list[str] = []
+    for index in range(6):
+        if key[index]:
+            _append_pcc_package_dir_candidate_absolute(candidates, key[index])
+    for index in range(6, len(key)):
+        cur = key[index]
+        while cur:
+            _append_pcc_package_dir_candidate(candidates, cur)
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+    probes: list[str] = []
+    for candidate in candidates:
+        probes.append(os.path.join(candidate, "stdlib", "__init__.py"))
+    return candidates, probes
+
+
+def _pcc_package_dir_candidates() -> list[str]:
+    # Preserve private hook/custom path implementations and their ordering.
+    if (os.path.join is not _PCC_PACKAGE_PATH_JOIN
+            or os.path.abspath is not _PCC_PACKAGE_PATH_ABSPATH
+            or os.path.basename is not _PCC_PACKAGE_PATH_BASENAME
+            or os.path.dirname is not _PCC_PACKAGE_PATH_DIRNAME
+            or os.path.isfile is not _PCC_PACKAGE_PATH_ISFILE
+            or _append_pcc_package_dir_candidate is not _PCC_PACKAGE_APPEND_CANDIDATE
+            or _append_pcc_package_dir_candidate_absolute is not _PCC_PACKAGE_APPEND_ABSOLUTE
+            or _append_pcc_package_dir_ancestors is not _PCC_PACKAGE_APPEND_ANCESTORS
+            or _append_unique_path is not _PCC_PACKAGE_APPEND_UNIQUE
+            or _pcc_package_dir_has_native_stdlib is not _PCC_PACKAGE_HAS_STDLIB):
+        return _pcc_package_dir_candidates_uncached()
+    key = _pcc_package_lexical_key()
+    # The plan's three pieces must be observed as one immutable local value
+    # even if another compiler thread refreshes the bounded cache.
+    # Publish as one tuple rather than separately assigning parallel globals.
+    return _pcc_package_dir_candidates_from_key(key)
+
+
+_PCC_PACKAGE_LEXICAL_PLAN: Optional[tuple[list[str], list[str], list[str]]] = None
+
+
+def _pcc_package_dir_candidates_from_key(key: list[str]) -> list[str]:
+    global _PCC_PACKAGE_LEXICAL_PLAN
+    plan = _PCC_PACKAGE_LEXICAL_PLAN
+    if plan is None or plan[0] != key:
+        try:
+            candidates, probes = _build_pcc_package_lexical_plan(key)
+        except Exception:
+            # The old argv/executable ancestor probes swallow their own
+            # discovery errors. Do not retain a partial or exceptional plan.
+            return _pcc_package_dir_candidates_uncached()
+        plan = (key, candidates, probes)
+        _PCC_PACKAGE_LEXICAL_PLAN = plan
+    out: list[str] = []
+    candidates = plan[1]
+    probes = plan[2]
+    for index in range(len(candidates)):
+        if os.path.isfile(probes[index]):
+            _append_unique_path(out, candidates[index])
     return out
 
 
