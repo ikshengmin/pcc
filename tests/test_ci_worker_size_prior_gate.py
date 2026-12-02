@@ -4008,6 +4008,120 @@ def test_stage1_builds_once_without_preflight_success(tmp_path, monkeypatch, tar
     assert not (out / "preflight.json").exists()
 
 
+@pytest.mark.parametrize("phase,target,machine,request_mode,ambient,expected", (
+    ("stage1", "darwin", "arm64", None, None, False),
+    ("stage1", "darwin", "arm64", "0", None, False),
+    ("stage1", "darwin", "arm64", "1", None, True),
+    ("stage1", "linux", "x86_64", None, None, False),
+    ("stage1", "win32", "amd64", None, None, False),
+    ("stage1", "darwin", "arm64", "yes", None, "reject"),
+    ("stage1", "darwin", "arm64", "0", "1", "reject"),
+    ("stage1", "darwin", "arm64", "1", "1", "reject"),
+    ("stage1", "darwin", "arm64", None, "1", "reject"),
+    ("stage1", "linux", "x86_64", "1", None, "reject"),
+    ("stage1", "win32", "amd64", "0", None, "reject"),
+    ("stage1", "darwin", "x86_64", "1", None, "reject"),
+    ("preflight", "darwin", "arm64", "1", None, "reject"),
+    ("pcc1", "darwin", "arm64", "0", None, "reject"),
+))
+def test_mac_stage1_prior_request_is_explicit_and_consumed(phase, target, machine, request_mode, ambient, expected):
+    env = {"ordinary": "unchanged"}
+    if request_mode is not None:
+        env[gate._MAC_PRIOR_REQUEST] = request_mode
+    if ambient is not None:
+        env[gate._MAC_PRIOR_EFFECTIVE] = ambient
+    if expected == "reject":
+        with pytest.raises(ValueError):
+            gate._consume_mac_prior_request(env, phase, target, machine)
+    else:
+        assert gate._consume_mac_prior_request(env, phase, target, machine) is expected
+        assert env == {"ordinary": "unchanged"}
+
+
+@pytest.mark.parametrize("request_mode,guard_mode,bootstrap_rc,expected", (
+    ("0", "absent", 0, "default"),
+    ("1", "observed", 0, "PASS"),
+    ("1", "absent", 0, "FAIL"),
+    ("1", "mismatch", 0, "FAIL"),
+    ("1", "leaked", 0, "FAIL"),
+    ("1", "observed", 97, "FAIL"),
+    ("1", "invalid", 97, "FAIL"),
+))
+def test_mac_stage1_prior_guard_receipt_does_not_change_build_or_audit(tmp_path, monkeypatch, request_mode, guard_mode, bootstrap_rc, expected):
+    root, out = tmp_path / "repo", tmp_path / "stage1"
+    root.mkdir()
+    archive = out / "runtime/libpy_runtime_pcc_py.a"
+    destination = root / "build/bootstrap"
+    source, runtime = {"source": "fixed"}, {"runtime": "verified"}
+    calls = []
+    monkeypatch.setattr(gate, "ROOT", root)
+    monkeypatch.setattr(gate, "sys", SimpleNamespace(platform="darwin", executable="chosen-python"))
+    monkeypatch.setattr(gate, "platform", SimpleNamespace(machine=lambda: "arm64"))
+    monkeypatch.setattr(gate, "source_identity", lambda: source)
+    monkeypatch.setattr(gate, "environment", lambda: {gate._MAC_PRIOR_REQUEST: request_mode})
+    def prepare(_out, actual_archive, env):
+        assert actual_archive == archive
+        assert gate._MAC_PRIOR_REQUEST not in env and gate._MAC_PRIOR_EFFECTIVE not in env
+        calls.append("runtime")
+        return runtime
+    monkeypatch.setattr(gate, "prepare_runtime", prepare)
+    monkeypatch.setattr(gate, "runtime_identity", lambda _archive: runtime)
+    def bootstrap(command, *, cwd, env, stdout, stderr):
+        assert command == ["chosen-python", "scripts/bootstrap.py", "--backend", "self", "--stage", "1", "--out-dir", str(destination)]
+        assert cwd == root and gate._MAC_PRIOR_REQUEST not in env
+        assert env.get(gate._MAC_PRIOR_EFFECTIVE) == ("1" if request_mode == "1" else None)
+        assert env["PCC_BOOTSTRAP_STAGE_TIMEOUT"] == "7200"
+        assert env["PCC_BOOTSTRAP_AUTO_TREE_RSS_CEILING_BYTES"] == "4294967296"
+        assert env["PCC_BOOTSTRAP_MIN_TREE_RSS_BYTES"] == "2147483648"
+        assert env["PCC_BOOTSTRAP_HOST_MEMORY_RESERVE_BYTES"] == "536870912"
+        assert env.get("PCC_BOOTSTRAP_SMOKE_REFCOUNT_AUDIT") is None
+        calls.append("bootstrap")
+        actual = {"PCC_HOST_INDEXED_PROCESS_SPLIT": "1", "PCC_DIRECT_INDEXED_KERNEL_CAPTURE": "1", "PCC_DIRECT_INDEXED_KERNEL_EMIT": "1"}
+        if guard_mode in ("observed", "leaked"):
+            actual[gate._MAC_PRIOR_EFFECTIVE] = "1"
+        if guard_mode == "mismatch":
+            actual[gate._MAC_PRIOR_EFFECTIVE] = "0"
+        if guard_mode == "leaked":
+            actual[gate._MAC_PRIOR_REQUEST] = "1"
+        guard = destination / "stage1.process.test/result.json"
+        gate.save(guard, {"status": "COMPLETE", "returncode": 0, "timeout_s": 7200,
+                          "max_tree_rss_bytes": 3221225472, "peak_tree_rss_bytes": 100,
+                          "darwin_preflight_reserve_bytes": 536870912,
+                          "environment": actual})
+        if guard_mode == "invalid":
+            guard.write_text("invalid json")
+        (guard.parent / "target.stderr").write_text("original")
+        gate.save(out / "profile/stage1.result.json", {"compile_wall_ms": 1000, "returncode": 0,
+                                                       "publish_barrier_returncode": 0})
+        (destination / "pcc1").write_bytes(b"compiler")
+        (out / "stage1.admission.log").write_text("original admission")
+        return SimpleNamespace(returncode=bootstrap_rc)
+    monkeypatch.setattr(gate.subprocess, "run", bootstrap)
+    monkeypatch.setattr(gate, "read_stage1_admission", lambda *args: {"metrics": {
+        "open_attempts": 0, "source_bytes_complete": 10, "source_bytes_total": 10,
+        "completed_modules": 1, "planned_modules": 1, "average_workers": 2}, "evidence": {"owner_pid": 44}})
+    if expected == "FAIL":
+        with pytest.raises((AssertionError, gate.subprocess.CalledProcessError)) as caught:
+            gate.run(out, "stage1")
+        if bootstrap_rc:
+            assert isinstance(caught.value, gate.subprocess.CalledProcessError)
+            assert caught.value.returncode == bootstrap_rc
+    else:
+        gate.run(out, "stage1")
+    assert calls == ["runtime", "bootstrap"]
+    receipt = json.loads((out / "stage1.json").read_text())
+    assert receipt["status"] == ("FAIL" if expected == "FAIL" else "PASS")
+    if request_mode == "0":
+        assert "mac_stage1_prior_experiment" not in receipt
+    else:
+        experiment = receipt["mac_stage1_prior_experiment"]
+        assert experiment["requested"] and experiment["configured"]
+        assert experiment["models"] == ["host-indexed-frontend-v2", "host-indexed-backend-v4"]
+        assert experiment["guard_selector_status"] == ("observed" if guard_mode == "observed" else "unavailable" if guard_mode == "invalid" else "mismatch")
+        if guard_mode != "invalid":
+            assert experiment["guard_sha256"] == gate.sha(destination / "stage1.process.test/result.json")
+
+
 @pytest.mark.parametrize("fault", ("runtime-build", "source", "codegen", "target", "configuration", "bootstrap"))
 def test_stage1_stops_at_runtime_or_bootstrap_failure_without_preflight(tmp_path, monkeypatch, fault):
     from tests import runtime_fixture_provenance

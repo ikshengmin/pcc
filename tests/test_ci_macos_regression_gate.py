@@ -176,11 +176,14 @@ def _assert_macos_stage1_step_contracts(stage1):
         'PCC_PROFILE_COORDINATOR_MEMORY: "1"',
         'PCC_HOST_INDEXED_PROCESS_SPLIT: "1"',
         'PCC_MACHO_LINK_PHASE_EVENTS: "1"',
+        'PCC_MAC_STAGE1_PRIOR_V4_REQUESTED: "${{ github.event_name == \'push\' && github.ref == \'refs/heads/master\' && github.run_attempt == \'1\' && contains(github.event.head_commit.message, \'[mac-stage1-prior-v4]\') && \'1\' || \'0\' }}"',
     ]
     assert _workflow_step_scalar(build, "run") == (
         "uv run --frozen --no-sync python scripts/ci_worker_size_prior_gate.py "
         "--out-dir build/worker-prior-gate --phase stage1")
     assert "PCC_HOST_INDEXED_PROCESS_SPLIT" not in stage1.replace(build, "", 1)
+    assert "PCC_MAC_STAGE1_PRIOR_V4_REQUESTED" not in stage1.replace(build, "", 1)
+    assert "PCC_HOST_INDEXED_PRIOR_V4" not in stage1
 
     # Only the post-Stage1 find qualification declares threading. It reuses
     # the admitted threaded runtime; it must not change the build/job env.
@@ -236,6 +239,11 @@ def _assert_macos_stage1_step_contracts(stage1):
     pytest.param("build", "        env:\n", "      - name: Wrong owner\n        env:\n",
                  id="build-env-on-next-step"),
     pytest.param("build", "--phase stage1", "--phase pcc1", id="wrong-build-phase"),
+    pytest.param("build", "github.event_name == 'push'", "github.event_name != 'push'", id="prior-not-push-only"),
+    pytest.param("build", "github.ref == 'refs/heads/master'", "github.ref != 'refs/heads/master'", id="prior-not-master-only"),
+    pytest.param("build", "github.run_attempt == '1'", "github.run_attempt == '2'", id="prior-rerun-enabled"),
+    pytest.param("build", "[mac-stage1-prior-v4]", "[other-tag]", id="wrong-prior-tag"),
+    pytest.param("build", "&& '1' || '0'", "&& '1' || '1'", id="prior-default-on"),
     pytest.param("find", "        id: bound_find\n", "", id="missing-find-id"),
     pytest.param("find", "steps.mac_stage1.outcome == 'success'", "steps.mac_stage1.outcome == 'failure'",
                  id="wrong-find-admission"),
@@ -297,6 +305,8 @@ def test_workflow_keeps_stage1_configuration_and_evidence_separate():
     assert 'PCC_BOOTSTRAP_HOST_MEMORY_RESERVE_BYTES: "536870912"' in stage1
     assert "PCC_BOOTSTRAP_MAX_TREE_RSS_BYTES:" not in stage1
     _assert_macos_stage1_step_contracts(stage1)
+    assert workflow.count("PCC_MAC_STAGE1_PRIOR_V4_REQUESTED:") == 1
+    assert "PCC_HOST_INDEXED_PRIOR_V4:" not in workflow
     assert "ci_macos_regression_gate" not in stage1
     assert has_only_validation_plan_dependency(smoke)
     assert "--profile float-doc" not in smoke + stage1

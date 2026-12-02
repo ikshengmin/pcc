@@ -1876,6 +1876,9 @@ jobs:
           # Opt in only this Stage1 build; the bridge gate runs independently.
           PCC_HOST_INDEXED_PROCESS_SPLIT: "1"
           PCC_MACHO_LINK_PHASE_EVENTS: "1"
+          # A single ordinary tagged master checkpoint may request the existing
+          # guarded experiment. Retries, dispatches and later commits stay v3.
+          PCC_MAC_STAGE1_PRIOR_V4_REQUESTED: "${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && github.run_attempt == '1' && contains(github.event.head_commit.message, '[mac-stage1-prior-v4]') && '1' || '0' }}"
         run: uv run --frozen --no-sync python scripts/ci_worker_size_prior_gate.py --out-dir build/worker-prior-gate --phase stage1
 
       - name: Export the admitted native Stage1 identity

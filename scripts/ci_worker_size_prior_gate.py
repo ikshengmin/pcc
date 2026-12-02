@@ -952,6 +952,41 @@ def prepare_runtime(out, archive, env):
     return runtime_identity(archive)
 
 
+
+_MAC_PRIOR_REQUEST = "PCC_MAC_STAGE1_PRIOR_V4_REQUESTED"
+_MAC_PRIOR_EFFECTIVE = "PCC_HOST_INDEXED_PRIOR_V4"
+
+
+def _consume_mac_prior_request(env, phase, platform_name, machine):
+    requested = env.pop(_MAC_PRIOR_REQUEST, None)
+    mac_stage1 = phase == "stage1" and platform_name == "darwin" and machine.lower() == "arm64"
+    # No model flag from an ambient environment may impersonate a requested
+    # ordinary Mac experiment. Other platforms' default environments are
+    # unchanged; a leaked explicit request is rejected before running them.
+    if mac_stage1 and _MAC_PRIOR_EFFECTIVE in env:
+        raise ValueError("ambient Mac Stage1 prior selector is not an explicit request")
+    if requested is None:
+        return False
+    if not mac_stage1 or requested not in ("0", "1"):
+        raise ValueError("Mac Stage1 prior request requires Darwin arm64 stage1 and 0 or 1")
+    return requested == "1"
+
+
+def _observe_mac_prior_guard(destination):
+    originals = list(destination.glob("stage1.process.*/result.json"))
+    if len(originals) != 1:
+        return {"guard_selector_status": "unavailable"}
+    guard_path = originals[0]
+    guard = json.loads(guard_path.read_text())
+    actual = guard.get("environment", {}) if type(guard) is dict else {}
+    observed = (type(actual) is dict and actual.get(_MAC_PRIOR_EFFECTIVE) == "1"
+                and actual.get("PCC_HOST_INDEXED_PROCESS_SPLIT") == "1"
+                and actual.get("PCC_DIRECT_INDEXED_KERNEL_CAPTURE") == "1"
+                and actual.get("PCC_DIRECT_INDEXED_KERNEL_EMIT") == "1"
+                and _MAC_PRIOR_REQUEST not in actual)
+    return {"guard_selector_status": "observed" if observed else "mismatch",
+            "guard_sha256": sha(guard_path)}
+
 def run(out, phase, *, strict_closure_timeout=300, full_chain=False):
     assert phase in PHASES
     assert strict_closure_timeout > 0
@@ -965,10 +1000,18 @@ def run(out, phase, *, strict_closure_timeout=300, full_chain=False):
     assert not receipt_path.exists(), "refuse stale phase receipt"
     source = source_identity()
     env = environment()
+    mac_prior_requested = _consume_mac_prior_request(env, phase, sys.platform, platform.machine())
     env.pop("PCC_BOOTSTRAP_STAGE1_ADMISSION_LOG", None)
     env.pop("PCC_WORKER_ADMISSION_LOG", None)
     archive = out / "runtime/libpy_runtime_pcc_py.a"
     receipt = {"status": "RUNNING", "phase": phase, "source": source}
+    if mac_prior_requested:
+        receipt["mac_stage1_prior_experiment"] = {
+            "requested": True, "configured": False,
+            "models": ["host-indexed-frontend-v2", "host-indexed-backend-v4"],
+            "guard_selector_status": "unavailable",
+            "scope": "configuration receipt only; no performance qualification",
+        }
     save(receipt_path, receipt)
     try:
         if phase == "preflight":
@@ -1043,6 +1086,9 @@ def run(out, phase, *, strict_closure_timeout=300, full_chain=False):
                                PCC_BOOTSTRAP_MIN_TREE_RSS_BYTES="2147483648",
                                PCC_BOOTSTRAP_HOST_MEMORY_RESERVE_BYTES="536870912",
                                PCC_BOOTSTRAP_PROFILE_DIR=str(out / "profile"), PCC_BOOTSTRAP_KEEP_PROCESS_SAMPLES="1")
+                    if mac_prior_requested:
+                        env[_MAC_PRIOR_EFFECTIVE] = "1"
+                        receipt["mac_stage1_prior_experiment"]["configured"] = True
                     command = [sys.executable, "scripts/bootstrap.py", "--backend", "self", "--stage", "1", "--out-dir", str(destination)]
                     binary = destination / "pcc1"
                 else:
@@ -1063,6 +1109,12 @@ def run(out, phase, *, strict_closure_timeout=300, full_chain=False):
                     result = subprocess.run(command, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT)
                 entry_wall = time.monotonic() - started
                 receipt.update(command=command, returncode=result.returncode, entry_wall_s=entry_wall)
+                if mac_prior_requested:
+                    try:
+                        receipt["mac_stage1_prior_experiment"].update(_observe_mac_prior_guard(destination))
+                    except (OSError, ValueError, KeyError, TypeError):
+                        # Keep the original failed build/audit status primary.
+                        pass
                 if result.returncode:
                     try:
                         if admission_log.is_file():
@@ -1082,6 +1134,8 @@ def run(out, phase, *, strict_closure_timeout=300, full_chain=False):
                     guard = json.loads((originals[0].parent / "result.json").read_text())
                     receipt["stage_guard"] = verify_posix_guard(guard, STAGE1_TIMEOUT_S)
                     assert result["returncode"] == result["publish_barrier_returncode"] == 0
+                    if mac_prior_requested:
+                        assert receipt["mac_stage1_prior_experiment"]["guard_selector_status"] == "observed", "Mac Stage1 prior request did not reach the original guard"
                 else:
                     result = json.loads((destination / "shared/receipt.json").read_text())
                     wall = result["stages"][0]["seconds"]
