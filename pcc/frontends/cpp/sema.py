@@ -33,6 +33,7 @@ class Symbol:
         self.noreturn = False
         self.overloads = []
         self.template_parameters = ()
+        self.scalar_reference_template = False
         self.deleted_template = False
         self.template_origin = None
         self.template_arguments = ()
@@ -682,6 +683,10 @@ def resolve_overload(group, arguments, types, coord, null_constants=None, lvalue
         if not direct:
             raise CppDiagnostic("cpp.unsupported.pointer-templates",
                                 "pointer-involving template overload sets are not implemented", coord)
+    if any(getattr(candidate, "scalar_reference_template", False) for candidate in group.overloads):
+        if len(group.overloads) != 1:
+            raise CppDiagnostic("cpp.unsupported.references",
+                                "reference-template overload ordering is not implemented", coord)
     viable = []
     binding_errors = []
     for candidate in group.overloads:
@@ -696,7 +701,17 @@ def resolve_overload(group, arguments, types, coord, null_constants=None, lvalue
             continue
         if candidate.template_parameters:
             try:
-                bindings = deduce(candidate, arguments, explicit_arguments, types)
+                scalar_reference = getattr(candidate, "scalar_reference_template", False)
+                bindings = deduce(candidate, source_arguments if scalar_reference else arguments,
+                                  explicit_arguments, types)
+                if scalar_reference and bindings is not None:
+                    for formal in candidate.parameters:
+                        if isinstance(formal, ReferenceType):
+                            referent = substitute(formal.referent, bindings)
+                            if (isinstance(referent, ConstType) or not types.arithmetic_operand(referent)
+                                    or is_enum_type(referent) or not types.value_lowering_supported(referent)):
+                                raise CppDiagnostic("cpp.unsupported.references",
+                                                    "reference template specialization requires mutable builtin scalar referents", coord)
             except CppDiagnostic as error:
                 binding_errors.append(error)
                 continue

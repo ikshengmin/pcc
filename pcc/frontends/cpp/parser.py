@@ -455,7 +455,9 @@ class CppParser:
         plain = unqualified(dtype)
         nominal = unqualified(plain.pointee) if isinstance(plain, PointerType) else plain
         member_signature = getattr(self, "function_template_type_patterns", False)
-        if self.parsing_template and isinstance(dtype, ReferenceType) and not member_signature:
+        if (self.parsing_template and isinstance(dtype, ReferenceType) and not member_signature
+                and not (getattr(self, "free_scalar_reference_parameters", False)
+                         and isinstance(dtype.referent, TypeParameter))):
             raise CppDiagnostic("cpp.unsupported.references", "reference template deduction/replay is not implemented", token.coord)
         if self.parsing_template and contains_array(dtype):
             raise CppDiagnostic("cpp.unsupported.array-templates", "array template typing/deduction is not implemented", token.coord)
@@ -640,7 +642,9 @@ class CppParser:
     def _reference(self, dtype, token):
         if (token.value != '&'
                 or (self.parsing_template and not getattr(self, 'class_template_signature', False)
-                    and not getattr(self, 'function_template_type_patterns', False))
+                    and not getattr(self, 'function_template_type_patterns', False)
+                    and not (getattr(self, 'free_scalar_reference_parameters', False)
+                             and isinstance(dtype, TypeParameter)))
                 or self.template_function is not None):
             raise CppDiagnostic("cpp.unsupported.references", "rvalue/dependent references require additional semantics", token.coord)
         from pcc.frontends.cpp.references import lvalue_reference
@@ -1165,8 +1169,13 @@ class CppParser:
                 from pcc.frontends.cpp.member_template_calls import signature_operation
                 return signature_operation(self, self._parameter_clause, params, parameter_symbols,
                                            variadic, check_lowering=False, defaults=default_arguments)
-            return self._parameter_clause(params, parameter_symbols, variadic,
-                                          check_lowering=False, defaults=default_arguments)
+            previous_reference_mode = getattr(self, "free_scalar_reference_parameters", False)
+            self.free_scalar_reference_parameters = bool(template_parameters and member_owner is None)
+            try:
+                return self._parameter_clause(params, parameter_symbols, variadic,
+                                              check_lowering=False, defaults=default_arguments)
+            finally:
+                self.free_scalar_reference_parameters = previous_reference_mode
 
         from pcc.frontends.cpp.allocation import declaration_name, validate_declaration
         try:
@@ -1302,7 +1311,13 @@ class CppParser:
                                 "explicit inline member declarations without an in-class body need separate ODR tracking", name.coord)
         if variadic and any(isinstance(t, ReferenceType) for _, t in params):
             raise CppDiagnostic("cpp.unsupported.references", "variadic reference signatures require dedicated va_start/ABI admission", name.coord)
-        if template_parameters and member_owner is None and any(isinstance(t, ReferenceType) for _, t in params):
+        scalar_reference_template = bool(template_parameters and member_owner is None
+                                         and any(isinstance(t, ReferenceType) for _, t in params))
+        if scalar_reference_template and (
+                not definition or deleted_template or variadic or isinstance(result_type, ReferenceType)
+                or not all(isinstance(t, TypeParameter) for t in template_parameters)
+                or any(isinstance(t, ReferenceType) and not isinstance(t.referent, TypeParameter)
+                       for _, t in params)):
             raise CppDiagnostic("cpp.unsupported.references", "reference template parameter deduction is not implemented", name.coord)
         if any(isinstance(t, ReferenceType) and is_class_type(t.referent) for _, t in params) and definition:
             from pcc.frontends.cpp.references import ordinary_class_result_context
@@ -1314,7 +1329,12 @@ class CppParser:
                     from pcc.frontends.cpp.member_template_calls import signature_operation
                     signature_operation(self, self._check_value_type, dtype, name)
                 else:
-                    self._check_value_type(dtype, name)
+                    previous_reference_mode = getattr(self, "free_scalar_reference_parameters", False)
+                    self.free_scalar_reference_parameters = scalar_reference_template
+                    try:
+                        self._check_value_type(dtype, name)
+                    finally:
+                        self.free_scalar_reference_parameters = previous_reference_mode
         exception_specification = declarator.chunks[0].exception_specification
         if constexpr is not None:
             # [dcl.constexpr]/1: the declaration carries a constexpr (and
@@ -1382,6 +1402,7 @@ class CppParser:
         new_symbol.nonthrowing = bool(exception_specification)
         new_symbol.noreturn = noreturn
         new_symbol.template_parameters = template_parameters
+        new_symbol.scalar_reference_template = scalar_reference_template
         new_symbol.requested_language_linkage = self.language_linkage
         if member_owner is None and self.language_linkage == "C":
             # Pointers retain their complete semantic pointee type here. The
@@ -2828,7 +2849,9 @@ class CppParser:
         reject_pending('function argument', coord, *arguments)
         if (self.template_function is not None or self.instantiating_template) and any(
                 isinstance(t, ReferenceType) for candidate in group.overloads for t in candidate.parameters):
-            raise CppDiagnostic("cpp.unsupported.references", "reference calls in template replay require value-category deduction", coord)
+            if not (len(group.overloads) == 1
+                    and getattr(group.overloads[0], "scalar_reference_template", False)):
+                raise CppDiagnostic("cpp.unsupported.references", "reference calls in template replay require value-category deduction", coord)
         if any(contains_array(arg.dtype) for arg in arguments):
             # A class template member calling a non-template function decays
             # array arguments ([conv.array]); no deduction is involved.
@@ -2871,6 +2894,7 @@ class CppParser:
             if (not any(dependent(t) for t in argument_types)
                     and not any(argument_dependent(a) for a in explicit_arguments or ())):
                 selected = resolve_overload(snapshot, argument_types, self.types, coord, null_constants,
+                                            [arg.lvalue or arg.assignment_result for arg in arguments],
                                             explicit_arguments=explicit_arguments)
                 if len(arguments) < len(selected.parameters):
                     raise CppDiagnostic("cpp.unsupported.default-argument-context",
@@ -3250,7 +3274,8 @@ class CppParser:
             raise CppDiagnostic("cpp.unsupported.namespace-object-templates",
                                 "template namespace object bindings require a completed integral constant", token.coord)
         if self.template_function is not None:
-            if getattr(self.template_function, 'ordinary_member_template', False) and isinstance(symbol.dtype, ReferenceType):
+            if (getattr(self.template_function, 'ordinary_member_template', False)
+                    or getattr(self.template_function, 'scalar_reference_template', False)) and isinstance(symbol.dtype, ReferenceType):
                 return Expression(Pattern('name', token.coord, symbol), symbol.dtype.referent,
                                   True, symbol, decltype_entity=symbol.dtype)
             return Expression(Pattern("name", token.coord, symbol), symbol.dtype,
@@ -3527,7 +3552,14 @@ class CppParser:
                 raise CppDiagnostic("cpp.invalid-parameter",
                                     "template substitution formed a void parameter", symbol.coord)
             parameters.append(self._decl(symbol.c_name, dtype, symbol.coord))
-            environment[id(symbol)] = Expression(c_ast.ID(symbol.c_name, symbol.coord), dtype, True)
+            address = c_ast.ID(symbol.c_name, symbol.coord)
+            if isinstance(dtype, ReferenceType):
+                if not getattr(origin, "scalar_reference_template", False):
+                    raise CppDiagnostic("cpp.unsupported.references", "reference template projection is not implemented", symbol.coord)
+                environment[id(symbol)] = Expression(c_ast.UnaryOp("*", address, symbol.coord),
+                                                    dtype.referent, True)
+            else:
+                environment[id(symbol)] = Expression(address, dtype, True)
         declaration = self._decl(instance.c_name, instance.dtype, origin.coord)
         if instance.internal_linkage:
             declaration.storage = ["static"]
