@@ -4032,17 +4032,27 @@ def test_stage1_builds_once_without_preflight_success(tmp_path, monkeypatch, tar
     ("pcc1", "darwin", "arm64", "0", None, "reject"),
 ))
 def test_mac_stage1_prior_request_is_explicit_and_consumed(phase, target, machine, request_mode, ambient, expected):
-    env = {"ordinary": "unchanged"}
-    if request_mode is not None:
-        env[gate._MAC_PRIOR_REQUEST] = request_mode
-    if ambient is not None:
-        env[gate._MAC_PRIOR_EFFECTIVE] = ambient
-    if expected == "reject":
+    variants = (request_mode, "backend-only") if request_mode == "1" else (request_mode,)
+    for mode in variants:
+        env = {"ordinary": "unchanged"}
+        if mode is not None:
+            env[gate._MAC_PRIOR_REQUEST] = mode
+        if ambient is not None:
+            env[gate._MAC_PRIOR_EFFECTIVE] = ambient
+        if expected == "reject":
+            with pytest.raises(ValueError):
+                gate._consume_mac_prior_request(env, phase, target, machine)
+        else:
+            selected = gate._consume_mac_prior_request(env, phase, target, machine)
+            assert selected == (mode if expected is True else False)
+            assert env == {"ordinary": "unchanged"}
+    if phase == "stage1" and target == "darwin" and machine == "arm64" and request_mode is None and ambient is None:
+        # Simultaneous ordinary checkpoint tags must not silently select either.
         with pytest.raises(ValueError):
-            gate._consume_mac_prior_request(env, phase, target, machine)
-    else:
-        assert gate._consume_mac_prior_request(env, phase, target, machine) is expected
-        assert env == {"ordinary": "unchanged"}
+            gate._consume_mac_prior_request({gate._MAC_PRIOR_REQUEST: "conflict"}, phase, target, machine)
+        with pytest.raises(ValueError):
+            gate._consume_mac_prior_request({gate._MAC_PRIOR_REQUEST: "backend-only",
+                                             gate._MAC_PRIOR_EFFECTIVE: "backend-only"}, phase, target, machine)
 
 
 @pytest.mark.parametrize("request_mode,guard_mode,bootstrap_rc,expected", (
@@ -4055,8 +4065,18 @@ def test_mac_stage1_prior_request_is_explicit_and_consumed(phase, target, machin
     ("1", "invalid", 97, "FAIL"),
 ))
 def test_mac_stage1_prior_guard_receipt_does_not_change_build_or_audit(tmp_path, monkeypatch, request_mode, guard_mode, bootstrap_rc, expected):
+    modes = (request_mode, "backend-only") if request_mode == "1" else (request_mode,)
+    for mode in modes:
+        cases = (guard_mode, "wrong-mode") if guard_mode == "mismatch" else (guard_mode,)
+        for actual_guard in cases:
+            with monkeypatch.context() as patch:
+                _exercise_mac_stage1_prior_guard(tmp_path / (mode + "-" + actual_guard), patch,
+                                                 mode, actual_guard, bootstrap_rc, expected)
+
+
+def _exercise_mac_stage1_prior_guard(tmp_path, monkeypatch, request_mode, guard_mode, bootstrap_rc, expected):
     root, out = tmp_path / "repo", tmp_path / "stage1"
-    root.mkdir()
+    root.mkdir(parents=True)
     archive = out / "runtime/libpy_runtime_pcc_py.a"
     destination = root / "build/bootstrap"
     source, runtime = {"source": "fixed"}, {"runtime": "verified"}
@@ -4076,7 +4096,7 @@ def test_mac_stage1_prior_guard_receipt_does_not_change_build_or_audit(tmp_path,
     def bootstrap(command, *, cwd, env, stdout, stderr):
         assert command == ["chosen-python", "scripts/bootstrap.py", "--backend", "self", "--stage", "1", "--out-dir", str(destination)]
         assert cwd == root and gate._MAC_PRIOR_REQUEST not in env
-        assert env.get(gate._MAC_PRIOR_EFFECTIVE) == ("1" if request_mode == "1" else None)
+        assert env.get(gate._MAC_PRIOR_EFFECTIVE) == (request_mode if request_mode != "0" else None)
         assert env["PCC_BOOTSTRAP_STAGE_TIMEOUT"] == "7200"
         assert env["PCC_BOOTSTRAP_AUTO_TREE_RSS_CEILING_BYTES"] == "4294967296"
         assert env["PCC_BOOTSTRAP_MIN_TREE_RSS_BYTES"] == "2147483648"
@@ -4085,9 +4105,11 @@ def test_mac_stage1_prior_guard_receipt_does_not_change_build_or_audit(tmp_path,
         calls.append("bootstrap")
         actual = {"PCC_HOST_INDEXED_PROCESS_SPLIT": "1", "PCC_DIRECT_INDEXED_KERNEL_CAPTURE": "1", "PCC_DIRECT_INDEXED_KERNEL_EMIT": "1"}
         if guard_mode in ("observed", "leaked"):
-            actual[gate._MAC_PRIOR_EFFECTIVE] = "1"
+            actual[gate._MAC_PRIOR_EFFECTIVE] = request_mode
         if guard_mode == "mismatch":
             actual[gate._MAC_PRIOR_EFFECTIVE] = "0"
+        if guard_mode == "wrong-mode":
+            actual[gate._MAC_PRIOR_EFFECTIVE] = "backend-only" if request_mode == "1" else "1"
         if guard_mode == "leaked":
             actual[gate._MAC_PRIOR_REQUEST] = "1"
         guard = destination / "stage1.process.test/result.json"
@@ -4123,7 +4145,10 @@ def test_mac_stage1_prior_guard_receipt_does_not_change_build_or_audit(tmp_path,
     else:
         experiment = receipt["mac_stage1_prior_experiment"]
         assert experiment["requested"] and experiment["configured"]
-        assert experiment["models"] == ["host-indexed-frontend-v2", "host-indexed-backend-v4"]
+        assert experiment["mode"] == request_mode
+        assert experiment["models"] == [
+            "host-indexed-frontend-v1" if request_mode == "backend-only" else "host-indexed-frontend-v2",
+            "host-indexed-backend-v4"]
         assert experiment["guard_selector_status"] == ("observed" if guard_mode == "observed" else "unavailable" if guard_mode == "invalid" else "mismatch")
         if guard_mode != "invalid":
             assert experiment["guard_sha256"] == gate.sha(destination / "stage1.process.test/result.json")

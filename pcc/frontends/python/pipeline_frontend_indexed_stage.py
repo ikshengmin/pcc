@@ -45,10 +45,11 @@ def _host_indexed_prior_models(target, worker_prefix, env):
     host_owner = (sys.implementation.name == "cpython"
                   and list(worker_prefix) == [sys.executable, "-m", "pcc"])
     darwin = host_owner and target == "arm64-apple-darwin"
-    experimental = (darwin and str(env.get(HOST_PRIOR_V4_ENV, "") or "")
-                    .strip().lower() in _TRUE)
+    mode = str(env.get(HOST_PRIOR_V4_ENV, "") or "").strip().lower()
+    experimental = darwin and mode in _TRUE
+    backend_experimental = darwin and (experimental or mode == "backend-only")
     frontend = "host-indexed-frontend-v2" if experimental else "host-indexed-frontend-v1"
-    backend = "host-indexed-backend-v4" if experimental else (
+    backend = "host-indexed-backend-v4" if backend_experimental else (
         "host-indexed-backend-v3" if darwin else "host-indexed-backend-v2")
     return frontend, backend, host_owner
 

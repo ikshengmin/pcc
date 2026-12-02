@@ -40,6 +40,13 @@ def test_v4_is_explicit_and_exact_darwin_host_only():
         "host-indexed-frontend-v1", "host-indexed-backend-v2", True)
     assert stage._host_indexed_prior_models("arm64-apple-darwin", ["native-pcc1"], enabled) == (
         "host-indexed-frontend-v1", "host-indexed-backend-v2", False)
+    backend_only = {stage.HOST_PRIOR_V4_ENV: "backend-only"}
+    assert stage._host_indexed_prior_models("arm64-apple-darwin", own, backend_only) == (
+        "host-indexed-frontend-v1", "host-indexed-backend-v4", True)
+    assert stage._host_indexed_prior_models("x86_64-unknown-linux-gnu", own, backend_only) == (
+        "host-indexed-frontend-v1", "host-indexed-backend-v2", True)
+    assert stage._host_indexed_prior_models("arm64-apple-darwin", ["native-pcc1"], backend_only) == (
+        "host-indexed-frontend-v1", "host-indexed-backend-v2", False)
 
 
 @pytest.mark.parametrize("shape,peak", ((STATIC_METHODS, 202981376), (CLASS_GEN, 1817182208)))
@@ -65,6 +72,14 @@ def test_frontend_v2_preserves_heldout_large_module_and_lowers_small_reader():
     prior = policy.task_startup_prior_bytes(_task("host-indexed-frontend-v2", small))
     assert prior == policy.peak_reservation(224 * MIB + 180 * 11000 + 3 * 47083301)
     assert prior < policy.task_startup_prior_bytes(_task("host-indexed-frontend-v1", small))
+    # Independent original #682 held-out miss: use the *old* FEv1 without refit.
+    pipeline = [193871, 193871, 966427, 966427, 47187505, 1]
+    padded = policy.peak_reservation(591380480)
+    assert padded == 873443328
+    assert policy.task_startup_prior_bytes(_task("host-indexed-frontend-v1", pipeline)) == 1066847882
+    assert policy.task_startup_prior_bytes(_task("host-indexed-frontend-v2", pipeline)) == 865839202
+    assert 865839202 < padded < 1066847882
+
 
 
 def test_v4_completed_growth_retains_variable_only_scale_and_fit_guard():
@@ -151,6 +166,14 @@ def test_indexed_prior_replay_requires_complete_sealed_inventory():
 
 
 def test_v4_real_stage_plans_distinct_model_owners(tmp_path, monkeypatch):
+    for mode in ("1", "backend-only"):
+        root = tmp_path / mode
+        root.mkdir()
+        with monkeypatch.context() as patch:
+            _check_v4_real_stage_plans(root, patch, mode)
+
+
+def _check_v4_real_stage_plans(tmp_path, monkeypatch, mode):
     from pathlib import Path
     import shlex
     from pcc.frontends.python import worker_process_pool as pool
@@ -159,7 +182,7 @@ def test_v4_real_stage_plans_distinct_model_owners(tmp_path, monkeypatch):
     fixture = _stage_fixture(tmp_path, monkeypatch, count=2)
     for task in fixture["frontend_tasks"]:
         task["startup_prior_model"] = "host-codegen-module-v1"
-    monkeypatch.setenv(stage.HOST_PRIOR_V4_ENV, "1")
+    monkeypatch.setenv(stage.HOST_PRIOR_V4_ENV, mode)
     captured = []
 
     def capture(commands, tasks, width, budget, **kwargs):
@@ -175,8 +198,9 @@ def test_v4_real_stage_plans_distinct_model_owners(tmp_path, monkeypatch):
     )
     assert len(captured) == 4
     for frontend, backend in zip(captured[::2], captured[1::2]):
-        assert frontend["startup_prior_model"] == "host-indexed-frontend-v2"
-        assert frontend["class"].endswith("|host-indexed-frontend-v2")
+        frontend_model = "host-indexed-frontend-v1" if mode == "backend-only" else "host-indexed-frontend-v2"
+        assert frontend["startup_prior_model"] == frontend_model
+        assert frontend["class"].endswith("|" + frontend_model)
         assert backend["startup_prior_model"] == "host-indexed-backend-v4"
         assert "|host-indexed-backend-v4|" in backend["class"]
     policy.validate_handoff_slots(captured)

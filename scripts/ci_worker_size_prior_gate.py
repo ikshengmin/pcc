@@ -967,19 +967,21 @@ def _consume_mac_prior_request(env, phase, platform_name, machine):
         raise ValueError("ambient Mac Stage1 prior selector is not an explicit request")
     if requested is None:
         return False
-    if not mac_stage1 or requested not in ("0", "1"):
-        raise ValueError("Mac Stage1 prior request requires Darwin arm64 stage1 and 0 or 1")
-    return requested == "1"
+    if not mac_stage1 or requested not in ("0", "1", "backend-only"):
+        raise ValueError("Mac Stage1 prior request requires Darwin arm64 stage1 and 0, 1 or backend-only")
+    return requested if requested != "0" else False
 
 
-def _observe_mac_prior_guard(destination):
+def _observe_mac_prior_guard(destination, requested_mode):
+    if requested_mode not in ("1", "backend-only"):
+        raise ValueError("invalid observed Mac Stage1 prior mode")
     originals = list(destination.glob("stage1.process.*/result.json"))
     if len(originals) != 1:
         return {"guard_selector_status": "unavailable"}
     guard_path = originals[0]
     guard = json.loads(guard_path.read_text())
     actual = guard.get("environment", {}) if type(guard) is dict else {}
-    observed = (type(actual) is dict and actual.get(_MAC_PRIOR_EFFECTIVE) == "1"
+    observed = (type(actual) is dict and actual.get(_MAC_PRIOR_EFFECTIVE) == requested_mode
                 and actual.get("PCC_HOST_INDEXED_PROCESS_SPLIT") == "1"
                 and actual.get("PCC_DIRECT_INDEXED_KERNEL_CAPTURE") == "1"
                 and actual.get("PCC_DIRECT_INDEXED_KERNEL_EMIT") == "1"
@@ -1007,8 +1009,9 @@ def run(out, phase, *, strict_closure_timeout=300, full_chain=False):
     receipt = {"status": "RUNNING", "phase": phase, "source": source}
     if mac_prior_requested:
         receipt["mac_stage1_prior_experiment"] = {
-            "requested": True, "configured": False,
-            "models": ["host-indexed-frontend-v2", "host-indexed-backend-v4"],
+            "requested": True, "configured": False, "mode": mac_prior_requested,
+            "models": ["host-indexed-frontend-v1" if mac_prior_requested == "backend-only"
+                       else "host-indexed-frontend-v2", "host-indexed-backend-v4"],
             "guard_selector_status": "unavailable",
             "scope": "configuration receipt only; no performance qualification",
         }
@@ -1087,7 +1090,7 @@ def run(out, phase, *, strict_closure_timeout=300, full_chain=False):
                                PCC_BOOTSTRAP_HOST_MEMORY_RESERVE_BYTES="536870912",
                                PCC_BOOTSTRAP_PROFILE_DIR=str(out / "profile"), PCC_BOOTSTRAP_KEEP_PROCESS_SAMPLES="1")
                     if mac_prior_requested:
-                        env[_MAC_PRIOR_EFFECTIVE] = "1"
+                        env[_MAC_PRIOR_EFFECTIVE] = mac_prior_requested
                         receipt["mac_stage1_prior_experiment"]["configured"] = True
                     command = [sys.executable, "scripts/bootstrap.py", "--backend", "self", "--stage", "1", "--out-dir", str(destination)]
                     binary = destination / "pcc1"
@@ -1111,7 +1114,7 @@ def run(out, phase, *, strict_closure_timeout=300, full_chain=False):
                 receipt.update(command=command, returncode=result.returncode, entry_wall_s=entry_wall)
                 if mac_prior_requested:
                     try:
-                        receipt["mac_stage1_prior_experiment"].update(_observe_mac_prior_guard(destination))
+                        receipt["mac_stage1_prior_experiment"].update(_observe_mac_prior_guard(destination, mac_prior_requested))
                     except (OSError, ValueError, KeyError, TypeError):
                         # Keep the original failed build/audit status primary.
                         pass
