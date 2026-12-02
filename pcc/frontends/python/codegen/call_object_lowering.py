@@ -90,13 +90,14 @@ def _pointer_free_valueclass_layout_matches(actual, expected) -> bool:
     return isinstance(actual, ir.DoubleType) and isinstance(expected, ir.DoubleType)
 
 
-def _guarded_import_payload_result(host, expr, name, fn, fd):
+def _guarded_import_payload_result(host, expr, name, fn, fd, payload_arguments=None):
     """Admit only a typed consumer and the live provider's exact valueclass result.
 
     No name-based stability assumption: the ordinary native-entry guard still
     selects between the evaluated function and the dynamic callable. Aggregate
-    arguments, pointers inside payloads, defaults, and suspensions remain on
-    the existing route until they have their own ownership protocol.
+    arguments require the independent lexical snapshot proof for every such
+    position. Pointers inside payloads, defaults, and suspensions remain on
+    the existing route.
     """
     sinks = getattr(host, "_slot_call_payload_sinks", None)
     if not sinks or sinks[-1][0] is not expr:
@@ -123,12 +124,20 @@ def _guarded_import_payload_result(host, expr, name, fn, fd):
     for index, arg in enumerate(fd.args):
         if (not arg.name or arg.kind not in ("pos", "pos_only")
                 or arg.default is not None or arg.has_default
-                or isinstance(arg.annotation, RawPointerType)
-                or host._is_valueclass_payload_type(arg.annotation)):
+                or isinstance(arg.annotation, RawPointerType)):
             return None
         argument_type = fn.function_type.args[index]
-        if not (isinstance(argument_type, (ir.PointerType, ir.DoubleType))
-                or isinstance(argument_type, ir.IntType) and argument_type.width in (1, 64)):
+        if host._is_valueclass_payload_type(arg.annotation):
+            # Never trust an aggregate annotation on its own. The combined
+            # route passes the exact per-position lexical snapshot proof.
+            if (payload_arguments is None or index not in payload_arguments
+                    or not _same_qualified_valueclass(payload_arguments[index][0], arg.annotation)
+                    or not isinstance(argument_type, ir.LiteralStructType)
+                    or not _pointer_free_valueclass_layout_matches(
+                        argument_type, host._valueclass_payload_ir_type(arg.annotation))):
+                return None
+        elif not (isinstance(argument_type, (ir.PointerType, ir.DoubleType))
+                  or isinstance(argument_type, ir.IntType) and argument_type.width in (1, 64)):
             return None
     expected = host._valueclass_payload_ir_type(target)
     actual = fn.function_type.return_type
@@ -180,8 +189,12 @@ def _explicit_lexical_valueclass_argument(host, expr, declared, layout):
     return entry[0] if explicit else None
 
 
-def _guarded_import_payload_arguments(host, expr, name, fn, fd):
-    """Classify explicit pointer-free valueclass arguments of live imports."""
+def _guarded_import_payload_arguments(host, expr, name, fn, fd, combined=False):
+    """Classify explicit pointer-free valueclass arguments of live imports.
+
+    A combined caller must separately prove the explicit result intent and
+    exact result ABI before emitting anything.
+    """
     if (not isinstance(expr.func, Name) or expr.func.ident != name
             or live_import_name_slot(host, name) is None
             or host._cross_module_func_defs.get(name) is not fd
@@ -192,11 +205,16 @@ def _guarded_import_payload_arguments(host, expr, name, fn, fd):
             or len(expr.args) != len(fd.args)
             or len(fd.args) != len(fn.function_type.args)):
         return None
-    # This unit adds arguments only. The independent result path owns raw
-    # aggregate returns and its explicit target intent.
     ret = fn.function_type.return_type
-    if not (isinstance(ret, (ir.PointerType, ir.DoubleType, ir.VoidType))
-            or isinstance(ret, ir.IntType) and ret.width in (1, 64)):
+    if combined:
+        # The complete combined proof still calls the result classifier.
+        # Do not infer a raw result for ordinary, object, or inferred uses.
+        sinks = getattr(host, "_slot_call_payload_sinks", None)
+        if (not isinstance(ret, ir.LiteralStructType) or not sinks
+                or sinks[-1][0] is not expr):
+            return None
+    elif not (isinstance(ret, (ir.PointerType, ir.DoubleType, ir.VoidType))
+              or isinstance(ret, ir.IntType) and ret.width in (1, 64)):
         return None
     payloads = {}
     preceding_lexical_reads = True
@@ -2438,9 +2456,18 @@ class CallObjectLoweringMixin:
         if not self._static_import_call_abi(fn):
             payload_ty = _guarded_import_payload_result(self, expr, name, fn, fd)
             if payload_ty is None:
-                payload_arguments = _guarded_import_payload_arguments(self, expr, name, fn, fd)
+                combined = isinstance(fn.function_type.return_type, ir.LiteralStructType)
+                payload_arguments = _guarded_import_payload_arguments(
+                    self, expr, name, fn, fd, combined,
+                )
                 if payload_arguments is None:
                     return None
+                if combined:
+                    payload_ty = _guarded_import_payload_result(
+                        self, expr, name, fn, fd, payload_arguments,
+                    )
+                    if payload_ty is None:
+                        return None
         if self._ordinary_call_needs_runtime_binding(expr, fd):
             return None
         try:
