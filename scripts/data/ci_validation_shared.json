@@ -339,6 +339,7 @@
     "tests/python/test_py_value_class_unboxed.py",
     "tests/python/test_valueclass_aggregate_ownership_native.py",
     "tests/python/test_slot_call_operand_roots.py",
-    "tests/python/test_slot_call_status_reporting_native.py"
+    "tests/python/test_slot_call_status_reporting_native.py",
+    "tests/python/test_runtime_cross_module_inline_linux.py"
   ]
 }
