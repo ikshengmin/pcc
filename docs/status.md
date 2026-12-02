@@ -8927,6 +8927,7 @@ in the relevant section or issue and removes the entry.
 
    Claims:
    - Stage2 complementary same-IR container/TLS backend static attribution: Codex, Linux, 2026-11-27T01:41Z, area selfhost-cross-backend
+   - Mac Stage1 one-shot existing v4 prior observation (workflow Mac build step, scripts/ci_worker_size_prior_gate.py, tests/test_ci_macos_regression_gate.py, tests/test_ci_worker_size_prior_gate.py only; no default/guard/audit changes, one future ordinary tagged checkpoint after queue drain): Codex, Linux, 2026-12-02T00:02Z, area selfhost-mac-prior-experiment
 9. **Then: review this mechanism.** Maintainer decision of 2026-11-22: once
    pcc's kernel is stable, the "推进" mechanism in AGENTS.md and this work
    order are reviewed again. The trigger is the fixed point meeting its
