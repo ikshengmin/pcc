@@ -52,8 +52,15 @@ def crate_lint_attribute(parser, token, start):
                 raise item.token.error(f'unknown tool name {tool!r} found in scoped lint: {item.name!r}')
             if item.form != 'word':
                 raise item.token.error('malformed lint attribute input: a scoped lint is a path, not a value or list')
+        elif (item.name == 'dead_code' and item.form == 'word' and
+              token.text == 'allow' and len(values) == 1):
+            # A standalone allow suppresses a default warning. The owned
+            # admission does not emit dead_code warnings or admit stricter
+            # levels, lint groups or reason/mixed forms for this lint.
+            # Retain the original metadata; this is not dead-code analysis.
+            continue
         elif item.name != 'missing_docs' or item.form != 'word':
-            raise item.token.error('crate lint transition implements only missing_docs word metadata and tool-scoped lints; other lints, groups and reasons are not implemented')
+            raise item.token.error('crate lint transition implements only missing_docs word metadata and tool-scoped lints; other lints, groups and reasons are not implemented (except standalone allow(dead_code))')
     end = parser.expect(']')
     return CrateLintAttribute(token, token.text, values,
                               (offset(parser, start), offset(parser, end) + 1))

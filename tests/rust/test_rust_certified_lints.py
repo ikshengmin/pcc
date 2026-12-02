@@ -98,9 +98,54 @@ def test_owned_lints_retain_original_syntax(monkeypatch):
         Parser(source, rustc_check=True).parse()
 
 
+def test_owned_standalone_allow_dead_code_is_only_retained_warning_suppression(monkeypatch):
+    plain = 'fn unused()->u64{7}\n' + BODY
+    source = '#![allow(dead_code)]\n' + plain
+    parser = Parser(source, source_path='original.rs')
+    parser.parse()
+    attribute, = parser.crate_lint_attributes
+    assert attribute.level == 'allow'
+    assert tuple(item.name for item in attribute.builtin_lints) == ('dead_code',)
+    assert source[slice(*attribute.source_span)] == '#![allow(dead_code)]'
+    assert source[slice(*attribute.lints[0].source_span)] == 'dead_code'
+    with pytest.raises(FrozenInstanceError):
+        attribute.lints[0].name = 'unused'
+    with pytest.raises(RustError, match='actual source/options-bound'):
+        Parser(source, rustc_check=True).parse()
+    inline = Parser('mod child {#![allow(dead_code)] fn unused(){}}' + BODY)
+    inline.parse()
+    nested, = inline.modules[0].body.inner_lints
+    assert nested.level == 'allow' and nested.builtin_lints[0].name == 'dead_code'
+    with monkeypatch.context() as patch:
+        patch.setattr(subprocess, 'Popen', lambda *a, **k: pytest.fail('external tool in owned lint phase'))
+        result = compile_rust(source, target_triple=TARGET)
+        baseline = compile_rust(plain, target_triple=TARGET)
+        assert not result.externally_checked
+        assert result.ir_text == baseline.ir_text
+        assert result.emit_object() == baseline.emit_object()
+
+
+def test_owned_allow_dead_code_does_not_change_missing_docs_or_type_checking():
+    source = '//! Crate.\n#![forbid(missing_docs)]\n#![allow(dead_code)]\n' + BODY
+    with pytest.raises(RustError, match='missing documentation'):
+        compile_rust(source)
+    source = '#![allow(dead_code)]\nfn unused()->u64{true}\n' + BODY
+    with pytest.raises(RustError):
+        compile_rust(source)
+
+
 @pytest.mark.parametrize('attribute,message', [
     ('warn()', 'empty lint lists'),
-    ('allow(dead_code)', 'only missing_docs'),
+    ('warn(dead_code)', 'only missing_docs'),
+    ('deny(dead_code)', 'only missing_docs'),
+    ('forbid(dead_code)', 'only missing_docs'),
+    ('allow(dead_code, missing_docs)', 'only missing_docs'),
+    ('allow(missing_docs, dead_code)', 'only missing_docs'),
+    ('allow(dead_code, clippy::complexity)', 'only missing_docs'),
+    ('allow(dead_code, reason="text")', 'only missing_docs'),
+    ('allow(dead_code = "yes")', 'only missing_docs'),
+    ('allow(dead_code(reason))', 'only missing_docs'),
+    ('allow(unused)', 'only missing_docs'),
     ('warn(warnings)', 'only missing_docs'),
     ('warn(missing_docs, dead_code)', 'only missing_docs'),
     ('deny(missing_docs = "yes")', 'only missing_docs'),
@@ -116,6 +161,7 @@ def test_other_semantic_attributes_and_lint_forms_are_not_stripped(attribute, me
 
 @pytest.mark.parametrize('source,message', [
     ('#[warn(missing_docs)]' + BODY, 'unsupported Rust attribute'),
+    ('#[allow(dead_code)]' + BODY, 'unsupported Rust attribute'),
     ('mod m{#![expect(missing_docs)]fn f(){}}', 'semantic inner module attributes'),
     ('struct R{#[allow(missing_docs)]pub x:u64}', "expected an identifier"),
 ])
@@ -222,11 +268,37 @@ def test_lint_capability_rejects_changed_source_edition_options_and_diagnostic_b
 @pytest.mark.integration
 @pytest.mark.xdist_group(name='rust-native-reference')
 @pytest.mark.pcc_gate(unavailable=ACTUAL_UNAVAILABLE)
+def test_actual_checked_standalone_allow_dead_code_preserves_source_options_and_metadata(tmp_path, monkeypatch):
+    plain = 'fn unused()->u64{7}\n' + BODY
+    source = '#![allow(dead_code)]\n' + plain
+    directory = tmp_path / 'actual-check'
+    checked = certify(source, directory)
+    assert (directory / 'original.rs').read_bytes() == source.encode()
+    assert b'function `unused` is never used' not in checked.stderr
+    with monkeypatch.context() as patch:
+        patch.setattr(subprocess, 'Popen', lambda *a, **k: pytest.fail('external tool in owned lint phase'))
+        parser = Parser(source, rustc_check=checked)
+        parser.parse()
+        result = compile_rust(source, rustc_check=checked, target_triple=TARGET)
+        assert result.emit_object().startswith(b'\x7fELF')
+        assert result.external_rustc_lints.attributes == parser.crate_lint_attributes
+        assert result.external_rustc_lints.provenance == checked.provenance
+        assert result.external_rustc_lints.stderr == checked.stderr
+        for options in ({'edition': 2015}, {'target_triple': 'arm64-apple-darwin'}):
+            with pytest.raises(RustError):
+                compile_rust(source, rustc_check=checked, **options)
+        with pytest.raises(RustError, match='unchanged Rust source bytes'):
+            compile_rust(source + '\n', rustc_check=checked)
+
+
+@pytest.mark.integration
+@pytest.mark.xdist_group(name='rust-native-reference')
+@pytest.mark.pcc_gate(unavailable=ACTUAL_UNAVAILABLE)
 def test_actual_check_cannot_admit_other_lints_or_semantic_attributes(tmp_path, monkeypatch):
     from pcc.frontends.rust.lowering import Lowerer
     monkeypatch.setattr(Lowerer, 'lower', lambda *a: pytest.fail('unimplemented attribute reached IR'))
     for index, (prefix, message) in enumerate((
-            ('#![allow(dead_code)]', 'only missing_docs'),
+            ('#![warn(dead_code)]', 'only missing_docs'),
             ('#[allow(missing_docs)]', 'unsupported Rust attribute'),
             ('#![cfg_attr(not(any()), no_std)]', None))):
         source = prefix + '\n' + BODY
