@@ -25,6 +25,32 @@ def test_complete_original_package_and_license_are_locked_without_slices():
     }
 
 
+def test_internal_cpu_scalar_slice_proof_requires_exact_pinned_normal_sources():
+    from pcc.frontends.go.packages import parse_package
+    from pcc.frontends.go.slice_proof import bounded_static_option_builder, scalar_slice_owner_group
+    plan = json.loads((project.FIXTURE / "pcc-linux-amd64-math-bits-normal-plan.json").read_text())
+    package = plan["packages"]["internal/cpu"]
+    filenames = ["src/internal/cpu/" + name for name in package["files"]["go"]]
+    units = tuple((name, (project.FIXTURE / name).read_bytes().decode("utf-8")) for name in filenames)
+    hashes = project.internal_cpu_scalar_slice_proof_request(units)
+    assert hashes == {name: plan["files"][name][1] for name in filenames}
+    assert project.internal_cpu_scalar_slice_proof_request(tuple(reversed(units))) == hashes
+    proof = scalar_slice_owner_group(parse_package(units, require_main=False))
+    assert proof is not None and set(proof) == {"DataCacheSizes", "getDataCacheSizesIntel", "getDataCacheSizesAMD"}
+    catalog = bounded_static_option_builder(parse_package(units, require_main=False),
+                                            "doinit", "options", "getGOAMD64level")
+    assert catalog is not None
+    assert catalog.record == "option" and catalog.initial_count == 8
+    assert catalog.thresholds == ((2, 5), (3, 5), (4, 5))
+    assert catalog.capacity == 23 and [catalog.count_at(level) for level in (1, 2, 3, 4)] == [23, 18, 13, 8]
+    assert catalog.unbound_exports == ("X86",)
+    assert len(catalog.feature_fields) == 23
+    for bad in (units[:-1], units + units[:1], ((units[0][0], units[0][1] + "\n"), *units[1:]),
+                (("foreign.go", units[0][1]), *units[1:])):
+        with pytest.raises(ValueError, match="exact original normal source selection"):
+            project.internal_cpu_scalar_slice_proof_request(bad)
+
+
 def test_normal_build_and_both_test_packages_retain_runtime_semantics():
     lock, files = project.load_inputs()
     assert project.NORMAL == ("bits.go", "bits_errors.go", "bits_tables.go")

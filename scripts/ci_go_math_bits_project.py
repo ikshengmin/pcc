@@ -267,9 +267,28 @@ def parse_first_bound_test_dependency(bindings, plan, project_files, generated):
     return {"status": "PARSED", "parsed": parsed, "claim": "root and first exact dependency syntax only"}
 
 
+# Exact ordinary internal/cpu unit identities from the checked go1.27.3
+# linux/amd64 normal plan. This opts only that instance into the existing
+# source-semantic owner proof, not a native slice ABI or runtime admission.
+_CPU_SCALAR_SLICE_PROOF_INPUTS = {
+    "src/internal/cpu/cpu.go": "9af4310772f84d92f2a98e9f16e6553fdbefc4ce6286e0f508121e6c8819faf7",
+    "src/internal/cpu/cpu_x86.go": "395ce0d3004df63df376585519bc1b46303b206415c1915ab80b7bead155e26a",
+    "src/internal/cpu/cpu_x86_other.go": "f24c84fc53bb2b8b067fdb462d6ac56594c371163527fba998f45c0f65c0c2f9",
+    "src/internal/cpu/datacache_x86.go": "bbd50f64070d9497f062de27710a17d1aead867054d7dd9143bf063cdcd4fbea",
+}
+
+
+def internal_cpu_scalar_slice_proof_request(units):
+    actual = {filename: sha256(text.encode("utf-8")) for filename, text in units}
+    if len(units) != len(actual) or actual != _CPU_SCALAR_SLICE_PROOF_INPUTS:
+        raise ValueError("internal/cpu scalar slice proof requires the exact original normal source selection")
+    return actual
+
+
 def analyze_bound_test_instances(bindings, plan, project_files, generated):
     from pcc.frontends.go.native_cpu import CPUID_PACKAGE, cpu_bindings_from_plan
     from pcc.frontends.go.packages import SourceInstance, analyze_source_instances
+    from pcc.frontends.go.slice_proof import StaticOptionCatalogRequest
     from pcc.frontends.go.source_plan import runtime_owner
     from pcc.frontends.go.syntax import GoDiagnostic
 
@@ -277,24 +296,36 @@ def analyze_bound_test_instances(bindings, plan, project_files, generated):
     suffix = " [" + root + "]"
     instances = {}
     native_objects = {}
+    source_proof_requests = {}
     for key, row in bindings.items():
         logical = "main" if key == root else key.removesuffix(suffix)
         units = () if runtime_owner(logical) else bound_test_units(
             key, row["sources"], plan, project_files, generated)
         owners = {}
+        catalogs = ()
         if key == CPUID_PACKAGE:
+            if logical != CPUID_PACKAGE or (plan.release, plan.target, plan.goamd64) != (RELEASE, "x86_64-unknown-linux-gnu", "v1"):
+                raise ValueError("internal/cpu source proof requires its exact normal target plan")
+            source_proof_requests[key] = {"scope": "strict source-only scalar slice owner proof request",
+                                          "source_sha256": internal_cpu_scalar_slice_proof_request(units)}
+            catalogs = (StaticOptionCatalogRequest("options", "doinit", "getGOAMD64level"),)
+            source_proof_requests[key]["static_option_catalog_requests"] = [
+                {"slot": request.slot, "builder": request.builder, "level": request.level}
+                for request in catalogs]
             owners = cpu_bindings_from_plan(plan)
             native_objects[key] = {name: {"symbol": owner.symbol, "object_sha256": owner.object_sha256}
                                    for name, owner in owners.items()}
-        instances[key] = SourceInstance(logical, units, row["imports"], owners)
+        instances[key] = SourceInstance(logical, units, row["imports"], owners,
+                                        static_option_catalogs=catalogs,
+                                        prove_scalar_slice_owners=key in source_proof_requests)
     try:
         result = analyze_source_instances(instances, main_instance=root, target_triple=plan.target)
     except GoDiagnostic as error:
         return {"status": "BLOCKED", "diagnostic": str(error), "filename": error.filename,
                 "line": error.line, "column": error.column, "code": error.code,
-                "verified_native_objects": native_objects}
+                "verified_native_objects": native_objects, "source_proof_requests": source_proof_requests}
     return {"status": "SOURCE_ANALYSIS_ONLY", "analyzed_instances": sorted(result),
-            "verified_native_objects": native_objects,
+            "verified_native_objects": native_objects, "source_proof_requests": source_proof_requests,
             "unbound_linkname_exports": {key: item.linkname_exports for key, item in result.items()
                                          if item.linkname_exports},
             "claim": "declared imports only; no runtime ABI or native-code admission"}

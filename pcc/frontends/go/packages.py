@@ -55,6 +55,7 @@ class SourceInstance:
     native_functions: dict = field(default_factory=dict)
     static_option_catalogs: tuple = ()
     bounded_byte_callers: tuple = ()
+    prove_scalar_slice_owners: bool = False
 
 
 def parse_package(units, *, require_main):
@@ -175,7 +176,8 @@ def _analyze_packages(packages, *, main_package, target_triple, standard_library
         analyzer = Analyzer(program, imports=imports, require_main=path == main_package,
                             package_path=None if path == main_package else path, generics=generics,
                             source_only=instances is not None,
-                            prove_scalar_slice_owners=prove_scalar_slice_owners,
+                            prove_scalar_slice_owners=(prove_scalar_slice_owners or
+                                (instances is not None and instance.prove_scalar_slice_owners)),
                             native_functions=instance.native_functions if instances is not None else None,
                             static_option_catalogs=instance.static_option_catalogs if instances is not None else (),
                             bounded_byte_callers=instance.bounded_byte_callers if instances is not None else ())
@@ -204,8 +206,10 @@ def _analyze_packages(packages, *, main_package, target_triple, standard_library
 
 def analyze_source_instances(instances, *, main_instance, target_triple, prove_scalar_slice_owners=False):
     """Owned semantic probe for an exact graph. Never emit IR or a binary."""
-    if not instances or any(type(instance) is not SourceInstance for instance in instances.values()):
-        raise ValueError("exact Go source instances are required")
+    if (not instances or type(prove_scalar_slice_owners) is not bool or
+            any(type(instance) is not SourceInstance or type(instance.prove_scalar_slice_owners) is not bool
+                for instance in instances.values())):
+        raise ValueError("exact Go source instances and scalar-slice proof requests are required")
     _, analyzed, _, _ = _analyze_packages({}, main_package=main_instance, target_triple=target_triple,
                                          instances=instances,
                                          prove_scalar_slice_owners=prove_scalar_slice_owners)

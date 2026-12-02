@@ -551,6 +551,25 @@ func main() {}
     with pytest.raises(GoDiagnostic, match="slice types require shared-runtime"):
         compile_go(text)
 
+    # Source-plan requests are exact per instance, never a global native ABI.
+    producer = text.replace("package main", "package a").replace("func main() {}", "")
+    root = SourceInstance("main", (("main.go", 'package main;import _ "a";import _ "b";func main(){}'),),
+                          {"a": "a", "b": "b"})
+    a = SourceInstance("a", (("a.go", producer),), {}, prove_scalar_slice_owners=True)
+    b = SourceInstance("b", (("b.go", producer.replace("package a", "package b")),), {})
+    graph = {"main": root, "a": a, "b": b}
+    with pytest.raises(GoDiagnostic, match="slice types require shared-runtime") as caught:
+        analyze_source_instances(graph, main_instance="main", target_triple=target)
+    assert caught.value.filename == "b.go"
+    from dataclasses import replace
+    graph["b"] = replace(b, prove_scalar_slice_owners=True)
+    result = analyze_source_instances(graph, main_instance="main", target_triple=target)
+    assert set(result) == {"main", "a", "b"}
+    assert all(result[key].functions["G"].scalar_slice_owner_proof.owner == "s" for key in ("a", "b"))
+    graph["b"] = replace(b, prove_scalar_slice_owners=1)
+    with pytest.raises(ValueError, match="exact Go source instances"):
+        analyze_source_instances(graph, main_instance="main", target_triple=target)
+
 
 def test_scalar_slice_probe_still_checks_append_element_and_forbids_unproved_users():
     from pcc.frontends.go.packages import SourceInstance, analyze_source_instances
