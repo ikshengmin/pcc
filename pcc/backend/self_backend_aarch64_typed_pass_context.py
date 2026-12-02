@@ -32,9 +32,15 @@ def _exact_host_headers(fragments, semantics, limit):
         return None
     headers = semantics.headers
     if (type(headers) is not CompilerIntArena or headers._address != 0
-            or type(headers._values) is not list or headers._length < limit * 4):
+            or headers._length < limit * 4):
         return None
-    return headers._values
+    if type(headers._values) is list:
+        return headers._values
+    if sys.implementation.name == "cpython":
+        from .self_backend_aarch64_host_flat_sequence import is_packed_host_lane
+        if is_packed_host_lane(headers._values):
+            return headers._values
+    return None
 
 
 class TypedPassContext:

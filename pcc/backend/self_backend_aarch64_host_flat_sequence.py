@@ -14,6 +14,7 @@ import sys
 if sys.implementation.name == "cpython":
 
     import re
+    from array import array
     from heapq import merge
 
     from . import BackendUnavailable
@@ -37,6 +38,44 @@ if sys.implementation.name == "cpython":
             getattr(owner, name, None) is original
             for owner, name, original in _CANONICAL_METHODS
         )
+
+    class PackedHostLane(array):
+        """Host-private signed64 lane storage with the arena's clear contract."""
+
+        def clear(self):
+            del self[:]
+
+    def is_packed_host_lane(values):
+        return (type(values) is PackedHostLane
+                and values.typecode == "q" and values.itemsize == 8)
+
+    def initialize_private_packed_lanes(fragments):
+        # Only the fresh source-owned factory invokes this. Empty lists have
+        # no materialized values or aliases; all three backings are allocated
+        # before publication. Failed allocation leaves every owner unchanged.
+        from .self_backend_aarch64_fragments import AArch64EmissionFragments
+        if (type(fragments) is not AArch64EmissionFragments
+                or fragments.closed or not flat_methods_stable()):
+            return False
+        semantics = fragments.semantics
+        if (type(semantics) is not AArch64InstructionSemantics
+                or semantics.closed or semantics.verify_each):
+            return False
+        owners = (fragments.records, semantics.headers, semantics.tokens)
+        for a in owners:
+            if (type(a) is not CompilerIntArena or a._address != 0
+                    or a._closed or type(a._values) is not list
+                    or a._length != 0 or a._values):
+                return False
+        try:
+            packed = [PackedHostLane("q") for _ in owners]
+        except MemoryError:
+            return False
+        if not all(is_packed_host_lane(a) for a in packed):
+            return False
+        for owner, values in zip(owners, packed):
+            owner._values = values
+        return True
 
     class FlatReference:
         def __init__(self, owner, revision, generation, record_limit, ids, checked):
@@ -88,7 +127,7 @@ if sys.implementation.name == "cpython":
                 if (
                     type(a) is not CompilerIntArena
                     or a._address != 0
-                    or type(a._values) is not list
+                    or (type(a._values) is not list and not is_packed_host_lane(a._values))
                     or a._length != len(a._values)
                 ):
                     raise EncodeError("flat sequence requires exact host scalar lanes")
@@ -194,7 +233,8 @@ if sys.implementation.name == "cpython":
                     type(a) is not CompilerIntArena
                     or a._address != 0
                     or a._closed
-                    or type(a._values) is not list
+                    or (type(a._values) is not list
+                        and not (a is self.records and is_packed_host_lane(a._values)))
                     or a._length != len(a._values)
                 ):
                     raise EncodeError("flat staging arena invalid")

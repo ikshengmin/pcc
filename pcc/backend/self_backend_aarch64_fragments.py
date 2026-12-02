@@ -502,7 +502,12 @@ if sys.implementation.name == "cpython":
         "_append_record", "_require_open", "close",
     ))
     register_flat_methods(CompilerIntArena, (
-        "__init__", "__len__", "append", "get_unchecked", "extend_from", "truncate", "close",
+        "__init__", "__len__", "append", "append4", "extend_list", "get_unchecked",
+        "get4_unchecked", "extend_from", "truncate", "close",
     ))
     register_flat_methods(CompilerRecordSpanArena, ("length", "copy_ids", "append", "append_ids", "_root"))
-    register_flat_methods(AArch64InstructionSemantics, ("require_complete", "append_header", "append_token"))
+    register_flat_methods(AArch64InstructionSemantics, (
+        "require_complete", "append_header", "append_token", "append_unproven",
+        "require_header", "_validate_tokens",
+    ))
+    register_flat_methods(sys.modules[__name__], ("append_semantic_instruction",))

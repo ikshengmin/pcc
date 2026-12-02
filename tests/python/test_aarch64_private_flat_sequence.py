@@ -12,7 +12,8 @@ from pcc.backend import self_backend_aarch64_typed_cfg as cfg
 from pcc.backend.self_backend_aarch64_typed_pass_context import TypedPassContext
 from pcc.backend.self_backend_aarch64_window_mask import NecessaryWindowMask
 from pcc.backend.self_backend_value_arena import CompilerIntArena
-from pcc.backend.self_backend_aarch64_semantics import semantic_opcode_id
+from pcc.backend.self_backend_aarch64_semantics import semantic_opcode_id, semantic_immediate_token, semantic_immediate_value
+from pcc.backend.self_backend_aarch64_fragments import AArch64EmissionFragments
 
 
 @contextmanager
@@ -94,6 +95,7 @@ def test_single_flat_owner_alias_retire_and_stale_reference():
 
 
 def test_invalid_commit_and_sealed_owner_reject():
+    _assert_empty_atomic_initialization_and_wide_values()
     with sink_scope() as sink:
         fill(sink);f=sink.fragments;owner=flat.FlatSequenceOwner(f,f.semantics,sink.module_span);a=owner.current
         for wrong in ([-1],[10**9]):
@@ -125,6 +127,10 @@ def test_positive_private_stack_and_close_does_not_clear_old_owner():
 
 @pytest.mark.parametrize("reason",["public","debug","observer","no_change"])
 def test_private_admission_denied_keeps_original_span(monkeypatch,reason):
+    cases={"public":("nonempty","foreign"),"debug":("debug",),"observer":("observer",),"no_change":("allocate",)}
+    for case in cases[reason]:
+        with monkeypatch.context() as isolated:
+            _assert_initial_rejection_preserves_all_backings(isolated,case)
     with sink_scope() as sink:
         fill(sink,rewrite=reason!="no_change");f=sink.fragments;span=sink.module_span
         cap=permit(sink);mask=NecessaryWindowMask()
@@ -139,6 +145,8 @@ def test_private_admission_denied_keeps_original_span(monkeypatch,reason):
 
 
 def test_full_static_private_pipeline_matches_ordinary_module():
+    _assert_full_packed_producer_and_canonical_no_change_parity(True)
+    _assert_full_packed_producer_and_canonical_no_change_parity(False)
     states=[]
     for private in (False,True):
         with sink_scope() as sink:
@@ -196,3 +204,71 @@ def test_sparse_pair_malformed_barrier_error_exact(begin):
                     pair.pair_adjacent_aarch64_64bit_memory_ops_records(ctx,ctx.read_span(span))
             errors.append(str(error.value))
     assert errors[0]==errors[1]
+
+
+def lanes(f):
+    return (f.records,f.semantics.headers,f.semantics.tokens)
+
+def _assert_empty_atomic_initialization_and_wide_values():
+    f=AArch64EmissionFragments(capture_semantics=True)
+    try:
+        assert flat.initialize_private_packed_lanes(f)
+        for a in lanes(f):
+            assert flat.is_packed_host_lane(a._values)
+            assert a._length==len(a._values)==0
+            values=[-(1<<63),(1<<63)-1,4294967295,-1]
+            a.extend_list(values)
+            before=len(a)
+            with pytest.raises(OverflowError):a.append4(4,5,1<<63,6)
+            a.truncate(before)
+            assert a.diagnostic_values()==values
+            a.clear()
+            assert len(a._values)==0
+        for value in (-(1<<63),(1<<63)-1,(1<<64)-1,-((1<<64)-1)):
+            token=semantic_immediate_token(value)
+            assert semantic_immediate_value(token)==value
+            f.semantics.append_token(token.first,token.second,token.third,token.fourth)
+    finally:f.close()
+
+def _assert_initial_rejection_preserves_all_backings(monkeypatch,case):
+    f=AArch64EmissionFragments(capture_semantics=True)
+    try:
+        if case=="nonempty":f.records.append(9)
+        if case=="debug":f.semantics.verify_each=True
+        if case=="foreign":f.records._values=type("CustomList",(list,),{})()
+        if case=="observer":monkeypatch.setattr(CompilerIntArena,"append4",lambda *a:None)
+        if case=="allocate":
+            class FailingLane(flat.PackedHostLane):
+                count=0
+                def __new__(cls,*args):
+                    cls.count+=1
+                    if cls.count==2:raise MemoryError("test")
+                    return super().__new__(cls,*args)
+            monkeypatch.setattr(flat,"PackedHostLane",FailingLane)
+        before=[a._values for a in lanes(f)]
+        assert not flat.initialize_private_packed_lanes(f)
+        assert all(a._values is p for a,p in zip(lanes(f),before))
+    finally:f.close()
+
+def _assert_full_packed_producer_and_canonical_no_change_parity(rewrite):
+    states=[]
+    for packed in (False,True):
+        mem.begin_direct_instruction_capture(capture_semantics=True)
+        sink=arm._NativeAArch64Emission(optimize=True,owned_stack_windows=True)
+        try:
+            f=sink.fragments
+            if packed:assert flat.initialize_private_packed_lanes(f)
+            sink.append_code_directive(arm.EMISSION_DIRECTIVE_TEXT_SECTION)
+            fill(sink,rewrite=rewrite)
+            if packed:
+                assert all(flat.is_packed_host_lane(a._values) for a in lanes(f))
+                sink._owns_window_mask=True
+                sink._span_owner_transfer=permit(sink)
+                sink._peephole_boundary_retirement=pee._PeepholeBoundaryRetirement(f)
+            sink.finish_optimized_instructions(set(),[])
+            assert f.closed
+            states.append(physical_state(sink))
+        finally:
+            sink.close()
+            mem.end_direct_instruction_capture()
+    assert states[0]==states[1]

@@ -222,7 +222,13 @@ def _owned_publish_semantics_can_retire(sink, phase_timing) -> bool:
     if type(semantics) is not AArch64InstructionSemantics:
         return False
     for arena in (semantics.headers, semantics.tokens):
-        if type(arena) is not CompilerIntArena or arena._address != 0 or type(arena._values) is not list:
+        if type(arena) is not CompilerIntArena or arena._address != 0:
+            return False
+        if sys.implementation.name == "cpython":
+            from .self_backend_aarch64_host_flat_sequence import is_packed_host_lane
+            if is_packed_host_lane(arena._values):
+                continue
+        if type(arena._values) is not list:
             return False
         # Releasing user-defined integer subclasses can run finalizers. This
         # bounded host-only scan excludes that observable lifecycle change.
@@ -1185,6 +1191,9 @@ def _emit_prepared_aarch64_darwin_lines(
                     native_sink._span_owner_transfer = _SpanOwnerTransfer(native_sink.fragments.spans)
                     if sys.implementation.name == "cpython":
                         native_sink._span_owner_transfer.flat_sequence = native_sink._owns_window_mask
+                        if native_sink._span_owner_transfer.flat_sequence:
+                            from .self_backend_aarch64_host_flat_sequence import initialize_private_packed_lanes
+                            initialize_private_packed_lanes(native_sink.fragments)
                     native_sink._peephole_boundary_retirement = _PeepholeBoundaryRetirement(native_sink.fragments)
             return _emit_prepared_aarch64_darwin_lines_active(
                 prepared,
@@ -4002,8 +4011,11 @@ if sys.implementation.name == "cpython":
     from .self_backend_aarch64_host_flat_sequence import register_flat_methods
     register_flat_methods(_NativeAArch64Emission, (
         "__init__", "finish_optimized_instructions", "publish_fragment", "close",
+        "_capture_direct_host", "_capture_line", "_capture_event", "append",
+        "append_empty", "append_label", "append_code_directive",
     ))
     register_flat_methods(sys.modules[__name__], (
         "_emit_prepared_aarch64_darwin_lines_active",
         "_emit_prepared_aarch64_darwin_lines", "emit_aarch64_darwin_indexed_transport",
+        "append_copied_semantic_instruction", "append_semantic_event",
     ))

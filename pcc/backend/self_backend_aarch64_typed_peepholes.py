@@ -233,8 +233,13 @@ def _retire_owned_peephole_span(fragments, span, permission, phase_timing, run_k
         return span
     for arena in (old.nodes, old.spans, old.runs, fragments.records):
         if (type(arena) is not CompilerIntArena or arena._address != 0
-                or arena._closed or type(arena._values) is not list
-                or arena._length != len(arena._values)):
+                or arena._closed or arena._length != len(arena._values)):
+            return span
+        if type(arena._values) is not list:
+            if sys.implementation.name == "cpython":
+                from .self_backend_aarch64_host_flat_sequence import is_packed_host_lane
+                if arena is fragments.records and is_packed_host_lane(arena._values):
+                    continue
             return span
     if span.first < 0 or span.first >= old.spans._length // 2:
         return span
