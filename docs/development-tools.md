@@ -10,6 +10,39 @@ the needed boundary. Reusable probes belong in `scripts/` with focused tests;
 keep one-run scratch out of the repository root and source collection paths.
 Performance/build runs follow [validation-workflow.md](validation-workflow.md).
 
+## Cross-platform runtime optimization parity
+
+Run `python scripts/pcc_runtime_report.py --format json` (or `--format text`)
+to inspect the current source-policy matrix for Linux x64, Linux ARM64,
+macOS ARM64 and Windows x64. The source report intentionally records artifact
+emission as unknown, native correctness and benchmarks as not run. It reports
+one current collector; retired labels are not selectors.
+
+For every optimization, maintain an evidence chain before calling a target
+qualified:
+
+1. Identify the actual target selector, default and source owner (including
+   `pcc/frontends/python/owned_runtime_build.py` and the relevant backend or
+   runtime implementation). Record target and source codegen checksum; a
+   common source owner is not proof of identical machine code.
+2. Build with the normal owned target path and record compiler identity,
+   archive provenance, exact candidate/baseline inputs, artifact hash and
+   emitted instruction/ABI proof. Refusal or missing receipt remains unknown,
+   not a successful emission. Never substitute a foreign-host execution.
+3. Run native semantics and negative controls on that target using the admitted
+   artifacts and no-libpython/ownership gates. Preserve failures and unrun
+   coverage; cross-target object emission is not native execution.
+4. Measure same-input, same-target, same-machine alternating baseline/candidate
+   pairs (at least five, with duplicate-baseline controls). Record CPU, wall,
+   RSS, and workload-specific throughput/tail latency; compare only matched
+   configurations. A diagnostic sampler or foreign compiler is separate from
+   production benchmark evidence. Follow [validation-workflow.md](validation-workflow.md).
+5. Record missed/disabled reason explicitly. A platform ABI difference
+   (register names, kernel event layout, clock API) need not be eliminated;
+   an unsupported optimization or missing evidence is a separate parity gap.
+   Update the existing report's source selectors when they change, and retain
+   actual receipts separately. Do not infer a speedup from source presence.
+
 | Tool | Use it for |
 |---|---|
 | `scripts/bootstrap.py` | The three-stage self-host build (`pcc0 -> pcc1 -> pcc2 -> pcc3`): pure Python, no shell. Owned `self` backend only: the LLVM oracle route was removed with the llvmlite dependency, so `--backend llvm` fails closed. Runs each stage under the process-tree guard (Job-object supervisor on Windows), executes the freshly built compiler natively (gate + refcount-provenance smoke), and requires `pcc2`/`pcc3` byte identity on every format -- there is no metadata-normalized acceptance path. |
