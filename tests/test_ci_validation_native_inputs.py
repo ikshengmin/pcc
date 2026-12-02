@@ -19,14 +19,14 @@ def environment():
             'GITHUB_SHA': COMMIT}
 
 
-def prepare(product, monkeypatch):
-    directory, root, manifest, originals = product()
+def prepare(product, monkeypatch, platform='linux-x86_64'):
+    directory, root, manifest, originals = product(platform)
     checked = []
-    monkeypatch.setattr(native.bundle, 'host_platform', lambda: 'linux-x86_64')
+    monkeypatch.setattr(native.bundle, 'host_platform', lambda: platform)
     monkeypatch.setattr(native, 'source_identity', lambda: copy.deepcopy(manifest['source']))
     def verify(archive):
         checked.append(archive)
-        return archive, {'target_triple': 'x86_64-unknown-linux-gnu'}
+        return archive, {'target_triple': native.bundle.PLATFORMS[platform]['target']}
     monkeypatch.setattr(native, 'verify_runtime', verify)
     return directory, root, manifest, originals, checked
 
@@ -95,11 +95,19 @@ def test_shared_darwin_source_owner_preserves_linux_stage1_contract(tmp_path, mo
         dict(domain='shared', lane='ordinary', nodeid=handoff_node,
              platforms=['macos-arm64'], tools={'macos-arm64': []})]
     assert owners.additional_campaigns(['shared'], manifest) == [
+        dict(domain='shared', lane='integration', platform='macos-arm64', runner='macos-15'),
         dict(domain='shared', lane='ordinary', platform='macos-arm64', runner='macos-15')]
+    integration_rules = [rule for rule in manifest['overrides'] if rule['domain'] == 'shared'
+                         and rule['lane'] == 'integration' and 'macos-arm64' in rule['platforms']]
+    from scripts.ci_validation_run import SHARED_MACOS_PACKED_LINK_NODES
+    assert {rule['nodeid'] for rule in integration_rules} == set(SHARED_MACOS_PACKED_LINK_NODES)
+    assert all(rule['platforms'] == ['linux-x86_64', 'macos-arm64']
+               and rule['tools'] == {'linux-x86_64': [], 'macos-arm64': []}
+               for rule in integration_rules)
     for lane in planner.LANES:
         assert planner.requires_native_inputs('shared', lane)
         assert planner.requires_native_inputs('shared', lane, platform='linux-x86_64')
-        assert not planner.requires_native_inputs('shared', lane, platform='macos-arm64')
+        assert planner.requires_native_inputs('shared', lane, platform='macos-arm64') is (lane == 'integration')
     with pytest.raises(FileNotFoundError):
         coverage.native_evidence(tmp_path, {}, 'shared', 'ordinary', 'linux-x86_64', {})
     coverage.native_evidence(tmp_path, {}, 'shared', 'ordinary', 'macos-arm64', {})
@@ -112,6 +120,39 @@ def test_shared_darwin_source_owner_preserves_linux_stage1_contract(tmp_path, mo
     monkeypatch.setattr(native.bundle, 'import_bundle', lambda *a: pytest.fail('Darwin admitted Linux bundle'))
     with pytest.raises(ValueError, match='source native inputs require Linux x86-64'):
         native.admit(tmp_path, tmp_path, domain='shared', lane='ordinary', environ={})
+
+
+def test_shared_darwin_integration_admits_exact_same_run_native_bundle(product, monkeypatch):
+    directory, root, manifest, originals, checked = prepare(product, monkeypatch, 'macos-arm64')
+    state, updates = native.admit(root, directory, domain='shared', lane='integration',
+                                  platform='macos-arm64', environ=environment())
+    assert state['platform'] == 'macos-arm64'
+    assert updates['PCC_CURRENT_PCC1'] == str(root / manifest['paths']['compiler'])
+    assert updates['PCC_PLATFORM_TEST_COMPILER'] == updates['PCC_CURRENT_PCC1']
+    assert updates['PCC_RUNTIME_ARCHIVE'] == updates['PCC_THREADED_RUNTIME_ARCHIVE'] == str(root / manifest['paths']['runtime'])
+    assert updates['PCC_NO_AUTO_PCC1'] == updates['PCC_TEST_NO_NATIVE_PROVISIONING'] == '1'
+    assert 'PCC_TEST_COMPILER' not in updates
+    assert all((root / name).read_bytes() == data for name, data in originals.items())
+    assert native.verify_after(root, state) == state
+    assert checked == [root / manifest['paths']['runtime']] * 2
+    monkeypatch.setattr(native.bundle, 'host_platform', lambda: 'linux-x86_64')
+    with pytest.raises(ValueError, match='platform changed'):
+        native.verify_after(root, state)
+
+
+def test_shared_darwin_integration_rejects_foreign_or_missing_bundle(product, monkeypatch):
+    directory, root, manifest, originals, checked = prepare(product, monkeypatch)
+    with pytest.raises(ValueError, match='require macOS arm64'):
+        native.admit(root, directory, domain='shared', lane='integration',
+                     platform='macos-arm64', environ=environment())
+    monkeypatch.setattr(native.bundle, 'host_platform', lambda: 'macos-arm64')
+    with pytest.raises(ValueError, match='explicit same-run Stage1 bundle'):
+        native.admit(root, None, domain='shared', lane='integration',
+                     platform='macos-arm64', environ=environment())
+    with pytest.raises(ValueError, match='platform'):
+        native.admit(root, directory, domain='shared', lane='integration',
+                     platform='macos-arm64', environ=environment())
+    assert not checked
 
 
 def test_rust_runtime_consumer_cannot_inherit_a_forced_compiler(tmp_path, monkeypatch):

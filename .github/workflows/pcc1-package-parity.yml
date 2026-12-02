@@ -625,6 +625,10 @@ jobs:
       source: ${{ steps.select.outputs.source }}
       source_platform: ${{ steps.select.outputs.source_platform }}
       matrix_platform: ${{ steps.select.outputs.matrix_platform }}
+      source_platform_host: ${{ steps.select.outputs.source_platform_host }}
+      matrix_platform_host: ${{ steps.select.outputs.matrix_platform_host }}
+      source_platform_native: ${{ steps.select.outputs.source_platform_native }}
+      matrix_platform_native: ${{ steps.select.outputs.matrix_platform_native }}
       cpp_platform: ${{ steps.select.outputs.cpp_platform }}
       matrix: ${{ steps.select.outputs.matrix }}
       source_independent: ${{ steps.select.outputs.source_independent }}
@@ -848,12 +852,12 @@ jobs:
   source-platform-validation:
     name: Source / ${{ matrix.domain }} / ${{ matrix.lane }} / ${{ matrix.platform }}
     needs: validation-plan
-    if: ${{ needs.validation-plan.outputs.source_platform == 'true' }}
+    if: ${{ needs.validation-plan.outputs.source_platform_host == 'true' }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.validation-plan.outputs.matrix_platform) }}
+      matrix: ${{ fromJSON(needs.validation-plan.outputs.matrix_platform_host) }}
     env:
       PCC_NO_AUTO_PCC1: "1"
       PCC_TEST_NO_NATIVE_PROVISIONING: "1"
@@ -917,9 +921,94 @@ jobs:
             ${{ runner.temp }}/source-validation/batch-*/outcomes.json
             ${{ runner.temp }}/source-validation/batch-*/inventory/*.json
 
+
+  source-platform-native-validation:
+    name: Source / ${{ matrix.domain }} / ${{ matrix.lane }} / ${{ matrix.platform }}
+    needs: [validation-plan, pcc1-package-parity]
+    # Only this exact Darwin integration owner waits for the Mac Stage1 bundle.
+    # A later unrelated Mac producer gate cannot suppress already exported input.
+    if: ${{ !cancelled() && needs.validation-plan.result == 'success' && needs.validation-plan.outputs.source_platform_native == 'true' }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.validation-plan.outputs.matrix_platform_native) }}
+    env:
+      PCC_NO_AUTO_PCC1: "1"
+      PCC_TEST_NO_NATIVE_PROVISIONING: "1"
+      PCC_PYTEST_AUTO_CLEAN: "0"
+      PYTEST_ADDOPTS: ""
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/projects/nginx-1.28.3/
+      - uses: actions/setup-python@v6
+        with:
+          python-version-file: .python-version
+      - uses: astral-sh/setup-uv@v7
+      - name: Install frozen host test dependencies only
+        run: uv sync --frozen --dev --no-install-project
+      - name: Install the pinned official Rust compiler and both checked targets
+        if: ${{ matrix.domain == 'rust' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v rustup
+          rustup toolchain install 1.91.1 --profile minimal \
+            --target x86_64-unknown-linux-gnu --target aarch64-apple-darwin
+          echo "PCC_CI_RUST_TOOLCHAIN=1.91.1" >> "$GITHUB_ENV"
+      - name: Bind actual PATH clang and available reference tools
+        run: uv run --frozen --no-sync python scripts/ci_validation_tools.py --domain "${{ matrix.domain }}" --out "$RUNNER_TEMP/reference-tools"
+      - name: Download this run attempt's Darwin Stage1 native inputs
+        id: source_macos_native_download
+        uses: actions/download-artifact@v7
+        with:
+          name: stage1-native-macos-arm64-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/source-native-input
+      - name: Execute exact source-platform native ownership partition
+        if: ${{ !cancelled() && steps.source_macos_native_download.outcome == 'success' }}
+        run: uv run --frozen --no-sync python scripts/ci_validation_run.py --platform "${{ matrix.platform }}" --domain "${{ matrix.domain }}" --lane "${{ matrix.lane }}" --stage1-bundle "$RUNNER_TEMP/source-native-input" --out "$RUNNER_TEMP/source-validation"
+      - name: Retain original node outcomes and platform evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: source-${{ matrix.domain }}-${{ matrix.lane }}-${{ matrix.platform }}-${{ github.sha }}-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: warn
+          path: |
+            ${{ runner.temp }}/source-validation
+            ${{ runner.temp }}/reference-tools
+      - name: Retain compact source coverage evidence without test binaries
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: coverage-${{ matrix.domain }}-${{ matrix.lane }}-${{ matrix.platform }}-${{ github.sha }}-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/source-validation/*.json
+            ${{ runner.temp }}/source-validation/collection-*/modules.json
+            ${{ runner.temp }}/source-validation/collection-*/result.json
+            ${{ runner.temp }}/source-validation/collection-*/live.jsonl
+            ${{ runner.temp }}/source-validation/collection-*/inventory/*.json
+            ${{ runner.temp }}/source-validation/batch-*/selection.json
+            ${{ runner.temp }}/source-validation/batch-*/result.json
+            ${{ runner.temp }}/source-validation/batch-*/live.jsonl
+            ${{ runner.temp }}/source-validation/batch-*/outcomes.json
+            ${{ runner.temp }}/source-validation/batch-*/inventory/*.json
+
   source-platform-coverage:
     name: Reconcile every planned source-platform obligation
-    needs: [validation-plan, source-validation, shared-source-validation, source-platform-validation]
+    needs: [validation-plan, source-validation, shared-source-validation, source-platform-validation, source-platform-native-validation]
     # Missing, failed, skipped or cancelled producers must not skip this gate.
     if: ${{ always() && (needs.validation-plan.result != 'success' || needs.validation-plan.outputs.source == 'true') }}
     runs-on: ubuntu-24.04
@@ -1823,7 +1912,7 @@ jobs:
 
   pcc1-package-parity:
     needs: validation-plan
-    if: ${{ needs.validation-plan.outputs.legacy == 'true' && (!inputs.full_chain || inputs.pytest_selection == 'not integration') }}
+    if: ${{ (needs.validation-plan.outputs.legacy == 'true' || needs.validation-plan.outputs.source_platform_native == 'true') && (!inputs.full_chain || inputs.pytest_selection == 'not integration') }}
     name: macOS arm64 native pcc1 and installed wheel
     runs-on: macos-15
     # 20 min runtime + up to 120 min Stage1 + the existing 60 min allowance
@@ -1903,13 +1992,13 @@ jobs:
       # immutable Stage1 bytes are admitted in place; no native provisioning.
       - name: Stage2 to Stage3 / single collector bootstrap owner
         id: bootstrap_owner
-        if: ${{ !cancelled() && steps.stage1_export.outcome == 'success' && (inputs.full_chain || inputs.pytest_selection != 'not integration') }}
+        if: ${{ !cancelled() && needs.validation-plan.outputs.legacy == 'true' && steps.stage1_export.outcome == 'success' && (inputs.full_chain || inputs.pytest_selection != 'not integration') }}
         env:
           PCC_PROFILE_COORDINATOR_MEMORY: "1"
         run: uv run --frozen --no-sync python scripts/ci_pytest_markers.py --marker integration --partition bootstrap --in-place --platform macos-arm64 --bundle build/stage1-native-export --out build/bootstrap-owner
 
       - name: Preserve platform-local bootstrap owner and consumed budget
-        if: ${{ !cancelled() && (steps.bootstrap_owner.outcome == 'success' || steps.bootstrap_owner.outcome == 'failure') }}
+        if: ${{ !cancelled() && needs.validation-plan.outputs.legacy == 'true' && (steps.bootstrap_owner.outcome == 'success' || steps.bootstrap_owner.outcome == 'failure') }}
         uses: actions/upload-artifact@v6
         with:
           name: bootstrap-owner-macos-arm64-${{ github.sha }}-${{ github.run_attempt }}
@@ -1918,7 +2007,7 @@ jobs:
           path: build/bootstrap-owner
 
       - name: Verify the new pcc1 on native prior worker shapes
-        if: ${{ !cancelled() && steps.mac_stage1.outcome == 'success' && steps.stage1_export.outcome == 'success' && steps.stage1_bundle.outcome == 'success' }}
+        if: ${{ !cancelled() && needs.validation-plan.outputs.legacy == 'true' && steps.mac_stage1.outcome == 'success' && steps.stage1_export.outcome == 'success' && steps.stage1_bundle.outcome == 'success' }}
         id: native_prior
         run: uv run --frozen --no-sync python scripts/ci_worker_size_prior_gate.py --out-dir build/worker-prior-gate --phase pcc1
 
@@ -1926,7 +2015,7 @@ jobs:
         id: bound_find
         # Prior retains its original budget and runs first. Its failure does
         # not suppress this separate shape qualification after Stage1 passes.
-        if: ${{ !cancelled() && steps.mac_stage1.outcome == 'success' }}
+        if: ${{ !cancelled() && needs.validation-plan.outputs.legacy == 'true' && steps.mac_stage1.outcome == 'success' }}
         timeout-minutes: 6
         env:
           PCC_TEST_NO_NATIVE_PROVISIONING: "1"
@@ -1971,7 +2060,7 @@ jobs:
             build/worker-prior-gate/**/*.xml
 
       - name: Build, install, and execute the native wheel
-        if: ${{ !cancelled() && steps.native_prior.outcome == 'success' && steps.bound_find.outcome == 'success' && steps.qualification_evidence.outcome == 'success' }}
+        if: ${{ !cancelled() && needs.validation-plan.outputs.legacy == 'true' && steps.native_prior.outcome == 'success' && steps.bound_find.outcome == 'success' && steps.qualification_evidence.outcome == 'success' }}
         id: native_wheel
         env:
           # Reuse only the same archive already qualified by Stage1 and the
@@ -1982,7 +2071,7 @@ jobs:
             tests/integration/test_uv_pcc_project_environment.py::test_uv_installed_pcc_and_pcc1_share_private_overlay
 
       - name: Run pcc1 package parity hard gate
-        if: ${{ !cancelled() && steps.native_wheel.outcome == 'success' }}
+        if: ${{ !cancelled() && needs.validation-plan.outputs.legacy == 'true' && steps.native_wheel.outcome == 'success' }}
         run: |
           env -u LC_ALL uv run pytest -x -q -n0 \
             tests/python/test_package_pcc1_parity_gate.py \
@@ -2287,7 +2376,7 @@ jobs:
 
   pcc-ab-qualification:
     name: Check explicit A/B source selectors and original owner prerequisites
-    needs: [validation-plan, source-validation, shared-source-validation, source-platform-validation, source-platform-coverage, numpy-source-frontier, orjson-source-frontier, ci-plan, macos-pcc0-regressions, macos-pcc0-float-doc-regressions, macos-pcc0-indexed-split, worker-prior-preflight, windows-rss-publication, other-platform-native-wheel, pcc1-package-parity, pytest-markers, cpp17]
+    needs: [validation-plan, source-validation, shared-source-validation, source-platform-validation, source-platform-native-validation, source-platform-coverage, numpy-source-frontier, orjson-source-frontier, ci-plan, macos-pcc0-regressions, macos-pcc0-float-doc-regressions, macos-pcc0-indexed-split, worker-prior-preflight, windows-rss-publication, other-platform-native-wheel, pcc1-package-parity, pytest-markers, cpp17]
     if: ${{ always() && !cancelled() && github.event_name == 'workflow_dispatch' && inputs.performance_ab }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -2316,7 +2405,7 @@ jobs:
 
   pcc-compile-ab:
     name: Bounded qualified compile and full-stage A/B
-    needs: [validation-plan, source-validation, shared-source-validation, source-platform-validation, source-platform-coverage, numpy-source-frontier, orjson-source-frontier, ci-plan, macos-pcc0-regressions, macos-pcc0-float-doc-regressions, macos-pcc0-indexed-split, worker-prior-preflight, windows-rss-publication, other-platform-native-wheel, pcc1-package-parity, pytest-markers, cpp17, pcc-ab-qualification]
+    needs: [validation-plan, source-validation, shared-source-validation, source-platform-validation, source-platform-native-validation, source-platform-coverage, numpy-source-frontier, orjson-source-frontier, ci-plan, macos-pcc0-regressions, macos-pcc0-float-doc-regressions, macos-pcc0-indexed-split, worker-prior-preflight, windows-rss-publication, other-platform-native-wheel, pcc1-package-parity, pytest-markers, cpp17, pcc-ab-qualification]
     if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.performance_ab && needs.pcc-ab-qualification.result == 'success' }}
     runs-on: macos-15
     # Identical 200-minute ceiling; one absolute deadline includes setup,

@@ -113,6 +113,29 @@ def test_workflow_opt_in_is_false_and_all_original_dependencies_are_preserved():
         assert "github.event_name == 'workflow_dispatch' && inputs.performance_ab" in job
         assert "continue-on-error" not in job
     assert "needs.pcc-ab-qualification.result == 'success'" in workflow_job("pcc-compile-ab")
+    assert "source-platform-native-validation" in gate.ORIGINAL_JOBS
+
+
+@pytest.mark.parametrize("result", [None, "failure", "skipped", "cancelled"])
+def test_native_source_owner_is_a_mandatory_ab_prerequisite(tmp_path, monkeypatch, result):
+    selected = {"current": "exact-selector"}
+    monkeypatch.setattr(gate, "current_selection", lambda: selected)
+    needs = {name: {"result": "success"} for name in gate.ORIGINAL_JOBS}
+    owner = "source-platform-native-validation"
+    assert owner in needs
+    if result is None:
+        del needs[owner]
+    else:
+        needs[owner] = {"result": result}
+    monkeypatch.setenv("PCC_AB_NEEDS", json.dumps(needs))
+    output = tmp_path / "request.json"
+    with pytest.raises(ValueError, match="original qualification dependency failed or skipped"):
+        gate.write_request(output)
+    assert not output.exists()
+    needs[owner] = {"result": "success"}
+    monkeypatch.setenv("PCC_AB_NEEDS", json.dumps(needs))
+    gate.write_request(output)
+    assert json.loads(output.read_text()) == {"schema": "pcc.ci-ab-request.v1", **selected}
 
 
 def test_concurrency_routes_only_explicit_ab_to_the_existing_initial_push_group():

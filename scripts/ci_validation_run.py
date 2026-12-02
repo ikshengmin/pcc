@@ -347,6 +347,12 @@ SHARED_SINGLETON_NODES = {
 }
 
 
+SHARED_MACOS_PACKED_LINK_NODES = (
+    "tests/python/test_native_object_fastpath.py::test_packed_relocation_native_link_executes_under_all_collectors[pcc0]",
+    "tests/python/test_native_object_fastpath.py::test_packed_relocation_native_link_executes_under_all_collectors[pcc1]",
+)
+
+
 def campaign_batches(rows, domain, lane, *, resource_groups=(), compile_files=(), platform=None):
     """Schedule only explicitly independent native compiler witnesses separately."""
     plan = batches(rows, lane, resource_groups=resource_groups, compile_files=compile_files)
@@ -358,6 +364,16 @@ def campaign_batches(rows, domain, lane, *, resource_groups=(), compile_files=()
                 {row["canonical_nodeid"] for row in witnesses} != singleton_ids or
                 any(row["groups"] for row in witnesses)):
             raise ValueError("shared singleton owner inventory changed")
+    elif domain == "shared" and platform == "macos-arm64" and lane == "integration":
+        singleton_ids = set(SHARED_MACOS_PACKED_LINK_NODES)
+        witnesses = [row for row in rows if row["lane"] == lane
+                     and row["canonical_nodeid"] in singleton_ids]
+        if (len(witnesses) != len(singleton_ids) or
+                {row["canonical_nodeid"] for row in witnesses} != singleton_ids or
+                any(row["groups"] for row in witnesses) or
+                any(row["lane"] == lane and row["selected_by_repository"]
+                    and row["canonical_nodeid"] not in singleton_ids for row in rows)):
+            raise ValueError("Darwin packed-link owner inventory changed")
     elif domain == "ci-contracts" and lane == "integration":
         singleton_ids = set(CI_CONTRACT_INTEGRATION_SINGLETON_NODES)
         singleton_files = {node.split("::", 1)[0] for node in singleton_ids}
@@ -396,6 +412,11 @@ def campaign_batch_workers(batch, domain, lane, compile_files, compile_workers, 
             batch[0]["canonical_nodeid"] in SHARED_SINGLETON_NODES.get(lane, ())):
         if not 1 <= compile_workers < DEFAULT_WORKERS:
             raise ValueError("shared singleton requires compile-worker policy")
+        return compile_workers
+    if (domain == "shared" and platform == "macos-arm64" and lane == "integration"
+            and len(batch) == 1 and batch[0]["canonical_nodeid"] in SHARED_MACOS_PACKED_LINK_NODES):
+        if not 1 <= compile_workers < DEFAULT_WORKERS:
+            raise ValueError("Darwin packed-link singleton requires compile-worker policy")
         return compile_workers
     if (domain == "ci-contracts" and lane == "integration" and len(batch) == 1 and
             batch[0]["canonical_nodeid"] in CI_CONTRACT_INTEGRATION_SINGLETON_NODES):
@@ -669,7 +690,7 @@ def run(args):
         if (ci_validation_native_inputs.requires_native_inputs(args.domain, args.lane, platform=platform)
                 or native_bundle is not None):
             native_inputs, native_updates = ci_validation_native_inputs.admit(
-                ROOT, native_bundle, domain=args.domain, lane=args.lane)
+                ROOT, native_bundle, domain=args.domain, lane=args.lane, platform=platform)
             receipt["native_inputs"] = native_inputs
             receipt["claim"] = ("bounded source tests retain explicit host-PCC/native-pcc1 ownership; "
                                 "admitted Stage1 inputs are not fixed-point or whole-project qualification")
@@ -679,7 +700,7 @@ def run(args):
         except ImportError:
             import ci_validation_java_managed as java_managed
         managed_dir = getattr(args, "java_managed_input", None)
-        needs_managed = java_managed.needed(args.domain, args.lane)
+        needs_managed = platform == "linux-x86_64" and java_managed.needed(args.domain, args.lane)
         if not needs_managed and managed_dir is not None:
             raise ValueError("unexpected Java managed artifact for this source partition")
         if needs_managed:

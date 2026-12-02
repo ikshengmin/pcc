@@ -87,7 +87,15 @@ def model(tmp_path, monkeypatch, *, owner_deselected=False, owned_lane='referenc
     plan = dict(schema=1, context=current, after=current['sha'], domains=[domain], source=True,
                 ownership_manifest_sha256=sha, matrix={'include': matrix}, source_independent=bool(independent),
                 matrix_independent={'include': independent}, source_native=bool(native), matrix_native={'include': native},
-                source_platform=True, matrix_platform={'include': extra})
+                source_platform=True, matrix_platform={'include': extra},
+                source_platform_host=bool([row for row in extra if not coverage.requires_native_inputs(
+                    row['domain'], row['lane'], platform=row['platform'])]),
+                matrix_platform_host={'include': [row for row in extra if not coverage.requires_native_inputs(
+                    row['domain'], row['lane'], platform=row['platform'])]},
+                source_platform_native=bool([row for row in extra if coverage.requires_native_inputs(
+                    row['domain'], row['lane'], platform=row['platform'])]),
+                matrix_platform_native={'include': [row for row in extra if coverage.requires_native_inputs(
+                    row['domain'], row['lane'], platform=row['platform'])]})
     plan_path = tmp_path / 'validation-plan.json'
     put(plan_path, plan)
     artifacts = tmp_path / 'artifacts'
@@ -413,7 +421,7 @@ def test_incomplete_or_forged_models_never_green(tmp_path, monkeypatch, fault):
     elif fault == 'forged-summary':
         mutate(batch / 'outcomes.json', lambda row: row['outcomes'][0].update(status='FORGED'))
     elif fault == 'native-missing':
-        monkeypatch.setattr(coverage, 'requires_native_inputs', lambda domain, lane: lane == 'integration')
+        monkeypatch.setattr(coverage, 'requires_native_inputs', lambda domain, lane, platform=None: lane == 'integration')
         mutate(data['plan'], lambda row: row.update(matrix_independent={'include': [x for x in row['matrix']['include'] if x['lane'] != 'integration']},
             matrix_native={'include': [{'domain': 'go', 'lane': 'integration'}]}, source_native=True))
     elif fault == 'native-unexpected':
@@ -425,6 +433,24 @@ def test_incomplete_or_forged_models_never_green(tmp_path, monkeypatch, fault):
     result = join(data)
     assert result['status'] == 'FAIL', (fault, result)
     assert result['errors'] or result['unresolved']
+
+
+def test_darwin_native_evidence_requires_explicit_platform_and_exact_lease(tmp_path):
+    current = dict(repository='example/pcc', sha='a' * 40, run_id='17', run_attempt='2')
+    state = dict(platform='macos-arm64', lease=dict(current, run_id=17, run_attempt=2,
+                 workflow='.github/workflows/pcc1-package-parity.yml'),
+                 owner='same_workflow_stage1_producer', source=dict(commit=current['sha'],
+                 clean_commit=True, source_sha256='f' * 64), manifest_sha256='e' * 64,
+                 bundle='/model/bundle', compiler='/model/pcc1',runtime='/model/runtime')
+    receipt = {'native_inputs': state}
+    for phase in ('before','after'):
+        put(tmp_path / ('native-inputs-' + phase + '.json'), state)
+    coverage.native_evidence(tmp_path, receipt, 'shared','integration','macos-arm64',current)
+    state['platform'] = 'linux-x86_64'
+    for phase in ('before','after'):
+        put(tmp_path / ('native-inputs-' + phase + '.json'), state)
+    with pytest.raises(ValueError, match='platform differs'):
+        coverage.native_evidence(tmp_path, receipt, 'shared','integration','macos-arm64',current)
 
 
 def test_missing_plan_and_artifacts_returns_diagnostic(tmp_path):

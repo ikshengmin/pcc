@@ -2240,3 +2240,35 @@ def test_cpp_integration_compile_worker_policy_rejects_invalid_owner_lists(extra
     else:
         with pytest.raises(ValueError, match=r"invalid C\+\+ integration"):
             run.campaign_compile_worker_policy(config, "cpp", "integration")
+
+
+@pytest.mark.parametrize("fault", (None, "missing", "extra", "group", "width"))
+def test_shared_darwin_packed_link_exact_singleton_inventory(fault):
+    authored = []
+    for node in run.SHARED_MACOS_PACKED_LINK_NODES:
+        file, name = node.split("::")
+        entry = row(file, 0, lane="integration")
+        entry.update(nodeid=node, canonical_nodeid=node, function=name.split("[")[0])
+        authored.append(entry)
+    unrelated = row(authored[0]["file"], 9, lane="integration", selected=False)
+    authored.append(unrelated)
+    if fault == "missing":
+        del authored[0]
+    elif fault == "extra":
+        unrelated["selected_by_repository"] = True
+    elif fault == "group":
+        authored[0]["groups"] = ["unexpected"]
+    def planned():
+        return run.campaign_batches(authored, "shared", "integration", platform="macos-arm64")
+    if fault in ("missing", "extra", "group"):
+        with pytest.raises(ValueError):
+            planned()
+    else:
+        batches = planned()
+        assert [[entry["canonical_nodeid"] for entry in batch] for batch in batches] == [[node] for node in run.SHARED_MACOS_PACKED_LINK_NODES]
+        for batch in batches:
+            if fault == "width":
+                with pytest.raises(ValueError, match="compile-worker policy"):
+                    run.campaign_batch_workers(batch, "shared", "integration", (), 6, platform="macos-arm64")
+            else:
+                assert run.campaign_batch_workers(batch, "shared", "integration", (), 2, platform="macos-arm64") == 2

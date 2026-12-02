@@ -68,6 +68,11 @@ def validate_plan(plan, manifest, manifest_sha, current):
     extra = owners.additional_campaigns(domains, manifest)
     require(plan.get('matrix_platform') == {'include': extra}
             and plan.get('source_platform') is bool(extra), 'platform matrix differs from tracked owners')
+    for field, predicate in (('host', False), ('native', True)):
+        rows = [row for row in extra if requires_native_inputs(
+            row['domain'], row['lane'], platform=row['platform']) is predicate]
+        require(plan.get('matrix_platform_' + field) == {'include': rows}
+                and plan.get('source_platform_' + field) is bool(rows), 'platform native/host matrix differs')
     return [dict(row, platform=manifest['default_platform']) for row in expected] + extra
 
 
@@ -154,8 +159,8 @@ def native_evidence(directory, receipt, domain, lane, platform, current):
     if not needed:
         require('native_inputs' not in receipt and not any(path.exists() for path in paths), 'unexpected native inputs')
         return
-    require(platform == 'linux-x86_64', 'native input owner must be Linux')
     state = read(paths[0])
+    require(state.get('platform', 'linux-x86_64') == platform, 'native input owner platform differs')
     require(state == read(paths[1]) == receipt.get('native_inputs'), 'native input closure missing/drifted')
     lease = dict(current, run_id=int(current['run_id']), run_attempt=int(current['run_attempt']),
                  workflow='.github/workflows/pcc1-package-parity.yml')
@@ -217,7 +222,11 @@ def campaign(artifact, item, manifest, manifest_sha, current, source, root):
     local = set(partition['local_nodeids'])
     selection = [dict(row, selected_by_repository=row['selected_by_repository'] and row['canonical_nodeid'] in local)
                  for row in rows]
-    batches = runner.campaign_batches(selection, domain, lane, resource_groups=resources, compile_files=compile_files)
+    # New Darwin native owner has its own exact singleton policy. The
+    # existing default/source-host campaigns retain their previous paths.
+    batch_platform = platform if domain == 'shared' and lane == 'integration' and platform == 'macos-arm64' else None
+    batches = runner.campaign_batches(selection, domain, lane, resource_groups=resources,
+                                      compile_files=compile_files, platform=batch_platform)
     plan = [[row['canonical_nodeid'] for row in batch] for batch in batches]
     require(read(directory / 'batch-plan.json') == plan, 'batch plan differs')
     require(sorted(path.name for path in directory.glob('batch-*') if path.is_dir())
@@ -229,7 +238,8 @@ def campaign(artifact, item, manifest, manifest_sha, current, source, root):
         live_host(path, HOSTS[platform])
         code = guard(path, (0, 1))
         files = {row['file'] for row in batch}
-        workers = runner.campaign_batch_workers(batch, domain, lane, compile_files, compile_workers)
+        workers = runner.campaign_batch_workers(batch, domain, lane, compile_files, compile_workers,
+                                                platform=batch_platform)
         require(sorted(item.name for item in (path / 'inventory').glob('*.json'))
                 == sorted(f'gw{worker}.json' for worker in range(workers)), 'exact worker inventories required')
         summary = runner.summarize_batch(path, expected, [row for row in rows if row['file'] in files],

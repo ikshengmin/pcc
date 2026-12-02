@@ -725,3 +725,28 @@ def test_exact_handoff_source_owner_transfers_only_the_darwin_closure():
     from scripts.ci_validation_plan import requires_native_inputs
     assert requires_native_inputs("shared", "ordinary", platform=LINUX)
     assert not requires_native_inputs("shared", "ordinary", platform=MAC)
+
+
+def test_packed_link_dual_owner_preserves_real_native_test_nodes():
+    actual, _ = owners.read_manifest(ROOT)
+    nodes = run.SHARED_MACOS_PACKED_LINK_NODES
+    module, function = nodes[0].split("::")
+    function = function.split("[")[0]
+    assert nodes == tuple(module + "::" + function + "[" + route + "]" for route in ("pcc0", "pcc1"))
+    source = ast.parse((ROOT / module).read_text())
+    witness = next(n for n in source.body if isinstance(n, ast.FunctionDef) and n.name == function)
+    assert [ast.unparse(mark) for mark in witness.decorator_list] == ["pytest.mark.integration"]
+    rules = [rule for rule in actual["overrides"] if rule["domain"] == "shared" and rule["lane"] == "integration"]
+    assert rules == [{"domain": "shared", "lane": "integration", "nodeid": node,
+                      "platforms": [LINUX, MAC], "tools": {LINUX: [], MAC: []}} for node in nodes]
+    scoped = dict(actual, overrides=rules)
+    authored = [dict(row(function, lane="integration"), file=module, nodeid=node, canonical_nodeid=node,
+                     reference_activity="internal") for node in nodes]
+    sibling = module + "::test_other"
+    authored.append(dict(row("test_other", lane="integration"), file=module, nodeid=sibling, canonical_nodeid=sibling))
+    frozen = copy.deepcopy(authored)
+    linux = owners.partition(authored, scoped, "shared", "integration", LINUX)
+    mac = owners.partition(authored, scoped, "shared", "integration", MAC, complete=False)
+    assert linux["local_nodeids"] == sorted([*nodes, sibling])
+    assert mac["local_nodeids"] == sorted(nodes)
+    assert authored == frozen

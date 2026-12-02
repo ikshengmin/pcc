@@ -43,7 +43,8 @@ DOMAINS = {"cpp", "rust", "java", "go", "shared", "ci-contracts"}
 LANES = {"ordinary", "integration", "reference"}
 ORIGINAL_JOBS = (
     "validation-plan", "source-validation", "shared-source-validation",
-    "source-platform-validation", "source-platform-coverage", "numpy-source-frontier",
+    "source-platform-validation", "source-platform-native-validation", "source-platform-coverage",
+    "numpy-source-frontier",
     "orjson-source-frontier", "ci-plan", "macos-pcc0-regressions",
     "macos-pcc0-float-doc-regressions", "macos-pcc0-indexed-split",
     "worker-prior-preflight", "windows-rss-publication", "other-platform-native-wheel",

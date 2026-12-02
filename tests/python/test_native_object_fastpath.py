@@ -780,15 +780,43 @@ main()
         assert result.stdout.strip() == "fixed-pco-reads-ok"
 
 
+_PACKED_RELOCATION_TARGET = "arm64-apple-darwin"
+
+
+def _packed_relocation_target_execution(host):
+    """Every supported host links Mach-O; only its real target host runs it."""
+    if host == _PACKED_RELOCATION_TARGET:
+        return True
+    if host in ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu",
+                "x86_64-pc-windows-msvc"):
+        return False
+    raise ValueError("unsupported host for packed relocation native linker")
+
+
+@pytest.mark.parametrize(("host", "executes"), [
+    ("arm64-apple-darwin", True),
+    ("x86_64-unknown-linux-gnu", False),
+    ("aarch64-unknown-linux-gnu", False),
+    ("x86_64-pc-windows-msvc", False),
+])
+def test_packed_relocation_target_execution_requires_exact_host(host, executes):
+    assert _packed_relocation_target_execution(host) is executes
+    with pytest.raises(ValueError, match="unsupported host"):
+        _packed_relocation_target_execution("x86_64-apple-darwin")
+
+
 @pytest.mark.integration
 def test_packed_relocation_native_link_executes_under_all_collectors(
     tmp_path, monkeypatch, python_program_compiler, pcc_runtime_archive,
 ):
     import os
     from pcc.backend import owned_link_driver
+    from pcc.frontends.python.pipeline_targets import host_target_triple
 
+    host = host_target_triple()
+    executes_target = _packed_relocation_target_execution(host)
     monkeypatch.setenv("PCC_PYTHON_IR_PASSES", "off")
-    linker = tmp_path / "native-linker"
+    linker = tmp_path / ("native-linker.exe" if sys.platform == "win32" else "native-linker")
     python_program_compiler(
         str(Path(owned_link_driver.__file__)), str(linker), backend="self",
         runtime_archive=str(pcc_runtime_archive),
@@ -829,6 +857,7 @@ def test_packed_relocation_native_link_executes_under_all_collectors(
                        section=("__DATA", "__data"), target_offset=0),
         ),
     )]))
+    observed_targets = []
     for case, first, second in (("branch", caller, helper),
                                 ("section-target", pointer_caller, pointer_data)):
         expected = link_executable([
@@ -840,14 +869,25 @@ def test_packed_relocation_native_link_executes_under_all_collectors(
             env = dict(os.environ, PATH="/nonexistent", PCC_GC_BACKEND=str(backend),
                        PCC_HOST_PYTHON="/usr/bin/false", PCC_HOST_PCC="/usr/bin/false")
             linked = subprocess.run(
-                [str(linker), "--out", str(output), "--native-object", str(first),
-                 "--native-object", str(second)],
+                [str(linker), "--target", _PACKED_RELOCATION_TARGET, "--out", str(output),
+                 "--native-object", str(first), "--native-object", str(second)],
                 env=env, capture_output=True, timeout=30,
             )
             assert linked.returncode == 0, (case, backend, linked.stdout, linked.stderr)
-            assert output.read_bytes() == expected, (case, backend)
-            executed = subprocess.run([str(output)], env=env, capture_output=True, timeout=10)
-            assert executed.returncode == 42, (case, backend, executed.stdout, executed.stderr)
+            actual = output.read_bytes()
+            assert actual == expected, (case, backend)
+            header = spec.MACH_HEADER_64.unpack(actual)
+            assert (header["magic"], header["cputype"], header["filetype"]) == (
+                spec.MH_MAGIC_64, spec.CPU_TYPE_ARM64, spec.MH_EXECUTE,
+            )
+            # A foreign executable is not a failed target program. The same
+            # original test node is independently required on Darwin ARM64,
+            # where both target images must execute successfully.
+            if executes_target:
+                executed = subprocess.run([str(output)], env=env, capture_output=True, timeout=10)
+                assert executed.returncode == 42, (case, backend, executed.stdout, executed.stderr)
+                observed_targets.append(case)
+    assert observed_targets == (["branch", "section-target"] if executes_target else [])
 
 
 def test_native_codec_stores_each_symbol_once_and_relocations_by_index() -> None:

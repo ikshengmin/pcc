@@ -54,10 +54,12 @@ def requires_native_inputs(domain, lane, *, platform=None):
     """Only these source owners consume the same-run Linux Stage1 inputs.
 
     A lane without an explicit platform is the original default campaign.
-    Additional owners run their own host-PCC source partition; they cannot
-    consume the Linux Stage1 compiler/runtime, including Rust's yyjson ABI
-    fixture and the shared domain's Linux native fixture requirements.
+    Additional owners never consume a foreign Stage1 compiler/runtime.
+    The exact Darwin shared integration owner requires its own same-run
+    Mac Stage1; all other additional owners remain host-PCC partitions.
     """
+    if platform == "macos-arm64":
+        return domain == "shared" and lane == "integration"
     if platform not in (None, "linux-x86_64"):
         return False
     if domain == "rust":
@@ -146,6 +148,9 @@ def select(changes, *, scope="auto", before=None, after=None, full_chain=False, 
     matrix = [{"domain": domain, "lane": lane} for domain in sorted(domains) for lane in LANES]
     manifest, manifest_digest = read_manifest(ROOT) if ownership_manifest is None else ownership_manifest
     platform_campaigns = additional_campaigns(sorted(domains), manifest)
+    platform_native = [row for row in platform_campaigns
+                       if requires_native_inputs(row["domain"], row["lane"], platform=row["platform"])]
+    platform_host = [row for row in platform_campaigns if row not in platform_native]
     independent = [row for row in matrix if not requires_native_inputs(**row)]
     native = [row for row in matrix if requires_native_inputs(**row)]
     # A frontend project may require Stage1 without owning legacy qualification.
@@ -156,6 +161,8 @@ def select(changes, *, scope="auto", before=None, after=None, full_chain=False, 
             "cpp_platform": "cpp" in domains, "source": bool(matrix), "matrix": {"include": matrix},
             "source_independent": bool(independent), "matrix_independent": {"include": independent},
             "source_platform": bool(platform_campaigns), "matrix_platform": {"include": platform_campaigns},
+            "source_platform_host": bool(platform_host), "matrix_platform_host": {"include": platform_host},
+            "source_platform_native": bool(platform_native), "matrix_platform_native": {"include": platform_native},
             "ownership_manifest_sha256": manifest_digest,
             "source_native": bool(native), "matrix_native": {"include": native},
             "native_stage1": bool(producers), "matrix_native_stage1": {"include": producers}}
@@ -274,7 +281,9 @@ def main():
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
         for key in ("legacy", "source", "cpp_platform", "matrix",
                     "source_independent", "matrix_independent", "source_native", "matrix_native",
-                    "native_stage1", "matrix_native_stage1", "source_platform", "matrix_platform"):
+                    "native_stage1", "matrix_native_stage1", "source_platform", "matrix_platform",
+                   "source_platform_host", "matrix_platform_host",
+                   "source_platform_native", "matrix_platform_native"):
             output.write(key + "=" + json.dumps(plan[key], separators=(",", ":")) + "\n")
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:

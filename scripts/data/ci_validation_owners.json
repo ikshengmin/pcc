@@ -403,6 +403,20 @@
     },
     {
       "domain": "shared",
+      "lane": "integration",
+      "nodeid": "tests/python/test_native_object_fastpath.py::test_packed_relocation_native_link_executes_under_all_collectors[pcc0]",
+      "platforms": ["linux-x86_64", "macos-arm64"],
+      "tools": {"linux-x86_64": [], "macos-arm64": []}
+    },
+    {
+      "domain": "shared",
+      "lane": "integration",
+      "nodeid": "tests/python/test_native_object_fastpath.py::test_packed_relocation_native_link_executes_under_all_collectors[pcc1]",
+      "platforms": ["linux-x86_64", "macos-arm64"],
+      "tools": {"linux-x86_64": [], "macos-arm64": []}
+    },
+    {
+      "domain": "shared",
       "lane": "ordinary",
       "nodeid": "tests/c/test_self_backend.py::test_self_backend_aarch64_aligned_fixed_block_simd_runtime",
       "platforms": ["macos-arm64"],

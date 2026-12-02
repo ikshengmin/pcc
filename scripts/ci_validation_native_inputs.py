@@ -31,17 +31,18 @@ def digest(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-def admit(root, directory, *, domain, lane, environ=None):
+def admit(root, directory, *, domain, lane, platform="linux-x86_64", environ=None):
     """Reuse strict transport admission, then expose only explicit fixture inputs.
 
     PCC_TEST_COMPILER is deliberately not set: the host-PCC source lane and its
     explicit module/pcc1 parameters must retain their distinct execution owners.
     """
     env = os.environ if environ is None else environ
-    if not requires_native_inputs(domain, lane) or directory is None:
+    if not requires_native_inputs(domain, lane, platform=platform) or directory is None:
         raise ValueError('native-dependent source validation requires an explicit same-run Stage1 bundle')
-    if bundle.host_platform() != 'linux-x86_64':
-        raise ValueError('source native inputs require Linux x86-64')
+    if bundle.host_platform() != platform:
+        raise ValueError('source native inputs require Linux x86-64' if platform == 'linux-x86_64'
+                         else 'source native inputs require macOS arm64')
     if any(env.get(name) for name in (
             'PCC_CURRENT_PCC1', 'PCC_TEST_COMPILER', 'PCC_PLATFORM_TEST_COMPILER', 'PCC_RUNTIME_ARCHIVE',
             'PCC_THREADED_RUNTIME_ARCHIVE', 'PCC_CI_STAGE1_MANIFEST',
@@ -56,7 +57,7 @@ def admit(root, directory, *, domain, lane, environ=None):
         raise ValueError('source native inputs require this clean event revision')
     manifest_path = directory / 'manifest.json'
     manifest_sha = digest(manifest_path)
-    manifest = bundle.import_bundle(root, directory, source['commit'], 'linux-x86_64', lease)
+    manifest = bundle.import_bundle(root, directory, source['commit'], platform, lease)
     if source['source_sha256'] != manifest['source']['source_sha256']:
         raise ValueError('native input compiler/runtime source digest differs')
     runtime = root / manifest['paths']['runtime']
@@ -67,6 +68,8 @@ def admit(root, directory, *, domain, lane, environ=None):
     state = {'source': source, 'lease': lease, 'bundle': str(directory),
              'manifest_sha256': manifest_sha, 'compiler': str(compiler),
              'runtime': str(runtime), 'owner': 'same_workflow_stage1_producer'}
+    if platform != 'linux-x86_64':
+        state['platform'] = platform
     # Rust integration needs the archive for the real yyjson C ABI, not a
     # substitute executable for the Rust compiler or reference observers.
     # Transport still authenticates the entire producer and rechecks all bytes.
@@ -89,8 +92,11 @@ def verify_after(root, state):
         raise ValueError('source native input manifest changed during campaign')
     if source_identity() != state['source']:
         raise ValueError('source native input checkout changed during campaign')
+    platform = state.get('platform', 'linux-x86_64')
+    if bundle.host_platform() != platform:
+        raise ValueError('source native input platform changed during campaign')
     manifest = bundle.admit_in_place(root, directory, state['source']['commit'],
-                                     'linux-x86_64', state['lease'])
+                                     platform, state['lease'])
     if manifest['source']['source_sha256'] != state['source']['source_sha256']:
         raise ValueError('source native input digest changed during campaign')
     runtime = root / manifest['paths']['runtime']

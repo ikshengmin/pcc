@@ -70,19 +70,38 @@ def test_manifest_optional_input_and_shared_scope_preserve_full_producers():
     assert result["legacy"] and result["source_platform"]
 
 
+def test_shared_native_darwin_owner_is_explicit_and_preserves_linux_coverage():
+    manifest = json.loads((ROOT / "scripts/data/ci_validation_owners.json").read_text())
+    result = plan.select([("M", "pcc/backend/shared.py")], ownership_manifest=(manifest, "fixture-digest"))
+    row = {"domain": "shared", "lane": "integration", "platform": "macos-arm64", "runner": "macos-15"}
+    assert result["source_platform_native"] and result["matrix_platform_native"] == {"include": [row]}
+    assert row in result["matrix_platform"]["include"]
+    assert row not in result["matrix_platform_host"]["include"]
+    assert {"domain": "shared", "lane": "integration"} in result["matrix_native"]["include"]
+    producer = job("pcc1-package-parity")
+    assert "outputs.source_platform_native == 'true'" in producer
+    assert "!cancelled() && needs.validation-plan.outputs.legacy == 'true' && steps.stage1_export.outcome == 'success'" in producer
+    for source in ("pcc/frontends/go/sema.py", "pcc/frontends/java/source_sema.py"):
+        only = plan.select([("M", source)], ownership_manifest=(manifest, "fixture-digest"))
+        assert not only["legacy"] and only["source_platform_native"]
+        assert only["matrix_platform_native"] == {"include": [row]}
+
+
 def test_plan_retains_exact_workflow_context_and_outputs():
     text = (ROOT / "scripts/ci_validation_plan.py").read_text()
     for variable in ("GITHUB_REPOSITORY", "GITHUB_SHA", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"):
         assert f'os.environ["{variable}"]' in text
     assert 'plan["context"]' in text
     planner = job("validation-plan")
-    for key in ("source_platform", "matrix_platform"):
+    for key in ("source_platform", "matrix_platform", "source_platform_host", "matrix_platform_host",
+                "source_platform_native", "matrix_platform_native"):
         assert f"{key}: ${{{{ steps.select.outputs.{key} }}}}" in planner
     assert "validation-plan-${{ github.sha }}-${{ github.run_attempt }}" in planner
 
 
 def test_all_source_producers_keep_original_guards_and_frozen_sparse_inputs():
-    for name in ("source-validation", "shared-source-validation", "source-platform-validation"):
+    for name in ("source-validation", "shared-source-validation", "source-platform-validation",
+                 "source-platform-native-validation"):
         text = job(name)
         assert "timeout-minutes: 15" in text and "fail-fast: false" in text
         assert "continue-on-error:" not in text
@@ -94,7 +113,7 @@ def test_all_source_producers_keep_original_guards_and_frozen_sparse_inputs():
         assert 'PCC_NO_AUTO_PCC1: "1"' in text and 'PCC_TEST_NO_NATIVE_PROVISIONING: "1"' in text
         assert "--workers" not in text and "--timeout" not in text and "--rss" not in text
         assert text.index("scripts/ci_validation_tools.py") < text.index("scripts/ci_validation_run.py")
-        platform = '${{ matrix.platform }}' if name == "source-platform-validation" else "linux-x86_64"
+        platform = '${{ matrix.platform }}' if name.startswith("source-platform-") else "linux-x86_64"
         assert f"source-${{{{ matrix.domain }}}}-${{{{ matrix.lane }}}}-{platform}-${{{{ github.sha }}}}-${{{{ github.run_attempt }}}}" in text
         assert f'--platform "{platform}"' in text or f"--platform {platform}" in text
     runner = (ROOT / "scripts/ci_validation_run.py").read_text()
@@ -105,6 +124,12 @@ def test_all_source_producers_keep_original_guards_and_frozen_sparse_inputs():
     mac = job("source-platform-validation")
     assert "needs: validation-plan" in mac and "matrix_platform" in mac and "runs-on: ${{ matrix.runner }}" in mac
     assert "stage1" not in mac and "native-wheel" not in mac
+    native = job("source-platform-native-validation")
+    assert "needs: [validation-plan, pcc1-package-parity]" in native
+    assert "matrix_platform_native" in native and "source_platform_native" in native
+    assert "name: stage1-native-macos-arm64-${{ github.sha }}-${{ github.run_attempt }}" in native
+    assert "steps.source_macos_native_download.outcome == 'success'" in native
+    assert '--stage1-bundle "$RUNNER_TEMP/source-native-input"' in native
     # The explicit source plugin is present in the common collection/body
     # command. Complete legacy pytest does not activate scoped group markers.
     from scripts import ci_pytest_markers, ci_validation_run
@@ -120,7 +145,7 @@ def test_all_source_producers_keep_original_guards_and_frozen_sparse_inputs():
 
 def test_aggregate_is_required_even_for_failed_cancelled_or_missing_producer():
     text = job("source-platform-coverage")
-    assert "needs: [validation-plan, source-validation, shared-source-validation, source-platform-validation]" in text
+    assert "needs: [validation-plan, source-validation, shared-source-validation, source-platform-validation, source-platform-native-validation]" in text
     assert "if: ${{ always() && (needs.validation-plan.result != 'success' || needs.validation-plan.outputs.source == 'true') }}" in text
     assert "!cancelled()" not in text and ".result == 'success'" not in text
     assert "validation-plan-${{ github.sha }}-${{ github.run_attempt }}" in text
@@ -175,7 +200,8 @@ def test_compact_join_allowlist_preserves_full_raw_diagnostics():
         "batch-*/selection.json", "batch-*/result.json", "batch-*/live.jsonl",
         "batch-*/outcomes.json", "batch-*/inventory/*.json",
     }
-    for name in ("source-validation", "shared-source-validation", "source-platform-validation"):
+    for name in ("source-validation", "shared-source-validation", "source-platform-validation",
+                 "source-platform-native-validation"):
         uploads = [step for step in steps(job(name)) if "actions/upload-artifact@v6" in step]
         assert len(uploads) == 2
         raw = next(step for step in uploads if "name: source-" in step)

@@ -37,7 +37,7 @@ def _stage1_handoff_contract(job, *, mac):
     platform = 'macos-arm64' if mac else '${{ matrix.platform }}'
     source = ("steps.mac_stage1.outcome == 'success'" if mac else
               "steps.platform_qualification.outcome == 'success' && steps.platform_runtime.outputs.ready == 'true'")
-    legacy = '' if mac else "needs.validation-plan.outputs.legacy == 'true' && "
+    legacy = "needs.validation-plan.outputs.legacy == 'true' && "
     selection = ("(inputs.full_chain || inputs.pytest_selection != 'not integration')" if mac else
                  "!inputs.full_chain && inputs.pytest_selection != 'not integration'")
     revision = '-${{ github.sha }}-${{ github.run_attempt }}'
@@ -423,7 +423,7 @@ def test_unified_workflow_covers_both_groups_on_four_native_platforms(tmp_path, 
     # manual configuration rejection before any existing heavy job can start.
     existing = workflow.split('\n  macos-pcc0-regressions:\n', 1)[1].split('\n  pytest-markers:\n', 1)[0]
     assert re.findall(r'^    needs: (.+)$', existing, re.M) == ['validation-plan'] * 7
-    assert existing.count("if: ${{ needs.validation-plan.outputs.legacy == 'true' && (!inputs.full_chain || inputs.pytest_selection == 'not integration') }}") == 6
+    assert existing.count("if: ${{ needs.validation-plan.outputs.legacy == 'true' && (!inputs.full_chain || inputs.pytest_selection == 'not integration') }}") == 5
     expected_jobs = {
         'macos-pcc0-regressions', 'macos-pcc0-float-doc-regressions',
         'macos-pcc0-indexed-split', 'worker-prior-preflight',
@@ -432,7 +432,7 @@ def test_unified_workflow_covers_both_groups_on_four_native_platforms(tmp_path, 
     original_jobs = expected_jobs | {
         'ci-plan', 'pytest-markers', 'validation-plan', 'source-validation',
         'shared-source-validation', 'numpy-source-frontier', 'orjson-source-frontier', 'cpp17',
-        'source-platform-validation', 'source-platform-coverage',
+        'source-platform-validation', 'source-platform-native-validation', 'source-platform-coverage',
     }
 
     def assert_job_inventory(text):
@@ -485,7 +485,11 @@ def test_unified_workflow_covers_both_groups_on_four_native_platforms(tmp_path, 
     for name in expected_jobs:
         # Job-level if is independent of ci-plan status and precedes all steps.
         block = workflow.split('\n  ' + name + ':\n', 1)[1]
-        expected_predicate = predicate.replace("outputs.legacy", "outputs.native_stage1") if name == 'other-platform-native-wheel' else predicate
+        expected_predicate = predicate
+        if name == 'other-platform-native-wheel':
+            expected_predicate = predicate.replace("outputs.legacy", "outputs.native_stage1")
+        elif name == 'pcc1-package-parity':
+            expected_predicate = predicate.replace("needs.validation-plan.outputs.legacy == 'true'", "(needs.validation-plan.outputs.legacy == 'true' || needs.validation-plan.outputs.source_platform_native == 'true')")
         assert block.splitlines()[:2] == ["    needs: validation-plan", expected_predicate]
     for selection in ('both', 'integration'):
         assert not (not True or selection == 'not integration')
