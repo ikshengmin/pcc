@@ -63,6 +63,7 @@ double ceil(double x);
 double sqrt(double x);
 double log10(double x);
 double log(double x);
+double log1p(double x);
 double exp(double x);
 double rint(double x);
 double log2(double x);

@@ -1820,6 +1820,54 @@ def _acosh_log(value: float) -> float:
     )
 
 
+@c_abi_export("log1p")
+def pcc_log1p(value: float) -> float:
+    if _is_nan(value):
+        return _nan_result(value)
+    if value == -1.0:
+        return _math_divzero(1)
+    if value < -1.0:
+        return _math_invalid(value)
+    if _is_infinite(value) or value == 0.0:
+        return value
+
+    magnitude: float = _absolute(value)
+    if magnitude < 2.2250738585072014e-308:
+        # log(1+x) differs from x by less than half a subnormal ulp.
+        # The product raises underflow for this inexact tiny result and
+        # also preserves the direction of the tiny negative correction.
+        return value - value * value
+    if magnitude < 5.551115123125783e-17:
+        return value
+    if magnitude < 1.4901161193847656e-8:
+        return value - (0.5 * value) * value
+
+    # Direct atanh identity preserves the leading x for values near zero.
+    # |z| <= 1/7 here; Horner evaluation avoids tiny high-power products.
+    if magnitude <= 0.25:
+        z: float = f64_div(value, 2.0 + value)
+        z_squared: float = z * z
+        series: float = f64_div(1.0, 31.0)
+        divisor: i64 = 29
+        while divisor >= 3:
+            series = f64_div(1.0, i64_to_float(divisor)) + z_squared * series
+            divisor = divisor - 2
+        return (2.0 * z) * (1.0 + z_squared * series)
+
+    # Reduce 1+x safely, preserving the rounded addition's correction.
+    # At >=2**53 the omitted correction is below a log-result ulp;
+    # omitting the addition also avoids overflow under upward rounding.
+    if value >= 9007199254740992.0:
+        return _acosh_log(value)
+    u: float = 1.0 + value
+    correction: float = 0.0
+    if value >= 1.0:
+        correction = f64_div(1.0 - (u - value), u)
+    else:
+        correction = f64_div(value - (u - 1.0), u)
+    return _acosh_log(u) + correction
+
+
 @c_abi_export("acosh")
 def pcc_acosh(value: float) -> float:
     if _is_nan(value):
