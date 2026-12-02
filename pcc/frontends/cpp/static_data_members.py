@@ -163,6 +163,9 @@ def object_member_access(parser, expression, operator, symbol, member):
     else:
         discarded = expression.node
     from pcc.frontends.cpp.parser import Expression
+    if getattr(symbol, "template_static_constant", False):
+        from pcc.frontends.cpp.class_template_static_constants import materialize
+        materialize(parser, symbol, member.coord)
     node = c_ast.ID(symbol.c_name, member.coord)
     if discarded is not None:
         address = c_ast.UnaryOp("&", node, member.coord)

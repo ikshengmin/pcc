@@ -726,8 +726,11 @@ class CppParser:
         with self.cursor.tentative():
             try:
                 dtype = self._type(check_lowering=False)
-            except CppDiagnostic:
-                return True
+            except CppDiagnostic as error:
+                # A completed qualified template member may name a value,
+                # not a type. Reparse through ordinary expression semantics.
+                # Other type errors must retain the existing diagnostic path.
+                return error.code != "cpp.template-member-not-type"
             pointer_prefix = self._peek().value in ("*", "&", "&&")
             try:
                 self._declarator(dtype, parse_arrays=False)
@@ -3244,6 +3247,15 @@ class CppParser:
         if symbol.kind == "template-value":
             return Expression(Pattern("template-value", token.coord, symbol.template_parameter),
                               symbol.dtype, symbol=symbol)
+        if symbol.kind == "template-static-constant":
+            return Expression(Pattern("member-static-constant", token.coord, symbol),
+                              symbol.dtype, True, symbol, decltype_entity=symbol.dtype)
+        if getattr(symbol, "template_static_constant", False):
+            if self.template_function is not None:
+                return Expression(Pattern("concrete-static-constant", token.coord, symbol),
+                                  symbol.dtype, True, symbol, decltype_entity=symbol.dtype)
+            from pcc.frontends.cpp.class_template_static_constants import value_expression
+            return value_expression(self, symbol, token.coord)
         if symbol.kind == "template-enumerator":
             # A member enumerator of the current instantiation is dependent.
             return Expression(Pattern("member-enumerator", token.coord, symbol), symbol.dtype, symbol=symbol)
@@ -3385,6 +3397,9 @@ class CppParser:
             typename = c_ast.Typename(None, [], self._scalar_type(None, argument.dtype, coord), coord)
             return Expression(c_ast.Cast(typename, node, coord), argument.dtype,
                               constant_fact=known(argument.dtype, argument.value, coord))
+        if kind in ("member-static-constant", "concrete-static-constant"):
+            from pcc.frontends.cpp.class_template_static_constants import replay_constant
+            return replay_constant(self, pattern.value, coord)
         if kind == "member-enumerator":
             from pcc.frontends.cpp.class_template_enums import enumerator_expression
             return enumerator_expression(self, pattern.value, coord)

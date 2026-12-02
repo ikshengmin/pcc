@@ -38,6 +38,13 @@ def member_expression(parser, symbol, coord):
         result = parser._enum_constant_expression(group.dtype, group.enum_value, member.coord)
         result.decltype_entity = group.dtype
         return result
+    if getattr(group, "template_static_constant", False):
+        if declaring is owner:
+            parser.scope.check_member_access(group, member.coord)
+        else:
+            require_member_access(parser.scope, group, owner, None, member.coord)
+        from pcc.frontends.cpp.class_template_static_constants import value_expression
+        return value_expression(parser, group, member.coord)
     if declaring is not owner:
         raise CppDiagnostic("cpp.unsupported.class-templates",
                             "inherited template-id value members require a separate static/object owner", member.coord)

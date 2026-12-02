@@ -239,7 +239,16 @@ class Scope:
                     # [class.qual]/2 keeps an elaborated injected-class-name
                     # a type, not a constructor. Reuse its canonical symbol.
                     symbol = getattr(injected, "declaration_symbol", None)
-            self.check_named_member_access(symbol, name.coord)
+            naming_class = getattr(scope, "class_type", None)
+            if (getattr(symbol, "template_static_constant", False)
+                    and naming_class is not None and naming_class is not symbol.class_owner):
+                # A type alias names the concrete derived class just as a
+                # template-id does. Do not bypass its base access path when
+                # the inherited static declaration itself is public.
+                from pcc.frontends.cpp.inheritance import require_member_access
+                require_member_access(self, symbol, naming_class, None, name.coord)
+            else:
+                self.check_named_member_access(symbol, name.coord)
             if index != len(name.parts) - 1:
                 if symbol is not None and symbol.kind in ("template-type", "class-template"):
                     raise CppDiagnostic("cpp.unsupported.dependent-lookup",

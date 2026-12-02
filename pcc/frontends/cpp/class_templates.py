@@ -67,6 +67,7 @@ class ClassTemplatePattern:
         self.nested_classes = []
         self.partial_patterns = []
         self.aliases = []
+        self.static_constants = []
 
 
 class NestedClassPattern:
@@ -364,6 +365,12 @@ def parse_declaration(parser, parameters, parent):
                 continue
             if partial and token.value != 'enum':
                 unsupported(token.coord, 'partial class templates currently admit only compile-time aliases and member enums')
+            if (token.value in ('static', 'constexpr')
+                    and parser.cursor.tokens[parser.cursor.position + 1].value in ('static', 'constexpr')
+                    and token.value != parser.cursor.tokens[parser.cursor.position + 1].value):
+                from pcc.frontends.cpp.class_template_static_constants import parse_static_constant
+                parse_static_constant(parser, pattern, access)
+                continue
             if token.value == 'enum':
                 from pcc.frontends.cpp.class_template_enums import parse_enum_pattern
                 parse_enum_pattern(parser, pattern, access)
@@ -689,6 +696,8 @@ def complete_layout(parser, dtype, pattern, arguments, coord):
         # Member-enumerator Patterns (in enumerators and array bounds) name
         # this specialization's enumerators.
         parser.template_specialization = dtype
+        from pcc.frontends.cpp.class_template_static_constants import declare_constants
+        declare_constants(parser, pattern, definition, arguments)
         from pcc.frontends.cpp.class_template_enums import instantiate_enums
         instantiate_enums(parser, pattern, definition, arguments)
         instantiate_nested_classes(parser, pattern, definition, dtype, arguments)
