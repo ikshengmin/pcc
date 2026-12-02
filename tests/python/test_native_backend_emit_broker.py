@@ -50,6 +50,30 @@ def test_native_emit_inventory_and_guarded_width(tmp_path, monkeypatch):
     assert workers.resource_tasks_for_commands([first, second]) is None
 
 
+def test_guarded_broker_width_is_what_the_budget_pays_for(monkeypatch):
+    # The broker admits by live RSS, so the worker class only sets a ceiling:
+    # a 10 GiB guard holds the CPU width, not the proven width 2 it once got.
+    monkeypatch.setattr(config, "native_backend_emit_broker_enabled", lambda: True)
+    monkeypatch.setattr(workers, "_coordinator_rss_bytes", lambda: 600 * 1024**2)
+    gib = 1024**3
+    for budget, selected, width in (
+        (10 * gib, 8, 8),   # (10 - 1) GiB / 512 MiB = 18 workers
+        (10 * gib, 3, 3),   # never wider than the CPU/item width
+        (3 * gib, 8, 4),    # 2 GiB beside the 1 GiB coordinator floor
+        (2 * gib, 8, 2),
+        (gib, 8, 2),        # no room for one modeled worker: proven width
+    ):
+        monkeypatch.setenv(workers.WORKER_TREE_BUDGET_ENV, str(budget))
+        assert config.compiled_native_safe_jobs(selected) == width, budget
+    # A coordinator larger than the floor is charged at its live RSS.
+    monkeypatch.setattr(workers, "_coordinator_rss_bytes", lambda: 5 * gib)
+    monkeypatch.setenv(workers.WORKER_TREE_BUDGET_ENV, str(10 * gib))
+    assert config.compiled_native_safe_jobs(16) == 9
+    # Without RSS observation the proven width stays.
+    monkeypatch.setattr(workers, "_coordinator_rss_bytes", lambda: 0)
+    assert config.compiled_native_safe_jobs(8) == 2
+
+
 def test_native_emit_rejects_foreign_or_reused_paths_and_keeps_oversized_lane(tmp_path, monkeypatch):
     monkeypatch.setattr(workers, "own_worker_prefixes", lambda: [["/owned/pcc1"]])
     monkeypatch.setattr(workers, "native_backend_emit_broker_enabled", lambda: True)

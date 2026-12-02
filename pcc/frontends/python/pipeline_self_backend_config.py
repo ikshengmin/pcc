@@ -121,11 +121,8 @@ def compiled_native_safe_jobs(selected: int) -> int:
     budget = worker_tree_budget_bytes(os.environ.get(WORKER_TREE_BUDGET_ENV, ""))
     if budget <= 0:
         return min(selected, COMPILED_NATIVE_SAFE_JOBS)
-    # The guarded owned PCO worker pool now admits each actual input against
-    # live whole-tree RSS and completed worker measurements. Keep the old
-    # fixed reservation when that observation transport is absent.
     if native_backend_emit_broker_enabled():
-        return min(selected, COMPILED_NATIVE_SAFE_JOBS)
+        return min(selected, _brokered_emit_width(budget))
     available = compiled_native_worker_budget(budget, WORKER_COORDINATOR_RESERVE_BYTES)
     by_memory = available // COMPILED_EMIT_SAFE_WORKER_PEAK_BYTES
     if by_memory < 1:
@@ -134,6 +131,25 @@ def compiled_native_safe_jobs(selected: int) -> int:
             + str(available) + " worker=" + str(COMPILED_EMIT_SAFE_WORKER_PEAK_BYTES)
         )
     return min(selected, by_memory)
+
+
+def _brokered_emit_width(budget: int) -> int:
+    """Width ceiling for the guarded owned PCO emit pool.
+
+    That pool admits each actual input against live whole-tree RSS and the
+    completed workers' reports, so the fixed worker class only sets how many
+    workers the budget could hold; it never refuses.  A budget that cannot
+    pay for one modeled worker beside the coordinator (the guarded 1 GiB CI
+    lane) keeps the proven width.  A larger budget gets the width it pays
+    for: holding every budget to the proven width ran a 10 GiB guarded Mac
+    Stage2's 1202 one-item medium manifests (300-440 MB peak each) two at a
+    time, most of its emit phase.
+    """
+    try:
+        available = compiled_native_worker_budget(budget, WORKER_COORDINATOR_RESERVE_BYTES)
+    except FrontendWorkerContractError:
+        return COMPILED_NATIVE_SAFE_JOBS
+    return max(COMPILED_NATIVE_SAFE_JOBS, available // COMPILED_EMIT_SAFE_WORKER_PEAK_BYTES)
 
 
 def skip_ll_temp() -> bool:
