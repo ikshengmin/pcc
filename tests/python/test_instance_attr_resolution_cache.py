@@ -63,7 +63,7 @@ SOURCE = r'''
     }
 
     int main(void) {
-        if (pcc_gc_set_backend(CACHE_BACKEND) != 0) return 1;
+
         const char *fields[1] = {"x"};
         PyClassObject *cls = py_class_new("Obj", NULL, 0, fields, 1);
         if (cls == NULL) return 2;
@@ -183,7 +183,7 @@ ABSENT_AND_DESCRIPTOR_SOURCE = r'''
     }
 
     int main(void) {
-        if (pcc_gc_set_backend(CACHE_BACKEND) != 0) return 1;
+
         const char *fields[1] = {"x"};
         PyClassObject *cls = py_class_new("Node", NULL, 0, fields, 1);
         if (cls == NULL) return 2;

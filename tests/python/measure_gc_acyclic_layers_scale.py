@@ -1,8 +1,7 @@
-"""Manual owned-native scaling probe for the reviewed issue 9 sweep.
+"""Replay a historical issue 9 tracing-sweep binary from its original build.
 
-From the repository root, provide the verified source-matched runtime as
-PCC_RUNTIME_ARCHIVE and a fresh output directory. Use the guarded command in
-the issue 9 investigation; this is not a pcc_perf acceptance benchmark.
+The fused runtime no longer exports the tracing cohort API. Use the source
+revision recorded in the investigation to produce a historical executable.
 """
 import argparse
 import itertools
@@ -18,8 +17,8 @@ from tests.python.process_timeout import run_process_group_timeout
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("out", type=Path)
-parser.add_argument("--compile-only", action="store_true",
-                    help="link the probe with the owned runtime for the current source tree")
+parser.add_argument("--historical-binary", type=Path,
+                    help="prebuilt tracing-sweep executable from the recorded issue 9 revision")
 pairing = parser.add_mutually_exclusive_group()
 pairing.add_argument("--weak-peer-base-binary", type=Path,
                      help="same probe linked before the parked-peer snapshot")
@@ -32,25 +31,15 @@ pairing.add_argument("--ready-base-binary", type=Path,
 parser.add_argument("--callback-binary", type=Path,
                     help="reuse a verified binary from this exact callback-grid source")
 args = parser.parse_args()
-if args.callback_binary is not None and (not args.callback_grid or args.compile_only):
-    parser.error("--callback-binary is only valid with --callback-grid")
+if args.callback_binary is not None and (not args.callback_grid or args.historical_binary is not None):
+    parser.error("--callback-binary is only valid with --callback-grid and no --historical-binary")
+selected = args.historical_binary or args.callback_binary
+if selected is None:
+    parser.error("a prebuilt --historical-binary is required")
+binary = selected.resolve(strict=True)
 out = args.out.resolve()
 out.mkdir(parents=True, exist_ok=True)
 repo = Path.cwd()
-if args.callback_binary is not None:
-    binary = args.callback_binary.resolve(strict=True)
-else:
-    from tests.owned_c_execution import compile_owned_c_with_runtime
-    from tests.owned_runtime_c_fixture import admitted_runtime
-
-    binary = out / "sweep_scale"
-    compile_owned_c_with_runtime(
-        repo / "tests/fixtures/native/gc_acyclic_layers_scale.c", binary,
-        runtime_archive=admitted_runtime(),
-        cpp_args=("-I", str(repo / "pcc/runtime/src")),
-    )
-if args.compile_only:
-    raise SystemExit(0)
 if args.ready_base_binary is not None:
     base = args.ready_base_binary.resolve(strict=True)
 

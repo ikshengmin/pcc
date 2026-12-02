@@ -96,7 +96,7 @@ def test_owned_native_frame_pool_returns_fully_zeroed_reused_nodes(frame_pool_bi
     # an additional 1024 capacity pops only for the pooled collectors.
     assert fields == {
         "gc": backend, "buckets": 17, "cycles": 8,
-        "byte_checks": 1359 + (1024 if backend in (3, 4) else 0),
-        "reuse_checks": 272 if backend in (3, 4) else 0,
+        "byte_checks": 1359,
+        "reuse_checks": 0,
         "cached": 0,
     }, receipt

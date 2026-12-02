@@ -14,7 +14,6 @@ import sys
 import pytest
 
 from test_foreign_address_leases import _functions
-from tests.python.root_slot_barrier_model import locked_root_slot_barrier
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -65,7 +64,6 @@ class ProtocolModel:
             pcc_gc_foreign_lease_release=self.release,
             pcc_py_gc_minor_graph_lock=lambda: self.events.append(("lock",)),
             pcc_py_gc_minor_graph_unlock=lambda: self.events.append(("unlock",)),
-            pcc_gc_note_root_slot_barrier=lambda slot: locked_root_slot_barrier(self.ns)(slot),
             pcc_gc_note_slot_write_barrier=self.barrier,
             pcc_gc_store_root=self.clear_root,
             pcc_platform_abort=lambda: pytest.fail("unexpected abort"),
@@ -143,7 +141,8 @@ def test_nonmoving_owner_resolution_needs_no_pointer_index(backend, value):
     model.store(_OBJECT, 0, 5)
     model.store(_OBJECT, 12, 64)
     before = dict(model.memory)
-    assert model.ns["pcc_gc_resolve_root_slot_unlocked"](_SLOTS, _INDEX * 8) == value
+    for resolver in ("pcc_gc_resolve_root_slot_unlocked", "pcc_gc_resolve_borrowed_root_slot_unlocked"):
+        assert model.ns[resolver](_SLOTS, _INDEX * 8) == value
     assert model.memory == before
     assert model.events == []
 
@@ -157,23 +156,6 @@ def test_nonmoving_resolver_keeps_uninitialized_and_checked_paths(settings):
 
 
 # Only GC4 relocates (03cbd1849); GC3 is nonmoving like GC1/GC2.
-def test_nonmoving_gc3_resolution_returns_the_object_without_lookups():
-    # GC3 keeps every object at its address (03cbd1849): even a stale
-    # forwarding entry is not consulted, and neither slot changes.
-    for resolve, args in (
-        ("pcc_gc_resolve_root_slot_unlocked", (_RESULT_SLOT, 0)),
-        ("pcc_gc_resolve_borrowed_root_slot_unlocked", (_SLOTS, _INDEX * 8)),
-    ):
-        model = ProtocolModel(3)
-        model.store(_RESULT_SLOT, 0, _OBJECT)
-        model.store(_OBJECT, 12, 2048 | 64)
-        model.store(_FORWARDING, 8, _RELOCATED)
-        model.known = True
-        model.forwarded = True
-        model.store("pcc_gc_forwarding_population", 0, 1)
-        before = dict(model.memory)
-        assert model.ns[resolve](*args) == _OBJECT
-        assert model.memory == before and model.events == []
 
 
 @pytest.mark.parametrize("adopt", ["_special_adopt", "_named_adopt"])

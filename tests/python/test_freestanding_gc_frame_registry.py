@@ -296,7 +296,7 @@ def test_frame_registry_has_one_strict_source_owner():
         "pcc_gc_deferred_free_tail", "pcc_gc_deferred_free_pending_count",
         "pcc_gc_deferred_free_pending_bytes", "pcc_gc_deferred_free_local_attempts",
         "pcc_gc_deferred_free_local_fallbacks",
-        # A thread's unpublished allocation debt and count (pcc_gc_cms_note_alloc).
+        # Per-thread accounting storage from the runtime ABI.
         "pcc_gc_tls_alloc_debt", "pcc_gc_tls_alloc_pushes",
     }
     _assert_other_gc_tls_storage(

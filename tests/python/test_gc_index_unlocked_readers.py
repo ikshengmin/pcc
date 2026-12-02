@@ -1,6 +1,6 @@
 """GC indexes stay readable without the graph lock while another thread grows them.
 
-The GC4 load barrier (pcc_gc_load_ptr -> pcc_gc_backend4_slot_needs_resolve)
+The lookup API
 looks up the object and forwarding indexes without the object-graph lock, and
 pcc_gc_pointer_is_managed asks the object index and the managed-pointer set
 the same way (pcc_gc_index_py_seen). A rehash used to free the table it
@@ -75,8 +75,13 @@ void *calloc(size_t count, size_t size) {
 #endif
 
 void *pcc_gc_object_index_find(void *obj);
-int64_t pcc_gc_object_index_insert(void *obj, void *node);
-void pcc_gc_object_index_clear(void);
+extern void *pcc_py_gc_object_slots;
+extern int64_t pcc_py_gc_object_cap, pcc_py_gc_object_count, pcc_py_gc_object_used;
+int64_t pcc_gc_index_py_insert(void **, int64_t *, int64_t *, int64_t *, void *, void *, int64_t, int64_t, int64_t);
+static int64_t insert_object(void *key, void *node) {
+    return pcc_gc_index_py_insert(&pcc_py_gc_object_slots, &pcc_py_gc_object_cap,
+        &pcc_py_gc_object_count, &pcc_py_gc_object_used, key, node, 1, 1, 8);
+}
 int64_t pcc_gc_managed_pointer_index_insert(void *obj);
 int64_t pcc_gc_object_index_seen(void *obj);
 int64_t pcc_gc_managed_pointer_index_seen(void *obj);
@@ -173,7 +178,7 @@ int main(void) {
     inject_object_record_oom = 1;
 #endif
     for (long i = 0; i < EARLY; i++) {
-        if (pcc_gc_object_index_insert((void *)keys[i], (void *)nodes[i]) != 1) return 11;
+        if (insert_object((void *)keys[i], (void *)nodes[i]) != 1) return 11;
         if (pcc_gc_managed_pointer_index_insert((void *)keys[i]) != 1) return 12;
     }
     pthread_t threads[READERS];
@@ -185,7 +190,7 @@ int main(void) {
     /* The single writer (production writers hold the graph lock) grows both
        tables through several rehashes while the readers probe. */
     for (long i = EARLY; i < total; i++) {
-        if (pcc_gc_object_index_insert((void *)keys[i], (void *)nodes[i]) != 1) return 14;
+        if (insert_object((void *)keys[i], (void *)nodes[i]) != 1) return 14;
         if (pcc_gc_managed_pointer_index_insert((void *)keys[i]) != 1) return 15;
     }
     atomic_store(&writer_done, 1);

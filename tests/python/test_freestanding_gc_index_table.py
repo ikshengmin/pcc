@@ -13,72 +13,63 @@ INDEX_SOURCE = RUNTIME_DIR / "py" / "freestanding_gc_index_table.py"
 INDEX_DEPENDENCIES = Path(__file__).with_name("fixtures") / "gc_index_native_dependencies.c"
 
 PUBLIC_SYMBOLS = {
-    "pcc_gc_index_slot_size",
-    "py_gc_index_find",
-    "py_gc_index_insert",
-    "py_gc_index_remove",
-    "pcc_gc_object_index_find",
-    "pcc_gc_object_index_find_stable",
-    "pcc_gc_object_index_find_unpublished",
-    "pcc_gc_object_index_insert",
-    "pcc_gc_object_index_plan_capacity",
-    "pcc_gc_object_index_plan_commit",
-    "pcc_gc_object_index_insert_preallocated",
-    "pcc_gc_object_index_remove",
-    "pcc_gc_object_index_clear",
-    "pcc_gc_ptr_index_tls_pool_drain",
-    "pcc_gc_managed_pointer_find_slot",
-    "pcc_gc_managed_pointer_rehash",
-    "pcc_gc_managed_pointer_index_contains",
-    "pcc_gc_managed_pointer_index_insert",
-    "pcc_gc_managed_pointer_index_remove",
-    "pcc_gc_managed_pointer_index_seen",
-    "pcc_gc_object_index_seen",
-    "pcc_gc_object_index_seen_stable",
-    "pcc_gc_object_index_write_begin",
-    "pcc_gc_object_index_write_end",
-    "pcc_gc_index_py_seen",
-    "pcc_gc_index_reclaim_retired",
     "pcc_gc_forwarding_index_find",
     "pcc_gc_forwarding_table_publish_prepared",
     "pcc_gc_forwarding_table_publish_record",
-    "pcc_gc_index_retire_prepared",
-    "pcc_gc_forwarding_index_insert",
-    "pcc_gc_forwarding_index_remove",
-    "pcc_gc_forwarding_index_clear",
     "pcc_gc_forwarding_target_index_find",
-    "pcc_gc_forwarding_target_index_insert",
-    "pcc_gc_forwarding_target_index_upsert",
-    "pcc_gc_forwarding_target_index_remove",
-    "pcc_gc_forwarding_target_index_clear",
-    "pcc_gc_identity_index_find",
-    "pcc_gc_identity_index_insert",
-    "pcc_gc_identity_index_remove",
-    "pcc_gc_identity_index_clear",
-    "pcc_gc_forwarding_plan_index_capacity",
-    "pcc_gc_forwarding_plan_index_commit",
-    "pcc_gc_forwarding_plan_index_insert",
+    "pcc_gc_frame_index_clear",
     "pcc_gc_frame_index_find",
     "pcc_gc_frame_index_insert",
     "pcc_gc_frame_index_plan_capacity",
     "pcc_gc_frame_index_plan_commit",
+    "pcc_gc_frame_index_remove",
     "pcc_gc_frame_index_replace",
     "pcc_gc_frame_index_replace_preallocated",
-    "pcc_gc_frame_index_remove",
-    "pcc_gc_frame_index_clear",
+    "pcc_gc_identity_index_clear",
+    "pcc_gc_identity_index_find",
+    "pcc_gc_identity_index_insert",
+    "pcc_gc_identity_index_remove",
+    "pcc_gc_index_published_cell",
+    "pcc_gc_index_py_clear",
+    "pcc_gc_index_py_find",
+    "pcc_gc_index_py_find_published",
+    "pcc_gc_index_py_find_slot",
+    "pcc_gc_index_py_hash_ptr",
+    "pcc_gc_index_py_insert",
+    "pcc_gc_index_py_next_pow2",
+    "pcc_gc_index_py_rehash_capacity",
+    "pcc_gc_index_py_rehash_slots",
+    "pcc_gc_index_py_remove",
+    "pcc_gc_index_py_replace_raw",
+    "pcc_gc_index_py_seen",
+    "pcc_gc_index_reclaim_retired",
+    "pcc_gc_index_retire",
+    "pcc_gc_index_retire_prepared",
+    "pcc_gc_index_slot_size",
+    "pcc_gc_index_table_publish",
+    "pcc_gc_index_table_release",
+    "pcc_gc_managed_pointer_find_slot",
+    "pcc_gc_managed_pointer_index_contains",
+    "pcc_gc_managed_pointer_index_enumerate",
+    "pcc_gc_managed_pointer_index_enumerate_slice",
+    "pcc_gc_managed_pointer_index_insert",
+    "pcc_gc_managed_pointer_index_remove",
+    "pcc_gc_managed_pointer_index_seen",
+    "pcc_gc_managed_pointer_rehash",
+    "pcc_gc_object_index_find",
+    "pcc_gc_object_index_find_once",
+    "pcc_gc_object_index_find_stable",
+    "pcc_gc_object_index_find_unpublished",
+    "pcc_gc_object_index_record_find",
+    "pcc_gc_object_index_remove",
+    "pcc_gc_object_index_seen",
+    "pcc_gc_object_index_write_begin",
+    "pcc_gc_object_index_write_end",
+    "pcc_gc_ptr_index_tls_pool_drain",
     "pcc_gc_zpage_owner_index_find",
-    "pcc_gc_zpage_owner_index_insert",
-    "pcc_gc_zpage_owner_index_upsert",
-    "pcc_gc_zpage_owner_index_plan_capacity",
-    "pcc_gc_zpage_owner_index_plan_commit",
-    "pcc_gc_zpage_owner_index_upsert_preallocated",
-    "pcc_gc_zpage_owner_index_remove",
-    "pcc_gc_zpage_owner_index_clear",
-    "pcc_gc_zpage_page_index_find",
-    "pcc_gc_zpage_page_index_insert",
-    "pcc_gc_zpage_page_index_upsert",
-    "pcc_gc_zpage_page_index_remove",
-    "pcc_gc_zpage_page_index_clear",
+    "py_gc_index_find",
+    "py_gc_index_insert",
+    "py_gc_index_remove",
 }
 
 
@@ -142,14 +133,7 @@ int64_t py_gc_index_insert(void *obj, void *node);
 void *py_gc_index_remove(void *obj);
 void *pcc_gc_object_index_find(void *obj);
 void *pcc_gc_object_index_find_stable(void *obj);
-int64_t pcc_gc_object_index_insert(void *obj, void *node);
-int64_t pcc_gc_object_index_plan_capacity(int64_t extra);
-int64_t pcc_gc_object_index_plan_commit(
-    void **prepared_slots, int64_t prepared_cap, int64_t extra
-);
-int64_t pcc_gc_object_index_insert_preallocated(void *obj, void *node);
 void *pcc_gc_object_index_remove(void *obj);
-void pcc_gc_object_index_clear(void);
 void pcc_gc_ptr_index_tls_pool_drain(void);
 int64_t pcc_gc_managed_pointer_index_contains(void *obj);
 int64_t pcc_gc_managed_pointer_index_insert(void *obj);
@@ -167,10 +151,7 @@ extern int64_t pcc_py_gc_managed_pointer_count;
     void *prefix##_remove(void *key); \
     void prefix##_clear(void)
 
-DECL_INDEX(pcc_gc_forwarding_index);
 DECL_INDEX(pcc_gc_identity_index);
-DECL_INDEX(pcc_gc_zpage_owner_index);
-DECL_INDEX(pcc_gc_zpage_page_index);
 DECL_INDEX(pcc_gc_frame_index);
 void *pcc_gc_frame_index_replace(void *key, void *node);
 int64_t pcc_gc_frame_index_plan_capacity(int64_t extra);
@@ -178,46 +159,6 @@ int64_t pcc_gc_frame_index_plan_commit(
     void **prepared_slots, int64_t prepared_cap, int64_t extra
 );
 void *pcc_gc_frame_index_replace_preallocated(void *key, void *node);
-int64_t pcc_gc_forwarding_target_index_insert(void *key, void *node);
-int64_t pcc_gc_forwarding_target_index_upsert(void *key, void *node);
-void *pcc_gc_forwarding_target_index_find(void *key);
-void *pcc_gc_forwarding_target_index_remove(void *key);
-void pcc_gc_forwarding_target_index_clear(void);
-int64_t pcc_gc_zpage_owner_index_upsert(void *key, void *node);
-int64_t pcc_gc_zpage_owner_index_plan_capacity(int64_t extra);
-int64_t pcc_gc_zpage_owner_index_plan_commit(
-    void **prepared_slots, int64_t prepared_cap, int64_t extra
-);
-int64_t pcc_gc_zpage_owner_index_upsert_preallocated(
-    void *key, void *node
-);
-int64_t pcc_gc_zpage_page_index_upsert(void *key, void *node);
-int64_t pcc_gc_forwarding_plan_index_capacity(int64_t kind, int64_t extra);
-int64_t pcc_gc_forwarding_plan_index_commit(
-    int64_t kind, void **prepared_slots, int64_t prepared_cap, int64_t extra,
-    void **prepared_metadata
-);
-int64_t pcc_gc_forwarding_plan_index_insert(
-    int64_t kind, void *key, void *node
-);
-
-/* Metadata allocations are prepared and released outside the commit. */
-static int prepare_forwarding_metadata(void **metadata) {
-    for (int j = 0; j < 3; j++) {
-        metadata[j] = calloc(1, 16);
-        if (!metadata[j]) {
-            for (int k = 0; k < j; k++) free(metadata[k]);
-            return 0;
-        }
-    }
-    return 1;
-}
-static void finish_forwarding_metadata(void **metadata) {
-    for (int j = 0; j < 3; j++) {
-        free(metadata[j]);
-        metadata[j] = NULL;
-    }
-}
 
 /* Standalone raw-index tests provide the kernel storage/allocator ABI.
  * Production-archive tests do not define these symbols: a weak stub must
@@ -299,7 +240,6 @@ int main(void) {
     if (py_gc_index_insert(0, &nodes[0]) != -1) return 1;
     if (py_gc_index_insert((void *)(uintptr_t)3, &nodes[0]) != -1) return 2;
     if (py_gc_index_find((void *)(uintptr_t)3) != 0) return 3;
-    if (pcc_gc_object_index_insert((void *)(uintptr_t)0x1000, 0) != -1) return 4;
 
     for (i = 0; i < 8; i++) {
         keys[i] = key_for_primary_bucket(255, 250, 7, &cursor);
@@ -361,175 +301,12 @@ int main(void) {
     }
 #endif
 
-    cursor = 100000;
-    {
-        int64_t required = pcc_gc_object_index_plan_capacity(1);
-        if (required != 16384) return 48;
-        void *plan = calloc((size_t)required, (size_t)pcc_gc_index_slot_size());
-        if (plan == 0) return 49;
-        void *original_plan = plan;
-        if (pcc_gc_object_index_plan_commit(&plan, required / 2, 1) != -1) {
-            return 50;
-        }
-        if (plan != original_plan) return 51;
-        if (pcc_gc_object_index_plan_commit(&plan, required, 1) != 1) {
-            return 52;
-        }
-        if (plan != 0) return 53;
-    }
-    for (i = 0; i < 6; i++) {
-        keys[i] = key_for_bucket(16383, 16380, &cursor);
-        if (pcc_gc_object_index_insert_preallocated(keys[i], &nodes[i]) != 1) {
-            return 54 + i;
-        }
-    }
-    if (pcc_gc_object_index_insert_preallocated(keys[1], &nodes[7]) != 0) {
-        return 60;
-    }
-    if (pcc_gc_object_index_find(keys[1]) != &nodes[1]) return 61;
-    /* The unlocked probe agrees with the locked lookup on a colliding run
-       that wraps around the end of the table. */
-    for (i = 0; i < 6; i++) {
-        if (pcc_gc_object_index_seen(keys[i]) != 1) return 140;
-        if (pcc_gc_object_index_find_stable(keys[i]) != &nodes[i]) return 190;
-    }
-    if (pcc_gc_object_index_seen(0) != 0) return 141;
-    if (pcc_gc_object_index_seen((void *)(uintptr_t)3) != 0) return 142;
-    if (pcc_gc_object_index_find_stable(0) != 0) return 191;
-    if (pcc_gc_object_index_find_stable((void *)(uintptr_t)3) != 0) return 192;
-    if (pcc_gc_object_index_remove(keys[0]) != &nodes[0]) return 62;
-    if (pcc_gc_object_index_remove(keys[2]) != &nodes[2]) return 63;
-    if (pcc_gc_object_index_find(keys[5]) != &nodes[5]) return 64;
-    for (i = 0; i < 6; i++) {
-        int64_t expected = (i == 0 || i == 2) ? 0 : 1;
-        if (pcc_gc_object_index_seen(keys[i]) != expected) return 143;
-        void *expected_node = expected ? (void *)&nodes[i] : NULL;
-        if (pcc_gc_object_index_find_stable(keys[i]) != expected_node) return 193;
-    }
-    pcc_gc_object_index_clear();
-    if (pcc_gc_object_index_find(keys[5]) != 0) return 65;
-    if (pcc_gc_object_index_find_stable(keys[5]) != 0) return 194;
-    if (pcc_gc_object_index_insert(keys[5], &nodes[5]) != 1) return 66;
-    if (pcc_gc_object_index_remove(keys[5]) != &nodes[5]) return 67;
-    pcc_gc_object_index_clear();
-
     {
         void *key = (void *)(uintptr_t)0x8000;
-        if (pcc_gc_forwarding_index_insert(key, &nodes[0]) != 1) return 70;
-        if (pcc_gc_forwarding_index_insert(key, &nodes[1]) != 0) return 71;
-        if (pcc_gc_forwarding_index_find(key) != &nodes[0]) return 72;
-        if (pcc_gc_forwarding_index_remove(key) != &nodes[0]) return 73;
-        pcc_gc_forwarding_index_clear();
-
         if (pcc_gc_identity_index_insert(key, &nodes[2]) != 1) return 74;
         if (pcc_gc_identity_index_find(key) != &nodes[2]) return 75;
         pcc_gc_identity_index_clear();
 
-        if (pcc_gc_forwarding_target_index_upsert(key, &nodes[3]) != 1) return 76;
-        if (pcc_gc_forwarding_target_index_upsert(key, &nodes[4]) != 0) return 77;
-        if (pcc_gc_forwarding_target_index_find(key) != &nodes[4]) return 78;
-        if (pcc_gc_forwarding_target_index_remove(key) != &nodes[4]) return 79;
-        pcc_gc_forwarding_target_index_clear();
-    }
-
-    {
-        void *metadata[3] = {0};
-        if (!prepare_forwarding_metadata(metadata)) return 200;
-        int64_t cap = pcc_gc_forwarding_plan_index_capacity(0, 1);
-        if (cap != 256) return 110;
-        void *prepared = calloc((size_t)cap, (size_t)pcc_gc_index_slot_size());
-        if (prepared == 0) return 111;
-        if (
-            pcc_gc_forwarding_plan_index_commit(0, &prepared, cap, 1, metadata) != 1
-        ) return 112;
-        if (prepared != 0) return 113;
-        if (metadata[0] || !metadata[1] || !metadata[2]) return 201;
-        finish_forwarding_metadata(metadata);
-        for (i = 0; i < 128; i++) {
-            void *key = (void *)(uintptr_t)(0x9000000u + (uintptr_t)i * 16u);
-            if (
-                pcc_gc_forwarding_plan_index_insert(0, key, &nodes[i]) != 1
-            ) return 114;
-        }
-        {
-            void *blocked_key = (void *)(uintptr_t)0x9800000u;
-            if (
-                pcc_gc_forwarding_plan_index_insert(
-                    0, blocked_key, &nodes[128]
-                )
-                != -1
-            ) return 115;
-            if (pcc_gc_forwarding_index_find(blocked_key) != 0) return 116;
-        }
-        cap = pcc_gc_forwarding_plan_index_capacity(0, 1);
-        if (cap <= 256) return 117;
-        if (!prepare_forwarding_metadata(metadata)) return 202;
-        prepared = calloc((size_t)(cap / 2), (size_t)pcc_gc_index_slot_size());
-        if (prepared == 0) return 118;
-        {
-            void *undersized = prepared;
-            if (
-                pcc_gc_forwarding_plan_index_commit(
-                    0, &prepared, cap / 2, 1, metadata
-                )
-                != -1
-            ) return 119;
-            if (prepared != undersized) return 120;
-            if (!metadata[0] || !metadata[1] || !metadata[2]) return 203;
-            free(prepared);
-        }
-        prepared = calloc((size_t)cap, (size_t)pcc_gc_index_slot_size());
-        if (prepared == 0) return 121;
-        if (
-            pcc_gc_forwarding_plan_index_commit(0, &prepared, cap, 1, metadata) != 1
-        ) return 122;
-        /* The forwarding index is probed without the graph lock (the GC4
-           load barrier), so a commit retires the table it replaces instead
-           of handing it back to be freed; the stopped world's holder frees
-           retired tables. The object, forwarding and target clears above
-           retired theirs too. */
-        if (prepared != 0) return 123;
-        if (metadata[0] || metadata[1] || metadata[2]) return 204;
-        finish_forwarding_metadata(metadata);
-        if (pcc_gc_index_reclaim_retired() < 1) return 131;
-        if (pcc_gc_index_reclaim_retired() != 0) return 132;
-        {
-            void *key = (void *)(uintptr_t)0x9900000u;
-            if (
-                pcc_gc_forwarding_plan_index_insert(0, key, &nodes[128]) != 1
-            ) return 124;
-            if (pcc_gc_forwarding_index_find(key) != &nodes[128]) return 125;
-        }
-        for (i = 0; i < 128; i++) {
-            void *key = (void *)(uintptr_t)(0x9000000u + (uintptr_t)i * 16u);
-            if (pcc_gc_forwarding_index_find(key) != &nodes[i]) return 126;
-        }
-        pcc_gc_forwarding_index_clear();
-
-        for (i = 1; i <= 2; i++) {
-            cap = pcc_gc_forwarding_plan_index_capacity(i, 1);
-            if (cap != 256) return 127;
-            prepared = calloc((size_t)cap, (size_t)pcc_gc_index_slot_size());
-            if (prepared == 0) return 128;
-            if (i == 1 && !prepare_forwarding_metadata(metadata)) return 205;
-            if (
-                pcc_gc_forwarding_plan_index_commit(
-                    i, &prepared, cap, 1, i == 1 ? metadata : NULL
-                )
-                != 1
-            ) return 129;
-            if (prepared != 0) return 130;
-            if (i == 1) finish_forwarding_metadata(metadata);
-            if (
-                pcc_gc_forwarding_plan_index_insert(
-                    i, (void *)(uintptr_t)(0xa000000u + (uintptr_t)i * 16u),
-                    &nodes[130 + i]
-                )
-                != 1
-            ) return 131;
-        }
-        pcc_gc_forwarding_target_index_clear();
-        pcc_gc_identity_index_clear();
     }
 
     {
@@ -594,47 +371,6 @@ int main(void) {
         pcc_gc_frame_index_clear();
     }
 
-    {
-        void *owner = (void *)(uintptr_t)0xa000;
-        void *raw_page = (void *)(uintptr_t)3;
-        if (pcc_gc_zpage_owner_index_upsert(owner, &nodes[0]) != 1) return 90;
-        if (pcc_gc_zpage_owner_index_upsert(owner, &nodes[1]) != 0) return 91;
-        if (pcc_gc_zpage_owner_index_find(owner) != &nodes[1]) return 92;
-        if (pcc_gc_zpage_owner_index_remove(owner) != &nodes[1]) return 93;
-        pcc_gc_zpage_owner_index_clear();
-
-        {
-            int64_t cap = pcc_gc_zpage_owner_index_plan_capacity(1);
-            if (cap != 256) return 147;
-            void *prepared = calloc((size_t)cap, (size_t)pcc_gc_index_slot_size());
-            if (prepared == 0) return 148;
-            if (
-                pcc_gc_zpage_owner_index_plan_commit(
-                    &prepared, cap, 1
-                ) != 1
-            ) return 149;
-            if (prepared != 0) return 150;
-            if (
-                pcc_gc_zpage_owner_index_upsert_preallocated(
-                    owner, &nodes[4]
-                ) != 1
-            ) return 151;
-            if (
-                pcc_gc_zpage_owner_index_upsert_preallocated(
-                    owner, &nodes[5]
-                ) != 0
-            ) return 152;
-            if (pcc_gc_zpage_owner_index_find(owner) != &nodes[5]) return 153;
-            if (pcc_gc_zpage_owner_index_remove(owner) != &nodes[5]) return 154;
-            pcc_gc_zpage_owner_index_clear();
-        }
-
-        if (pcc_gc_zpage_page_index_insert(raw_page, &nodes[2]) != 1) return 94;
-        if (pcc_gc_zpage_page_index_upsert(raw_page, &nodes[3]) != 0) return 95;
-        if (pcc_gc_zpage_page_index_find(raw_page) != &nodes[3]) return 96;
-        if (pcc_gc_zpage_page_index_remove(raw_page) != &nodes[3]) return 97;
-        pcc_gc_zpage_page_index_clear();
-    }
 
     {
         void *managed_keys[520];
@@ -811,8 +547,6 @@ def test_freestanding_gc_index_table_ir_is_raw_and_exports_complete_abi(tmp_path
         "pcc_allocator_granule_object_slot",
         "pcc_allocator_object_node_record_find",
         "pcc_allocator_object_side_slot",
-        "pcc_gc_alloc_stage_enabled",
-        "pcc_gc_alloc_stage_miss_drain",
         "pcc_gc_tracked_primary_index_cells",
         "pcc_platform_abort",
     }
@@ -911,8 +645,8 @@ def test_built_production_archive_attributes_and_runs_gc_index_python_object(
         for line in symbols.stdout.splitlines()
         if " T " in line
         and (
-            line.rstrip().endswith(" pcc_gc_object_index_insert")
-            or line.rstrip().endswith(" _pcc_gc_object_index_insert")
+            line.rstrip().endswith(" py_gc_index_insert")
+            or line.rstrip().endswith(" _py_gc_index_insert")
         )
     ]
     assert len(owners) == 1

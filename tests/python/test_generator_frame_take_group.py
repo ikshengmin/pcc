@@ -176,14 +176,10 @@ def test_frontend_emitter_probe_covers_registered_consumer_and_all_exits(source_
 NATIVE_SHAPES = r'''
 #include "py_internal.h"
 #include <stdio.h>
-extern int32_t pcc_gc_mark_active;
-extern int64_t pcc_gc_gray_count_load_acquire(void);
-extern int64_t pcc_gc_metric_store_count(void);
 extern int64_t pcc_py_gc_minor_graph_lock_depth(void);
 static int foreign_token;
 static void foreign_release(void *p) { (void)p; }
 int main(void) {
-    int backend = pcc_gc_backend();
     py_gc_disable();
     PyObject *roots[3] = {0, 0, 0};
     PyObject *outputs[18] = {0};
@@ -192,7 +188,7 @@ int main(void) {
     pcc_gc_frame_enter(output_map, outputs);
     /* This is the default generated constructor, which uses list frames
        on GC3/4 and inline storage only on GC0. No special test admission. */
-    roots[0] = backend >= 3 ? py_gen_inline_frame_new(18) : py_gen_frame_new(18);
+    roots[0] = py_gen_frame_new(18);
     roots[1] = py_list_new(0);
     py_cpy_handle_set_release_fn(foreign_release);
     roots[2] = py_cpy_handle_new(&foreign_token);
@@ -238,39 +234,14 @@ int main(void) {
         pcc_gc_store_root(&outputs[i], 0);
         py_gen_frame_set(roots[0], i, roots[1]);
     }
-    if (backend == 3) {
-        pcc_gc_pin(roots[1]);
-        pcc_py_gc_minor_graph_lock();
-        int64_t depth = pcc_py_gc_minor_graph_lock_depth();
-        int64_t gray = pcc_gc_gray_count_load_acquire();
-        int64_t stores = pcc_gc_metric_store_count();
-        int64_t refs = py_header(roots[1])->refcount;
-        __atomic_store_n(&pcc_gc_mark_active, 1, __ATOMIC_RELEASE);
-        if (py_gen_frame_take_group(roots[0], 0, 16, outputs) != 0
-                || py_gen_frame_clear_group(roots[0], 0, 16) != 0) return 10;
-        if (pcc_py_gc_minor_graph_lock_depth() != depth
-                || pcc_gc_gray_count_load_acquire() != gray
-                || pcc_gc_metric_store_count() != stores
-                || py_header(roots[1])->refcount != refs) return 11;
-        for (int i = 0; i < 16; i++) {
-            if (outputs[i] || ((PyListObject *)roots[0])->items[i] != roots[1]
-                    || !(py_header(roots[1])->flags & PY_FLAG_GC_PINNED)) return 12;
-        }
-        __atomic_store_n(&pcc_gc_mark_active, 0, __ATOMIC_RELEASE);
-        pcc_py_gc_minor_graph_unlock();
-        pcc_gc_unpin(roots[1]);
-        /* Actually consume the values with the scalar route and exercise a
-           public collection with the caller's registered results retained. */
-        for (int i = 0; i < 18; i++) {
-            outputs[i] = py_gen_frame_take(pcc_gc_load_ptr(0, &roots[0]), i);
-            if (outputs[i] != roots[1] || ((PyListObject *)roots[0])->items[i]) return 13;
-        }
-        pcc_gc_store_root(&roots[1], 0);
-        py_gc_collect();
-        for (int i = 0; i < 18; i++) {
-            if (!outputs[i] || py_obj_type_tag(outputs[i]) != PY_TYPE_LIST
-                || py_list_len(outputs[i]) != 0 || outputs[i] != outputs[0]) return 14;
-        }
+    for (int i = 0; i < 18; i++) {
+        outputs[i] = py_gen_frame_take(roots[0], i);
+        if (outputs[i] != roots[1] || ((PyListObject *)roots[0])->items[i]) return 13;
+    }
+    pcc_gc_store_root(&roots[1], 0);
+    py_gc_collect();
+    for (int i = 0; i < 18; i++) {
+        if (py_list_len(outputs[i]) != 0 || outputs[i] != outputs[0]) return 14;
     }
     for (int i = 0; i < 18; i++) pcc_gc_store_root(&outputs[i], 0);
     for (int i = 0; i < 3; i++) pcc_gc_store_root(&roots[i], 0);
@@ -282,77 +253,14 @@ int main(void) {
 '''
 
 
-NATIVE_RELOCATION = r'''
-#include "py_internal.h"
-#include <stdio.h>
-extern PyObject *pcc_gc_generational_oldify_copy(PyObject *);
-int main(void) {
-    int backend = pcc_gc_backend();
-    if (backend != 3 && backend != 4) return 1;
-    py_gc_disable();
-    PyObject *roots[3] = {0}, *outputs[2] = {0};
-    int32_t root_map[1] = {3}, output_map[1] = {2};
-    pcc_gc_frame_enter(root_map, roots);
-    pcc_gc_frame_enter(output_map, outputs);
-    roots[0] = py_gen_frame_new(2);
-    roots[1] = backend == 3 ? py_bytes_new("one", 3) : py_list_new(0);
-    roots[2] = backend == 3 ? py_bytes_new("two", 3) : py_list_new(0);
-    if (!roots[0] || !roots[1] || !roots[2]) return 2;
-    py_gen_frame_set(roots[0], 0, roots[1]);
-    py_gen_frame_set(roots[0], 1, roots[2]);
-    for (int i = 0; i < 3; i++) pcc_gc_unpin(roots[i]);
-    PyObject *source = roots[0], *first = roots[1], *second = roots[2];
-    PyObject *moved_owner = source, *moved_first, *moved_second;
-    if (backend == 3) {
-        pcc_py_gc_minor_graph_lock();
-        moved_first = pcc_gc_generational_oldify_copy(first);
-        moved_second = pcc_gc_generational_oldify_copy(second);
-        pcc_py_gc_minor_graph_unlock();
-    } else {
-        pcc_gc_reset_relocation_set();
-        if (pcc_gc_select_relocation_set(128) <= 0) return 3;
-        if (!pcc_gc_relocation_set_contains(source)
-                || !pcc_gc_relocation_set_contains(first)
-                || !pcc_gc_relocation_set_contains(second)) return 4;
-        moved_first = pcc_gc_relocate_copy(first, sizeof(PyListObject));
-        moved_second = pcc_gc_relocate_copy(second, sizeof(PyListObject));
-        moved_owner = pcc_gc_relocate_copy(source, sizeof(PyListObject));
-        if (!moved_owner || moved_owner == source) return 5;
-    }
-    if (!moved_first || !moved_second || moved_first == first || moved_second == second) return 6;
-    if (py_gen_frame_take_group(source, 0, 2, outputs) != 1) return 7;
-    if (outputs[0] != moved_first || outputs[1] != moved_second) return 8;
-    if (pcc_gc_load_ptr(0, &roots[0]) != moved_owner) return 9;
-    for (int i = 0; i < 2; i++) {
-        if (((PyListObject *)roots[0])->items[i] || (py_header(outputs[i])->flags & PY_FLAG_GC_PINNED)) return 10;
-        pcc_gc_store_root(&outputs[i], 0);
-    }
-    for (int i = 0; i < 3; i++) pcc_gc_store_root(&roots[i], 0);
-    pcc_gc_frame_leave(outputs);
-    pcc_gc_frame_leave(roots);
-    puts("FRAME_GROUP_RELOCATION_OK");
-    return 0;
-}
-'''
-
-
 @pytest.mark.integration
 def test_native_group_declines_without_mutation_and_scalar_handoff_survives(tmp_path, pcc_runtime_archive):
     executable = _native(tmp_path, pcc_runtime_archive, "frame_group_shapes", NATIVE_SHAPES)
-    for backend in (0,):
-        result = _run(executable, backend)
-        assert (result.returncode, result.stdout, result.stderr) == (0, "FRAME_GROUP_SHAPES_OK\n", ""), backend
-    for backend in (3, 4):
-        result = _run(executable, backend, PCC_GC_REFCOUNT_PROVENANCE_PROBE="1")
-        assert (result.returncode, result.stdout, result.stderr) == (0, "FRAME_GROUP_SHAPES_OK\n", ""), backend
+    for options in ({}, {"PCC_GC_REFCOUNT_PROVENANCE_PROBE": "1"},
+                    {"PCC_LOG": "gc", "PCC_LOG_FILE": str(tmp_path / "group.log")}):
+        result = _run(executable, **options)
+        assert (result.returncode, result.stdout) == (0, "FRAME_GROUP_SHAPES_OK\n"), result.stderr
 
-
-@pytest.mark.integration
-def test_native_group_after_real_gc3_value_and_gc4_owner_value_relocation(tmp_path, pcc_runtime_archive):
-    executable = _native(tmp_path, pcc_runtime_archive, "frame_group_relocation", NATIVE_RELOCATION)
-    for backend in (3, 4):
-        result = _run(executable, backend, PCC_GC_MINOR_ALLOC_MAX="4096")
-        assert (result.returncode, result.stdout, result.stderr) == (0, "FRAME_GROUP_RELOCATION_OK\n", ""), backend
 
 
 @pytest.mark.integration
@@ -414,11 +322,10 @@ def test_no_log_generator_group_finalization_and_cleanup_matches_reference(tmp_p
     for case in ("normal", "early", "close", "exception", "weakref", "resurrection", "alias", "small"):
         reference = run_process_group_timeout([sys.executable, str(_SOURCE), case], timeout=20)
         assert reference.returncode == 0 and not reference.stderr
-        for backend in (0,):
-            env = dict(os.environ, PCC_GC_BACKEND=str(backend), PCC_LOG="", PCC_GC_REFCOUNT_PROVENANCE_PROBE="0")
-            result = run_process_group_timeout([str(executable), case], timeout=20, env=env)
-            assert (result.returncode, result.stdout, result.stderr) == (
-                0, reference.stdout, ""), (case, backend)
+        env = dict(os.environ, PCC_LOG="", PCC_GC_REFCOUNT_PROVENANCE_PROBE="0")
+        result = run_process_group_timeout([str(executable), case], timeout=20, env=env)
+        assert (result.returncode, result.stdout, result.stderr) == (
+            0, reference.stdout, ""), case
 
 
 @pytest.mark.parametrize("first_entry", ("0", "1"))

@@ -9,7 +9,6 @@ import pytest
 
 from pcc.frontends.python import pipeline
 from pcc.frontends.python.codegen.runtime_abi import FREESTANDING_GC_RUNTIME_GLOBALS
-from tests.runtime_build_cache import cached_threaded_pcc_python_runtime
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -205,10 +204,7 @@ int main(void) {
 #include <stdint.h>
 #include <stdio.h>
 
-/* Static storage: a count-free collector roots a slot or frame in the
- * registering thread's own stack through its conservative scan and does not
- * link it (pcc_gc_stack_slot_root_is_conservative,
- * pcc_gc_frame_slots_conservative), so a stack slot would not be counted. */
+/* Give each registered scheduler and frame root a stable process-lifetime slot. */
 static PyObject *scheduler_slot = NULL;
 static PyObject *frame_slots[2];
 
@@ -320,16 +316,11 @@ def test_production_archive_uniquely_owns_root_introspection(
         assert result.stdout == ROOTS_EXPECTED[backend]
 
 
-def test_root_introspection_survives_pthread_registry_contention(
-    tmp_path: Path,
-):
-    threaded_pcc_python_archive = (
-        cached_threaded_pcc_python_runtime() / "libpy_runtime_pcc_py.a"
-    )
+def test_root_introspection_survives_pthread_registry_contention(tmp_path: Path, threaded_pcc_runtime_archive: Path):
     implementation = _link_harness(
         tmp_path,
         "gc_roots_threads_pcc_python",
-        threaded_pcc_python_archive,
+        threaded_pcc_runtime_archive,
         concurrent=True,
     )
     for backend in (0,):

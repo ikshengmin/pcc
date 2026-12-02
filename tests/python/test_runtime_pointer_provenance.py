@@ -68,9 +68,13 @@ def test_runtime_has_one_exact_managed_pointer_provenance_decision():
 
 def test_manual_object_publication_paths_register_before_header_consumers():
     py_obj = (RUNTIME / "py" / "py_obj.py").read_text(encoding="utf-8")
-    assert py_obj.index("pcc_gc_pointer_register(obj)") < py_obj.index(
-        "pcc_gc_note_object_allocated_sized(obj, size)"
-    )
+    alloc = py_obj.split('def pcc_gc_alloc(', 1)[1].split('@c_abi_export', 1)[0]
+    header = alloc.index("store_i32(obj, PYOBJECTHEADER_TYPE_TAG_OFFSET, type_tag)")
+    publish = alloc.index("pcc_allocator_object_publish_fresh(obj)")
+    fallback = alloc.index("pcc_gc_pointer_register(obj)")
+    assert header < publish < fallback < alloc.rindex("return obj")
+    assert "if published < 0:" in alloc[publish:fallback]
+    assert "if published == 0:" in alloc[publish:fallback]
 
     for path in (RUNTIME / "py" / "py_iter.py", RUNTIME / "py" / "py_int_ops.py"):
         source = path.read_text(encoding="utf-8")

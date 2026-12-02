@@ -141,9 +141,9 @@ def test_native_late_io_readiness_overtakes_an_already_ready_cohort(
         #include <unistd.h>
 
         int main(int argc, char **argv) {
-            if (argc != 4 || pcc_gc_set_backend(atoi(argv[1]))) return 2;
-            int count = atoi(argv[2]);
-            int later_count = atoi(argv[3]) ? count : 0;
+            if (argc != 3) return 2;
+            int count = atoi(argv[1]);
+            int later_count = atoi(argv[2]) ? count : 0;
             if (count < 1 || count > 1024) return 3;
             int old_fds[1024];
             PyObject *oldest = NULL;
@@ -201,16 +201,15 @@ def test_native_late_io_readiness_overtakes_an_already_ready_cohort(
             return fresh_at >= 0 && fresh_at < 2 && oldest_at >= 0 && oldest_at < 2 ? 0 : 15;
         }
     ''', threaded_pcc_runtime_archive)
-    for backend in (0,):
-        for count in (64, 256, 1024):
-            result = subprocess.run(
-                [str(binary), str(backend), str(count), str(int(mixed))],
-                env=dict(os.environ, PCC_GC_BACKEND=str(backend)),
-                capture_output=True, text=True, timeout=15,
-            )
-            assert result.returncode == 0 and not result.stderr, (
-                backend, count, result.returncode, result.stdout, result.stderr,
-            )
+    for count in (64, 256, 1024):
+        result = subprocess.run(
+            [str(binary), str(count), str(int(mixed))],
+            env=dict(os.environ),
+            capture_output=True, text=True, timeout=15,
+        )
+        assert result.returncode == 0 and not result.stderr, (
+            count, result.returncode, result.stdout, result.stderr,
+        )
 
 
 @pytest.mark.integration
@@ -222,12 +221,11 @@ def test_native_new_fd_wait_interrupts_a_preselected_compute_batch(
         / "fixtures/native/vthread_new_fd_wait.c"
     ).read_text()
     binary = _compile(tmp_path, source, threaded_pcc_runtime_archive)
-    for backend in (0,):
-        result = subprocess.run(
-            [str(binary), str(backend)],
-            env=dict(os.environ, PCC_GC_BACKEND=str(backend)),
-            capture_output=True, text=True, timeout=15,
-        )
-        assert (result.returncode, result.stdout, result.stderr) == (
-            0, "IO_OBSERVED_AFTER_CPU_STEPS=1\n", "",
-        ), backend
+    result = subprocess.run(
+        [str(binary)],
+        env=dict(os.environ),
+        capture_output=True, text=True, timeout=15,
+    )
+    assert (result.returncode, result.stdout, result.stderr) == (
+        0, "IO_OBSERVED_AFTER_CPU_STEPS=1\n", "",
+    )

@@ -10,7 +10,6 @@ import pytest
 
 from pcc.frontends.python import pipeline
 from pcc.frontends.python.codegen.runtime_abi import FREESTANDING_GC_RUNTIME_GLOBALS
-from tests.runtime_build_cache import cached_threaded_pcc_python_runtime
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -31,30 +30,23 @@ PUBLIC_SYMBOLS = {
     "pcc_gc_unregister_continuation_root_node",
 }
 INTERNAL_SYMBOLS = {
-    # A count-free collector's conservative scan roots this thread's stack.
-    "pcc_gc_stack_slot_root_is_conservative",
-    "pcc_gc_scheduler_handle_needs_graph",
-    "pcc_gc_cycle_requested_store_release",
-    "pcc_gc_root_registry_note_mutation_locked",
-    "pcc_gc_scheduler_root_link_locked",
-    "pcc_gc_scheduler_root_unlink_locked",
-    "pcc_gc_continuation_root_unlink_locked",
-    "pcc_gc_root_slot_count_from_map",
-    "pcc_gc_root_map_is_borrowed",
-    # The scheduler-root list word, its held-word link/unlink and node reuse.
-    "pcc_gc_scheduler_root_list_acquire",
-    "pcc_gc_scheduler_root_list_release",
-    "pcc_gc_scheduler_root_link_held",
-    "pcc_gc_scheduler_root_unlink_held",
-    "pcc_gc_scheduler_root_node_take",
-    "pcc_gc_scheduler_root_node_give",
-    # The continuation-root list word, and whether its writers also need
-    # the graph lock (not in container mode).
     "pcc_gc_continuation_root_list_acquire",
     "pcc_gc_continuation_root_list_release",
+    "pcc_gc_continuation_root_unlink_locked",
     "pcc_gc_continuation_root_writers_need_graph",
-    # A started thread's emptied scheduler-root nodes leave the list at exit.
+    "pcc_gc_cycle_requested_store_release",
+    "pcc_gc_root_map_is_borrowed",
+    "pcc_gc_root_registry_note_mutation_locked",
+    "pcc_gc_root_slot_count_from_map",
+    "pcc_gc_scheduler_root_link_held",
+    "pcc_gc_scheduler_root_link_locked",
+    "pcc_gc_scheduler_root_list_acquire",
+    "pcc_gc_scheduler_root_list_release",
+    "pcc_gc_scheduler_root_node_give",
+    "pcc_gc_scheduler_root_node_take",
     "pcc_gc_scheduler_root_tls_cache_drain",
+    "pcc_gc_scheduler_root_unlink_held",
+    "pcc_gc_scheduler_root_unlink_locked",
 }
 # The list word and the free-node list this module owns.
 OWNED_GLOBALS = {
@@ -68,31 +60,23 @@ OWNED_GLOBALS = {
     "pcc_gc_scheduler_root_tls_cache_count",
 }
 RAW_FUNCTION_IMPORTS = {
-    "pcc_gc_backend3_revoke_closed_young_domain",
-    "pcc_thread_is_running",
-    "pcc_thread_exit_unregisters",
-    "pcc_thread_stack_high",
     "free",
     "malloc",
-    "memset",
     "pcc_gc_backend",
     "pcc_py_gc_minor_graph_lock",
     "pcc_py_gc_minor_graph_unlock",
+    "pcc_thread_exit_unregisters",
 }
 RAW_GLOBAL_IMPORTS = {
-    "pcc_gc_backend_selected",
-    "pcc_gc_config_initialized",
-    "pcc_gc_backend_frozen",
-    "pcc_gc_backend4_no_refcounts",
     "pcc_gc_backend3_continuation_root_scan_cursor",
     "pcc_gc_backend3_frame_root_scan_slot",
     "pcc_gc_backend3_scheduler_root_scan_cursor",
     "pcc_gc_backend3_scheduler_root_scan_slot",
-    "pcc_gc_cycle_requested",
-    "pcc_gc_scheduler_root_head",
     "pcc_gc_continuation_root_head",
-    "pcc_gc_root_registry_revision",
+    "pcc_gc_cycle_requested",
     "pcc_gc_list_container_mode",
+    "pcc_gc_root_registry_revision",
+    "pcc_gc_scheduler_root_head",
 }
 
 
@@ -138,11 +122,9 @@ def test_root_registry_has_one_strict_source_owner_and_one_lock_contract():
     assert _exported_symbols(managed).isdisjoint(PUBLIC_SYMBOLS | INTERNAL_SYMBOLS)
     assert "freestanding_gc_root_registry" in makefile
     assert 'atomic_store_i32(slot, 0, value, "release")' in strict
-    for name in PUBLIC_SYMBOLS:
-        body = strict.split("def " + name, 1)[1].split("\n\n@", 1)[0]
-        assert "gc_backend_current()" in body or name in {
-            "pcc_gc_scheduler_root_register",
-        }
+    unregister = strict.split("def pcc_gc_scheduler_root_unregister(slot)", 1)[1].split("@c_abi_export", 1)[0]
+    assert unregister.index("_scheduler_root_spin_acquire()") < unregister.index("_scheduler_root_unlink(node)")
+    assert unregister.index("_scheduler_root_spin_release()") < unregister.index("_scheduler_root_node_give(dead)")
 
 
 def test_continuation_unregister_frees_only_after_graph_unlock():
@@ -406,16 +388,11 @@ def test_production_archive_uniquely_owns_registry(
         assert result.stdout == _registry_expected(backend)
 
 
-def test_root_registry_survives_pthread_mutation_and_observation(
-    tmp_path: Path,
-):
-    threaded_pcc_python_archive = (
-        cached_threaded_pcc_python_runtime() / "libpy_runtime_pcc_py.a"
-    )
+def test_root_registry_survives_pthread_mutation_and_observation(tmp_path: Path, threaded_pcc_runtime_archive: Path):
     implementation = _link_harness(
         tmp_path,
         "gc_registry_threads_pcc_python",
-        threaded_pcc_python_archive,
+        threaded_pcc_runtime_archive,
         concurrent=True,
     )
     for backend in (0,):
@@ -461,5 +438,4 @@ def test_continuation_writers_need_the_graph_lock_only_outside_container_mode():
     # Root revisions bump atomically in container mode: continuation writers
     # then change roots without the graph lock that frame writers hold.
     note = strict.split("def pcc_gc_root_registry_note_mutation_locked(", 1)[1].split("\n\n@", 1)[0]
-    serial = note.split("serial_revision", 1)[0]
-    assert 'load_i32(global_addr("pcc_gc_list_container_mode"), 0) == 0' in serial
+    assert "atomic_cas_i64(slot,0,revision,replacement" in "".join(note.split())

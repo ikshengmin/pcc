@@ -25,14 +25,12 @@ def test_retirement_reverses_owners_and_reloads_remaining_children(kind, backend
     def release(value):
         retired.append(value)
         if len(retired) == 1:
-            # A preceding finalizer can collect/relocate every remaining
-            # child. The next iteration must load its current address.
+            # A preceding finalizer can change the remaining
+            # contents. The next iteration must load the current child.
             for index in range(count - 1):
                 memory[base + index * 8] += 100
-        if kind == "list" and backend == 4:
-            assert memory[owner + 16] == 0 and memory[owner + 32] == 0
     ns = {name: getattr(abi, name) for name in dir(abi) if name.isupper()}
-    ns.update(load_i64=lambda p, o: memory[p + o], load_ptr=lambda p, o: memory[p + o],
+    ns.update(ptr_eq=lambda a, b: int(a == b), load_i64=lambda p, o: memory[p + o], load_ptr=lambda p, o: memory[p + o],
               store_i64=lambda p, o, v: memory.__setitem__(p + o, v),
               store_ptr=lambda p, o, v: memory.__setitem__(p + o, v),
               ptr_add=lambda p, o: p + o, ptr_is_null=lambda p: int(p == 0), null=lambda: 0,

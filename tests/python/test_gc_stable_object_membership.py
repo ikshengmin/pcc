@@ -52,6 +52,7 @@ class Index:
             'calloc': self.calloc, 'free': lambda value: None,
             'pcc_platform_abort': lambda: (_ for _ in ()).throw(RuntimeError('abort')),
         }
+        self.ns['pcc_allocator_object_node_record_find'] = lambda obj: 0
         load_bodies(self.ns, ROOT / 'freestanding_gc_index_table.py')
         slots = self.calloc(8, 16)
         self.call('_index_table_publish', 'pcc_py_gc_object_slots', 'pcc_py_gc_object_cap', slots, 8)
@@ -62,9 +63,18 @@ class Index:
             home = self.call('pcc_gc_index_py_hash_ptr', key) & 7
             bins.setdefault(home, []).append(key)
         self.removed, self.kept = bins[0][:2]
-        self.call('pcc_gc_object_index_insert', self.removed, 0xA000)
-        self.call('pcc_gc_object_index_insert', self.kept, 0xB000)
+        self.insert(self.removed, 0xA000)
+        self.insert(self.kept, 0xB000)
         self.reads.clear()
+
+    cells = ('pcc_py_gc_object_slots', 'pcc_py_gc_object_cap',
+             'pcc_py_gc_object_count', 'pcc_py_gc_object_used')
+
+    def insert(self, key, node):
+        return self.call('pcc_gc_index_py_insert', *self.cells, key, node, 1, 1, 8)
+
+    def clear(self):
+        self.call('pcc_gc_index_py_clear', *self.cells)
 
     def call(self, name, *args):
         return self.ns[name](*args)
@@ -130,7 +140,7 @@ def test_original_node_lookup_can_pair_the_found_key_with_an_empty_shifted_slot(
             model.call('pcc_gc_object_index_remove', model.removed)
     model.hook = shift_before_value
     assert model.call('pcc_gc_object_index_find', model.kept) == 0
-    assert model.call('pcc_gc_object_index_seen_stable', model.kept) == 1
+    assert model.call('pcc_gc_object_index_find_stable', model.kept) != 0
 
 
 def test_positive_only_probe_reproduces_miss_when_removal_moves_key_behind_reader():
@@ -144,7 +154,7 @@ def test_stable_probe_recovers_the_same_backward_shift_miss():
     model = Index()
     before = model.generation()
     model.shift_before_second_key()
-    assert model.call('pcc_gc_object_index_seen_stable', model.kept) == 1
+    assert model.call('pcc_gc_object_index_find_stable', model.kept) != 0
     assert model.generation() == before + 2
     assert not any(base in (0xA000, 0xB000) for base, _, _ in model.reads)
 
@@ -154,7 +164,7 @@ def test_miss_during_validated_fallback_probe_retries_again():
     assert model.load('pcc_py_gc_object_published') == 0
     before = model.generation()
     model.shift_before_second_key()
-    assert model.call('pcc_gc_object_index_seen_stable', model.kept) == 1
+    assert model.call('pcc_gc_object_index_find_stable', model.kept) != 0
     assert model.generation() == before + 2
     assert model.fences.count('acquire') >= 4
 
@@ -162,8 +172,8 @@ def test_miss_during_validated_fallback_probe_retries_again():
 def test_publication_record_oom_never_turns_a_live_key_into_absence():
     model = Index(publication_oom=True)
     assert model.call('pcc_gc_object_index_seen', model.kept) == 0
-    assert model.call('pcc_gc_object_index_seen_stable', model.kept) == 1
-    assert model.call('pcc_gc_object_index_seen_stable', 0xF0000) == 0
+    assert model.call('pcc_gc_object_index_find_stable', model.kept) != 0
+    assert model.call('pcc_gc_object_index_find_stable', 0xF0000) == 0
 
 
 def test_mixed_small_table_large_capacity_is_rejected_before_any_probe():
@@ -175,7 +185,7 @@ def test_mixed_small_table_large_capacity_is_rejected_before_any_probe():
             model.call('pcc_gc_index_py_rehash_slots', 'pcc_py_gc_object_slots',
                        'pcc_py_gc_object_cap', 'pcc_py_gc_object_used', 64)
     model.hook = grow_before_capacity
-    assert model.call('pcc_gc_object_index_seen_stable', model.kept) == 1
+    assert model.call('pcc_gc_object_index_find_stable', model.kept) != 0
     assert model.load('pcc_py_gc_object_cap') == 64
     assert model.load('pcc_py_gc_object_slots') != old_slots
     # The first optimistic slots load may see the old table, but the pair's
@@ -189,13 +199,13 @@ def test_clear_then_insert_is_detected_before_an_absent_result():
     def replace_after_pair(base, offset, order):
         if base == model.slots and order:
             model.hook = None
-            model.call('pcc_gc_object_index_clear')
-            model.call('pcc_gc_object_index_insert', wanted, 0xC000)
+            model.clear()
+            model.insert(wanted, 0xC000)
     model.hook = replace_after_pair
-    assert model.call('pcc_gc_object_index_seen_stable', wanted) == 1
+    assert model.call('pcc_gc_object_index_find_stable', wanted) != 0
 
 
-@pytest.mark.parametrize('kind', ['insert', 'upsert', 'replace', 'remove', 'clear', 'rehash', 'plan', 'preallocated'])
+@pytest.mark.parametrize('kind', ['insert', 'replace', 'remove', 'clear', 'rehash'])
 def test_every_object_mutation_balances_one_outer_generation(kind):
     model = Index()
     before = model.generation()
@@ -203,44 +213,29 @@ def test_every_object_mutation_balances_one_outer_generation(kind):
              'pcc_py_gc_object_count', 'pcc_py_gc_object_used')
     if kind == 'insert':
         model.call('pcc_gc_index_py_insert', *cells, 0x50000, 0xC000, 1, 1, 8)
-    elif kind == 'upsert':
-        model.call('pcc_gc_index_py_upsert', *cells, model.kept, 0xC000, 1, 8)
     elif kind == 'replace':
         model.call('pcc_gc_index_py_replace_raw', *cells, model.kept, 0xC000, 8)
     elif kind == 'remove':
         model.call('pcc_gc_object_index_remove', model.removed)
     elif kind == 'clear':
-        model.call('pcc_gc_object_index_clear')
-    elif kind == 'rehash':
-        model.call('pcc_gc_index_py_rehash_slots', cells[0], cells[1], cells[3], 32)
-    elif kind == 'plan':
-        io = model.calloc(1, 8)
-        replacement = model.calloc(16384, 16)
-        model.store(io, 0, replacement)
-        assert model.call('pcc_gc_object_index_plan_commit', io, 16384, 8) == 1
+        model.clear()
     else:
-        assert model.call('pcc_gc_object_index_insert_preallocated', 0x50000, 0xC000) == 1
+        model.call('pcc_gc_index_py_rehash_slots', cells[0], cells[1], cells[3], 32)
     assert model.generation() == before + 2
     assert model.generation() & 1 == 0
 
 
-@pytest.mark.parametrize('kind', ['bad_insert', 'bad_upsert', 'bad_replace', 'bad_remove', 'bad_plan', 'bad_preallocated', 'rehash_oom'])
+@pytest.mark.parametrize('kind', ['bad_insert', 'bad_replace', 'bad_remove', 'rehash_oom'])
 def test_failure_returns_never_leave_a_writer_open(kind):
     model = Index()
     cells = ('pcc_py_gc_object_slots', 'pcc_py_gc_object_cap',
              'pcc_py_gc_object_count', 'pcc_py_gc_object_used')
     if kind == 'bad_insert':
         assert model.call('pcc_gc_index_py_insert', *cells, 0, 0xC000, 1, 1, 8) == -1
-    elif kind == 'bad_upsert':
-        assert model.call('pcc_gc_index_py_upsert', *cells, 0, 0xC000, 1, 8) == -1
     elif kind == 'bad_replace':
         assert model.call('pcc_gc_index_py_replace_raw', *cells, 0, 0xC000, 8) == 0xC000
     elif kind == 'bad_remove':
         assert model.call('pcc_gc_object_index_remove', 0) == 0
-    elif kind == 'bad_plan':
-        assert model.call('pcc_gc_object_index_plan_commit', 0, 0, 1) == -1
-    elif kind == 'bad_preallocated':
-        assert model.call('pcc_gc_object_index_insert_preallocated', 0, 0xC000) == -1
     else:
         model.fail_size = 32 * 16
         assert model.call('pcc_gc_index_py_rehash_slots', cells[0], cells[1], cells[3], 32) == -1
@@ -258,7 +253,7 @@ def test_other_index_mutation_leaves_object_generation_unchanged():
 def test_positive_probe_does_not_read_generation_or_nodes():
     model = Index()
     model.reads.clear()
-    assert model.call('pcc_gc_object_index_seen_stable', model.kept) == 1
+    assert model.call('pcc_gc_object_index_seen', model.kept) == 1
     assert not any(base == 'pcc_gc_object_index_generation' or base in (0xA000, 0xB000)
                    for base, _, _ in model.reads)
 

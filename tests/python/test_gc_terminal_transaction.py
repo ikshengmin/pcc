@@ -14,7 +14,6 @@ from tests.python.test_gc_deferred_free import RUNTIME, TERMINAL, Runtime, _load
 class TerminalRuntime(Runtime):
     def __init__(self, backend=1, state=2):
         super().__init__(backend)
-        self.define_global("pcc_gc_scalar_sweep_state", state)
         self.exact, self.granules = set(), {}
         self.unlock_hook = self.note_hook = None
         self.ns.update({
@@ -36,11 +35,8 @@ class TerminalRuntime(Runtime):
             "pcc_gc_note_object_freeing": self.note,
             "_minor_block_containing": lambda obj: 0,
         })
-        _load(RUNTIME / "freestanding_gc_scalar_sweep.py", self.ns,
-              {"pcc_gc_scalar_sweep_owns"})
         _load(RUNTIME / "py_gc_backend.py", self.ns, {
             "pcc_gc_free_object_memory", "pcc_gc_pointer_unregister",
-            "_gc_pointer_unregister_unowned_locked",
         })
         self.terminal = self.ns["pcc_gc_free_object_memory"]
         self.unregister = self.ns["pcc_gc_pointer_unregister"]
@@ -128,25 +124,13 @@ def test_only_nonmoving_already_noted_path_fuses_transactions(backend, noted, or
     rt = TerminalRuntime(backend)
     obj = rt.object(origin, noted=noted)
     rt.terminal(obj)
-    # The nonmoving count-free collectors fuse; GC3 joined them when its
-    # nursery (and the minor-block transaction it added) was retired.
-    fused = backend in (1, 2, 3) and noted
-    transactions = 1 if fused else 2
-    transactions += int(not fused and origin != "live")
-    assert rt.kinds().count("find") == (1 if fused else 2)
+    # A LIVE granule retires without exact-set removal. RESERVED, FREE
+    # and direct allocations must remove the exact key under a second lock.
+    transactions = 1 + int(origin != "live")
     assert rt.kinds().count("lock") == rt.kinds().count("unlock") == transactions
     assert rt.kinds().count("note") == int(not noted)
-    assert ("retire", obj, int(fused)) in rt.events and obj in rt.freed
+    assert ("retire", obj, 0) in rt.events and obj in rt.freed
     assert obj not in rt.exact
-
-
-@pytest.mark.parametrize("backend,flags", ((1, 0), (2, 0), (1, 65536), (2, 65536)))
-def test_non_raw_allocation_origins_keep_existing_no_free_exit(backend, flags):
-    rt = TerminalRuntime(backend)
-    obj = rt.object(flags=flags)
-    rt.terminal(obj)
-    assert rt.kinds() == ["lock", "find", "retire", "unlock"]
-    assert not rt.freed
 
 
 class Gc0TerminalRuntime(TerminalRuntime):
@@ -247,17 +231,3 @@ def test_gc0_terminal_free_leaves_a_failed_retirement_to_the_unregister():
     rt.terminal(obj)
     assert rt.kinds() == ["retire_live", "retire"]
     assert not rt.freed and rt.granules[obj] == "live"
-
-
-@pytest.mark.parametrize("state", (1, 2, 3, 4))
-def test_gc0_terminal_free_keeps_the_scalar_sweep_owner_check(state):
-    rt = Gc0TerminalRuntime(state)
-    obj = rt.object(noted=False)
-    owned = {}
-    rt.ns["pcc_gc_scalar_sweep_owns"] = lambda o: owned.get(o, 0)
-    owned[obj] = 1
-    rt.terminal(obj)
-    assert "retire_live" not in rt.kinds() and not rt.freed
-    owned[obj] = 0
-    rt.terminal(obj)
-    assert rt.kinds() == ["retire_live", "free"] and obj in rt.freed

@@ -216,9 +216,9 @@ def test_finalizer_acquired_root_reference(tmp_path):
 
 
 @pytest.mark.integration
-def test_native_gc3_finalizer_acquired_root(tmp_path, explicit_owned_runtime):
+def test_native_finalizer_acquired_root(tmp_path, explicit_owned_runtime):
     binary = _compile_native_with_owner(tmp_path, explicit_owned_runtime, FINALIZER_BODY)
-    env = dict(os.environ, PCC_GC_BACKEND="3")
+    env = dict(os.environ)
     for mode in ("ordinary", "pcc-reentry"):
         result = _record_execution(tmp_path, mode, [str(binary), mode], env)
         assert (result["returncode"], result["stdout"], result["stderr"]) == (

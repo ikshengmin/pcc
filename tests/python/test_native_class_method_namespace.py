@@ -12,7 +12,6 @@ import sys
 from pcc.frontends.python.pipeline import compile_python
 from pcc.runtime.py import py_abi_constants as abi
 from tests.python.test_set_call_slot_roots import Block, Memory, Object
-from tests.python.root_slot_barrier_model import locked_root_slot_barrier
 from tests.python.owned_regression_support import assert_owned_program, explicit_owned_runtime
 
 
@@ -497,7 +496,6 @@ def _dir_lock_probe(text, move, missing=False):
         "ptr_is_null": lambda value: int(value is None),
         "pcc_py_gc_minor_graph_lock": lock,
         "pcc_py_gc_minor_graph_unlock": unlock,
-        "pcc_gc_note_root_slot_barrier": lambda slot: locked_root_slot_barrier(namespace)(slot),
         "pcc_gc_load_ptr": read,
         "ptr_add": lambda pointer, offset: (pointer, offset),
         "load_i32": lambda pointer, offset: 1,

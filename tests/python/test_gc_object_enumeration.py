@@ -52,10 +52,7 @@ static int walk(PyObject **objects, int n, int *seen) {
     return 0;
 }
 
-int main(int argc, char **argv) {
-    if (argc != 2) return 1;
-    int backend = atoi(argv[1]);
-    if (pcc_gc_set_backend(backend) != 0) return 2;
+int main(void) {
     PyObject *list = py_list_new(0);
     PyObject *dict = py_dict_new();
     PyObject *small = py_tuple_new(3);
@@ -77,11 +74,10 @@ int main(int argc, char **argv) {
      * GC0's managed pointer set; tracing collectors index every object in
      * their own object index instead, outside this walk. */
     for (int i = 0; i < 5; i++) {
-        if (i == 3 && backend != 0) continue;
         int flagged = (flags_of(objects[i]) & TRACKED) != 0;
         if (seen[i] != flagged) return 20 + i;
     }
-    int big_seen = backend == 0 ? seen[3] : -1;
+    int big_seen = seen[3];
     printf("%d %d %d %d", seen[0], seen[1], seen[2], big_seen);
     /* A dead object leaves the walk with its cell. */
     py_decref(dict);
@@ -104,17 +100,6 @@ def test_tracked_object_walk_reports_exactly_flagged_live_objects(tmp_path, pcc_
     source.write_text(C_PROGRAM, encoding="utf-8")
     binary = tmp_path / "gc_object_walk"
     compile_owned_c_with_runtime(source, binary, runtime_archive=Path(pcc_runtime_archive))
-    outputs = {}
-    for backend in (0,):
-        ran = subprocess.run([str(binary), str(backend)], capture_output=True, text=True, timeout=60,
-                             env=dict(os.environ, PATH="/nonexistent"))
-        assert (ran.returncode, ran.stderr) == (0, ""), backend
-        outputs[backend] = ran.stdout
-    # list and dict are tracked wherever tracking is maintained, the small
-    # tuple was untracked, the string never was; after the dict dies only
-    # the list remains. The large tuple is checked where GC0 registers it.
-    assert outputs[0] == "1 1 0 1 1\n", outputs[0]
-    for backend in (1, 2, 3):
-        assert outputs[backend] == "1 1 0 -1 1\n", (backend, outputs[backend])
-    # The threaded runtime's GC4 keeps no tracked flags.
-    assert outputs[4] == "0 0 0 -1 0\n", outputs[4]
+    ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=60,
+                         env=dict(os.environ, PATH="/nonexistent"))
+    assert (ran.returncode, ran.stdout, ran.stderr) == (0, "1 1 0 1 1\n", "")

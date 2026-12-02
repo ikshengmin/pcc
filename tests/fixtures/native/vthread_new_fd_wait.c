@@ -45,8 +45,7 @@ static PyObject *task(void *resume) {
     return thread;
 }
 
-int main(int argc, char **argv) {
-    if (argc != 2 || pcc_gc_set_backend(atoi(argv[1])) != 0) return 2;
+int main(void) {
     if (pipe(pipe_fds)) return 3;
     void *root = pcc_gc_scheduler_root_register_handle(&io_owner);
     if (!root) return 4;

@@ -1,157 +1,52 @@
-"""Owned native terminal-free and collector-owner boundaries, no provisioning.
-
-These controls inject terminal/candidate verdicts on real runtime allocations.
-They prove neither an unmodified workload nor native-pcc1 qualification.
-"""
-from __future__ import annotations
-
-import hashlib
-import json
+"""A fused exact verdict releases cycles and keeps live and resurrected owners."""
 import os
 from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 
-from tests.owned_runtime_c_fixture import admitted_runtime, link_c_harness
-from tests.python.process_timeout import run_process_group_timeout
 
-ROOT = Path(__file__).resolve().parents[2]
-FIXTURES = ROOT / "tests/fixtures/native"
-# Default -n 6 --dist=loadgroup stays unchanged; one worker owns this module's
-# two linked binaries rather than rebuilding both in each of six workers.
-pytestmark = pytest.mark.xdist_group("gc-deferred-free-native")
-
-
-def _digest(path):
-    with Path(path).open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
-@pytest.fixture(scope="module")
-def deferred_binaries(tmp_path_factory):
-    archive = admitted_runtime()
-    provenance = Path(str(archive) + ".provenance.json")
-    manifest = json.loads(provenance.read_text())
-    assert all(member["runtime_build_config"]["threads"] is True
-               and member["runtime_build_config"]["refcount"] == "atomic"
-               for member in manifest["members"])
-    assert "freestanding_gc_deferred_free.o" in {
-        member["member"] for member in manifest["members"]
-    }
-    directory = tmp_path_factory.mktemp("gc_deferred_free")
-    outputs = {}
-    for kind in ("queue", "owners", "worker"):
-        source = FIXTURES / f"gc_deferred_free_{kind}.c"
-        binary = directory / f"{kind}.out"
-        before = (_digest(source), _digest(archive), _digest(provenance))
-        link_c_harness(source, binary, runtime_archive=archive)
-        assert before == (_digest(source), _digest(archive), _digest(provenance))
-        identity = dict(source_sha256=before[0], runtime_sha256=before[1],
-                        provenance_sha256=before[2], binary_sha256=_digest(binary),
-                        target=manifest["target_triple"], compiler="host-pcc0",
-                        backend="self", runtime_provisioning=False)
-        outputs[kind] = binary, identity
-    return outputs
-
-
-def _execute(outputs, kind, backend, args):
-    binary, identity = outputs[kind]
-    environment = dict(os.environ, PCC_GC_BACKEND=str(backend),
-                       PCC_GC_DEBT_THRESHOLD="1099511627776",
-                       PCC_TEST_NO_NATIVE_PROVISIONING="1", PCC_NO_AUTO_PCC1="1")
-    if kind == "queue" and args == (5,):
-        environment["PCC_GC_REFCOUNT_PROVENANCE_PROBE"] = "1"
-    command = [str(binary), *(str(arg) for arg in args)]
-    result = run_process_group_timeout(command, env=environment, timeout=30)
-    receipt = dict(identity, command=command, gc_backend=backend,
-                   returncode=result.returncode, stdout=result.stdout, stderr=result.stderr)
-    name = f"{kind}-gc{backend}-" + "-".join(map(str, args))
-    (binary.parent / f"{name}.json").write_text(json.dumps(receipt, indent=2) + "\n")
-    assert result.returncode == 0, receipt
-    assert result.stderr == "", receipt
-    return result.stdout
+PROGRAM = """
+import gc
+import weakref
+from pcc.extern import extern,c_int64
+count = extern("pcc_gc_deferred_free_counter", (c_int64,), c_int64)
+retained = []
+seen = []
+class Node:
+    def __init__(self, name):
+        self.name = name
+        self.peer = self
+    def __del__(self):
+        seen.append(self.name)
+        if self.name == 1: retained.append(self)
+def make(name):
+    obj = Node(name)
+    return weakref.ref(obj)
+gc.disable()
+live = Node(3)
+dead = make(0)
+saved = make(1)
+gc.collect()
+assert dead() is None and saved() is retained[0] and live.peer is live
+assert sorted(seen) == [0, 1]
+retained.clear()
+gc.collect()
+assert saved() is None and sorted(seen) == [0, 1]
+assert count(0) == 0 and count(1) == 0 and count(2) == 0
+print("terminal owners ok")
+"""
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("backend", (0,), ids=lambda value: f"gc{value}")
-@pytest.mark.parametrize("mode", (1, 2, 3, 4, 5),
-                         ids=("block-cap", "usable-cap", "carrier-resume", "excluded-flags", "terminal-provenance"))
-def test_terminal_queue_native(deferred_binaries, backend, mode):
-    output = _execute(deferred_binaries, "queue", backend, (mode,))
-    if mode == 3 and backend in (1, 2):
-        diagnostic, output = output.split("\n", 1)
-        prefix = "carrier-resume acknowledged=1 overlap_observations="
-        assert diagnostic.startswith(prefix), diagnostic
-        # Zero is valid: OS scheduling may never run both carriers within the
-        # short physical-free window. Keep the observation in the run receipt.
-        assert int(diagnostic[len(prefix):]) >= 0, diagnostic
-    assert output == f"deferred-queue backend={backend} mode={mode} status=0\n"
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("backend", (1, 2, 3, 4), ids=lambda value: f"gc{value}")
-@pytest.mark.parametrize("route", (1, 2, 3, 4, 5),
-                         ids=("explicit", "already-held", "direct", "automatic", "direct-sweep"))
-@pytest.mark.parametrize("mode", (1, 2, 3, 4), ids=("live-graph", "dead-newborn", "resurrection", "resurrected-batch"))
-def test_collection_owner_native(deferred_binaries, backend, route, mode):
-    assert _execute(deferred_binaries, "owners", backend, (route, mode)) == (
-        f"deferred-owners backend={backend} route={route} mode={mode} status=0\n"
-    )
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("mode", (1, 2, 3, 4),
-                         ids=("live-graph", "dead-newborn", "resurrection", "resurrected-batch"))
-def test_gc0_collection_unchanged_native(deferred_binaries, mode):
-    assert _execute(deferred_binaries, "owners", 0, (1, mode)) == (
-        f"deferred-owners backend=0 route=1 mode={mode} status=0\n"
-    )
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("backend", (1, 2, 3, 4), ids=lambda value: f"gc{value}")
-@pytest.mark.parametrize("route", (1, 2, 3, 4, 5),
-                         ids=("explicit", "already-held", "direct", "automatic", "direct-sweep"))
-def test_plain_collection_owner_native(deferred_binaries, backend, route):
-    """A no-finalizer owner control independent of the lifecycle reproducer."""
-    assert _execute(deferred_binaries, "owners", backend, (route, 6)) == (
-        f"deferred-owners backend={backend} route={route} mode=6 status=0\n"
-    )
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("backend", (1, 2, 3, 4), ids=lambda value: f"gc{value}")
-@pytest.mark.parametrize("route", (1, 4), ids=("explicit", "automatic"))
-def test_leaf_batch_collection_owner_native(deferred_binaries, backend, route):
-    """One fixed batch; legal conservative retention of a subset is allowed."""
-    output = _execute(deferred_binaries, "owners", backend, (route, 9))
-    diagnostic, output = output.split("\n", 1)
-    prefix = "owner-leaf-batch "
-    assert diagnostic.startswith(prefix), diagnostic
-    fields = dict(item.split("=") for item in diagnostic[len(prefix):].split())
-    assert int(fields["candidates"]) == 64, diagnostic
-    assert int(fields["queued"]) == int(fields["drained"]), diagnostic
-    if backend in (1, 2):
-        assert int(fields["queued"]) + int(fields["scalar"]) > 0, diagnostic
-    else:
-        assert int(fields["queued"]) == int(fields["scalar"]) == 0, diagnostic
-    assert output == f"deferred-owners backend={backend} route={route} mode=9 status=0\n"
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("backend", (0,), ids=lambda value: f"gc{value}")
-@pytest.mark.parametrize("mode", (1, 2, 3), ids=("disabled", "zero-threshold", "stop-race"))
-def test_existing_cms_worker_consumes_retired_blocks_native(deferred_binaries, backend, mode):
-    output = _execute(deferred_binaries, "worker", backend, (mode,))
-    assert output.startswith("cms-terminal ")
-    fields = {key: int(value) for key, value in
-              (item.split("=") for item in output.strip().split()[1:])}
-    assert fields["status"] == fields["pending"] == fields["pending_bytes"] == 0, output
-    assert fields["backend"] == backend and fields["mode"] == mode, output
-    assert fields["queued"] == fields["drained"] == fields["handed"] == fields["worker_drained"], output
-    assert fields["local"] == 0, output
-    if backend in (1, 2):
-        assert fields["worker_drained"] == 128 and fields["reused"] > 0, output
-        assert fields["worker"] > 0 and fields["worker"] != fields["producer"], output
-    else:
-        assert fields["worker_drained"] == fields["worker"] == fields["reused"] == 0, output
+def test_exact_collection_keeps_live_and_resurrected_owners(tmp_path, threaded_pcc_runtime_archive):
+    from pcc.frontends.python.pipeline import compile_python
+    source = tmp_path / "exact.py"
+    source.write_text(PROGRAM)
+    binary = tmp_path / "exact"
+    compile_python(str(source), str(binary), backend="self", ir_scaffold_mode="on",
+                   runtime_archive=str(threaded_pcc_runtime_archive))
+    result = subprocess.run([binary], capture_output=True,text=True,timeout=30,
+                            env=dict(os.environ, PATH="/nonexistent"))
+    assert (result.returncode,result.stdout,result.stderr) == (0,"terminal owners ok\n","")

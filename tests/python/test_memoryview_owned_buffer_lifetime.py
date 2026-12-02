@@ -74,7 +74,6 @@ class BufferModel:
             pcc_gc_load_ptr=lambda owner, slot: self.load(slot),
             pcc_gc_scheduler_root_register_handle=self.register,
             pcc_gc_scheduler_root_unregister_handle=self.unregister,
-            pcc_gc_stack_slot_root_is_conservative=self.is_conservative,
             pcc_gc_note_frame_enter_local_checked=self.frame_enter,
             pcc_gc_note_frame_leave_local=self.frame_leave,
             pcc_thread_no_park_enter=lambda: self.park(1),

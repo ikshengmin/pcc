@@ -29,7 +29,6 @@ class Pressure:
         self.cells = {
             'pcc_gc_config_initialized': 1, 'pcc_gc_backend_frozen': 1,
             'py_gc_enabled': 1, 'py_gc_threshold0': 2000,
-            'pcc_gc_tracing_finish_commits': 1,
         }
         self.safe = 1
         self.sweep = 0
@@ -48,7 +47,6 @@ class Pressure:
             atomic_cas_i32=self.cas, atomic_rmw_i64=self.rmw,
             unsigned_rem_i64=lambda value, divisor: value % divisor,
             pcc_thread_gc_pressure_safe=lambda: self.safe,
-            pcc_gc_sweep_owed=lambda: self.sweep,
             pcc_gc_collect=self.collect,
             pcc_platform_abort=lambda: pytest.fail('unexpected abort'),
         )
@@ -98,7 +96,7 @@ def test_every_n_publications_request_but_never_collect_inside_publication():
 @pytest.mark.parametrize('field,value', [
     ('pcc_gc_config_initialized', 0), ('pcc_gc_backend_frozen', 0),
     ('py_gc_enabled', 0), ('py_gc_threshold0', 0),
-    ('py_gc_collecting', 1), ('pcc_gc_explicit_collect_active', 1),
+    ('py_gc_collecting', 1),
 ])
 def test_policy_and_collection_guards_defer_without_consuming_requests(field, value):
     p = Pressure(1)
@@ -325,19 +323,6 @@ def test_fresh_publication_leaves_non_cell_fallback_uncounted(mapping_size):
     bodies(text, {'pcc_allocator_object_publish_fresh'}, ns)
     assert ns['pcc_allocator_object_publish_fresh'](4096) == 0
     assert p.counter(0) == p.counter(1) == p.calls == 0
-
-
-@pytest.mark.parametrize('active,sweep,commits,had,expected', [
-    (1, 0, 2, 0, 0), (0, 1, 2, 0, 0), (0, 0, 1, 0, 0),
-    (0, 0, 2, 0, 1), (0, 0, 1, 1, 1),
-])
-def test_only_completed_tracing_work_acknowledges_pressure(active, sweep, commits, had, expected):
-    p = Pressure()
-    p.cells.update(pcc_gc_pressure_owner=1, pcc_gc_mark_active=active,
-                   pcc_gc_tracing_finish_commits=commits)
-    p.sweep = sweep
-    p.ns['pcc_gc_pressure_tracing_completed'](1, had)
-    assert p.counter(2) == expected
 
 
 @pytest.mark.parametrize('materialized,tracked,oom,already,borrowed,subset,expected', [
@@ -598,10 +583,9 @@ def test_kernel_safe_predicate_rejects_existing_lock_and_no_park_bits(bit):
     assert safe() == 0
 
 
-@pytest.mark.parametrize('backend', [0, 4])
 @pytest.mark.parametrize('completed', [0, 1])
 def test_pressure_gate_preserves_automatic_work_and_external_resource_poll(
-    backend, completed,
+    completed,
 ):
     # A successful stress collection must still allow the ordinary gate to
     # progress GC4 page retirement and poll external resource completions.
@@ -610,8 +594,6 @@ def test_pressure_gate_preserves_automatic_work_and_external_resource_poll(
         pcc_gc_note_safepoint=lambda: calls.append('note'),
         pcc_thread_safepoint_gate=lambda: calls.append('gate'),
         pcc_gc_pressure_poll=lambda: (calls.append('pressure'), completed)[1],
-        _gc_backend_fast=lambda: backend,
-        _gc4_maybe_auto_step=lambda: calls.append('gc4'),
         _gc_maybe_auto_collect=lambda: calls.append('ordinary'),
         pcc_gc_external_resource_poll=lambda: calls.append('external'),
     )
@@ -621,7 +603,7 @@ def test_pressure_gate_preserves_automatic_work_and_external_resource_poll(
     bodies(text, {'pcc_gc_safepoint'}, ns)
     ns['pcc_gc_safepoint']()
     assert calls == [
-        'note', 'gate', 'pressure', 'gc4' if backend == 4 else 'ordinary',
+        'note', 'gate', 'pressure', 'ordinary',
         'external',
     ]
 

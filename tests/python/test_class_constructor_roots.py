@@ -38,7 +38,6 @@ class _C3Memory(_Memory):
             "pcc_gc_note_relocation_read":self.resolve,
             "pcc_gc_scheduler_root_register_handle":self.register,
             "pcc_gc_scheduler_root_unregister_handle":self.unregister,
-            "pcc_gc_backend4_zpage_register_owner_payload_span":lambda owner,buffer,size:self.spans.append((owner,buffer,size)),
             "py_tuple_new":self.tuple_new, "py_tuple_set_item":self.tuple_set,
             "py_tuple_len":lambda value:self.read(value,16),
             "py_err_occurred":lambda:0,

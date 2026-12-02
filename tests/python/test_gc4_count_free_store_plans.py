@@ -25,7 +25,7 @@ class Store:
     OLD = 0x6000
     SENTINEL = 0x7000
 
-    def __init__(self, backend=4, count_free=True, logging=False, forwarded=False, marking=True):
+    def __init__(self, backend=0, count_free=False, logging=False, forwarded=False, marking=True):
         self.backend = backend
         self.count_free = count_free
         self.words = {self.SLOT: self.OLD}
@@ -118,7 +118,7 @@ class Store:
         self.events.append(('barrier', owner, value))
 
     def locked_heap_barrier(self, owner, slot, value):
-        assert self.backend == 4 and owner == self.OWNER
+        assert owner == self.OWNER
         self.locked_heap_barriers += 1
         self.barrier(owner, slot, value)
 
@@ -166,48 +166,6 @@ class Store:
                 else 'pcc_gc_store_ptr_plan_finish'](self.PLAN)
 
 
-@pytest.mark.parametrize('kind', ['root', 'field', 'sentinel'])
-@pytest.mark.parametrize('value', [0, 35, Store.VALUE])
-def test_count_free_publication_never_touches_rc_records_or_the_old_reference(kind, value):
-    model = Store()
-    model.init(owner=kind != 'root')
-    assert len(model.initialized) == 32
-    assert model.commit(kind, value) == 1
-    model.finish(kind)
-    assert model.words[model.SLOT] == value and model.old_reads == 0
-    # The conservative scanner may read these words, so zeroing once remains
-    # required even though the count-free transaction itself must not read or
-    # populate the two unused RC records.
-    assert all(model.words[model.PLAN + offset] == 0 for offset in range(8, 112, 4))
-    barrier = [('barrier', 0 if kind == 'root' else model.OWNER, value)] if value == model.VALUE else []
-    assert model.events == ['note', *barrier, ('publish', value)]
-    before = list(model.events)
-    assert model.commit(kind, value) == 0
-    model.finish(kind)
-    assert model.events == before
-
-
-@pytest.mark.parametrize('kind', ['root', 'field', 'sentinel'])
-def test_count_free_store_resolves_forwarding_before_its_insertion_barrier(kind):
-    model = Store(forwarded=True)
-    model.init(owner=kind != 'root')
-    assert model.commit(kind, model.VALUE) == 1
-    model.finish(kind)
-    assert model.words[model.SLOT] == model.words[model.PLAN] == model.COPY
-    assert model.events == ['note', ('candidate', model.VALUE), ('resolve', model.VALUE),
-                            ('barrier', 0 if kind == 'root' else model.OWNER, model.COPY),
-                            ('publish', model.COPY)]
-
-
-def test_count_free_sentinel_never_reaches_relocation_or_rc_validation():
-    model = Store(forwarded=True)
-    model.init(owner=True)
-    assert model.commit('sentinel', model.SENTINEL) == 1
-    model.finish('sentinel')
-    assert model.events == ['note', ('barrier', model.OWNER, model.SENTINEL),
-                            ('publish', model.SENTINEL)]
-
-
 def test_null_slot_and_uncommitted_finish_do_not_consume_uninitialized_records():
     model = Store(logging=True)
     model.init()
@@ -223,8 +181,9 @@ def test_root_logging_stays_after_publication_and_finish_is_reentrant_safe():
     assert model.commit('root', model.VALUE) == 1
     model.reenter_finish = lambda: model.finish('root')
     model.finish('root')
-    assert model.events == ['note', ('barrier', 0, model.VALUE),
-                            ('publish', model.VALUE), ('log', 0)]
+    assert model.events == [('prepare', 'retain', model.VALUE), ('publish', model.VALUE),
+                            ('prepare', 'release', model.OLD), ('log', 0),
+                            ('finish', 'retain', model.VALUE), ('finish', 'release', model.OLD)]
 
 
 def test_field_logging_stays_at_initialization_and_does_not_repeat_at_finish():
@@ -232,27 +191,9 @@ def test_field_logging_stays_at_initialization_and_does_not_repeat_at_finish():
     model.init(owner=True)
     assert model.commit('field', model.VALUE) == 1
     model.finish('field')
-    assert model.events == [('log', model.OWNER), 'note', ('barrier', model.OWNER, model.VALUE),
-                            ('publish', model.VALUE)]
-
-
-@pytest.mark.parametrize('forwarded', [False, True])
-def test_idle_root_store_skips_barrier_but_keeps_forwarding_resolution(forwarded):
-    model = Store(marking=False, forwarded=forwarded)
-    model.init()
-    assert model.commit('root', model.VALUE) == 1
-    model.finish('root')
-    resolution = [('candidate', model.VALUE), ('resolve', model.VALUE)] if forwarded else []
-    assert model.events == ['note', *resolution, ('publish', model.COPY if forwarded else model.VALUE)]
-
-
-@pytest.mark.parametrize('kind', ['field', 'sentinel'])
-def test_idle_heap_field_keeps_its_generation_barrier(kind):
-    model = Store(marking=False)
-    model.init(owner=True)
-    assert model.commit(kind, model.VALUE) == 1
-    model.finish(kind)
-    assert model.events == ['note', ('barrier', model.OWNER, model.VALUE), ('publish', model.VALUE)]
+    assert model.events == [('log', model.OWNER), ('prepare', 'retain', model.VALUE),
+                            ('publish', model.VALUE), ('prepare', 'release', model.OLD),
+                            ('finish', 'retain', model.VALUE), ('finish', 'release', model.OLD)]
 
 
 @pytest.mark.parametrize('backend', (0,))

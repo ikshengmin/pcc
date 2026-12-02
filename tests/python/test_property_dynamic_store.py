@@ -150,7 +150,7 @@ SOURCE = r'''
     }
 
     int main(void) {
-        if (pcc_gc_set_backend(STORE_BACKEND) != 0) return 1;
+
         const char *fields[1] = {"plain"};
         PyClassObject *cls = py_class_new("Obj", NULL, 0, fields, 1);
         if (cls == NULL) return 2;

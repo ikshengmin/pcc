@@ -23,14 +23,11 @@ def _namespace(filename):
         function.decorator_list = []
     module = ast.Module(body=functions, type_ignores=[])
     namespace = {"null": lambda: None, "ptr_is_null": lambda value: value is None}
-    if filename == "freestanding_thread_kernel_pthread.py":
-        # These lifecycle/log models contain no persistent gray queue. Record
-        # its extern boundary separately from the existing lock/log oracle.
-        gray_worklist_events = []
-        namespace["gray_worklist_events"] = gray_worklist_events
-        namespace["pcc_gc_gray_worklist_flush"] = lambda: gray_worklist_events.append("flush")
-        # Nor allocation staging rings: a stopped world registers nothing.
-        namespace["pcc_gc_alloc_stage_drain_stopped"] = lambda: 0
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    namespace[target.id] = node.value.value
     exec(compile(module, filename, "exec", flags=__future__.annotations.compiler_flag), namespace)
     return namespace
 
@@ -112,6 +109,7 @@ class KernelModel:
         self.actions = []
         self.start_record = None
         self.namespace.update(
+            global_addr=lambda name: name,
             malloc=self.allocate, free=self.free, pcc_mutex_new=lambda: self.allocate(1),
             pcc_mutex_free=self.free, load_ptr=self.load, load_i32=self.load,
             store_ptr=self.store, store_i32=self.store,
@@ -586,7 +584,7 @@ class WorldTraceModel:
                           pcc_stop_owner_thread_id_py=owner,
                           pcc_stop_epoch_py=1, pcc_stop_depth_py=int(stopped),
                           pcc_tls_parked_epoch_py=0,
-                          pcc_parked_thread_count_py=0, pcc_live_thread_count_py=3,
+                          pcc_parked_thread_count_py=0, pcc_live_thread_count_py=3, pcc_gc_mark_active=0,
                           # A stop counts exited threads (blocked in kernel
                           # waits) as stopped, with the parked ones.
                           pcc_exited_thread_count_py=0)
@@ -597,7 +595,8 @@ class WorldTraceModel:
         self.on_event = None
         self.namespace.update(
             global_addr=lambda name: name,
-            global_load_ptr=lambda name: name,
+            global_load_ptr=lambda name: self.state.get(name, name),
+            global_store_ptr=lambda name, value: self.state.__setitem__(name, value),
             load_i32=self.load, load_i64=self.load, load_ptr=self.load,
             store_i32=self.store, store_i64=self.store, store_ptr=self.store,
             atomic_load_i32=lambda name, offset, order: self.load(name, offset),

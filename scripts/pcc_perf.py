@@ -202,13 +202,6 @@ def _gc2_pacer_percent(identity: dict) -> int | None:
     return value
 
 
-def _pacer_env(collector: int, percent: int | None) -> dict:
-    env = {"PATH": "/nonexistent", "PCC_GC_BACKEND": str(collector)}
-    if collector == 2 and percent is not None:
-        env["PCC_GC2_PACER_PERCENT"] = str(percent)
-    return env
-
-
 def _read_arm_json(path: Path) -> dict:
     if not path.is_file():
         return {}
@@ -222,6 +215,8 @@ def _read_arm_json(path: Path) -> dict:
 
 
 def _sealed_runtime_env(binary: Path, collector: int) -> dict:
+    if collector != COLLECTORS[0]:
+        raise SystemExit("new measurements support only the fused collector")
     identity = _read_arm_json(binary.parent / "source.json")
     build_report = _read_arm_json(binary.parent / "build.json")
     percent = _gc2_pacer_percent(identity)
@@ -231,31 +226,10 @@ def _sealed_runtime_env(binary: Path, collector: int) -> dict:
                 or identity.get("revision") != build_report.get("revision")
                 or build_report.get("gc2_pacer_attested") != {"on": percent, "off": -1, "gc0": -1}):
             raise SystemExit(f"arm {binary.parent.name} has no matching GC2 pacer attestation")
-    return _pacer_env(collector, percent)
-
-
-def _attest_gc2_pacer(arm: Path, runtime: Path, percent: int, compiler) -> dict:
-    source = arm / "programs/gc2_pacer_attest.py"
-    binary = arm / "gc2_pacer_attest"
-    source.write_text(
-        'from pcc.extern import extern, c_int64\n'
-        'backend = extern("pcc_gc_backend", (), c_int64)\n'
-        'mode = extern("pcc_gc2_pacer_mode", (), c_int64)\n'
-        'backend()\nprint(mode())\n'
-    )
-    compiler(str(source), str(binary), backend="self", ir_scaffold_mode="on",
-             runtime_archive=str(runtime))
-    observed = {}
-    for label, collector, mode, expected in (
-        ("on", 2, percent, percent), ("off", 2, None, -1), ("gc0", 0, percent, -1),
-    ):
-        run = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30,
-                             env=_pacer_env(collector, mode))
-        if (run.returncode, run.stdout, run.stderr) != (0, f"{expected}\n", ""):
-            raise SystemExit(f"arm {arm.name}: GC2 pacer attestation {label} failed: "
-                             f"{run.returncode} {run.stdout[-200:]} {run.stderr[-200:]}")
-        observed[label] = expected
-    return observed
+        recorded = build_report.get("programs", {}).get(binary.name, {}).get("sha256")
+        if hashlib.sha256(binary.read_bytes()).hexdigest() != recorded:
+            raise SystemExit(f"arm {binary.parent.name} binary does not match its sealed build: {binary.name}")
+    return {"PATH": "/nonexistent"}
 
 
 # ---- reference runtime (a labeled LLVM experiment) ------------------------
@@ -405,12 +379,10 @@ def build_reference_runtime(arm: Path, runtime: Path, kind: str, target: str,
 
 
 def seal(name: str, with_paths: tuple[str, ...] = (), root: Path | None = None,
-         *, gc2_pacer_percent: int | None = None,
-         reference_runtime: str | None = None) -> Path:
+         *, reference_runtime: str | None = None) -> Path:
     """Copy HEAD's files into the arm, then the working tree's version of
     every file under ``with_paths`` (tracked or new; a file deleted there
     is deleted in the arm). Returns the arm directory."""
-    _gc2_pacer_percent({"gc2_pacer_percent": gc2_pacer_percent})
     _reference_flags(reference_runtime)
     root = REPO_ROOT if root is None else root
     arm = arm_dir(name)
@@ -458,7 +430,6 @@ def seal(name: str, with_paths: tuple[str, ...] = (), root: Path | None = None,
                 target.read_bytes()).hexdigest()
     (arm / "source.json").write_text(json.dumps({
         "revision": head, "arm": name, "with": list(with_paths),
-        "gc2_pacer_percent": gc2_pacer_percent,
         "reference_runtime": reference_runtime,
         "overlaid": sorted(set(overlaid)), "left_out": dirty,
         "dirty_diff_sha256": hashlib.sha256(diff).hexdigest(),
@@ -592,12 +563,12 @@ def build_child(arm: Path) -> int:
             assert digest(source / relative) == expected, relative
 
     verify()
+    if _gc2_pacer_percent(identity) is not None:
+        raise SystemExit("a historical GC2 pacer receipt cannot build a new runtime arm")
     started = time.monotonic()
     runtime = Path(ensure_target_runtime(str(source / "pcc/runtime"), host_target_triple()))
-    percent = _gc2_pacer_percent(identity)
     report = {
         "complete": False, "revision": identity["revision"], "runtime": str(runtime),
-        "gc2_pacer_percent": percent,
         "runtime_sha256": digest(runtime), "runtime_seconds": time.monotonic() - started,
         "programs": {}, "runs": [],
     }
@@ -630,9 +601,6 @@ def build_child(arm: Path) -> int:
         # fixed identity; see frontend_cache_identity.
         PCC_PY_FRONTEND_IR_CACHE_IDENTITY=frontend_cache_identity(identity["files"]),
     )
-    if percent is not None:
-        report["gc2_pacer_attested"] = _attest_gc2_pacer(arm, runtime, percent, compile_python)
-        save()
     for program in PROGRAMS:
         binary = arm / program
         started = time.monotonic()
@@ -650,7 +618,7 @@ def build_child(arm: Path) -> int:
             for argv, expected in cases:
                 run = subprocess.run(
                     argv, capture_output=True, text=True, timeout=120,
-                    env=dict(_pacer_env(collector, percent), BENCH_N="31"),
+                    env={"PATH": "/nonexistent", "BENCH_N": "31"},
                 )
                 report["runs"].append({
                     "program": program, "gc": collector, "argv": argv[1:],
@@ -1142,7 +1110,7 @@ def compile_child(arm: Path, program: str, run: Path) -> int:
     binary = run / program
     for argv, expected in smoke_cases(program, binary, arm / "programs"):
         done = subprocess.run(argv, capture_output=True, text=True, timeout=120,
-                              env=dict(_pacer_env(0, None), BENCH_N="31"))
+                              env={"PATH": "/nonexistent", "BENCH_N": "31"})
         if not smoke_passed(done.returncode, done.stdout, done.stderr, expected):
             failures.append({"argv": argv[1:], "code": done.returncode,
                              "stdout": done.stdout[-300:], "stderr": done.stderr[-300:]})
@@ -1196,12 +1164,7 @@ def binary_of(name: str, program: str = "native_stats") -> Path:
     binary = arm_dir(name) / program
     if not binary.is_file():
         raise SystemExit(f"arm {name} has no {program}: build it with `arm {name}`")
-    env = _sealed_runtime_env(binary, 2)
-    if "PCC_GC2_PACER_PERCENT" in env:
-        report = _read_arm_json(binary.parent / "build.json")
-        recorded = report.get("programs", {}).get(program, {}).get("sha256")
-        if hashlib.sha256(binary.read_bytes()).hexdigest() != recorded:
-            raise SystemExit(f"arm {name} binary does not match its sealed build: {program}")
+    _sealed_runtime_env(binary, COLLECTORS[0])
     return binary
 
 
@@ -1366,13 +1329,11 @@ def apply_control(rows: list[dict], threshold: float = FREEZE_PERCENT) -> list[d
 
 def compare(a: str, b: str, pairs: int, collectors, workers, rounds: int,
             control_arm: str | None = None, *, latency_receipts: bool = False) -> list[dict]:
+    if tuple(collectors) != COLLECTORS:
+        raise SystemExit("new measurements support only the fused collector")
     arms = [(a, binary_of(a)), (b, binary_of(b))]
     if control_arm is not None:
         arms.append((control_arm, binary_of(control_arm)))
-    pacer_modes = {
-        name: _gc2_pacer_percent(_read_arm_json(binary.parent / "source.json"))
-        for name, binary in arms
-    } if 2 in collectors else {}
     reference_kinds = {
         name: _read_arm_json(Path(binary).parent / "source.json").get("reference_runtime")
         for name, binary in arms
@@ -1400,8 +1361,6 @@ def compare(a: str, b: str, pairs: int, collectors, workers, rounds: int,
             if latency_receipts:
                 row["latency_receipts"] = True
                 row["rss_scope"] = "process"
-            if collector == 2 and any(mode is not None for mode in pacer_modes.values()):
-                row["gc2_pacer_percent_by_arm"] = pacer_modes
             if any(kind is not None for kind in reference_kinds.values()):
                 row["reference_runtime_by_arm"] = reference_kinds
             results.append(row)
@@ -2949,7 +2908,7 @@ def print_gap(name: str, collectors, workers: int, seconds: int, primitive: str)
 
 
 def print_top(name: str, collector: int, workers: int, seconds: int, primitive: str,
-              limit: int, inclusive: bool, other_arm: str, other_collector: int,
+              limit: int, inclusive: bool, other_arm: str,
               callers: tuple[str, ...] = (), depth: int = 1) -> None:
     def costs(arm: str, gc: int) -> tuple[dict[str, float], float, str]:
         rows, unit_time, unit = profile(arm, gc, workers, seconds, primitive)
@@ -2972,16 +2931,14 @@ def print_top(name: str, collector: int, workers: int, seconds: int, primitive: 
     label = "us" if unit == "request" else "ns"
     kind = "inclusive" if inclusive else "self"
     what = primitive or unit
-    if not other_arm and other_collector < 0:
+    if not other_arm:
         print(f"{name} gc{collector} w{workers}: {_cost(first_time, unit).strip()} {label} "
               f"per {what}; {kind} {label} by function")
         for function, cost, _, _ in top_rows(first, None, limit):
             print(f"{_cost(cost, unit)}  {function}")
         return
-    second_arm = other_arm or name
-    second_collector = collector if other_collector < 0 else other_collector
-    second, second_time, _ = costs(second_arm, second_collector)
-    print(f"{name} gc{collector} -> {second_arm} gc{second_collector}, w{workers}: "
+    second, second_time, _ = costs(other_arm, collector)
+    print(f"{name} gc{collector} -> {other_arm} gc{collector}, w{workers}: "
           f"{_cost(first_time, unit).strip()} -> {_cost(second_time, unit).strip()} {label} "
           f"per {what}; {kind} {label} by function, largest change first")
     for function, before, after, change in top_rows(first, second, limit):
@@ -3017,8 +2974,6 @@ def main(argv: list[str] | None = None) -> int:
     arm.add_argument("name")
     arm.add_argument("--with", dest="with_paths", action="append", default=[],
                      metavar="PATH", help="take PATH from the working tree, not HEAD")
-    arm.add_argument("--gc2-pacer-percent", type=int,
-                     help="seal and verify the review runtime GC2 pacer opt-in (0–10000)")
     arm.add_argument("--reference-runtime", default=None, metavar="KIND",
                      help="labeled LLVM reference experiment: the runtime IR compiled by clang; "
                           + ", ".join(sorted(REFERENCE_RUNTIMES))
@@ -3079,7 +3034,6 @@ def main(argv: list[str] | None = None) -> int:
     ab.add_argument("a")
     ab.add_argument("b")
     ab.add_argument("--pairs", type=int, default=5)
-    ab.add_argument("--gc", type=_numbers, default=COLLECTORS)
     ab.add_argument("--workers", type=_numbers, default=WORKERS)
     ab.add_argument("--rounds", type=int, default=100)
     ab.add_argument("--latency-receipts", action="store_true",
@@ -3135,7 +3089,6 @@ def main(argv: list[str] | None = None) -> int:
     prim.add_argument("name")
     prim.add_argument("--against", help="a second arm: print the change, not the costs")
     prim.add_argument("--only", default="", help="comma-separated primitives")
-    prim.add_argument("--gc", type=_numbers, default=COLLECTORS)
     prim.add_argument("--workers", type=_numbers, default=WORKERS)
     prim.add_argument("--ms", type=int, default=150)
     prim.add_argument("--repeats", type=int, default=1)
@@ -3143,28 +3096,24 @@ def main(argv: list[str] | None = None) -> int:
 
     gap = commands.add_parser("gap")
     gap.add_argument("name")
-    gap.add_argument("--gc", type=_numbers, default=COLLECTORS)
     gap.add_argument("--workers", type=int, default=1)
     gap.add_argument("--seconds", type=int, default=4)
     gap.add_argument("--primitive", default="")
 
     top = commands.add_parser("top")
     top.add_argument("name")
-    top.add_argument("--gc", type=int, default=1)
     top.add_argument("--workers", type=int, default=1)
     top.add_argument("--seconds", type=int, default=4)
     top.add_argument("--primitive", default="")
     top.add_argument("--limit", type=int, default=30)
     top.add_argument("--inclusive", action="store_true")
     top.add_argument("--against", default="", help="another arm")
-    top.add_argument("--against-gc", type=int, default=-1, help="another collector")
     top.add_argument("--callers", default="",
                      help="comma-separated functions: their self time by caller")
     top.add_argument("--depth", type=int, default=1, help="callers in each --callers chain")
 
     locks = commands.add_parser("locks")
     locks.add_argument("name")
-    locks.add_argument("--gc", type=int, default=1)
     locks.add_argument("--workers", type=int, default=4)
     locks.add_argument("--seconds", type=int, default=4)
     locks.add_argument("--primitive", default="")
@@ -3194,8 +3143,6 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "arm":
         options = {}
-        if args.gc2_pacer_percent is not None:
-            options["gc2_pacer_percent"] = args.gc2_pacer_percent
         if args.reference_runtime is not None:
             options["reference_runtime"] = args.reference_runtime
         sealed = seal(args.name, tuple(args.with_paths), **options)
@@ -3237,7 +3184,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "ab":
         with performance_lock():
             flags = {"latency_receipts": True} if args.latency_receipts else {}
-            rows = compare(args.a, args.b, args.pairs, args.gc, args.workers, args.rounds,
+            rows = compare(args.a, args.b, args.pairs, COLLECTORS, args.workers, args.rounds,
                            control_arm=args.control_arm, **flags)
         apply_control(rows)
         print_comparison(rows)
@@ -3283,12 +3230,12 @@ def main(argv: list[str] | None = None) -> int:
                 raise SystemExit("unknown primitives: " + ", ".join(unknown))
             names = wanted
         if args.against:
-            rows = compare_primitives(args.name, args.against, names, args.gc,
+            rows = compare_primitives(args.name, args.against, names, COLLECTORS,
                                       args.workers, args.ms, args.pairs)
             if args.pairs < 5:
                 print("note: fewer than five pairs is a screen, not a result")
         else:
-            rows = measure_primitives(args.name, names, args.gc, args.workers,
+            rows = measure_primitives(args.name, names, COLLECTORS, args.workers,
                                       args.ms, args.repeats)
         for row in rows:
             row["kind"] = "prim"
@@ -3298,15 +3245,15 @@ def main(argv: list[str] | None = None) -> int:
         if args.primitive not in dict(PRIMITIVES):
             raise SystemExit("unknown primitive: " + args.primitive)
     if args.command == "gap":
-        print_gap(args.name, args.gc, args.workers, args.seconds, args.primitive)
+        print_gap(args.name, COLLECTORS, args.workers, args.seconds, args.primitive)
         return 0
     if args.command == "top":
-        print_top(args.name, args.gc, args.workers, args.seconds, args.primitive,
-                  args.limit, args.inclusive, args.against, args.against_gc,
+        print_top(args.name, COLLECTORS[0], args.workers, args.seconds, args.primitive,
+                  args.limit, args.inclusive, args.against,
                   tuple(part for part in args.callers.split(",") if part), args.depth)
         return 0
     if args.command == "locks":
-        print_locks(args.name, args.gc, args.workers, args.seconds, args.primitive)
+        print_locks(args.name, COLLECTORS[0], args.workers, args.seconds, args.primitive)
         return 0
     if args.command == "ir":
         print_ir_shapes(ir_shapes_of(args.paths), args.limit)

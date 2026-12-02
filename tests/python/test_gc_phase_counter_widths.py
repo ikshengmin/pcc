@@ -193,10 +193,6 @@ def _host_functions():
             memory.load("pcc_gc_metric_shards", index * 128, 8)
             for index in range(64)
         ),
-        "pcc_gc_metric_shard_reset": lambda field: [
-            memory.store("pcc_gc_metric_shards", index * 128 + field, 0, 8)
-            for index in range(64)
-        ],
     }
     groups = (
         (BACKEND, ("_counter_global", "_counter_inc")),

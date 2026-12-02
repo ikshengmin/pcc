@@ -14,7 +14,7 @@ class TupleFactoryMemory:
         self.backend, self.failure, self.pending = backend, failure, pending
         self.memory, self.frames, self.objects, self.leases = {}, {}, set(), {}
         self.children = Counter(values)
-        self.read_barrier = (backend in (3, 4)) if read_barrier is None else read_barrier
+        self.read_barrier = bool(read_barrier)
         self.memory[400] = int(self.read_barrier)
         self.resolutions = self.transactions = 0
         self.count = len(values)
@@ -101,26 +101,6 @@ class TupleFactoryMemory:
         for obj in self.objects:
             assert self.load(obj, 16) == self.count
             assert all(obj + 24 + i * 8 in self.memory for i in range(self.count))
-        if self.backend in (3, 4):
-            self.epoch += 1
-            moved_children = {v: v.split('/')[0] + '/' + str(self.epoch) for v in self.children}
-            for obj in list(self.objects):
-                if obj not in {self.load(slot, 0) for slot in self.leases}:
-                    new = obj + 1000000
-                    for offset in [16] + [24 + i * 8 for i in range(self.count)]:
-                        self.memory[new + offset] = self.memory.pop(obj + offset)
-                    self.objects.remove(obj)
-                    self.objects.add(new)
-                    for slot in self.frames:
-                        if self.load(slot, 0) == obj:
-                            self.memory[slot] = new
-            addresses = list(self.frames)
-            addresses += [obj + 24 + i * 8 for obj in self.objects for i in range(self.count)]
-            for address in addresses:
-                value = self.memory.get(address)
-                if value in moved_children:
-                    self.memory[address] = moved_children[value]
-            self.children = Counter({moved_children[v]: n for v, n in self.children.items()})
         assert self.owned() == self.children
 
     def allocate(self, size, tag, flags):
@@ -345,15 +325,14 @@ def test_tuple_transfer_preserves_aliases_finalizers_and_reachable_cycles(
     binary = tmp_path / 'tuple_transfer'
     python_program_compiler(str(source), str(binary), backend='self',
                             ir_scaffold_mode='on', runtime_archive=str(pcc_runtime_archive))
-    for backend in (0,):
-        result = subprocess.run(
-            [str(binary)], capture_output=True, text=True, timeout=30,
-            env=dict(os.environ, PATH='/nonexistent', PCC_GC_BACKEND=str(backend),
-                     PCC_GC_MINOR_ALLOC_MAX='4096'),
-        )
-        (tmp_path / ('gc' + str(backend) + '.stdout')).write_text(result.stdout)
-        (tmp_path / ('gc' + str(backend) + '.stderr')).write_text(result.stderr)
-        assert (result.returncode, result.stdout, result.stderr) == (0, expected + '\n', ''), backend
+    result = subprocess.run(
+        [str(binary)], capture_output=True, text=True, timeout=30,
+        env=dict(os.environ, PATH='/nonexistent',
+                 PCC_GC_MINOR_ALLOC_MAX='4096'),
+    )
+    (tmp_path / 'native.stdout').write_text(result.stdout)
+    (tmp_path / 'native.stderr').write_text(result.stderr)
+    assert (result.returncode, result.stdout, result.stderr) == (0, expected + '\n', '')
 
 
 def test_gc0_keeps_resolution_when_read_barriers_are_enabled():

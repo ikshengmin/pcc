@@ -8,7 +8,7 @@ predicate just found LIVE with one lifecycle CAS
 (pcc_allocator_object_retire_live); a GC1-GC3 registration finds the cell's
 record, span and number with one span lookup
 (pcc_allocator_object_cell_locate) and assigns its mark bit only when the bit
-differs (pcc_gc_page_mark_assign_cell). This drives the production runtime
+differs (page-mark assignment). This drives the production runtime
 archive under all five collectors and checks the provenance each path
 publishes against the validating predicates.
 """
@@ -34,15 +34,10 @@ HARNESS = r'''
     extern void *pcc_allocator_alloc_object(int64_t size);
     extern int64_t pcc_allocator_object_publish_fresh(void *ptr);
     extern int64_t pcc_allocator_object_retire_live(void *ptr);
-    extern void *pcc_allocator_object_cell_locate(void *ptr, void *out);
-    extern void *pcc_allocator_object_cell_span(void *ptr);
-    extern int64_t pcc_allocator_object_cell_number(void *span, void *ptr);
-    extern void *pcc_allocator_object_node_record_ensure(void *ptr);
     extern void *pcc_allocator_object_node_record_find(void *ptr);
     extern int64_t pcc_allocator_exact_object_cache[8192];
     extern int64_t pcc_gc_granule_is_object_start(void *ptr);
     extern int64_t pcc_gc_page_mark_test(void *obj);
-    extern void pcc_gc_page_mark_assign_cell(void *span, int64_t cell, int64_t marked);
     extern int64_t pcc_gc_free_watch_end(void *record);
 
     static int cached(void *obj) {
@@ -52,8 +47,6 @@ HARNESS = r'''
     }
 
     int main(void) {
-        int64_t backend = atoi(getenv("PCC_GC_BACKEND"));
-        if (pcc_gc_set_backend(backend) != 0) return 10;
         py_gc_init();
         py_gc_disable();
 
@@ -86,33 +79,7 @@ HARNESS = r'''
         if (pcc_gc_granule_is_object_start(cell) == 1) return 16;
         if (pcc_allocator_object_retire_live(cell) != 0) return 17;
 
-        if (backend >= 1 && backend <= 3) {
-            /* One lookup answers record, span and cell number. */
-            void *located[2] = {NULL, NULL};
-            void *record = pcc_allocator_object_cell_locate(small, located);
-            void *span = pcc_allocator_object_cell_span(small);
-            if (record == NULL || record != pcc_allocator_object_node_record_find(small)) return 20;
-            if (located[0] != span || span == NULL) return 21;
-            if ((int64_t)(intptr_t)located[1] != pcc_allocator_object_cell_number(span, small)) return 22;
-            if (pcc_gc_object_index_find(small) != record) return 23;
-            /* Interior and foreign addresses are no cell. */
-            if (pcc_allocator_object_cell_locate((char *)small + 16, located) != NULL) return 24;
-            if (pcc_allocator_object_cell_locate(&backend, located) != NULL) return 25;
-            /* Registered outside a mark: white. Assigning the bit it has
-               changes nothing; assigning the other one flips it. */
-            int64_t number = (int64_t)(intptr_t)located[1];
-            if (pcc_gc_page_mark_test(small) != 0) return 26;
-            pcc_gc_page_mark_assign_cell(span, number, 0);
-            if (pcc_gc_page_mark_test(small) != 0) return 27;
-            pcc_gc_page_mark_assign_cell(span, number, 32);
-            if (pcc_gc_page_mark_test(small) != 1) return 28;
-            pcc_gc_page_mark_assign_cell(span, number, 32);
-            if (pcc_gc_page_mark_test(small) != 1) return 29;
-            pcc_gc_page_mark_assign_cell(span, number, 0);
-            if (pcc_gc_page_mark_test(small) != 0) return 30;
-        }
-
-        if (backend == 0) {
+        {
             /* GC0's terminal free: the watch hears the death, the cell is
                FREE afterwards and the next allocation of its class reuses
                it (the thread's magazine is LIFO). */

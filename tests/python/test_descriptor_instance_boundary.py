@@ -24,6 +24,8 @@ def test_reserved_descriptor_tags_never_enter_instance_layout_dispatch():
         # header check for the incoming and outgoing values.
         ("py_obj.py", "pcc_gc_store_root"),
         ("py_obj.py", "pcc_gc_root_copy_lease"),
+        ("py_obj.py", "pcc_gc_root_copy"),
+        ("py_obj.py", "pcc_gc_store_field_ptr"),
         ("py_tuple.py", "_tuple_item_can_participate_in_cycle"),
         # The checked slow tails split out of py_incref/py_decref repeat the
         # same refcount header check.
@@ -31,7 +33,7 @@ def test_reserved_descriptor_tags_never_enter_instance_layout_dispatch():
         ("py_obj.py", "_py_decref_checked_tail"),
         # A private-field initialization retains its value, and a
         # non-terminal release drops one, after the same header check.
-        ("freestanding_gc_root_operations.py", "pcc_gc_try_init_ptr_locked"),
+        ("freestanding_gc_root_operations.py", "pcc_gc_init_admitted_ptr_locked"),
         ("freestanding_gc_root_operations.py", "pcc_gc_release_nonterminal_tail"),
     }
     py_seen: list[tuple[str, str]] = []
@@ -87,13 +89,9 @@ def test_every_refcount_and_gc_dispatch_owns_descriptor_deallocation():
         for tag in ("property", "classmethod", "staticmethod"):
             assert tag in source.lower(), filename + " omits " + tag
         assert "py_descriptor_dealloc" in source
-    # The tracing sweep destroys through the shared typed dispatcher
-    # (pcc_gc_dealloc_typed, 8429b6671), whose descriptor branch is checked
-    # above with py_obj_dealloc.py.
-    sweep = (RUNTIME / "py" / "freestanding_gc_tracing_sweep_collector.py").read_text(
-        encoding="utf-8"
-    )
-    assert "pcc_gc_dealloc_typed(obj, tag)" in sweep
+    # The exact cycle verdict and the ordinary typed deallocator both own destruction.
+    collector = (RUNTIME / "py" / "freestanding_gc_backend0_collector.py").read_text(encoding="utf-8")
+    assert "py_descriptor_dealloc(obj)" in collector.split("def _dealloc_unreachable(", 1)[1]
     dealloc = (RUNTIME / "py" / "py_obj_dealloc.py").read_text(encoding="utf-8")
     typed = dealloc.split('@c_abi_export("pcc_gc_dealloc_typed")', 1)[1].split(
         "\n@c_abi_export", 1

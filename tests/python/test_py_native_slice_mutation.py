@@ -129,13 +129,12 @@ def test_list_slice_delete_converts_mutating_index_bounds_once(tmp_path):
         backend="self",
         ir_scaffold_mode="on",
     )
-    run_env = {**os.environ, "PCC_GC_BACKEND": "4"}
     run = subprocess.run(
         [str(exe)],
         capture_output=True,
         text=True,
         timeout=20,
-        env=run_env,
+        env=os.environ.copy(),
     )
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout == (
@@ -198,13 +197,12 @@ def test_list_set_slice_snapshots_self_and_converts_mutating_bounds_once(tmp_pat
         backend="self",
         ir_scaffold_mode="on",
     )
-    run_env = {**os.environ, "PCC_GC_BACKEND": "4"}
     run = subprocess.run(
         [str(exe)],
         capture_output=True,
         text=True,
         timeout=20,
-        env=run_env,
+        env=os.environ.copy(),
     )
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout == (

@@ -12,7 +12,6 @@ from pcc.frontends.python.closed_young_closure import prepare_closed_young_closu
 from pcc.frontends.python import pipeline_frontend_workers as workers
 from pcc.frontends.python import pipeline_frontend_parallel as parallel
 
-_ENABLE = "@pcc_gc_backend3_enable_closed_young_domain("
 
 
 def _sources(tmp_path):
@@ -140,8 +139,7 @@ def test_serial_terminal_driver_consumes_full_source_proof(tmp_path, monkeypatch
         backend="self", ir_scaffold_mode="on", profile=profile, **options,
     )
     texts = [out.read_text()] if extra.get("emit_llvm_only") else captured
-    calls = [line for text in texts for line in text.splitlines() if "call " in line and _ENABLE in line]
-    assert len(calls) == int(admitted)
+    assert any("@main(" in text for text in texts)
     assert profile["counters"]["gc3_closed_young_domain_admitted"] == int(admitted)
 
 
@@ -167,8 +165,7 @@ def test_terminal_driver_does_not_enable_implicit_package_cycle(tmp_path, monkey
         ir_scaffold_mode="on", profile=profile,
     )
     assert captured
-    assert not any("call " in line and _ENABLE in line
-                   for text in captured for line in text.splitlines())
+    assert any("@main(" in text for text in captured)
     assert profile["counters"]["gc3_closed_young_domain_admitted"] == 0
 
 
@@ -259,8 +256,7 @@ def test_actual_worker_reconstructs_context_and_emits_only_proved_entry(tmp_path
     )
     assert pipeline.run_python_multi_codegen_worker(str(manifest)) == 0, result.read_text()
     text = (ir_dir / ("module_" + str(index) + ".ll")).read_text()
-    calls = [line for line in text.splitlines() if "call " in line and _ENABLE in line]
-    assert len(calls) == int(index == 0)
+    assert ("define i32 @main(" in text) == (index == 0)
     assert result.read_text().startswith("OK\t" + str(index) + "\t" + names[index])
 
 

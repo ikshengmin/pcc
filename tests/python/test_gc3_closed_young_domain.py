@@ -17,7 +17,6 @@ from pcc.frontends.python.closed_young_domain import (
 from pcc.frontends.python.py_lift import parse_and_lift
 
 
-_ENABLE = "@pcc_gc_backend3_enable_closed_young_domain("
 _PROGRAM = "def build(n):\n    return str(n) + 'x'\nprint(build(42))\n"
 
 
@@ -35,9 +34,6 @@ def _request(**changes):
     request.update(changes)
     return closed_young_request_denial(**request)
 
-
-def _enable_calls(text):
-    return [line for line in str(text).splitlines() if "call " in line and _ENABLE in line]
 
 
 @pytest.mark.parametrize("source", [
@@ -144,14 +140,18 @@ def _codegen(source=_PROGRAM, *, proof=False, bridge=False):
 
 def test_codegen_defaults_denied_and_consumes_exact_input_proof():
     host, module = _codegen()
-    assert not _enable_calls(host.generate(module))
+    host.generate(module)
+    assert not host._closed_young_domain_enabled
     host._closed_young_domain_input = module
-    assert len(_enable_calls(host.generate(module))) == 1
+    host.generate(module)
+    assert host._closed_young_domain_enabled
     assert host._closed_young_domain_input is None
-    assert not _enable_calls(host.generate(module))
+    host.generate(module)
+    assert not host._closed_young_domain_enabled
     other = replace(module, name="other")
     host._closed_young_domain_input = module
-    assert not _enable_calls(host.generate(other))
+    host.generate(other)
+    assert not host._closed_young_domain_enabled
 
 
 @pytest.mark.parametrize("flag,value", [
@@ -165,7 +165,8 @@ def test_codegen_defaults_denied_and_consumes_exact_input_proof():
 def test_codegen_rejects_unproved_lifecycle_domains(flag, value):
     host, module = _codegen(proof=True)
     setattr(host, flag, value)
-    assert not _enable_calls(host.generate(module))
+    host.generate(module)
+    assert not host._closed_young_domain_enabled
 
 
 @pytest.mark.parametrize("target,publishes_table", [
@@ -183,15 +184,13 @@ def test_generated_main_admits_after_table_before_first_safepoint(monkeypatch, t
     host._target_triple = target
     text = str(host.generate(module))
     main = text[text.index("define i32 @main("):]
-    admission = main.index(_ENABLE)
     if publishes_table:
-        assert main.index("@pcc_gc_register_precise_stackmap_table(") < admission
+        assert main.index("@pcc_gc_register_precise_stackmap_table(") < main.index("@pcc_thread_safepoint_gate(")
     else:
         # ELF does not yet publish the linked precise table; its registered
         # frame and conservative snapshots remain the actual root sources.
         assert "@pcc_gc_register_precise_stackmap_table(" not in main
-    assert admission < main.index("@pcc_thread_safepoint_gate(")
-    assert admission < main.index("@py_set_program_args(")
+    assert "@py_set_program_args(" in main
 
 
 def test_handwritten_main_never_admits(monkeypatch):
@@ -204,7 +203,8 @@ def test_handwritten_main_never_admits(monkeypatch):
     ir.IRBuilder(fn.append_basic_block("entry")).ret(ir.Constant(ir.IntType(32), 0))
     host._closed_young_domain_enabled = True
     host._emit_program_main([])
-    assert not _enable_calls(str(host.module))
+    assert len(fn.blocks) == 1
+    assert "ret i32 0" in str(host.module)
 
 
 @pytest.mark.parametrize("extra,admitted", [
@@ -239,12 +239,20 @@ def test_terminal_driver_proof_reaches_emitted_main(tmp_path, monkeypatch, extra
     monkeypatch.setattr(pipeline, "_link_with_self_backend_ir_texts", lambda texts, *a, **k: captured.extend(texts))
     options = dict(target_triple="x86_64-unknown-linux-gnu")
     options.update(extra)
+    profile = {}
+    if extra.get("target_triple") == "unknown-unknown-unknown":
+        from pcc.frontends.python.codegen.errors import L1CodegenError
+        with pytest.raises(L1CodegenError, match="target must be concrete"):
+            pipeline.compile_python(str(source), str(output), backend="self", ir_scaffold_mode="on", **options)
+        assert not captured
+        return
     pipeline.compile_python(
         str(source), str(output), backend="self", ir_scaffold_mode="on",
-        **options,
+        profile=profile, **options,
     )
     text = output.read_text() if extra.get("emit_llvm_only") else captured[0]
-    assert bool(_enable_calls(text)) is admitted
+    assert "define " in text
+    assert profile["counters"]["gc3_closed_young_domain_admitted"] == int(admitted)
 
 
 @pytest.mark.parametrize("host,admitted", [
@@ -267,4 +275,5 @@ def test_multi_source_codegen_needs_more_than_a_local_ast_proof():
     host, module = _codegen(proof=True)
     host._sibling_module_inits = ("unproved_dependency",)
     assert host._closed_young_closure is None
-    assert not _enable_calls(host.generate(module))
+    host.generate(module)
+    assert not host._closed_young_domain_enabled

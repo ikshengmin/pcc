@@ -13,7 +13,6 @@ import pytest
 
 from pcc.runtime.py import py_abi_constants as abi
 from tests.python.runtime_body_model import load_functions
-from tests.python.root_slot_barrier_model import locked_root_slot_barrier
 
 
 PORT = Path(__file__).resolve().parents[2] / "pcc/runtime/py/py_set.py"
@@ -108,7 +107,6 @@ class Memory:
             "py_tls_exc_swap_slot": self.pending_swap,
             "pcc_py_gc_minor_graph_lock": self.lock,
             "pcc_py_gc_minor_graph_unlock": self.unlock,
-            "pcc_gc_note_root_slot_barrier": lambda slot: locked_root_slot_barrier(ns)(slot),
             "py_err_occurred": lambda: int(self.error is not None),
             "py_exc_new": lambda kind, message: (kind, message),
             "py_raise_owned": self.raise_error,
@@ -119,7 +117,7 @@ class Memory:
             "py_dict_len": lambda obj: len(obj.value),
             "py_set_new": self.new_set, "py_obj_iter": self.iterate,
             "py_obj_next": self.next, "py_obj_hash": self.hash,
-            "py_obj_eq": self.equal, "pcc_gc_backend": lambda: 4,
+            "py_obj_eq": self.equal, "pcc_gc_backend": lambda: 0,
             "_alloc_entries": lambda _capacity: Block(),
             "_maybe_grow": lambda owner: None,
             "_rehash": self.rehash,
@@ -413,57 +411,6 @@ class Memory:
         target.fields[16] -= 1
         return 1
 
-    def install_owning_forwarding(self, old, new, backend=3):
-        """Run the production resolver/copy-prepare with explicit old owners.
-
-        A borrowed load intentionally rewrites without a reference transfer.
-        Calling it first therefore makes the old binder fail the count oracle.
-        """
-        forwarding, selected, population = Block(), Block(), Block()
-        forwarding.fields[8], selected.fields[0] = new, backend
-        population.fields[0] = 1
-        old.fields[12], new.fields[12] = 2048, 0
-        old.refs, new.refs = (1, 0) if backend == 3 else (0, 1)
-        transfers = []
-
-        def borrowed_load(_owner, slot):
-            value = self.read(slot, 0)
-            if value is old:
-                self.write(slot, 0, new)
-                return new
-            return value
-
-        def change_ref(value, delta):
-            transfers.append((value, delta))
-            value.refs += delta
-            assert value.refs >= 0
-
-        def acquire_resolving(slot):
-            self.ns["pcc_gc_resolve_root_slot_unlocked"](slot, 0)
-            return self.acquire(slot)
-
-        self.ns.update({
-            "i64": int,
-            "pcc_gc_object_is_known_no_lock": lambda value: int(value is new),
-            "pcc_gc_forwarding_index_find": lambda value: forwarding if value is old else None,
-            "global_addr": lambda name: (population if name == "pcc_gc_forwarding_population"
-                                           else 1 if name == "pcc_set_bulk_pending_map" else selected),
-            "py_incref": lambda value: change_ref(value, 1),
-            "py_decref": lambda value: change_ref(value, -1),
-            "pcc_gc_load_ptr": borrowed_load,
-            "_gc_backend_fast": lambda: backend,
-            "pcc_gc_store_root_plan_init": lambda plan, value: self.plan_init(plan, None, value),
-            "pcc_gc_store_root_plan_commit_locked": lambda plan, slot, value: self.plan_commit(plan, None, slot, value, None),
-            "pcc_gc_store_root_plan_finish": self.plan_finish,
-            "pcc_gc_foreign_lease_acquire": acquire_resolving,
-        })
-        for name, functions in (
-            ("freestanding_gc_root_operations.py", {"pcc_gc_resolve_root_slot_unlocked"}),
-            ("py_obj.py", {"pcc_gc_root_copy_lease_prepare_locked", "pcc_gc_root_copy_lease_finish",
-                            "pcc_gc_root_copy_owned_prepare_locked"}),
-        ):
-            load_functions(PORT.with_name(name), functions, self.ns)
-        return transfers
 
     def rehash(self, obj, needed):
         raise AssertionError("fixture should not require capacity growth")

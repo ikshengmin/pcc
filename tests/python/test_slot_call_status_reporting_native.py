@@ -45,9 +45,8 @@ static int64_t invoke(int arm, int64_t first, int64_t second) {
     return candidate_probe(first, second);
 }
 
-int main(int argc, char **argv) {
-    if (argc != 2 || pcc_gc_set_backend(atoi(argv[1])) != 0) return 1;
-    if (pcc_gc_backend() != atoi(argv[1])) return 16;
+int main(void) {
+
     PyObject *roots[4] = {NULL, NULL, NULL, NULL};
     int32_t map[1] = {4};
     pcc_gc_frame_enter(map, roots);
@@ -103,7 +102,7 @@ int main(int argc, char **argv) {
 
 def _run_native(executable, arguments, tmp_path, backend, expected):
     log = tmp_path / ("gc" + str(backend) + ".gc.jsonl")
-    environment = dict(os.environ, PCC_GC_BACKEND=str(backend), PCC_LOG="gc",
+    environment = dict(os.environ, PCC_LOG="gc",
                        PCC_LOG_FORMAT="json", PCC_LOG_FILE=str(log), PATH="")
     result = run_process_group_timeout([str(executable)] + arguments, env=environment, timeout=10)
     (tmp_path / ("gc" + str(backend) + ".stdout")).write_text(result.stdout)
@@ -159,8 +158,7 @@ def test_generated_status_helper_matches_inline_real_runtime_all_gc(
         "baseline_ir_sha256": hashlib.sha256((tmp_path / "baseline_probe.ll").read_bytes()).hexdigest(),
         "candidate_ir_sha256": hashlib.sha256((tmp_path / "candidate_probe.ll").read_bytes()).hexdigest(),
     }, indent=2) + "\n")
-    for backend in (0,):
-        _run_native(executable, [str(backend)], tmp_path, backend, "slot-status-runtime-equal\n")
+    _run_native(executable, [], tmp_path, 0, "slot-status-runtime-equal\n")
 
 
 _PROGRAM = '''import gc
@@ -333,47 +331,21 @@ def _assert_actual_status_edges(capture):
         cleanup_calls = [instruction.data for instruction in cleanup_instructions
                          if instruction.kind == "call"]
         cleanup_names = [call[2] for call in cleanup_calls]
-        clears = [call for call in cleanup_calls if call[2] == "pcc_gc_store_root"]
-        # Callable, positional tuple and kwargs are owned caller slots; an
-        # output sink may stay owned by the enclosing operation instead.
-        assert len(clears) >= 3
-        assert all(len(call[4]) == 2 and call[4][1][1] == "null" for call in clears)
-        # The production emitter may use its precise-stack-map entries.
-        # Require one consistent enter/leave pair and the same ordered
-        # exception scope, rather than asserting a retired entry spelling.
-        enter = cleanup_names[0]
-        assert enter in ("pcc_gc_frame_enter_lifo", "pcc_gc_frame_enter_lifo_mapped")
-        leave = ("pcc_gc_frame_leave_lifo_mapped" if enter.endswith("_mapped")
-                 else "pcc_gc_frame_leave_lifo")
-        assert cleanup_names == (
-            [enter, "py_tls_exc_swap_slot"]
-            + ["pcc_gc_store_root"] * len(clears)
-            + ["py_clear_exception", "py_tls_exc_swap_slot"]
-            + [leave] * (len(clears) + 1)
-        )
-        aliases = {instruction.data[1]: instruction.data[3]
-                   for instruction in cleanup_instructions
-                   if instruction.kind == "cast" and instruction.data[0] == "bitcast"
-                   and instruction.data[2].is_ptr and instruction.data[4].is_ptr}
-
-        def root_slot(value):
-            seen = set()
-            while value in aliases:
-                assert value not in seen, "Cyclic pointer aliases in cleanup"
-                seen.add(value)
-                value = aliases[value]
-            return value
-
-        swaps = [call for call in cleanup_calls if call[2] == "py_tls_exc_swap_slot"]
-        assert all(len(call[4]) == 1 and call[4][0][0].is_ptr for call in swaps)
-        exception_slot = root_slot(swaps[0][4][0][1])
-        assert root_slot(swaps[1][4][0][1]) == exception_slot
-        assert root_slot(cleanup_calls[0][4][1][1]) == exception_slot
-        leaves = [call for call in cleanup_calls if call[2] == leave]
-        assert root_slot(leaves[0][4][0][1]) == exception_slot
-        assert [root_slot(call[4][0][1]) for call in leaves[1:]] == [
-            root_slot(call[4][0][1]) for call in clears
-        ]
+        # The four-slot helper owns the TLS swap, reverse-order releases
+        # and restore (test_owned_cleanup_helpers exercises its body).
+        # The caller gives it exactly its result, callable, args and kwargs,
+        # then retires the four corresponding frames in LIFO order.
+        assert len(cleanup_calls) == 5
+        cleanup, *leaves = cleanup_calls
+        assert cleanup[2] == "py_cleanup_four_roots_preserving_exception"
+        assert all(ty.is_ptr for ty, _ in cleanup[4]) and len(cleanup[4]) == 4
+        callable_slot, positional, keywords, output = [value for _, value in call[4]]
+        slots = [value for _, value in cleanup[4]]
+        assert slots == [output, callable_slot, positional, keywords]
+        assert len(set(slots)) == 4
+        assert all(row[2] == "pcc_gc_frame_leave_lifo_local_mapped"
+                   and len(row[4]) == 1 and row[4][0][0].is_ptr for row in leaves)
+        assert [row[4][0][1] for row in leaves] == list(reversed(slots))
         assert cleanup_branch.kind == "br"
         rows.append(dict(witness, error=error_name, cleanup_calls=cleanup_names,
                          cleanup_successor=cleanup_branch.data[0]))
@@ -423,8 +395,7 @@ def test_production_callsite_temporaries_exception_and_gc(
         "binary_sha256": hashlib.sha256(executable.read_bytes()).hexdigest(),
         "generated_ir_sha256": hashlib.sha256(text.encode()).hexdigest(),
     }, indent=2) + "\n")
-    for backend in (0,):
-        _run_native(executable, [], tmp_path, backend, "slot-status-owned-callsite-ok\n")
+    _run_native(executable, [], tmp_path, 0, "slot-status-owned-callsite-ok\n")
 
 
 _LEASE_CONSUMER = '''import gc

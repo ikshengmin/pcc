@@ -28,11 +28,6 @@ class Nodes(Index):
         load_bodies(self.ns, ROOT / 'freestanding_gc_object_nodes.py', {
             '_clear_promotion_state', 'pcc_gc_object_node_release',
         })
-        load_bodies(self.ns, ROOT / 'freestanding_gc_forwarding_identity.py', {
-            '_graph_lock', '_graph_unlock', 'pcc_gc_forwarding_find',
-            'pcc_gc_backend4_slot_needs_resolve',
-            '_note_relocation_read_unlocked', 'pcc_gc_note_relocation_read',
-        })
         self.nodes = {}
         self.add_node(self.removed)
         self.add_node(self.kept)
@@ -54,10 +49,10 @@ class Nodes(Index):
         self.nodes[obj] = node
         self.store(node, 0, obj)
         self.store(obj, 12, 0)
-        assert self.call('pcc_gc_index_py_upsert',
-                         'pcc_py_gc_object_slots', 'pcc_py_gc_object_cap',
-                         'pcc_py_gc_object_count', 'pcc_py_gc_object_used',
-                         obj, node, 1, 8) in (0, 1)
+        if self.call('pcc_gc_object_index_find_stable', obj):
+            self.call('pcc_gc_index_py_replace_raw', *self.cells, obj, node, 8)
+        else:
+            assert self.insert(obj, node) == 1
 
     def load(self, base, offset=0, *order):
         value = super().load(base, offset, *order)
@@ -174,32 +169,10 @@ def test_stable_known_preserves_header_guards(state):
 
 
 # Only GC4 relocates and takes the relocation read (03cbd1849).
-def test_slot_hint_does_not_lose_known_object_after_shift():
-    model = Nodes(neighbor=False)
-    model.store(model.kept, 12, 2048)
-    model.arm_shift()
-    assert model.call('pcc_gc_backend4_slot_needs_resolve', model.kept) == 1
-
-
-def test_gc4_release_does_not_skip_decref_after_shift():
-    model = Nodes(neighbor=False)
-    decrefs = []
-    reads = []
-    model.ns.update(_gc_backend_fast=lambda: 4,
-                    _gc_forwarding_population=lambda: 1,
-                    _gc_relocation_candidate=lambda obj: 1,
-                    py_decref=decrefs.append)
-    # Isolate the second, post-resolver known check in release. The public
-    # relocation-read body and its own lookup are exercised separately above.
-    model.ns['pcc_gc_note_relocation_read'] = lambda obj: reads.append(obj) or obj
-    load_bodies(model.ns, ROOT / 'py_obj.py', {'pcc_gc_release'})
-    model.arm_shift()
-    model.call('pcc_gc_release', model.kept)
-    assert reads == [model.kept] and decrefs == [model.kept]
 
 
 @pytest.mark.parametrize('entry', ('pcc_capi_register_module_state', 'PyType_FromModuleAndSpec'))
-def test_capi_module_pin_is_not_skipped_after_shift(entry):
+def test_capi_module_owner_is_preserved_after_shift(entry):
     model = Nodes(neighbor=False)
     pinned = []
     retained = []
@@ -214,7 +187,7 @@ def test_capi_module_pin_is_not_skipped_after_shift(entry):
         model.ns['global_addr'] = lambda name: table if name == 'pcc_capi_cext_type_modules' else name
     model.arm_shift()
     result = model.call(entry, model.kept, 0, 0)
-    assert pinned == [model.kept]
+    assert pinned == []
     if entry == 'pcc_capi_register_module_state':
         assert result == 0 and retained == []
         node = model.load('pcc_capi_module_states')

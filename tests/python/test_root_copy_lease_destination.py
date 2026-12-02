@@ -24,7 +24,7 @@ from tests.python.runtime_body_model import load_functions
 
 
 class DestinationLeaseModel(HandoffModel):
-    def __init__(self, backend=3, *, probe=0):
+    def __init__(self, backend=0, *, probe=0):
         super().__init__(backend)
         # HandoffModel defaults to probe=1, which disables stack token zero
         # and therefore cannot expose this production-only transfer defect.
@@ -32,9 +32,6 @@ class DestinationLeaseModel(HandoffModel):
         self.stack_slots = set()
         self.acquisitions = []
         self.commits = []
-        self.ns["pcc_gc_stack_slot_root_is_conservative"] = (
-            lambda slot: int(slot in self.stack_slots)
-        )
         acquire = self.ns["pcc_gc_foreign_lease_acquire"]
 
         def observed_acquire(slot):
@@ -134,9 +131,6 @@ class DestinationLeaseModel(HandoffModel):
             self.store(source, 0, 7)
 
 
-TRACING = (1, 2, 3, 4)
-
-
 @pytest.mark.parametrize("flags,counted", ((0, True), (abi.PY_FLAG_IMMORTAL, False)))
 def test_threaded_gc0_copy_takes_one_atomic_reference_and_no_graph_lock(flags, counted):
     model = DestinationLeaseModel(0).fix()
@@ -229,20 +223,6 @@ def test_checked_source_tokens_transfer_once_without_destination_reacquire(
     assert model.active() == 1 and model.references[1000] == 2
     assert model.release(destination, expected) == 0
     assert model.active() == 0
-
-
-@pytest.mark.parametrize("backend", TRACING)
-@pytest.mark.parametrize("probe", (1, 2))
-def test_the_probe_keeps_a_fixed_tracing_copy_on_the_checked_form(backend, probe):
-    model = DestinationLeaseModel(backend, probe=probe).fix()
-    source = model.object(flags=262144)
-    destination = model.empty()
-    assert model.copy(destination, source) == 1
-    assert model.acquisitions == [(source, 1)] and not model.publications
-    # The checked lease nests its own graph transaction in the copy's.
-    locked = model.graph_locked()
-    assert locked[0] == ("lock", 1) and locked[-1] == ("unlock", 0)
-    assert model.release(destination, 1) == 0 and model.active() == 0
 
 
 @pytest.mark.parametrize("backend", (0,))

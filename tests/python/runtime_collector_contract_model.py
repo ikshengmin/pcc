@@ -36,11 +36,9 @@ class CollectorConfiguration:
             "pcc_gc_config_parse_env_i32": lambda value, default, low, high: default if value is None else int(value),
             "pcc_thread_enable_conservative_roots": lambda: self.events.append("conservative-roots"),
             "pcc_threads_enabled": lambda: 1,
-            "pcc_gc_maybe_start_cms_worker": lambda: self.events.append("worker-request"),
             "pcc_py_gc_minor_graph_lock": self.lock,
             "pcc_py_gc_minor_graph_unlock": self.unlock,
             "_object_graph_lock": self.lock, "_object_graph_unlock": self.unlock,
-            "pcc_gc_alloc_stage_enable": lambda enabled: self.events.append(("alloc-stage", enabled)),
             "pcc_gc_tracking_enter_flag_mode": lambda: self.events.append("flag-mode"),
         }
         load_functions(RUNTIME / "freestanding_gc_public_collection.py",
@@ -209,9 +207,6 @@ class ConfiguredConsumer:
             "atomic_rmw_i32": add_word,
             "ptr_eq": lambda first, second: int(self.pointer(first) == self.pointer(second)),
             # Finite exact membership and pending gray work, not a GC body.
-            "pcc_gc_object_index_seen_stable": lambda value: int(
-                any(value is obj and obj.alive for obj in self.objects)),
-            "pcc_gc_gray_worklist_note": self.gray_worklist.append,
         })
         load_functions(RUNTIME / "freestanding_gc_root_operations.py",
                        {"pcc_gc_try_init_ptr_locked", "pcc_gc_shade_gray_atomic"},

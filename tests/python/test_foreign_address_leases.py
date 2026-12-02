@@ -5,7 +5,6 @@ import pytest
 
 from pcc.runtime.py import py_abi_constants as abi
 from tests.python.runtime_body_model import load_functions
-from tests.python.root_slot_barrier_model import locked_root_slot_barrier
 
 ROOT = Path(__file__).resolve().parents[2]
 RUNTIME = ROOT / "pcc/runtime/py"
@@ -16,7 +15,7 @@ def _functions(path, names, namespace):
 
 
 class Model:
-    def __init__(self, backend=3, *, initialized=True):
+    def __init__(self, backend=0, *, initialized=True):
         self.memory = {
             ("pcc_gc_backend_selected", 0): backend,
             ("pcc_gc_config_initialized", 0): int(initialized),
@@ -54,8 +53,7 @@ class Model:
             pcc_gc_managed_pointer_index_contains=lambda p:0,
             pcc_gc_managed_pointer_index_seen=lambda p:0,
             pcc_gc_static_literal_contains=lambda p:0,
-            pcc_py_gc_minor_graph_lock=self.lock, pcc_py_gc_minor_graph_unlock=self.unlock,
-            pcc_gc_note_root_slot_barrier=lambda slot: locked_root_slot_barrier(self.ns)(slot))
+            pcc_py_gc_minor_graph_lock=self.lock, pcc_py_gc_minor_graph_unlock=self.unlock)
         self.ns.update({name: value for name, value in vars(abi).items()
                         if name.startswith("PY_TYPE_")})
         _functions(RUNTIME / "freestanding_gc_root_operations.py", {
@@ -157,7 +155,7 @@ def test_acquire_reloads_after_contended_lock_relocation():
     assert m.release(slot,1) == 0
 
 
-@pytest.mark.parametrize("backend",range(5))
+@pytest.mark.parametrize("backend",(0,))
 def test_valid_no_node_nonmoving_owner_has_mode_guard(backend):
     m=Model(backend); slot=m.object(node=False,flags=262144)
     assert m.acquire(slot) == 2
@@ -165,7 +163,7 @@ def test_valid_no_node_nonmoving_owner_has_mode_guard(backend):
     assert m.release(slot,2) == 0 and m.active() == 0
 
 
-@pytest.mark.parametrize("backend",range(5))
+@pytest.mark.parametrize("backend",(0,))
 @pytest.mark.parametrize("tag",[abi.PY_TYPE_FILE,abi.PY_TYPE_CLASS])
 def test_no_node_heap_immortal_nonleaf_has_mode_guard(backend,tag):
     # The malloc'd standard streams and object class root: immortal, outside
@@ -213,24 +211,8 @@ def test_legacy_pin_is_independent_of_count():
     assert m.pinned() == 1 and m.load(1000,12) == 64
 
 
-def _node_functions(model):
-    next_pointer=[100000]
-    def allocate(size):
-        assert size == 88
-        result=next_pointer[0]; next_pointer[0]+=100
-        model.store(result,80,777)  # allocation is dirty until initialized
-        return result
-    def abort():
-        raise RuntimeError("leased node retirement")
-    model.ns.update(malloc=allocate,free=lambda p:model.events.append(("free",p)),pcc_platform_abort=abort)
-    _functions(RUNTIME / "freestanding_gc_object_nodes.py", {
-        "_clear_promotion_state", "pcc_gc_object_node_alloc", "pcc_gc_object_node_prepare",
-        "pcc_gc_object_node_take_prepared", "pcc_gc_object_node_release", "pcc_gc_object_node_finish_detached"},model.ns)
-    return model.ns
-
-
 def test_tracked_immortal_requires_count_and_forwarded_shell_resolves_first():
-    m=Model(4); slot=m.object(flags=1)
+    m=Model(0); slot=m.object(flags=1)
     assert m.acquire(slot) == 1
     assert m.release(slot,1) == 0
     m.object(2000,flags=0)
@@ -239,265 +221,8 @@ def test_tracked_immortal_requires_count_and_forwarded_shell_resolves_first():
     assert m.count(1000) == 0 and m.count(2000) == 1
 
 
-def test_gc3_oldification_rejects_live_count_without_touching_payload():
-    m=Model(3); slot=m.object(flags=128|4096)
-    m.ns.update(pcc_gc_object_is_known_no_lock=lambda p:int(p in m.nodes),pcc_gc_forwarding_find=lambda p:0)
-    # Oldification asks the step's pin query (b95151692); with no step word
-    # snapshot active it is the address-pin answer, which sees the lease.
-    m.ns["pcc_gc_generational_object_is_address_pinned"] = (
-        lambda p: m.ns["pcc_gc_object_is_address_pinned"](p))
-    _functions(RUNTIME / "freestanding_gc_generational_oldification.py", {"pcc_gc_generational_oldify_copy"},m.ns)
-    assert m.acquire(slot) == 1
-    assert m.ns["pcc_gc_generational_oldify_copy"](1000) == 0
-    assert m.count() == 1
-
-
 # This owned-IR callee performs raw address checks that Python string equality
 # cannot prove (a stale from-space buffer may still compare equal).
-MOVEMENT_IR = r'''
-@lease_map = internal constant i32 1
-@lease_text = internal constant [7 x i8] c"leased\00"
-@lease_phase = internal global i64 0
-@lease_worker_status = internal global i64 0
-declare ptr @py_str_new(ptr, i64)
-declare ptr @py_list_new(i64)
-declare void @py_decref(ptr)
-declare void @pcc_gc_store_root(ptr, ptr)
-declare ptr @pcc_gc_load_ptr(ptr, ptr)
-declare void @pcc_gc_frame_enter_lifo(ptr, ptr)
-declare void @pcc_gc_frame_leave_lifo(ptr)
-declare i64 @pcc_gc_backend()
-declare i64 @pcc_gc_collect(i32)
-declare i64 @pcc_gc_foreign_lease_acquire(ptr)
-declare i64 @pcc_gc_foreign_lease_release(ptr, i64)
-declare i64 @pcc_gc_object_is_address_pinned(ptr)
-declare void @pcc_gc_pin(ptr)
-declare void @pcc_gc_unpin(ptr)
-declare ptr @pcc_gc_generational_oldify_copy(ptr)
-declare i64 @pcc_gc_backend4_relocation_set_add(ptr)
-declare i64 @pcc_gc_object_known_size(ptr)
-declare ptr @pcc_gc_relocate_copy(ptr, i64)
-declare void @pcc_py_gc_minor_graph_lock()
-declare void @pcc_py_gc_minor_graph_unlock()
-declare i64 @pcc_threads_enabled()
-declare i64 @pcc_thread_start(ptr, ptr, ptr)
-declare i64 @pcc_thread_join(ptr, ptr)
-declare void @pcc_thread_safepoint()
-declare i64 @pcc_stop_the_world()
-declare void @pcc_resume_world()
-
-define ptr @lease_try_move(ptr %slot, i64 %backend) {
-entry:
-  %is3 = icmp eq i64 %backend, 3
-  br i1 %is3, label %gc3, label %gc4
-gc3:
-  call void @pcc_py_gc_minor_graph_lock()
-  %a = call ptr @pcc_gc_load_ptr(ptr null, ptr %slot)
-  %m3 = call ptr @pcc_gc_generational_oldify_copy(ptr %a)
-  call void @pcc_py_gc_minor_graph_unlock()
-  ret ptr %m3
-gc4:
-  call void @pcc_py_gc_minor_graph_lock()
-  %b = call ptr @pcc_gc_load_ptr(ptr null, ptr %slot)
-  %admitted = call i64 @pcc_gc_backend4_relocation_set_add(ptr %b)
-  %size = call i64 @pcc_gc_object_known_size(ptr %b)
-  call void @pcc_py_gc_minor_graph_unlock()
-  %m4 = call ptr @pcc_gc_relocate_copy(ptr %b, i64 %size)
-  ret ptr %m4
-}
-
-define ptr @lease_thread(ptr %slot) {
-entry:
-  store atomic i64 1, ptr @lease_phase release, align 8
-  br label %await_go
-await_go:
-  call void @pcc_thread_safepoint()
-  %phase = load atomic i64, ptr @lease_phase acquire, align 8
-  %go = icmp eq i64 %phase, 2
-  br i1 %go, label %acquire, label %await_go
-acquire:
-  store atomic i64 3, ptr @lease_phase release, align 8
-  %token = call i64 @pcc_gc_foreign_lease_acquire(ptr %slot)
-  store atomic i64 %token, ptr @lease_worker_status release, align 8
-  store atomic i64 4, ptr @lease_phase release, align 8
-  br label %await_release
-await_release:
-  call void @pcc_thread_safepoint()
-  %phase2 = load atomic i64, ptr @lease_phase acquire, align 8
-  %done = icmp eq i64 %phase2, 5
-  br i1 %done, label %release, label %await_release
-release:
-  %status = call i64 @pcc_gc_foreign_lease_release(ptr %slot, i64 %token)
-  store atomic i64 %status, ptr @lease_worker_status release, align 8
-  ret ptr null
-}
-
-define i64 @test_foreign_lease_movement(ptr %unused, i64 %threaded) {
-entry:
-  %slot = alloca ptr
-  %handle = alloca ptr
-  %thread_result = alloca ptr
-  store ptr null, ptr %slot
-  store ptr null, ptr %handle
-  store ptr null, ptr %thread_result
-  %backend = call i64 @pcc_gc_backend()
-  %is3 = icmp eq i64 %backend, 3
-  br i1 %is3, label %new_string, label %new_list
-new_string:
-  %text = call ptr @py_str_new(ptr @lease_text, i64 6)
-  br label %root
-new_list:
-  %list = call ptr @py_list_new(i64 0)
-  br label %root
-root:
-  %obj = phi ptr [%text, %new_string], [%list, %new_list]
-  call void @pcc_gc_store_root(ptr %slot, ptr %obj)
-  call void @pcc_gc_frame_enter_lifo(ptr @lease_map, ptr %slot)
-  call void @py_decref(ptr %obj)
-  %token = call i64 @pcc_gc_foreign_lease_acquire(ptr %slot)
-  %counted = icmp eq i64 %token, 1
-  br i1 %counted, label %nested, label %bad_count
-nested:
-  %is_threaded = icmp ne i64 %threaded, 0
-  br i1 %is_threaded, label %thread_start, label %same_thread
-same_thread:
-  %second = call i64 @pcc_gc_foreign_lease_acquire(ptr %slot)
-  %twice = icmp eq i64 %second, 1
-  br i1 %twice, label %check_pin, label %bad_count
-thread_start:
-  %enabled = call i64 @pcc_threads_enabled()
-  %can_thread = icmp ne i64 %enabled, 0
-  br i1 %can_thread, label %start, label %bad_thread
-start:
-  %started = call i64 @pcc_thread_start(ptr %handle, ptr @lease_thread, ptr %slot)
-  %start_ok = icmp eq i64 %started, 0
-  br i1 %start_ok, label %await_started, label %bad_thread
-await_started:
-  call void @pcc_thread_safepoint()
-  %p1 = load atomic i64, ptr @lease_phase acquire, align 8
-  %worker_ready = icmp eq i64 %p1, 1
-  br i1 %worker_ready, label %hold_lock, label %await_started
-hold_lock:
-  call void @pcc_py_gc_minor_graph_lock()
-  store atomic i64 2, ptr @lease_phase release, align 8
-  br label %await_contender
-await_contender:
-  %p2 = load atomic i64, ptr @lease_phase acquire, align 8
-  %contending = icmp eq i64 %p2, 3
-  br i1 %contending, label %drop_lock, label %await_contender
-drop_lock:
-  call void @pcc_py_gc_minor_graph_unlock()
-  br label %await_acquired
-await_acquired:
-  call void @pcc_thread_safepoint()
-  %p3 = load atomic i64, ptr @lease_phase acquire, align 8
-  %acquired = icmp eq i64 %p3, 4
-  br i1 %acquired, label %check_thread_token, label %await_acquired
-check_thread_token:
-  %worker_token = load atomic i64, ptr @lease_worker_status acquire, align 8
-  %worker_counted = icmp eq i64 %worker_token, 1
-  br i1 %worker_counted, label %check_pin, label %bad_thread
-check_pin:
-  %current = call ptr @pcc_gc_load_ptr(ptr null, ptr %slot)
-  call void @pcc_gc_pin(ptr %current)
-  call void @pcc_gc_unpin(ptr %current)
-  %attempt1 = call ptr @lease_try_move(ptr %slot, i64 %backend)
-  %refused1 = icmp eq ptr %attempt1, null
-  br i1 %refused1, label %release_first, label %bad_move
-release_first:
-  %released1 = call i64 @pcc_gc_foreign_lease_release(ptr %slot, i64 %token)
-  %ok1 = icmp eq i64 %released1, 0
-  br i1 %ok1, label %collect, label %bad_release
-collect:
-  ; Exercise a real STW handshake without promoting a pinned GC3 nursery
-  ; object in place; the separate callback regression performs collection.
-  %stopped = call i64 @pcc_stop_the_world()
-  call void @pcc_resume_world()
-  %attempt2 = call ptr @lease_try_move(ptr %slot, i64 %backend)
-  %refused2 = icmp eq ptr %attempt2, null
-  br i1 %refused2, label %release_last, label %bad_move
-release_last:
-  br i1 %is_threaded, label %join, label %release_second
-release_second:
-  %released2 = call i64 @pcc_gc_foreign_lease_release(ptr %slot, i64 1)
-  %ok2 = icmp eq i64 %released2, 0
-  br i1 %ok2, label %move, label %bad_release
-join:
-  store atomic i64 5, ptr @lease_phase release, align 8
-  %thread = load ptr, ptr %handle
-  %joined = call i64 @pcc_thread_join(ptr %thread, ptr %thread_result)
-  %worker_release = load atomic i64, ptr @lease_worker_status acquire, align 8
-  %jok = icmp eq i64 %joined, 0
-  %wok = icmp eq i64 %worker_release, 0
-  %both = and i1 %jok, %wok
-  br i1 %both, label %move, label %bad_thread
-move:
-  %before = call ptr @pcc_gc_load_ptr(ptr null, ptr %slot)
-  %moved = call ptr @lease_try_move(ptr %slot, i64 %backend)
-  %nonnull = icmp ne ptr %moved, null
-  %different = icmp ne ptr %moved, %before
-  %changed = and i1 %nonnull, %different
-  br i1 %changed, label %resolve, label %bad_after
-resolve:
-  %after = call ptr @pcc_gc_load_ptr(ptr null, ptr %slot)
-  %resolved = icmp eq ptr %after, %moved
-  br i1 %resolved, label %finish, label %bad_after
-finish:
-  call void @pcc_gc_store_root(ptr %slot, ptr null)
-  call void @pcc_gc_frame_leave_lifo(ptr %slot)
-  ret i64 0
-bad_count:
-  ret i64 -1
-bad_move:
-  ret i64 -2
-bad_release:
-  ret i64 -3
-bad_after:
-  ret i64 -4
-bad_thread:
-  ret i64 -5
-}
-'''
-
-
-def test_movement_and_threaded_probe_emit_verified_owned_object():
-    from pcc.backend.owned_object_emit import emit_owned_object
-    from pcc.frontends.python.pipeline_targets import host_target_triple
-    from tests.owned_ir_validation import verify_ir_text
-    target=host_target_triple(); text='target triple = "'+target+'"\n'+MOVEMENT_IR
-    verify_ir_text(text)
-    assert emit_owned_object(text,target)
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("threaded", [False,True])
-def test_native_gc3_gc4_foreign_address_movement_and_overlap(tmp_path, request, monkeypatch, threaded):
-    import os,subprocess
-    # The contending lease runs on a second thread only in the threaded
-    # runtime; the default archive reports pcc_threads_enabled() == 0.
-    if threaded:
-        monkeypatch.setenv("PCC_WITH_THREADS", "1")
-    pcc_runtime_archive=request.getfixturevalue("threaded_pcc_runtime_archive" if threaded else "pcc_runtime_archive")
-    from pcc.backend.owned_object_emit import emit_owned_object
-    from pcc.frontends.python.pipeline import compile_python
-    from pcc.frontends.python.pipeline_targets import host_target_triple
-    target=host_target_triple(); helper=tmp_path/'lease_movement.o'
-    helper.write_bytes(emit_owned_object('target triple = "'+target+'"\n'+MOVEMENT_IR,target))
-    source=tmp_path/'lease_movement.py'; output=tmp_path/'lease_movement'
-    source.write_text('''from pcc.extern import extern, c_ptr, c_int64
-from pcc.unsafe import null
-probe = extern("test_foreign_lease_movement", (c_ptr, c_int64), c_int64)
-def check():
-    print(probe(null(), '''+str(int(threaded))+'''))
-check()
-''')
-    compile_python(str(source),str(output),backend='self',ir_scaffold_mode='on',runtime_archive=str(pcc_runtime_archive),object_inputs=(str(helper),))
-    for backend in (3,4):
-        result=subprocess.run([str(output)],capture_output=True,text=True,timeout=60,
-            env=dict(os.environ,PCC_GC_BACKEND=str(backend),PCC_GC_MINOR_ALLOC_MAX='4096',PATH='',PCC_HOST_PYTHON='/nonexistent/host-python'))
-        (tmp_path/('gc'+str(backend)+'.stdout')).write_text(result.stdout)
-        (tmp_path/('gc'+str(backend)+'.stderr')).write_text(result.stderr)
-        assert result.returncode == 0 and result.stderr == '' and result.stdout == '0\n', (backend,threaded,result.returncode,result.stdout,result.stderr)
 
 
 def test_underflow_cannot_consume_another_owners_active_guard():
@@ -518,7 +243,7 @@ def test_no_node_guard_release_never_decrements_a_newly_registered_node():
 
 
 def test_direct_free_and_note_freeing_leave_lease_metadata_untouched():
-    m=Model(4); slot=m.object(); m.acquire(slot)
+    m=Model(0); slot=m.object(); m.acquire(slot)
     m.ns.update(_init_config=lambda:4,pcc_gc_pointer_is_managed=lambda p:1,
         _object_graph_lock=m.lock,_object_graph_unlock=m.unlock,
         stack_alloc=lambda n:90000)
@@ -598,7 +323,7 @@ def test_uncertain_non_granule_lease_checks_current_index_under_graph_lock():
 
 @pytest.mark.parametrize("backend", (0,))
 def test_a_production_lease_on_a_non_moving_collector_is_a_no_op(backend):
-    # The collector is fixed once an object exists (pcc_gc_set_backend) and
+    # The collector is fixed once configured and
     # GC0-3 never move one: the lease takes no mode reservation, graph lock,
     # provenance lookup or count.
     m = Model(backend)
@@ -612,7 +337,7 @@ def test_a_production_lease_on_a_non_moving_collector_is_a_no_op(backend):
 
 @pytest.mark.parametrize("backend", (0,))
 @pytest.mark.parametrize("checked", ("probe", "uninitialized"))
-def test_checked_runs_and_moving_collectors_keep_the_counted_lease(backend, checked):
+def test_checked_runs_validate_the_lease(backend, checked):
     m = Model(backend, initialized=checked != "uninitialized")
     m.store("pcc_gc_refcount_provenance_probe", 0, int(checked == "probe"))
     slot = m.object(node=backend != 0, flags=262144)

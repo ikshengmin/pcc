@@ -96,12 +96,7 @@ def _sources(tmp_path):
     provider = tmp_path / "scope_provider.py"
     provider.write_text(PROVIDER)
     entry = tmp_path / "scope_entry.py"
-    entry.write_text(
-        "from pcc.extern import extern, c_int64\n"
-        "import sys\n"
-        "_backend = extern('pcc_gc_backend', (), c_int64)\n"
-        "assert _backend() == int(sys.argv[1])\n" + PROGRAM
-    )
+    entry.write_text(PROGRAM)
     return [str(provider), str(entry)]
 
 
@@ -162,13 +157,12 @@ def test_host_emitted_global_barrier_and_nonlocal_cells(tmp_path, monkeypatch, s
         backend="self", ir_scaffold_mode=scaffold,
         runtime_archive=str(runtime),
     )
-    for backend in (1, 4):
-        result = subprocess.run(
-            [str(binary), str(backend)], cwd=tmp_path,
-            env=dict(os.environ, PCC_GC_BACKEND=str(backend), PATH="/nonexistent"),
-            capture_output=True, text=True, timeout=30,
-        )
-        (tmp_path / ("gc" + str(backend) + ".stdout")).write_text(result.stdout)
-        (tmp_path / ("gc" + str(backend) + ".stderr")).write_text(result.stderr)
-        assert result.returncode == 0, (backend, result.returncode, result.stderr)
-        assert result.stdout == "hoist-global-cell-boundaries-ok\n", result.stdout
+    result = subprocess.run(
+        [str(binary)], cwd=tmp_path,
+        env=dict(os.environ, PATH="/nonexistent"),
+        capture_output=True, text=True, timeout=30,
+    )
+    (tmp_path / ("execute.stdout")).write_text(result.stdout)
+    (tmp_path / ("execute.stderr")).write_text(result.stderr)
+    assert result.returncode == 0, (result.returncode, result.stderr)
+    assert result.stdout == "hoist-global-cell-boundaries-ok\n", result.stdout

@@ -381,54 +381,6 @@ main()
 '''
 
 
-@pytest.mark.pcc_gate(probe=lambda: sys.platform == "darwin")
-@pytest.mark.parametrize("table_format", ["2", "3"])
-def test_stack_walk_mapped_and_registered_roots_cover_each_other(
-    tmp_path, monkeypatch, pcc_stackmap_runtime_archive, python_program_compiler,
-    table_format,
-):
-    # Step 3 differential: at an explicit GC3/GC4 collection the runtime walks
-    # the stopped stack through saved frame pointers, finds each frame's call
-    # record by its return address, and checks that every managed object the
-    # map names is also held by a registered root slot, and that every
-    # registered root in the walked stack is named by the map.
-    import re
-
-    source = tmp_path / "deep.py"
-    source.write_text(_DEEP_COLLECT, encoding="utf-8")
-    monkeypatch.setenv(PRECISE_STACKMAP_TABLES_ENV, "1")
-    monkeypatch.setenv(_FORMAT_ENV, table_format)
-    output = tmp_path / "deep"
-    python_program_compiler(
-        str(source), str(output), backend="self",
-        runtime_archive=str(pcc_stackmap_runtime_archive),
-    )
-    _assert_linked_table_format(output, table_format)
-    report = re.compile(
-        r"pcc-stackmap-diff frames=(\d+) mapped=(\d+) mismatches=(\d+) errors=(\d+)"
-        r" registered=(\d+) unmapped=(\d+)"
-    )
-    for gc, requested in ((3, True), (4, True), (0, True), (3, False)):
-        env = dict(os.environ, PCC_GC_BACKEND=str(gc))
-        if requested:
-            env["PCC_GC_STACKMAP_DIFF"] = "1"
-        else:
-            env.pop("PCC_GC_STACKMAP_DIFF", None)
-        ran = subprocess.run([str(output)], capture_output=True, text=True, timeout=120, env=env)
-        assert ran.returncode == 0, f"GC{gc}: {ran.stdout}{ran.stderr}"
-        assert ran.stdout == "3\n", f"GC{gc}: {ran.stdout}"
-        found = report.findall(ran.stderr)
-        if gc in (3, 4) and requested:
-            assert len(found) == 1, ran.stderr
-            frames, mapped, mismatches, errors, registered, unmapped = (
-                int(value) for value in found[0]
-            )
-            # Frames whose call site holds no root have no record (step 2).
-            assert mapped >= 1 and frames >= mapped, ran.stderr
-            assert registered > 0, ran.stderr
-            assert (mismatches, errors, unmapped) == (0, 0, 0), ran.stderr
-        else:
-            assert found == [], ran.stderr
 
 
 # Root shapes the registered-slot protocol handles specially: call-argument
@@ -537,41 +489,6 @@ main()
 '''
 
 
-@pytest.mark.pcc_gate(probe=lambda: sys.platform == "darwin")
-@pytest.mark.parametrize("table_format", ["2", "3"])
-def test_stack_walk_agrees_with_registered_roots_across_root_shapes(
-    tmp_path, monkeypatch, pcc_stackmap_runtime_archive, python_program_compiler,
-    table_format,
-):
-    import re
-
-    source = tmp_path / "shapes.py"
-    source.write_text(_ROOT_SHAPES, encoding="utf-8")
-    expected = subprocess.run([sys.executable, str(source)], capture_output=True, text=True, timeout=60)
-    assert expected.returncode == 0, expected.stderr
-    monkeypatch.setenv(PRECISE_STACKMAP_TABLES_ENV, "1")
-    monkeypatch.setenv(_FORMAT_ENV, table_format)
-    output = tmp_path / "shapes"
-    python_program_compiler(
-        str(source), str(output), backend="self",
-        runtime_archive=str(pcc_stackmap_runtime_archive),
-    )
-    _assert_linked_table_format(output, table_format)
-    report = re.compile(
-        r"pcc-stackmap-diff frames=\d+ mapped=\d+ mismatches=(\d+) errors=(\d+)"
-        r" registered=(\d+) unmapped=(\d+)"
-    )
-    for gc in (3, 4):
-        ran = subprocess.run(
-            [str(output)], capture_output=True, text=True, timeout=600,
-            env=dict(os.environ, PCC_GC_BACKEND=str(gc), PCC_GC_STACKMAP_DIFF="1"),
-        )
-        assert ran.returncode == 0, f"GC{gc}: {ran.stdout}{ran.stderr}"
-        assert ran.stdout == expected.stdout, f"GC{gc}: {ran.stdout}"
-        found = report.findall(ran.stderr)
-        assert len(found) >= 10, ran.stderr
-        assert sum(int(registered) for _m, _e, registered, _u in found) > 0
-        assert all((m, e, u) == ("0", "0", "0") for m, e, _r, u in found), ran.stderr
 
 
 _ALLOCATION_CHURN = '''
@@ -614,88 +531,22 @@ main()
 
 
 @pytest.mark.pcc_gate(probe=lambda: sys.platform == "darwin")
-def test_stack_walk_agrees_with_registered_roots_at_automatic_collections(
-    tmp_path, monkeypatch, pcc_stackmap_runtime_archive, python_program_compiler,
-):
-    # GC4 steps when allocation debt crosses its threshold, from whatever
-    # call made the allocation; a low threshold makes that happen often.
-    # (GC3's young blocks grow without stepping, so only explicit GC3
-    # collections run the walk.)
-    import re
-
-    source = tmp_path / "churn.py"
-    source.write_text(_ALLOCATION_CHURN, encoding="utf-8")
-    expected = subprocess.run([sys.executable, str(source)], capture_output=True, text=True, timeout=60)
-    assert expected.returncode == 0, expected.stderr
-    monkeypatch.setenv(PRECISE_STACKMAP_TABLES_ENV, "1")
-    output = tmp_path / "churn"
-    python_program_compiler(
-        str(source), str(output), backend="self",
-        runtime_archive=str(pcc_stackmap_runtime_archive),
-    )
-    ran = subprocess.run(
-        [str(output)], capture_output=True, text=True, timeout=600,
-        env=dict(
-            os.environ, PCC_GC_BACKEND="4", PCC_GC_STACKMAP_DIFF="1",
-            PCC_GC_DEBT_THRESHOLD="4096",
-        ),
-    )
-    assert ran.returncode == 0, ran.stdout + ran.stderr[-2000:]
-    assert ran.stdout == expected.stdout
-    report = re.compile(
-        r"pcc-stackmap-diff frames=\d+ mapped=\d+ mismatches=(\d+) errors=(\d+)"
-        r" registered=(\d+) unmapped=(\d+)"
-    )
-    found = report.findall(ran.stderr)
-    assert len(found) >= 100, len(found)
-    assert sum(int(registered) for _m, _e, registered, _u in found) > 0
-    bad = [line for line in found if (line[0], line[1], line[3]) != ("0", "0", "0")]
-    assert bad == [], bad[:5]
-
-
-@pytest.mark.pcc_gate(probe=lambda: sys.platform == "darwin")
+@pytest.mark.parametrize("program", [_DEEP_COLLECT, _ROOT_SHAPES, _ALLOCATION_CHURN], ids=["deep", "root-shapes", "churn"])
 @pytest.mark.parametrize("table_format", ["2", "3"])
-@pytest.mark.parametrize("program", ["deep", "shapes", "churn"])
-def test_stack_maps_alone_root_the_stack_frames_on_gc1_to_gc4(
-    tmp_path, monkeypatch, pcc_stackmap_runtime_archive, python_program_compiler, program,
-    table_format,
+def test_linked_stackmap_program_keeps_live_roots_through_collection(
+    tmp_path, monkeypatch, pcc_stackmap_runtime_archive, python_program_compiler, program, table_format,
 ):
-    # Production consumer: every tracing collector marks (and GC4 rewrites
-    # after moving) the mapped frame roots through the stack walk; mapped
-    # frames register nothing. The programs must behave exactly as under
-    # CPython. PCC_GC_STACKMAP_ROOTS=report prints one line per root visit.
-    import re
-
-    text = {"deep": _DEEP_COLLECT, "shapes": _ROOT_SHAPES, "churn": _ALLOCATION_CHURN}[program]
-    source = tmp_path / (program + ".py")
-    source.write_text(text, encoding="utf-8")
-    expected = subprocess.run([sys.executable, str(source)], capture_output=True, text=True, timeout=60)
+    source = tmp_path / "root_shapes.py"
+    source.write_text(program, encoding="utf-8")
+    expected = subprocess.run([sys.executable, str(source)], capture_output=True, text=True, timeout=90)
     assert expected.returncode == 0, expected.stderr
+    output = tmp_path / "root_shapes"
     monkeypatch.setenv(PRECISE_STACKMAP_TABLES_ENV, "1")
     monkeypatch.setenv(_FORMAT_ENV, table_format)
-    output = tmp_path / program
-    python_program_compiler(
-        str(source), str(output), backend="self",
-        runtime_archive=str(pcc_stackmap_runtime_archive),
-    )
+    python_program_compiler(str(source), str(output), backend="self", runtime_archive=str(pcc_stackmap_runtime_archive))
     _assert_linked_table_format(output, table_format)
-    report = re.compile(r"pcc-stackmap-roots mode=\d+ mapped=(\d+) registered=(\d+)")
-    for gc in (1, 2, 3, 4):
-        ran = subprocess.run(
-            [str(output)], capture_output=True, text=True, timeout=600,
-            env=dict(
-                os.environ, PCC_GC_BACKEND=str(gc), PCC_GC_STACKMAP_ROOTS="report",
-                PCC_GC_DEBT_THRESHOLD="4096",
-            ),
-        )
-        assert ran.returncode == 0, f"GC{gc}: {ran.stdout}{ran.stderr[-2000:]}"
-        assert ran.stdout == expected.stdout, f"GC{gc}: {ran.stdout}"
-        found = report.findall(ran.stderr)
-        # GC3 collects in the churn program too. The old "no GC3 collection
-        # here" exception only held while the pattern above matched a field
-        # the runtime no longer prints, so nothing was ever found.
-        assert found, ran.stderr[-2000:]
-        assert sum(int(mapped) for mapped, _registered in found) > 0
+    ran = subprocess.run([str(output)], capture_output=True, text=True, timeout=90)
+    assert (ran.returncode, ran.stdout, ran.stderr) == (0, expected.stdout, "")
 
 
 def _rootless_and_total_records(payload):

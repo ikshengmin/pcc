@@ -17,26 +17,9 @@ def test_collect_during_list_op_keeps_list_and_collector_live(
 ) -> None:
     """The list and tuple half of the collect-during-mutation class.
 
-    Two phases, differing only in whether the operation holding the callback
-    mutates:
-
-    ``contains``  equality runs mid-scan, nothing is committed.  Green on all
-                  five backends.
-    ``remove``    equality runs mid-scan and then the list commits a removal
-                  and releases the element.  **Currently red on backends 1, 3
-                  and 4.**  The removal itself is correct on every arm --
-                  length, order, and exactly-once finalization of the removed
-                  element all hold.  What differs is that the control cycle is
-                  reclaimed when the collect is driven from ``contains`` and not
-                  when it is driven from ``remove``.  Tracked as
-                  GC-P1-COLLECT-INSIDE-LIST-REMOVE-LEAVES-CYCLE-UNCOLLECTED.
-
-    Read the task row before theorizing: it is **not** established that the
-    collector stops working.  Measured on both arms at the same point,
-    ``pcc_gc_has_tracing_sweep`` and ``pcc_gc_step`` report the same idle state,
-    and a second unreachable cycle created late in the probe is uncollected on
-    the healthy arm too -- so neither "the collector is dead" nor "later
-    collects do nothing" survives its control.
+    Equality runs while scanning for contains or remove. Removing the match
+    can release the last list-owned reference; the equality callback forces
+    a collection and the following collection and finalizer observe liveness.
 
     Tuples are deliberately absent: immutable, so the mutation-commit class
     does not apply, and ``tuple.index`` is the same scan shape as
@@ -1049,9 +1032,7 @@ def test_collect_during_insert_keeps_fresh_entry_alive_on_every_backend(
     The value carries ``__del__``, so a premature free is observed directly
     rather than inferred from a corrupted read.
 
-    The control arm matters more than the assertion.  An earlier version drove
-    ``pcc_gc_step`` alone and passed on both arms; the control showed it had
-    collected nothing at all, so "the fresh entry survived" was vacuous.
+    The garbage control must be collected before the fresh-entry observation.
     ``pcc_gc_collect`` is the entry point that actually marks and sweeps.
     """
     executable = _compile_runtime_probe(
@@ -1091,11 +1072,8 @@ def test_collect_during_insert_keeps_fresh_entry_alive_on_every_backend(
             static PyObject *probe_hash(PyObject *self) {
                 (void)self;
                 if (armed && mark_advances == 0) {
-                    /* pcc_gc_step alone does not complete a tracing cycle --
-                     * the control arm below proved that -- so drive the real
-                     * mark/sweep entry point from inside the insert.  If
-                     * py_dict_set held the graph lock across this callback
-                     * this would deadlock, which is itself the finding. */
+                    /* Force a real collection inside the hash callback. The
+                     * insertion must allow user code to reenter safely. */
                     (void)pcc_gc_collect(0);
                     mark_advances++;
                 }

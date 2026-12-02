@@ -418,7 +418,6 @@ def test_summary_batches_split_before_one_batch_exceeds_available_bytes():
 def test_summary_plan_uses_native_collector_projection_and_measured_driver(monkeypatch):
     workers = pipeline_frontend_workers
     monkeypatch.setattr(workers, "_coordinator_rss_bytes", lambda: 4425498624)
-    monkeypatch.setattr(workers, "_worker_collector", lambda: 1)
     monkeypatch.setenv("PCC_GC_BACKEND", "0")  # must not override the sampled selector
     monkeypatch.setenv("PCC_WORKER_TREE_BUDGET_BYTES", str(8 * 1024**3))
     batch = [3253019] * 7 + [3253021]
@@ -447,14 +446,14 @@ def test_summary_command_environment_uses_the_admission_snapshot(monkeypatch):
     from pcc.frontends.python.worker_process_pool import _command_spec
     workers = pipeline_frontend_workers
     monkeypatch.setattr(workers, "_coordinator_rss_bytes", lambda: 128 * 1024**2)
-    monkeypatch.setattr(workers, "_worker_collector", lambda: 1)
     monkeypatch.setenv("PCC_GC_BACKEND", "0")
     monkeypatch.setenv("PCC_WORKER_TREE_BUDGET_BYTES", str(8 * 1024**3))
     _chunks, _jobs, admission = workers.compiled_native_summary_plan(1, [1024], 1024)
-    monkeypatch.setattr(workers, "_worker_collector", lambda: 4)
-    argv, vector = _command_spec("PCC_GC_BACKEND=4 " + admission["worker_env"] + " child")
+    monkeypatch.setenv("PCC_GC_BACKEND", "4")
+    argv, vector = _command_spec(admission["worker_env"] + " child")
     assert argv == ["child"]
-    assert dict(item.split("=", 1) for item in vector)["PCC_GC_BACKEND"] == "1"
+    assert admission["collector"] == 0
+    assert dict(item.split("=", 1) for item in vector)["PCC_GC_BACKEND"] == "0"
 
 
 @pytest.mark.parametrize("root_count", [0, 1, 15])
@@ -600,6 +599,5 @@ def test_worker_only_summary_still_rejects_insufficient_memory(monkeypatch):
     workers = pipeline_frontend_workers
     monkeypatch.setenv("PCC_WORKER_TREE_BUDGET_BYTES", str(3 * 1024**3))
     monkeypatch.setattr(workers, "_coordinator_rss_bytes", lambda: 128 * 1024**2)
-    monkeypatch.setattr(workers, "_worker_collector", lambda: 1)
     with pytest.raises(workers.FrontendWorkerContractError, match="cannot admit one module"):
         workers.compiled_native_summary_plan(10, [1024], 1024)

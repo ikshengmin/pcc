@@ -1,4 +1,4 @@
-"""A managed buffer address lease does not freeze a bytearray's contents."""
+"""A rooted mutable byte buffer must be snapshotted before bigint allocation."""
 import pytest
 
 from pcc.runtime.py import py_abi_constants as abi
@@ -15,8 +15,8 @@ def _put_payload(owner, data):
         owner.fields[abi.PYBYTESOBJECT_DATA_OFFSET + index] = value
 
 
-def _case(kind, data, big, *, replacement=None, copy_failure=False, release_failure=False):
-    memory = _BytesMemory(phase="allocate", fail_release=release_failure)
+def _case(kind, data, big, *, replacement=None, copy_failure=False):
+    memory = _BytesMemory(phase="allocate")
     ns = memory.namespace
     mutable = kind.endswith("mutable")
     leaf = memory.make("leaf", abi.PY_TYPE_BYTEARRAY if mutable else abi.PY_TYPE_BYTES,
@@ -35,12 +35,12 @@ def _case(kind, data, big, *, replacement=None, copy_failure=False, release_fail
         assert memory.depth == 0
         base = ns["_int_bytes_like_base"](value)
         assert value is leaf and base is leaf and base.tag == abi.PY_TYPE_BYTEARRAY
-        assert base.leases > 0 and base.references > 1  # Retained under the original graph lock.
+        assert base.references > 1 and any(memory.read(slot, 0) is base for slot in memory.handles.values())  # Retained under the original graph lock.
         snapshots.append(base.name)
         if copy_failure:
             memory.error = (19, "snapshot failure")
             return None
-        frozen = memory.make("snapshot", abi.PY_TYPE_BYTES)
+        frozen = memory.make("snapshot", abi.PY_TYPE_BYTES, movable=False)
         _put_payload(frozen, bytes(memory.read(base, abi.PYBYTESOBJECT_DATA_OFFSET + i)
                                    for i in range(memory.read(base, abi.PYBYTESOBJECT_BYTE_LEN_OFFSET))))
         return frozen
@@ -51,17 +51,12 @@ def _case(kind, data, big, *, replacement=None, copy_failure=False, release_fail
             changed = bytes(byte ^ 0xff for byte in data) if replacement is None else replacement
             _put_payload(leaf, changed)
         memory.gc("allocate")
-        out = memory.make("result", abi.PY_TYPE_INT)
+        out = memory.make("result", abi.PY_TYPE_INT, movable=False)
         for i in range(n):
             out.fields[abi.PYINTOBJECT_DIGITS_OFFSET + 4 * i] = 0
         return out
 
-    def barrier(slot):
-        frozen = memory.read(slot, 0)
-        assert slot in memory.handles.values() and frozen is memory.latest["snapshot"]
-        assert frozen.references == 1 and frozen.alive
-
-    ns.update(py_bytes_from_obj=snapshot, pcc_gc_note_root_slot_barrier=barrier,
+    ns.update(py_bytes_from_obj=snapshot,
               _byteorder_is_big=lambda value: big, load_i8=memory.read, load_ptr=memory.read,
               store_i32=memory.write, py_bigint_alloc=allocate, py_bigint_to_pyobject=lambda out: out)
     # Do not replace arithmetic by int.from_bytes: exercise the original
@@ -107,21 +102,13 @@ def test_length_and_bytes_come_from_one_complete_mutable_state():
 
 
 @pytest.mark.parametrize("failure,expected", (("snapshot-root", 7), ("snapshot", 19),
-                                              ("snapshot-lease", 15), ("bigint", 19),
-                                              ("lease-release", 7)))
+                                              ("bigint", 19)))
 def test_mutable_snapshot_failure_retires_only_owned_values(failure, expected):
     memory, view, snapshots = _case("view-mutable", b"\x80", 1,
-                                    copy_failure=failure == "snapshot",
-                                    release_failure=failure == "lease-release")
+                                    copy_failure=failure == "snapshot")
     ns = memory.namespace
     if failure == "snapshot-root":
         memory.fail_register = 2
-    elif failure == "snapshot-lease":
-        def acquire(slot):
-            if memory.read(slot, 0).name == "snapshot":
-                return -2
-            return memory.acquire(slot)
-        ns["pcc_gc_foreign_lease_acquire"] = acquire
     elif failure == "bigint":
         def allocate(_):
             memory.error = (19, "bigint failure")

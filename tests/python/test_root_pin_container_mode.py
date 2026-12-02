@@ -1,26 +1,11 @@
-"""A root store's barrier and a root pin take the graph lock only outside container mode.
-
-Slot-frame helpers (the _adopt functions of special-method calls, sequence
-repeat, method calls, ...) published a producer's result and then reread
-and barriered the slot under the global graph lock; compiled code reloaded
-and pinned a heap return value, a generator's yielded value, a valueclass
-return's payload roots and an extern argument's root under it. In container
-mode (every collector without the provenance probe) every collector scans
-roots with the world stopped, an object a running thread names never moves
-and the count-free store barrier is the unlocked one, so neither needs the
-lock: pcc_gc_note_root_slot_barrier reads the mode and takes the lock only
-without it. Compiled code no longer pins a root before its take (item 2 (d)),
-so it has no such lock at all.
-"""
+"""Compiled root handoffs transfer through counted slots without pin or graph-lock calls."""
 from __future__ import annotations
 
 from pathlib import Path
 import re
 
-import pytest
 
 from pcc.frontends.python.pipeline import compile_python
-from test_class_namespace_writer import load_functions
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -31,37 +16,13 @@ LOCKED_BARRIER = re.compile(
 )
 
 
-@pytest.mark.parametrize("container_mode,expected", [
-    (1, ["barrier"]),
-    (0, ["lock", "barrier", "unlock"]),
-])
-def test_root_slot_barrier_locks_only_outside_container_mode(container_mode, expected):
-    events = []
-    namespace = {
-        "load_i32": lambda name, offset: container_mode,
-        "global_addr": lambda name: name,
-        "load_ptr": lambda slot, offset: slot[0],
-        "null": lambda: None,
-        "pcc_py_gc_minor_graph_lock": lambda: events.append("lock"),
-        "pcc_py_gc_minor_graph_unlock": lambda: events.append("unlock"),
-        "pcc_gc_note_slot_write_barrier": lambda owner, slot, value: events.append(
-            "barrier" if owner is None and value == "value" else "bad"
-        ),
-    }
-    load_functions(RUNTIME / "freestanding_gc_barrier_dispatcher.py",
-                   ("pcc_gc_note_root_slot_barrier",), namespace)
-    namespace["pcc_gc_note_root_slot_barrier"](["value"])
-    assert events == expected
-
-
 def test_no_runtime_module_barriers_a_root_slot_under_the_graph_lock_itself():
     found = []
     for path in sorted(RUNTIME.glob("*.py")):
         text = path.read_text(encoding="utf-8")
         for match in LOCKED_BARRIER.finditer(text):
             found.append((path.name, text[:match.start()].count("\n") + 1))
-    # The helper itself is the one place that holds this sequence.
-    assert [name for name, _line in found] == ["freestanding_gc_barrier_dispatcher.py"], found
+    assert found == []
 
 
 SOURCE = '''

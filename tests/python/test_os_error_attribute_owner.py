@@ -135,7 +135,6 @@ class ErrorMemory(DecodeMemory):
                  py_tls_exc_get=lambda: self.pending.fields[0],
                  py_tls_exc_set=lambda value: self.pending.fields.__setitem__(0, value),
                  py_tls_exc_swap_slot=self.swap_pending,
-                 pcc_gc_stack_slot_root_is_conservative=lambda slot: 0,
                  pcc_thread_no_park_enter=lambda: None,
                  pcc_thread_no_park_exit=lambda: None,
                  pcc_gc_note_frame_enter_local_checked=lambda frame_map, slot: (

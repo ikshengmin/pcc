@@ -12,7 +12,6 @@ from pathlib import Path
 import pytest
 
 from test_foreign_address_leases import _functions
-from tests.python.root_slot_barrier_model import locked_root_slot_barrier
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "pcc/runtime/py/py_exc_traceback.py"
@@ -47,7 +46,6 @@ class Model:
             pcc_gc_store_root=self.root_store,
             pcc_py_gc_minor_graph_lock=self.graph_lock,
             pcc_py_gc_minor_graph_unlock=self.graph_unlock,
-            pcc_gc_note_root_slot_barrier=lambda slot: locked_root_slot_barrier(self.ns)(slot),
             pcc_gc_scheduler_root_register_handle=self.register,
             pcc_mutex_lock=self.lock, pcc_mutex_unlock=self.unlock,
             _tb_cache_mutex=lambda: 99,
@@ -181,22 +179,22 @@ class Model:
     def instance(self, cls):
         self.move()
         self.check(cls)
-        assert cls in {self.load(s) for s, count in self.leases.items() if count}
+        assert cls in {self.load(slot) for slot in self.roots}
         return self.object('instance', immortal=False)
 
     def setattr(self, obj, name, value):
         self.move()
         self.check(obj)
         self.check(value)
-        pinned = {self.load(s) for s, count in self.leases.items() if count}
-        assert obj in pinned and value in pinned
+        rooted = {self.load(slot) for slot in self.roots}
+        assert obj in rooted and value in rooted
         return 0
 
     def cache(self, cache, registered, destination, candidate):
         return self.ns['_tb_cache_class'](cache, registered, 'traceback', destination, candidate)
 
 
-def test_cache_survives_relocation_and_registers_once():
+def test_cache_survives_collection_and_registers_once():
     m = Model()
     destination, candidate = m.root(), m.root()
     assert m.cache(700, 800, destination, candidate) == 0
@@ -237,7 +235,7 @@ def test_cache_failure_allows_retry(failure):
     assert m.registrations == {700: 1}
 
 
-def test_instance_constructor_leases_class_and_roots_new_result():
+def test_instance_constructor_keeps_rooted_class_and_roots_new_result():
     m = Model()
     slots = 20000
     m.roots.update({slots, slots + 8})
@@ -247,7 +245,7 @@ def test_instance_constructor_leases_class_and_roots_new_result():
     assert not any(m.leases.values())
 
 
-def test_attribute_store_leases_both_reloaded_operands():
+def test_attribute_store_uses_both_rooted_operands():
     m = Model()
     slots = 20000
     m.roots.update({slots, slots + 8})
@@ -312,6 +310,10 @@ def test_emitted_ir_preserves_slot_and_no_poll_boundaries(tmp_path, monkeypatch)
     instance = re.search(r'(%[\w.]+) = call ptr[^\n]*@py_instance_new\([^\n]*\)\n([^\n]+)', constructor)
     assert instance and 'store ptr ' + instance.group(1) in instance.group(2)
     disposal = body('user_py_exc_traceback__tb_discard_class')
-    assert disposal.index('@pcc_py_gc_minor_graph_lock(') < disposal.index('@pcc_gc_load_ptr(')
+    locked = disposal.index('@pcc_py_gc_minor_graph_lock(')
+    cleared = disposal.index('atomicrmw and')
+    reads = disposal[locked:cleared]
+    pointer = re.search(r'(%[\w.]+) = (?:load ptr, ptr [^\n]+|call ptr[^\n]*@pcc_gc_load_ptr\([^\n]*%candidate\))', reads)
+    assert pointer and re.search(r'getelementptr i8, ptr ' + re.escape(pointer[1]) + r', i64 12', reads)
     assert disposal.index('atomicrmw and') < disposal.index('@pcc_py_gc_minor_graph_unlock(')
     assert disposal.index('@pcc_py_gc_minor_graph_unlock(') < disposal.index('@py_cleanup_one_root_preserving_exception(')

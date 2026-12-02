@@ -18,7 +18,7 @@ SOURCE = ROOT / "pcc/runtime/py/freestanding_gc_frame_registry.py"
 PREFIX = "pcc_gc_frame_node_"
 FUNCTIONS = {
     PREFIX + suffix for suffix in (
-        "bucket", "size", "pool_heads_get", "pool_counts_get", "alloc",
+        "bucket", "size", "alloc",
         "release", "tls_pool_cached_count", "tls_pool_drain",
     )
 }
@@ -154,81 +154,8 @@ def test_fresh_zeroing_oversize_and_nonmoving_bypass(backend, count):
     node = memory.allocation(count)
     assert (node, 0, 64 + count * 8) in memory.zero_calls
     memory.poison_and_release(node, count)
-    pooled = backend in (3, 4) and count <= 16
-    assert memory.cached() == int(pooled)
-    assert (node in memory.freed_set) != pooled
-    if not pooled:
-        assert memory.attempts == 1  # No TLS metadata allocation.
-    memory.call("tls_pool_drain")
-    memory.assert_drained()
-
-
-@pytest.mark.parametrize("failed_metadata_call", (1, 2))
-def test_release_metadata_failure_frees_node_without_publishing_it(failed_metadata_call):
-    memory = PoolMemory(2)
-    node = memory.allocation(3)
-    # The transition is a controlled provider change, not a public switch test.
-    memory.backend = 3
-    memory.fail_on.add(memory.attempts + failed_metadata_call)
-    memory.poison_and_release(node, 3)
-    assert memory.cached() == 0 and node in memory.freed_set
-    memory.call("tls_pool_drain")
-    memory.assert_drained()
-
-
-def test_fresh_node_allocation_failure_with_existing_metadata_is_empty():
-    memory = PoolMemory()
-    node = memory.allocation(1)
-    memory.fail_on.add(memory.attempts + 1)
-    assert memory.call("alloc", 1) == 0
-    assert memory.cached() == memory.bucket_count(1) == 0
-    memory.poison_and_release(node, 1)
-    assert memory.allocation(1) == node
-    memory.poison_and_release(node, 1)
-    memory.call("tls_pool_drain")
-
-
-@pytest.mark.parametrize("backend", range(3))
-def test_nonmoving_allocation_failure_never_creates_pool_metadata(backend):
-    memory = PoolMemory(backend)
-    memory.fail_on.add(1)
-    assert memory.call("alloc", 6) == 0
-    assert memory.attempts == 1 and not memory.zero_calls
-    memory.assert_drained()
-    memory.call("release", 0)
-    assert not memory.freed
-
-
-def test_thread_local_pools_do_not_pop_or_drain_another_carriers_nodes():
-    memory = PoolMemory()
-    first = memory.allocation(2)
-    memory.poison_and_release(first, 2)
-    memory.thread = 2
     assert memory.cached() == 0
-    second = memory.allocation(2)
-    assert second != first
-    memory.poison_and_release(second, 2)
+    assert node in memory.freed_set
+    assert memory.attempts == 1
     memory.call("tls_pool_drain")
     memory.assert_drained()
-    assert first not in memory.freed_set and second in memory.freed_set
-    memory.thread = 1
-    assert memory.cached() == 1
-    assert memory.allocation(2) == first
-    memory.poison_and_release(first, 2)
-    memory.call("tls_pool_drain")
-
-
-def test_backend_bypass_leaves_existing_clean_cache_intact():
-    memory = PoolMemory(3)
-    cached = memory.allocation(5)
-    memory.poison_and_release(cached, 5)
-    for backend in (0, 1, 2):
-        memory.backend = backend
-        fresh = memory.allocation(5)
-        assert fresh != cached
-        memory.poison_and_release(fresh, 5)
-        assert memory.cached() == 1 and fresh in memory.freed_set
-    memory.backend = 4
-    assert memory.allocation(5) == cached
-    memory.poison_and_release(cached, 5)
-    memory.call("tls_pool_drain")

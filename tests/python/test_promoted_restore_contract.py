@@ -137,3 +137,30 @@ def test_optimized_restore_checker_rejects_broken_ownership(before, after, diagn
     module, blocks = _unchecked(changed)
     with pytest.raises(AssertionError, match=diagnostic):
         assert_group_restore_contract(blocks, module.globals_, promoted_owners=True)
+
+
+def test_frame_transfer_consumes_the_owner_of_its_exact_cell():
+    text = _MIXED.replace("declare i64 @py_gen_frame_take_group",
+                          "declare void @py_gen_frame_move(ptr, i64, ptr, i64)\ndeclare i64 @py_gen_frame_take_group")
+    before = "normal:\n  br i1 %promoted, label %release, label %continue"
+    after = """normal:
+  %owned64 = zext i1 %promoted to i64
+  call void @py_gen_frame_move(ptr %receiver, i64 0, ptr %cell0, i64 %owned64)
+  br label %save.exit
+save.exit:
+  %after.save = phi i1 [ 0, %normal ]
+  br i1 %after.save, label %release, label %continue"""
+    assert text.count(before) == 1
+    text = text.replace(before, after)
+    module, blocks = _parsed_function(text, "resume")
+    assert_group_restore_contract(blocks, module.globals_, promoted_owners=True)
+
+    for old, new, expected in (
+        ("%cell0, i64 %owned64", "%cell1, i64 %owned64", "clear the transferred owner"),
+        ("i64 %owned64)", "i64 1)", "feed just one frame move"),
+        ("[ 0, %normal ]", "[ 1, %normal ]", "clear the transferred owner"),
+    ):
+        assert text.count(old) == 1
+        module, blocks = _unchecked(text.replace(old, new))
+        with pytest.raises(AssertionError, match=expected):
+            assert_group_restore_contract(blocks, module.globals_, promoted_owners=True)

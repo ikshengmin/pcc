@@ -133,17 +133,17 @@ def test_native_summary_child_uses_the_planned_collector_snapshot(
         entry_module="collector_parent", recursive_stdlib=True, backend="self",
         ir_scaffold_mode="on", runtime_archive=str(pcc_runtime_archive),
     )
-    for actual, conflicting in ((0, 4), (1, 0)):
-        output = tmp_path / ("child-" + str(actual))
+    for inherited, conflicting in ((0, 4), (1, 0)):
+        output = tmp_path / ("child-" + str(inherited))
         env = dict(os.environ)
         env.pop("LC_ALL", None)
-        env["PCC_GC_BACKEND"] = str(actual)
+        env["PCC_GC_BACKEND"] = str(inherited)
         result = subprocess.run([str(parent), str(child), str(output), str(conflicting)],
                                 env=env, capture_output=True, text=True, timeout=30)
         assert result.returncode == 0, result.stdout + result.stderr
-        assert output.read_text() == str(actual)
+        assert output.read_text() == "0"
         assert result.stdout.strip().splitlines() == [
-            "parent " + str(actual), "planned " + str(actual), "child " + str(actual),
+            "parent 0", "planned 0", "child 0",
         ]
     # The CPython projection must bind the same selected snapshot too.
     monkeypatch.setenv("PCC_GC_BACKEND", "4")
@@ -155,5 +155,5 @@ def test_native_summary_child_uses_the_planned_collector_snapshot(
                + admission["worker_env"] + " " + pipeline_frontend_workers.shell_quote_arg(str(child))
                + " " + pipeline_frontend_workers.shell_quote_arg(str(output)))
     worker_process_pool.run_worker_processes([command], jobs)
-    assert admission["collector"] == 4
-    assert output.read_text() == "4"
+    assert admission["collector"] == 0
+    assert output.read_text() == "0"

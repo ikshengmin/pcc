@@ -1,4 +1,4 @@
-"""Heap classes and their instance layouts retire without ordinary refcounts."""
+"""Heap classes, weakrefs and instance layouts follow refcount and exact cycle lifetime."""
 
 import os
 import subprocess
@@ -11,12 +11,12 @@ import pytest
 @pytest.mark.parametrize("tracing", [0])  # count-free tracing (1) was removed with GC1-GC4
 def test_permanent_raw_class_publishes_a_stable_traced_owner(tracing):
     from pcc.runtime.py import py_abi_constants as abi
-    from test_gc4_conservative_root_seeding import body
+    from tests.python.runtime_body_model import load_functions
+    runtime = Path(__file__).resolve().parents[2] / "pcc/runtime/py"
 
     memory = {}
     globals_ = {"py_object_root_cache": 0, "pcc_gc_backend4_no_refcounts": tracing}
     allocations = []
-    indexed = []
 
     def malloc(size):
         address = 4096 + len(allocations) * 4096
@@ -25,13 +25,6 @@ def test_permanent_raw_class_publishes_a_stable_traced_owner(tracing):
 
     def store(base, offset, value):
         memory[base + offset] = value
-
-    def indexed_owner(owner, size):
-        flags = memory[owner + abi.PYOBJECTHEADER_FLAGS_OFFSET]
-        assert flags & abi.PY_FLAG_IMMORTAL and flags & abi.PY_FLAG_GC_PINNED
-        mro = memory[owner + abi.PYCLASSOBJECT_MRO_OFFSET]
-        assert memory[mro] == owner
-        indexed.append((owner, size))
 
     namespace = dict(vars(abi))
     namespace.update(
@@ -43,13 +36,14 @@ def test_permanent_raw_class_publishes_a_stable_traced_owner(tracing):
         null=lambda: 0, ptr_is_null=lambda value: value == 0,
         malloc=malloc, memset=lambda *args: None,
         pcc_gc_pointer_register=lambda value: 0,
-        pcc_gc_note_object_allocated_sized=indexed_owner,
     )
-    constructor = body("py_substrate.py", "py_subs_object_root", namespace)
+    load_functions(runtime / "py_substrate.py", {"py_subs_object_root"}, namespace)
+    constructor = namespace["py_subs_object_root"]
     root = constructor()
     assert constructor() == root
     assert len(allocations) == 2
-    assert indexed == ([(root, abi.PYCLASSOBJECT_SIZE)] if tracing else [])
+    assert memory[root + abi.PYOBJECTHEADER_FLAGS_OFFSET] & abi.PY_FLAG_IMMORTAL
+    assert memory[memory[root + abi.PYCLASSOBJECT_MRO_OFFSET]] == root
 
 
 HARNESS = r'''
@@ -66,10 +60,7 @@ extern void pcc_gc_scheduler_root_register(void **);
 extern void pcc_gc_scheduler_root_unregister(void **);
 extern void pcc_py_gc_minor_graph_lock(void);
 extern void pcc_py_gc_minor_graph_unlock(void);
-extern void *pcc_gc_object_list_head(void);
 extern void *pcc_gc_object_node_next(void *);
-extern long pcc_gc_object_node_is_active(void *);
-long count_fixture_classes(void);
 static void *weak_roots[3];
 
 long make_class_graph(void) {
@@ -90,41 +81,10 @@ long make_class_graph(void) {
         pcc_gc_store_root(&weak_roots[i], ref);
         py_decref(ref);
     }
-    /* GC0 uses allocator/flag tracking rather than the tracing object list.
-       Other collectors must expose both classes before this observer can
-       establish physical retirement. Weakrefs check the lifetime in all modes. */
-    if (pcc_gc_backend() != 0 && count_fixture_classes() != 2) return 13;
     py_decref(instance);
     py_decref(child);
     py_decref(base);
     return 1;
-}
-
-static int is_fixture_class(const char *name) {
-    const char *prefix = "PCCClassSweep";
-    if (!name) return 0;
-    for (int i = 0; prefix[i]; ++i) {
-        if (name[i] != prefix[i]) return 0;
-    }
-    return 1;
-}
-
-long count_fixture_classes(void) {
-    long remaining = 0;
-    pcc_py_gc_minor_graph_lock();
-    void *node = pcc_gc_object_list_head();
-    while (node) {
-        if (pcc_gc_object_node_is_active(node)) {
-            void *obj = *(void **)node;
-            if (*(int *)((char *)obj + @TAG_OFFSET@) == @CLASS_TAG@) {
-                const char *name = *(const char **)((char *)obj + @NAME_OFFSET@);
-                if (is_fixture_class(name)) remaining++;
-            }
-        }
-        node = pcc_gc_object_node_next(node);
-    }
-    pcc_py_gc_minor_graph_unlock();
-    return remaining;
 }
 
 long clear_dead_class_stack(void) {
@@ -144,7 +104,6 @@ long remaining_class_graph(void) {
         py_decref(value);
     }
     pcc_py_gc_minor_graph_unlock();
-    alive += count_fixture_classes();
     for (int i = 0; i < 3; ++i) {
         pcc_gc_store_root(&weak_roots[i], (void *)0);
         pcc_gc_scheduler_root_unregister(&weak_roots[i]);
@@ -217,7 +176,7 @@ def class_graph_binary(tmp_path_factory, pcc_runtime_archive):
 
 @pytest.mark.integration
 @pytest.mark.xdist_group("class_graph_lifetime")
-@pytest.mark.parametrize("backend,tracing", ((0, 0), (1, 0), (2, 0), (3, 0), (4, 0), (1, 1), (2, 1), (4, 1)))
+@pytest.mark.parametrize("backend,tracing", ((0, 0),))
 def test_class_graph_is_reclaimed_by_each_collector(class_graph_binary, backend, tracing):
     binary, expected = class_graph_binary
     result = subprocess.run(
@@ -295,7 +254,7 @@ def test_finalizer_created_instance_keeps_its_class_and_runs_its_own_finalizer(
     for tracing in ("0", "1"):
         result = subprocess.run(
             [str(binary)], capture_output=True, text=True, timeout=30,
-            env=dict(os.environ, PATH="/nonexistent", PCC_GC_BACKEND="4",
+            env=dict(os.environ, PATH="/nonexistent",
                      PCC_GC4_TRACING_ONLY=tracing, PCC_GC_DEBT_THRESHOLD="1099511627776"),
         )
         assert (result.returncode, result.stdout, result.stderr) == (0, reference.stdout, ""), tracing
@@ -332,7 +291,7 @@ main()
     binary = tmp_path / "immortal_owner"
     compile_python(str(source), str(binary), backend="self",
                    runtime_archive=str(pcc_runtime_archive), object_inputs=(str(helper),))
-    for backend, tracing in ((0, 0), (1, 0), (2, 0), (3, 0), (4, 0), (1, 1), (2, 1), (4, 1)):
+    for backend, tracing in ((0, 0),):
         result = subprocess.run(
             [str(binary)], capture_output=True, text=True, timeout=30,
             env=dict(os.environ, PATH="/nonexistent", PCC_GC_BACKEND=str(backend),

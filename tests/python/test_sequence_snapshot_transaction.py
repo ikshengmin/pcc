@@ -24,11 +24,10 @@ def install(path, names, env):
 
 
 class StagedSnapshot:
-    def __init__(self, values, *, fail=None, failure_index=1, forwarded=False, replace=False):
+    def __init__(self, values, *, fail=None, failure_index=1, replace=False):
         self.values = values
         self.fail = fail
         self.failure_index = failure_index
-        self.forwarded = forwarded
         self.replace = replace
         self.source = 1000
         self.source_root = 2000
@@ -54,12 +53,10 @@ class StagedSnapshot:
             self.store(self.children, i * 8, 0)
             if value and value % 2 == 0:
                 self.refs[value] = self.refs.get(value, 0) + 1
-                if forwarded:
-                    self.refs[value + 6000] = 1  # Existing forwarding-table owner.
         self.env = dict(c_ptr=int, i64=int, ptr_is_null=lambda p:int(p==0), ptr_eq=lambda a,b:int(a==b),
                         ptr_add=lambda p,o:p+o, is_tagged_int=lambda p:int(p%2), null=lambda:0,
                         load_ptr=self.load, load_i32=self.load, load_i64=self.load,
-                        store_ptr=self.store, store_i64=self.store, _gc_backend_fast=lambda:3,
+                        store_ptr=self.store, store_i64=self.store, _gc_backend_fast=lambda:0,
                         pcc_gc_store_root_plan_init=self.plan_init,
                         pcc_gc_store_root_plan_commit_locked=self.commit,
                         pcc_gc_load_borrowed_ptr=self.borrow,
@@ -98,15 +95,12 @@ class StagedSnapshot:
             self.events.append('source-replaced')
 
     def plan_init(self, plan, backend):
-        assert self.locked and backend == 3
+        assert self.locked and backend == 0
         self.plans[plan] = {'attempted':False, 'value':0}
 
     def borrow(self, owner, source):
         assert self.locked and owner == 0 and source in self.borrowed_roots
         value = self.load(source)
-        if self.forwarded and value and value % 2 == 0:
-            value += 6000
-            self.store(source, 0, value)
         self.events.append(('borrow', source, value))
         return value
 
@@ -151,26 +145,24 @@ class StagedSnapshot:
 
 
 @pytest.mark.parametrize('values', ((), (3000,), (3000,4000), (3000,3000), (11,3000,11)))
-@pytest.mark.parametrize('forwarded', (False, True))
 @pytest.mark.parametrize('replace', (False, True))
-def test_registered_staging_preserves_aliases_and_borrowed_healing(values, forwarded, replace):
-    model = StagedSnapshot(values, forwarded=forwarded, replace=replace)
+def test_registered_staging_preserves_aliases_and_borrowed_ownership(values, replace):
+    model = StagedSnapshot(values, replace=replace)
     status, copied = model.run()
     assert status == 0
-    assert copied == tuple(value + 6000 if forwarded and value and value % 2 == 0 else value for value in values)
+    assert copied == values
     assert tuple(model.load(model.items, i * 8) for i in range(len(values))) == ((11,) * len(values) if replace else values)
     assert model.events.index('unlock') < next((i for i,event in enumerate(model.events) if isinstance(event,tuple) and event[0]=='finish'), len(model.events))
 
 
 @pytest.mark.parametrize('failure', ('copy',))
 @pytest.mark.parametrize('position', (0,1,2))
-@pytest.mark.parametrize('forwarded', (False, True))
-def test_partial_failure_clears_borrowed_slot_and_balances_all_copied_roots(failure, position, forwarded):
-    model = StagedSnapshot((3000,4000,5000), fail=failure, failure_index=position, forwarded=forwarded)
+def test_partial_failure_clears_borrowed_slot_and_balances_all_copied_roots(failure, position):
+    model = StagedSnapshot((3000,4000,5000), fail=failure, failure_index=position)
     initial = dict(model.refs)
     status, copied = model.run()
     assert status == -1
-    assert copied[:position] == tuple(value + 6000 if forwarded else value for value in model.values[:position])
+    assert copied[:position] == model.values[:position]
     assert copied[position:] == (0,) * (3-position)
     assert model.refs == initial
 

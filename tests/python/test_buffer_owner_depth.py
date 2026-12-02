@@ -58,7 +58,6 @@ class BufferModel:
             global_addr=lambda s: s,
             pcc_thread_no_park_enter=lambda: self.guard(1),
             pcc_thread_no_park_exit=lambda: self.guard(-1),
-            pcc_gc_stack_slot_root_is_conservative=lambda slot: int(self.conservative),
             pcc_gc_note_frame_enter_local_checked=self.enter_borrowed,
             pcc_gc_note_frame_leave_local=self.leave_borrowed,
             pcc_gc_resolve_borrowed_root_slot_unlocked=self.resolve_borrowed,
@@ -188,11 +187,12 @@ def test_production_buffer_probe_selects_data_and_owner_once(depth, writable, re
         assert model.load(model.load(view, 56)) == 1
         assert model.load(view, 64) == 0
         assert model.load(model.load(view, 72), 16) == leaf
-    assert model.pins == {leaf, outer}
+    assert not model.pins
     assert model.retains[outer] == 2
     first, last = reversed(views) if reverse else views
     model.ns["PyBuffer_Release"](first)
-    assert model.pins == {leaf, outer}
+    assert not model.pins
+    assert model.retains[outer] == 1
     assert len(model.allocations) == 1
     model.ns["PyBuffer_Release"](last)
     assert not model.pins and not model.allocations
@@ -281,13 +281,11 @@ def test_production_buffer_null_output_preserves_error_without_export():
 
 
 @pytest.mark.parametrize("depth", (0, 2))
-@pytest.mark.parametrize("conservative", (False, True))
-def test_getbuffer_length_linearizes_when_record_is_committed(depth, conservative):
+def test_getbuffer_length_linearizes_when_record_is_committed(depth):
     # Entirely model storage. A legitimate nonempty clear completes before
     # C admission. Check only .len / .shape and the retained object, never
     # read the old .buf or inspect a live native address.
     model = BufferModel()
-    model.conservative = conservative
     leaf, original = model.chain(depth, True)
     view = model.raw(80)
     clear_ns = dict(model.ns)
@@ -349,7 +347,7 @@ def test_getbuffer_reloads_both_registered_aliases_at_commit():
     model.ns["PyMem_Malloc"] = allocate_after_forwarding
     assert model.ns["PyObject_GetBuffer"](outer, view, 0x1c) == 0
     assert model.load(view, 8) == moved_outer
-    assert model.pins == {moved_outer, moved_leaf}
+    assert not model.pins
     assert model.retains == {moved_outer: 1}
     model.ns["PyBuffer_Release"](view)
     assert model.retains == {moved_outer: 0}

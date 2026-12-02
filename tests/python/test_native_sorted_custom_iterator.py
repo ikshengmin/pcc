@@ -20,9 +20,8 @@ def _run(tmp_path, source):
     exe = tmp_path / "p_bin"; env = os.environ.copy(); env.pop("LC_ALL", None)
     b = subprocess.run(["uv","run","pcc","--backend","self","--ir-scaffold=on",str(src),"-o",str(exe)], text=True, capture_output=True, timeout=420, env=env)
     assert b.returncode == 0, b.stderr
-    run_env = {**env, "PCC_GC_BACKEND": "4"}
     r = subprocess.run(
-        [str(exe)], text=True, capture_output=True, timeout=30, env=run_env
+        [str(exe)], text=True, capture_output=True, timeout=30, env=env
     )
     assert r.returncode == 0, r.stderr
     return r.stdout

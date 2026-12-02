@@ -177,7 +177,7 @@ def test_graph_wait_invalid_clock_still_counts_contention_without_time(site):
     assert _values(namespace, site) == [5, 0, 0]
 
 
-def test_graph_wait_unknown_classes_are_other_and_real_reset_clears_high_words():
+def test_graph_wait_unknown_classes_are_other_and_high_words_remain_readable():
     memory, namespace = _counter_functions()
     for site in (-1, 4, 1 << 32):
         namespace[RECORD](site, 10, 17)
@@ -187,11 +187,7 @@ def test_graph_wait_unknown_classes_are_other_and_real_reset_clears_high_words()
         memory.set(name, (1 << 44) + metric)
     for name, (metric, _) in METRICS.items():
         assert namespace["pcc_gc_telemetry"](metric) == (1 << 44) + metric, name
-    namespace["pcc_gc_telemetry_reset"]()
-    assert all(memory.get(name) == 0 for name in METRICS)
-    for site in range(4):
-        namespace[RECORD](site, 1, 1)
-        assert _values(namespace, site) == [1, 0, 0]
+
 
 
 @pytest.mark.parametrize("site", range(4), ids=SITES)
@@ -215,10 +211,9 @@ def test_graph_wait_maximum_retries_without_overwriting_a_larger_value(site, com
     assert attempts == ([0, 50] if competitor == 50 else [0])
 
 
-def test_graph_wait_read_and_reset_are_individually_atomic_i64_slots():
+def test_graph_wait_reads_are_individually_atomic_i64_slots():
     for path, operation in (
         (RUNTIME / "py_gc_telemetry.py", "atomic_load_i64"),
-        (RUNTIME / "py_gc_backend.py", "atomic_store_i64"),
     ):
         observed = set()
         for node in ast.walk(ast.parse(path.read_text())):
@@ -455,17 +450,8 @@ def _native_probe_source():
                 and statement.test.comparators[0].value in range(146, 158)]
     assert len(branches) == 12
     telemetry.body = branches + [ast.Return(value=ast.Constant(value=-1))]
-    reset = _function(RUNTIME / "py_gc_backend.py", "pcc_gc_telemetry_reset")
-    reset.body = [statement for statement in reset.body
-                  if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call)
-                  and isinstance(statement.value.func, ast.Name)
-                  and statement.value.func.id == "atomic_store_i64"
-                  and isinstance(statement.value.args[0], ast.Call)
-                  and statement.value.args[0].args[0].value in METRICS]
-    assert len(reset.body) == 12
-    module = ast.fix_missing_locations(ast.Module(body=[telemetry, reset], type_ignores=[]))
-    lines = ["@c_abi_export('graph_wait_probe')", "def graph_wait_probe() -> i64:",
-             "    pcc_gc_telemetry_reset()"]
+    module = ast.fix_missing_locations(ast.Module(body=[telemetry], type_ignores=[]))
+    lines = ["@c_abi_export('graph_wait_probe')", "def graph_wait_probe() -> i64:"]
     for site, name in enumerate(SITES):
         initial = [(1 << 31) - 1, (1 << 40) + 3, (1 << 32) + 7]
         for field, value in zip(FIELDS, initial):
@@ -481,14 +467,6 @@ def _native_probe_source():
         for field, value in enumerate(expected):
             metric = 146 + site * 3 + field
             lines += [f"    if pcc_gc_telemetry({metric}) != {value}:", f"        return {metric - 145}"]
-    lines += ["    pcc_gc_telemetry_reset()", "    metric: i64 = 146",
-              "    while metric <= 157:", "        if pcc_gc_telemetry(metric) != 0:",
-              "            return 13", "        metric += 1"]
-    for site in range(4):
-        lines += [f"    record({site}, 10, 10)",
-                  f"    if pcc_gc_telemetry({146 + site * 3}) != 1:", "        return 14",
-                  f"    if pcc_gc_telemetry({147 + site * 3}) != 0:", "        return 15",
-                  f"    if pcc_gc_telemetry({148 + site * 3}) != 0:", "        return 16"]
     lines += ["    return 0"]
     return ("from pcc import i64\n"
             "from pcc.extern import c_abi_export, c_int64, c_void, extern\n"

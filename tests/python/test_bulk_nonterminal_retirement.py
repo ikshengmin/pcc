@@ -111,7 +111,7 @@ def test_unadmitted_modes_do_not_consume_references(settings):
 
 
 def test_a_fixed_collector_retires_without_a_mode_lease():
-    # Once an object exists pcc_gc_set_backend refuses every other collector
+    # The counted runtime is fixed for the lifetime of the process
     # and GC0 never moves an object: the reservation would fence nothing, so
     # even a saturated shard does not stop the batch, and no shard changes.
     m = Model(frozen=1, shard=(1 << 63) - 1)
@@ -142,8 +142,7 @@ PROBE = r'''
 #include <stdlib.h>
 extern int32_t pcc_gc_refcount_atomic;
 extern int64_t pcc_gc_foreign_lease_count_quiescent(void);
-int main(int argc, char **argv) {
-    if (argc != 2 || pcc_gc_set_backend(atoi(argv[1]))) return 1;
+int main(void) {
     PyObject *roots[3] = {NULL, NULL, NULL};
     int32_t map = 3;
     pcc_gc_frame_enter(&map, roots);
@@ -184,7 +183,7 @@ def test_owned_c_batch_admission_and_balance_five_gc(tmp_path, pcc_runtime_archi
     compile_owned_c_with_runtime(source, output, runtime_archive=pcc_runtime_archive)
     for gc in (0,):
         for probe in ("0", "2"):
-            result = subprocess.run([str(output), str(gc)], capture_output=True, text=True,
+            result = subprocess.run([str(output)], capture_output=True, text=True,
                                     timeout=20, env=dict(os.environ, PATH="/nonexistent",
                                                         PCC_GC_REFCOUNT_PROVENANCE_PROBE=probe))
             assert (result.returncode, result.stdout, result.stderr) == (0, "BULK_RETIREMENT_OK\n", ""), (gc, probe)

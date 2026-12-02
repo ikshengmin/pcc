@@ -1,9 +1,4 @@
-"""Production-body checks for GC4 scheduler-handle admission and invalidation.
-
-Contract: docs/project-intent.md, five collectors and shared root/slot lifetime.
-Raw memory, atomic interleavings, and graph admission are finite doubles. This
-does not prove real thread scheduling, native ABI, or stopped-world exclusion.
-"""
+"""Production scheduler root ownership, handle reuse and atomic revision changes."""
 
 from __future__ import annotations
 
@@ -21,11 +16,11 @@ REGISTERED = 562949953421312
 MAX_REVISION = 9223372036854775807
 REVISION = "pcc_gc_root_registry_revision"
 SPIN = "pcc_py_gc_scheduler_root_spin"
-MODES = [(0, 0), (1, 0), (2, 0), (3, 0), (4, 0), (4, 1)]
+MODES = [(0, 0)]
 
 
 class RootState:
-    def __init__(self, backend=4, tracing=1, initialized=1, frozen=1, running="running",
+    def __init__(self, backend=0, tracing=0, initialized=1, frozen=1, running="running",
                  exit_unregisters=0):
         self.memory = {}
         self.address = 1024
@@ -70,15 +65,10 @@ class RootState:
         self.ns = ns
         load_functions(RUNTIME / "freestanding_thread_kernel_pthread.py",
                        {"pcc_thread_is_running"}, ns)
-        # These finite root slots live outside a machine stack. The shared
-        # loader supplies its documented conservative-stack boundary default.
-        # OOM still executes the actual cross-object revocation release store.
-        load_functions(RUNTIME / "freestanding_gc_generational_scheduler.py",
-                       {"pcc_gc_backend3_revoke_closed_young_domain"}, ns)
         load_functions(RUNTIME / "freestanding_gc_root_registry.py", {
             "_scheduler_root_spin_acquire", "_scheduler_root_spin_release",
             "_scheduler_root_node_take", "_scheduler_root_node_give",
-            "pcc_gc_cycle_requested_store_release", "_scheduler_handle_needs_graph",
+            "pcc_gc_cycle_requested_store_release",
             "pcc_gc_root_registry_note_mutation_locked",
             "pcc_gc_scheduler_root_link_locked", "_scheduler_root_link",
             "pcc_gc_scheduler_root_unlink_locked", "_scheduler_root_unlink",
@@ -111,11 +101,7 @@ class RootState:
 
     def plain_i64(self, base, offset):
         if base == REVISION:
-            backend = self.read("pcc_gc_backend_selected", 0)
-            tracing = self.read("pcc_gc_backend4_no_refcounts", 0)
-            assert self.graph_depth > 0 and (backend in (1, 2, 3) or (backend == 4 and not tracing)), (
-                "only graph-serialized writers may use the plain revision path"
-            )
+            raise AssertionError("the standalone root revision must be read atomically")
         return self.read(base, offset)
 
     def atomic_i64(self, base, offset, order):
@@ -179,18 +165,6 @@ class RootState:
         return result
 
 
-@pytest.mark.parametrize("backend", (0,))
-@pytest.mark.parametrize("tracing", [0, 1])
-@pytest.mark.parametrize("initialized,frozen", [(0, 0), (0, 1), (1, 0), (1, 1)])
-@pytest.mark.parametrize("running", ["cold", "running", "exited"])
-def test_graph_selection_requires_the_complete_gc4_running_contract(backend, tracing, initialized, frozen, running):
-    state = RootState(backend, tracing, initialized, frozen, running)
-    expected_fast = backend == 0 or (
-        backend == 4 and tracing and initialized and frozen and running == "running"
-    )
-    before = dict(state.memory)
-    assert state.ns["_scheduler_handle_needs_graph"](backend) == int(not expected_fast)
-    assert state.memory == before and state.graph_entries == 0
     # Exited mode is a predicate test only: it never invokes a root operation.
 
 
@@ -208,13 +182,8 @@ def test_running_predicate_requires_bit_record_and_running_record_state(register
     assert state.memory == before
 
 
-@pytest.mark.parametrize("backend,tracing,initialized,frozen,graphs", [
-    (0, 0, 1, 1, 0), (1, 0, 1, 1, 6), (2, 0, 1, 1, 6),
-    (3, 0, 1, 1, 6), (4, 0, 1, 1, 6), (4, 1, 1, 1, 0),
-    (4, 1, 0, 1, 6), (4, 1, 1, 0, 6),
-])
-def test_real_handle_bodies_keep_list_pool_and_revision_exact(backend, tracing, initialized, frozen, graphs):
-    state = RootState(backend, tracing, initialized, frozen)
+def test_real_handle_bodies_keep_list_pool_and_revision_exact():
+    state = RootState()
     first, second = state.register(0x10000), state.register(0x10008)
     assert first and second and first != second
     assert state.linked() == [second, first] and state.revision == 2
@@ -228,7 +197,7 @@ def test_real_handle_bodies_keep_list_pool_and_revision_exact(backend, tracing, 
     assert len(state.allocations) == allocations
     state.unregister(reused)
     assert state.linked() == [] and state.revision == 6
-    assert state.graph_entries == graphs and state.graph_depth == 0
+    assert state.graph_entries == 0 and state.graph_depth == 0
     assert state.read(SPIN, 0) == 0
     assert state.read("pcc_gc_cycle_requested", 0) == 1
     assert state.read("pcc_py_gc_scheduler_root_free_count", 0) == 2
@@ -249,7 +218,6 @@ def test_node_oom_does_not_link_but_recycled_node_does_not_need_malloc(backend, 
     state = RootState(backend, tracing)
     state.oom = True
     assert state.register(0x10000) == 0
-    assert state.read("pcc_gc_backend3_closed_young_domain", 0) == 2
     assert state.linked() == [] and state.revision == 0 and state.graph_entries == 0
     assert state.read(SPIN, 0) == 0 and state.read("pcc_gc_cycle_requested", 0) == 0
     state.oom = False
@@ -275,7 +243,7 @@ def test_recycled_handle_pair_needs_only_one_list_acquisition_per_change(backend
     assert state.read(handle, 0) == 0x10008
     state.unregister(handle)
     assert state.linked() == [] and state.revision == 4
-    assert state.list_entries - entries == (2 if backend == 0 or (backend == 4 and tracing) else 4)
+    assert state.list_entries - entries == 2
 
 
 @pytest.mark.parametrize("backend", (0,))
@@ -328,12 +296,12 @@ def test_revision_uses_atomics_only_when_writers_have_independent_locks(backend,
     state.ns["pcc_gc_root_registry_note_mutation_locked"]()
     state.graph_unlock()
     assert state.revision == expected
-    independent_locks = backend == 0 or (backend == 4 and tracing)
+    independent_locks = True
     assert len(state.revision_attempts) == int(independent_locks)
     assert state.atomic_revision_reads == ([(initial, "acquire")] if independent_locks else [])
 
 
-@pytest.mark.parametrize("backend,tracing", [(0, 0), (4, 1)])
+@pytest.mark.parametrize("backend,tracing", [(0, 0)])
 def test_started_thread_reuses_emptied_nodes_without_the_list_word(backend, tracing):
     # A thread whose exit unregisters it keeps an unregistered node linked
     # with an empty slot (every walker skips it) and reuses it for its next

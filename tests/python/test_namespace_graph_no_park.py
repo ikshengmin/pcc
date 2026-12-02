@@ -63,7 +63,6 @@ class GraphPollModel:
             _tls_i64=lambda address:self.state[address],
             _finish_deferred_tripwire=lambda:None,
             # No persistent queue is modeled in these lock/poll obligations.
-            pcc_gc_gray_worklist_flush=lambda:self.gray_worklist_events.append('flush'),
             _world_init=self.world_init,
             pcc_platform_abort=self.abort)
         self.load('freestanding_thread_kernel_pthread.py',{

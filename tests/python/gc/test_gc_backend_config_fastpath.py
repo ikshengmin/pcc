@@ -60,9 +60,6 @@ def test_note_alloc_reuses_ready_config_and_initializes_once(initialized):
         "atomic_rmw_i64": rmw,
         "pcc_gc_metric_shard": lambda: 3 * 128,
         "pcc_gc_config_ensure": initialize,
-        "pcc_gc_maybe_start_cms_worker": lambda: events.append("start"),
-        "pcc_gc_cms_note_alloc": lambda size: events.append(("allocate", size)),
-        "pcc_gc_tracing_debt_threshold": lambda: 50,
     }
     source = _function_source("pcc_gc_note_alloc", _GC_NOTE_ALLOC_PY)
     exec(compile(source, str(_GC_NOTE_ALLOC_PY), "exec"), namespace)

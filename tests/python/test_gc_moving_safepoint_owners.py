@@ -148,7 +148,7 @@ NATIVE_PROGRAM = '''
 import weakref
 from pcc.extern import c_int64, extern
 from pcc.unsafe import load_i32
-step = extern("pcc_gc_step", (c_int64,), c_int64)
+import gc
 metric = extern("pcc_gc_telemetry", (c_int64,), c_int64)
 events = []
 keeper = []
@@ -157,7 +157,7 @@ watched = ValueError("keep")
 def drive():
     index = 0
     while index < 8:
-        step(64)
+        gc.collect()
         index += 1
 
 def values(value):
@@ -285,7 +285,7 @@ def main():
     assert events == [1, 2]
     assert len(keeper) == 1
     exercise_loop_exits()
-    print("moving-owners-ok", metric(45))
+    print("owners-ok")
 main()
 '''
 
@@ -324,14 +324,6 @@ def test_native_moving_generator_iterator_and_finalizer_owners(tmp_path, pcc_run
     python_program_compiler(str(source), str(binary), backend="self",
                             ir_scaffold_mode="on",
                             runtime_archive=str(pcc_runtime_archive))
-    for backend in (0,):
-        environment = dict(os.environ, PCC_GC_BACKEND=str(backend))
-        environment.pop("LC_ALL", None)
-        run = subprocess.run([str(binary)], capture_output=True, text=True,
-                             timeout=30, env=environment)
-        assert run.returncode == 0, (backend, run.stdout, run.stderr)
-        assert run.stderr == "", (backend, run.stdout, run.stderr)
-        marker, copied = run.stdout.strip().split()
-        assert marker == "moving-owners-ok"
-        if backend == 4:
-            assert int(copied) > 0
+    run = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30,
+                         env=dict(os.environ))
+    assert (run.returncode, run.stdout, run.stderr) == (0, "owners-ok\n", "")

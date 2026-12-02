@@ -76,7 +76,6 @@ class LateWeakrefCollection(WeakBatch):
             pcc_gc_backend0_mark_reachable=self.mark,
             pcc_gc_backend0_clear_referents=self.clear_referents,
             pcc_gc_visit_native_root_frames=lambda kind, flags: 0,
-            pcc_gc_visit_walked_stack_roots=lambda kind, flags: 0,
             pcc_capi_is_cext_type_tag=lambda tag: 0,
             py_user_del_dispatch=self.finalize,
             pcc_gc_note_object_freeing=lambda obj: None,

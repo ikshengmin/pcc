@@ -615,7 +615,6 @@ def test_virtual_thread_cancel_is_cooperative_and_runs_sync_cleanup(
     tmp_path,
     monkeypatch,
 ):
-    monkeypatch.setenv("PCC_GC_BACKEND", "4")
     from pcc.frontends.python.pipeline import compile_python
 
     src = tmp_path / "vthread_cancel.py"

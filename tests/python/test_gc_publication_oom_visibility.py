@@ -9,39 +9,7 @@ from __future__ import annotations
 
 import pytest
 
-from tests.python.test_gc_allocation_index_noop_commit import Registration
 from tests.python.test_gc_stable_object_membership import Index, ROOT, load_bodies
-
-
-def _registered_non_slab_after_publication_oom(backend):
-    model = Registration(backend)
-    model.fill_index()
-    model.ns['pcc_gc_granule_is_object_start'] = lambda obj: 0
-    # Replace Registration's observation-only removal with the real provider.
-    load_bodies(model.ns, ROOT / 'freestanding_gc_index_table.py',
-                {'pcc_gc_managed_pointer_index_remove'})
-    assert model.call('pcc_gc_managed_pointer_index_insert', model.object) == 1
-    assert model.call('pcc_gc_managed_pointer_index_contains', model.object) == 1
-
-    failed = []
-    def publication_oom(count, size):
-        # Registration's object node is pooled and its table uses malloc.
-        # The next 16B calloc is the new immutable publication record.
-        if count * size == 16 and not failed:
-            failed.append(True)
-            return 0
-        return model.calloc(count, size)
-    model.ns['calloc'] = publication_oom
-    model.register()
-
-    assert failed == [True]
-    assert not model.locked
-    assert model.load('pcc_py_gc_object_published') == 0
-    # The key really reached the authoritative object table.
-    assert model.call('pcc_gc_object_index_seen_stable', model.object) == 1
-    # Registration retired the temporary exact provenance after insertion.
-    assert model.call('pcc_gc_managed_pointer_index_contains', model.object) == 0
-    return model
 
 
 def test_initial_publication_oom_preserves_node_and_absent_results():
@@ -96,7 +64,7 @@ def test_oom_lookup_validates_after_node_or_miss_before_return(initially_present
             checks.append(True)
             if len(checks) == 2:
                 model.hook = None
-                model.call('pcc_gc_index_py_upsert', *cells, wanted, 0xC000, 1, 8)
+                model.call('pcc_gc_index_py_replace_raw', *cells, wanted, 0xC000, 8)
     model.hook = replace_before_final_check
     assert model.call('pcc_gc_object_index_find', wanted) == 0xC000
     assert len(checks) == 2
@@ -109,8 +77,8 @@ def test_oom_lookup_retries_clear_and_republication_after_pair_validation():
     def clear_and_insert(base, offset, order):
         if base == model.slots and order:
             model.hook = None
-            model.call('pcc_gc_object_index_clear')
-            model.call('pcc_gc_object_index_insert', wanted, 0xC000)
+            model.clear()
+            model.insert(wanted, 0xC000)
     model.hook = clear_and_insert
     assert model.call('pcc_gc_object_index_find', wanted) == 0xC000
 
@@ -160,7 +128,7 @@ def test_null_and_tagged_lookup_never_read_table_or_generation(key):
 
 def test_empty_cleared_table_is_an_exact_miss():
     model = Index(publication_oom=True)
-    model.call('pcc_gc_object_index_clear')
+    model.clear()
     assert model.call('pcc_gc_object_index_find', model.kept) == 0
 
 

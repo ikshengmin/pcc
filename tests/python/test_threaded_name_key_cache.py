@@ -151,8 +151,6 @@ def test_owned_c_cache_race_buffer_reuse_and_root_lifetime(tmp_path, pcc_runtime
     source.write_text(PROBE)
     binary = tmp_path / "name_cache"
     compile_owned_c_with_runtime(source, binary, runtime_archive=pcc_runtime_archive)
-    # pcc has one collector; the probe no longer selects one (the deleted
-    # pcc_gc_set_backend made this probe fail to link).
     result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=60,
                             env=dict(os.environ, PATH="/nonexistent"))
     (tmp_path / "probe.stdout").write_text(result.stdout)

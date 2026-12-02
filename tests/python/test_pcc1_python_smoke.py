@@ -360,7 +360,6 @@ def test_pcc1_hoists_value_nested_def_with_genexpr_body(tmp_path):
 
         main()
         """,
-        compile_env={"PCC_GC_BACKEND": "4"},
     )
     assert out.splitlines() == [
         "Serving on x by a,b",
@@ -389,7 +388,6 @@ def test_pcc1_partial_legacy_starstar_kwargs_no_nameerror(tmp_path):
 
         main()
         """,
-        compile_env={"PCC_GC_BACKEND": "4"},
     )
     assert out.strip() == "ok"
 
@@ -412,7 +410,6 @@ def test_pcc1_partial_kwargs_calls_native_function(tmp_path):
 
         main()
         """,
-        compile_env={"PCC_GC_BACKEND": "4"},
     )
     assert out.strip() == "1 2 3 9"
 
@@ -436,7 +433,6 @@ def test_pcc1_partial_async_function_returns_coroutine(tmp_path):
 
         main()
         """,
-        compile_env={"PCC_GC_BACKEND": "4"},
     )
     assert out.strip() == "1 2 9"
 
@@ -555,7 +551,6 @@ def test_pcc1_module_runner_nested_async_closure_formats_captured_strings(tmp_pa
         cwd=REPO,
         env={
             **os.environ,
-            "PCC_GC_BACKEND": "4",
             "PYTHONPATH": str(tmp_path),
         },
         capture_output=True,
@@ -592,7 +587,6 @@ def test_pcc1_urllib_parse_result_derived_authority_attrs(tmp_path):
         if __name__ == "__main__":
             main()
         """,
-        compile_env={"PCC_GC_BACKEND": "4"},
     )
     assert out.strip().splitlines() == [
         "None None example.com None",
@@ -1773,7 +1767,6 @@ def test_pcc1_dynamic_list_pop_index_does_not_dispatch_as_dict(tmp_path):
         if __name__ == "__main__":
             main()
         """,
-        compile_env={"PCC_GC_BACKEND": "4"},
     )
     assert out.strip().splitlines() == ["a", "['b']"]
 
@@ -1795,7 +1788,6 @@ def test_pcc1_if_return_then_tuple_unpack_keeps_codegen_function(tmp_path):
         if __name__ == "__main__":
             main()
         """,
-        compile_env={"PCC_GC_BACKEND": "4"},
     )
     assert out.strip().splitlines() == ["late:7", "early"]
 
@@ -1813,7 +1805,6 @@ def test_pcc1_class_attr_initializer_restores_codegen_env(tmp_path):
         if __name__ == "__main__":
             main()
         """,
-        compile_env={"PCC_GC_BACKEND": "0"},
     )
     assert out.strip() == "80"
 
@@ -1841,7 +1832,6 @@ def test_pcc1_filter_lambda_method_next_default(tmp_path):
         if __name__ == "__main__":
             main()
         """,
-        compile_env={"PCC_GC_BACKEND": "4"},
     )
     assert out.strip() == "True"
 
@@ -1900,7 +1890,6 @@ def test_pcc1_nested_async_closure_formats_captured_strings(tmp_path):
         if __name__ == "__main__":
             main()
         """,
-        compile_env={"PCC_GC_BACKEND": "4"},
     )
     assert out.strip().splitlines() == [
         "b'GET / HTTP/1.1\\r\\nHost: example.com\\r\\n\\r\\n'",
@@ -1949,7 +1938,6 @@ def test_pcc1_nested_async_closure_forwarded_through_method_parameter_keeps_writ
         if __name__ == "__main__":
             main()
         """,
-        compile_env={"PCC_GC_BACKEND": "4"},
     )
     assert out.strip().splitlines() == [
         "Writer",

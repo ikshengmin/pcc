@@ -83,7 +83,7 @@ def test_replacement_retain_failure_keeps_receiver_and_preserves_first_error():
     assert not memory.root_groups and not memory.pending_frames
 
 
-@pytest.mark.parametrize("failure", ("register", "retain", "span", "retarget", None))
+@pytest.mark.parametrize("failure", ("register", "retain", None))
 def test_replacement_growth_preflights_before_any_public_change(failure):
     memory = Memory("none")
     target, source, slots, _ = _operands(memory, {1, 5}, set(range(12)))
@@ -92,30 +92,6 @@ def test_replacement_growth_preflights_before_any_public_change(failure):
     old.fields = {16: 1, 24: 1, 80: 5, 88: 5, 128: 11}
     source_before = memory.values(source)
     table_before = old.fields.copy()
-    calls = []
-    config = Block()
-    config.fields[0] = 0
-    # Counted GC4 requires a successful old-span registration, not a
-    # fallible new-span registration after a table is already published.
-    def register_span(owner, base, size):
-        assert memory.depth == 1 and owner is target and base is old and size == 8 * 16
-        calls.append("span")
-        return -1 if failure == "span" else 0
-
-    def retarget(owner, base, old_bytes, fresh, new_bytes, pairs, pair_count):
-        assert memory.depth == 1 and owner is target and base is old
-        assert old_bytes == 8 * 16 and new_bytes == 32 * 16 and pair_count == 2
-        for i, item in enumerate((1, 5)):
-            old_field, new_field = memory.read(pairs, i * 16), memory.read(pairs, i * 16 + 8)
-            assert memory.location(old_field, 0) == (old, item * 16 + 8)
-            assert memory.location(new_field, 0) == (fresh, item * 16 + 8)
-            assert memory.read(new_field, 0) == item
-        calls.append("retarget")
-        return 0 if failure == "retarget" else 1
-
-    memory.ns.update(global_addr=lambda name: config if name == "pcc_gc_nonmoving_count_free" else 1,
-                     pcc_gc_backend4_zpage_register_owner_payload_span=register_span,
-                     pcc_gc_backend4_retarget_mutator_payload_locked=retarget)
     if failure == "register":
         memory.ns["pcc_gc_register_continuation_root_node"] = lambda *args: None
     if failure == "retain":
@@ -125,10 +101,8 @@ def test_replacement_growth_preflights_before_any_public_change(failure):
         assert result == 0 and memory.error
         assert target.fields[40] is old and target.fields[24] == 8
         assert old.fields == table_before  # same order, identities, cached hashes and version
-        assert calls == ([] if failure in ("register", "retain") else
-                         ["span"] if failure == "span" else ["span", "retarget"])
     else:
-        assert result == 1 and memory.error is None and calls == ["span", "retarget"]
+        assert result == 1 and memory.error is None
         assert target.fields[40] is not old and target.fields[24] == 32
         assert memory.read(target.fields[40], 32 * 16) == 12
         assert memory.values(target) == set(range(12))

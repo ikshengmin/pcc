@@ -116,7 +116,7 @@ def test_a_codec_error_returns_null_with_its_exception(symbol):
     assert memory.released == [None]
 
 
-def test_encoder_binders_capture_results_before_releasing_leases(tmp_path):
+def test_encoder_binders_capture_results_before_error_or_cleanup(tmp_path):
     from pcc.frontends.python.pipeline import compile_python
     from tests.owned_ir_validation import verify_ir_text
     source = tmp_path / "encode_leases.py"
@@ -139,8 +139,8 @@ def mutable(value: str):
         assert match, name
         body = match[1]
         assert "strict.nolib.stub" not in body and "@py_cpy_" not in body
-        assert body.count("@pcc_gc_foreign_lease_acquire(") == arguments + publications
-        assert len(re.findall(r"%call\.slot\.publish\.lease[^\n]*@pcc_gc_foreign_lease_acquire\(", body)) == publications
+        assert "@pcc_gc_foreign_lease_acquire(" not in body
+        assert "@pcc_gc_foreign_lease_release(" not in body
         helpers = {"method": (), "immutable": ("py_str_utf8_encode",),
                    "mutable": ("py_str_latin1_encode", "py_bytearray_from_obj")}[name]
         for helper in helpers:
@@ -148,40 +148,20 @@ def mutable(value: str):
             assert result is not None
             store = re.search(r"store ptr " + re.escape(result[1]) + r", ptr (%[^ ]+)", result[2])
             assert store is not None, result[2]
-            assert "@pcc_gc_foreign_lease_acquire(ptr " + store[1] + ")" in result[3]
-        assert "@pcc_gc_foreign_lease_release(" in body
-        assert "@pcc_gc_take_pinned_slot(" in body
+            assert "@py_err_occurred(" in result[3]
+        assert "@pcc_gc_take_slot(" in body
         assert "encode.lease.cleanup.error" not in body
 
 
-_GC3_SOURCE = r'''
+_COLLECTION_SOURCE = r'''
 import gc
-from pcc.extern import c_abi_export, c_obj
-from pcc.unsafe import ptr_to_int, load_i32, store_i32
-
-@c_abi_export("encode_gc_address")
-def address(value: c_obj) -> int:
-    return ptr_to_int(value)
-
-@c_abi_export("encode_gc_flags")
-def flags(value: c_obj) -> int:
-    return load_i32(value, 12)
-
-@c_abi_export("encode_gc_legacy_pin")
-def legacy_pin(value: c_obj, enabled: int) -> None:
-    old = load_i32(value, 12)
-    store_i32(value, 12, (old | 64) if enabled else (old & ~64))
-
 def fresh(value):
     return ("@" + value)[1:]
 
-def move(holder, result):
-    assert flags(holder[0]) & 4096, "source is not nursery-backed"
-    before = address(holder[0])
-    alias = [holder[0]]
-    legacy_pin(alias[0], 0)
+def collect_operand(holder, result):
+    alias = holder[0]
     gc.collect()
-    assert address(holder[0]) != before, "GC3 nursery movement was not exercised"
+    assert holder[0] is alias
     return result
 
 finished = 0
@@ -191,29 +171,25 @@ class InvalidError:
     def __del__(self):
         global finished
         alias = [self.holder[0]]
-        legacy_pin(alias[0], 0)
         gc.collect()
         assert self.holder[0] == "café"
         finished += 1
 
 def moving_failure(holder):
-    move(holder, "unused")
+    collect_operand(holder, "unused")
     raise ValueError("later argument")
 
 def main():
     holder = [fresh("control")]
-    move(holder, "unused")
+    collect_operand(holder, "unused")
     holder = [fresh("café")]
-    assert holder[0].encode(encoding=move(holder, "ascii"), errors="replace") == b"caf?"
+    assert holder[0].encode(encoding=collect_operand(holder, "ascii"), errors="replace") == b"caf?"
     codec = [fresh("ascii")]
-    assert "café".encode(encoding=codec[0], errors=move(codec, "replace")) == b"caf?"
+    assert "café".encode(encoding=codec[0], errors=collect_operand(codec, "replace")) == b"caf?"
     errors = [fresh("replace")]
-    assert "café".encode(errors=errors[0], encoding=move(errors, "ascii")) == b"caf?"
+    assert "café".encode(errors=errors[0], encoding=collect_operand(errors, "ascii")) == b"caf?"
     alias = [fresh("utf8")]
-    legacy_pin(alias[0], 1)
-    assert alias[0].encode(encoding=alias[0], errors=move(alias, "strict")) == b"utf8"
-    assert flags(alias[0]) & 64, "earliest prior pin was not restored"
-    legacy_pin(alias[0], 0)
+    assert alias[0].encode(encoding=alias[0], errors=collect_operand(alias, "strict")) == b"utf8"
     for index in range(16):
         holder = [fresh("café")]
         try:
@@ -233,30 +209,30 @@ def main():
         assert holder[0] == "café"
     gc.collect()
     assert finished == 16, "temporary error operands were not released once"
-    print("encoder nursery movement and finalizers", finished)
+    print("encoder argument collection and finalizers", finished)
 main()
 '''
 
 
 @pytest.mark.integration
-def test_native_gc3_encoder_movement_and_finalizers(
+def test_native_encoder_argument_collection_and_finalizers(
     tmp_path, pcc_diagnostic_runtime_archive, python_program_compiler, monkeypatch,
 ):
     import os
     import subprocess
     monkeypatch.setenv("PCC_PYTHON_IR_PASSES", "off")
-    source = tmp_path / "encoder_gc3.py"
-    source.write_text(_GC3_SOURCE)
-    binary = tmp_path / "encoder_gc3"
+    source = tmp_path / "encoder_collection.py"
+    source.write_text(_COLLECTION_SOURCE)
+    binary = tmp_path / "encoder_collection"
     python_program_compiler(str(source), str(binary), backend="self",
                             runtime_archive=str(pcc_diagnostic_runtime_archive))
     result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=60,
-        env=dict(os.environ, PCC_GC_BACKEND="3", PCC_GC_MINOR_ALLOC_MAX="4096",
+        env=dict(os.environ,
                  PATH="", PCC_HOST_PYTHON="/nonexistent/host-python"))
-    (tmp_path / "gc3.stdout").write_text(result.stdout)
-    (tmp_path / "gc3.stderr").write_text(result.stderr)
+    (tmp_path / "collection.stdout").write_text(result.stdout)
+    (tmp_path / "collection.stderr").write_text(result.stderr)
     assert result.returncode == 0, (result.stdout, result.stderr)
-    assert result.stdout == "encoder nursery movement and finalizers 16\n"
+    assert result.stdout == "encoder argument collection and finalizers 16\n"
 
 
 _DIRECT_IR = r'''
@@ -343,12 +319,11 @@ main()
 ''')
     binary = tmp_path / "encoder_direct"
     compile_python(str(source), str(binary), backend="self",
-                   runtime_archive=str(pcc_diagnostic_runtime_archive), link_args=(str(helper),))
-    for backend in (0,):
-        result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=60,
-            env=dict(os.environ, PCC_GC_BACKEND=str(backend), PCC_GC_MINOR_ALLOC_MAX="4096",
-                     PATH="", PCC_HOST_PYTHON="/nonexistent/host-python"))
-        assert result.returncode == 0 and result.stdout == "0\n", (backend, result.stdout, result.stderr)
+                   runtime_archive=str(pcc_diagnostic_runtime_archive), object_inputs=(str(helper),))
+    result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=60,
+        env=dict(os.environ, PCC_GC_MINOR_ALLOC_MAX="4096",
+                 PATH="", PCC_HOST_PYTHON="/nonexistent/host-python"))
+    assert result.returncode == 0 and result.stdout == "0\n", (result.stdout, result.stderr)
 
 
 def test_deferred_native_controls_have_verified_ir(tmp_path):
@@ -356,7 +331,7 @@ def test_deferred_native_controls_have_verified_ir(tmp_path):
     from pcc.frontends.python.pipeline_targets import host_target_triple
     from tests.owned_ir_validation import verify_ir_text
     source = tmp_path / "encoder_movement_control.py"
-    source.write_text(_GC3_SOURCE)
+    source.write_text(_COLLECTION_SOURCE)
     output = tmp_path / "encoder_movement_control.ll"
     compile_python(str(source), str(output), backend="self",
                    emit_llvm_only=True, python_library=True)

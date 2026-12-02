@@ -86,8 +86,7 @@ class Words:
     def __init__(self, backend, initialized=1, count_free=False, stack_slot=False):
         self.memory = {("pcc_gc_backend_selected", 0): backend,
                        ("pcc_gc_config_initialized", 0): initialized,
-                       ("pcc_gc_nonmoving_count_free", 0): int(count_free and backend in (1, 2))}
-        # pcc_gc_stack_slot_root_is_conservative: count-free, in this stack.
+                       ("pcc_gc_nonmoving_count_free", 0): 0}
         self.stack_slot = count_free and stack_slot
         self.events = []
 
@@ -104,7 +103,6 @@ class Words:
             "pcc_gc_load_ptr": lambda owner, slot: self.events.append("load") or self.memory[(slot, 0)],
             "pcc_py_gc_minor_graph_lock": lambda: self.events.append("lock"),
             "pcc_py_gc_minor_graph_unlock": lambda: self.events.append("unlock"),
-            "pcc_gc_stack_slot_root_is_conservative": lambda slot: int(self.stack_slot),
         }
         load_functions(RUNTIME, {"pcc_gc_pin_slot_for_take"}, namespace)
         return namespace["pcc_gc_pin_slot_for_take"]
@@ -149,7 +147,6 @@ def test_taken_arguments_match_cpython_on_five_collectors(tmp_path, threaded_pcc
     compile_python(str(source), str(executable), backend="self",
                    ir_scaffold_mode="on",
                    runtime_archive=str(threaded_pcc_runtime_archive))
-    for backend in (0,):
-        ran = subprocess.run([str(executable)], capture_output=True, text=True, timeout=120,
-                             env=dict(os.environ, PATH="/nonexistent", PCC_GC_BACKEND=str(backend)))
-        assert (ran.returncode, ran.stdout, ran.stderr) == (0, expected.stdout, ""), backend
+    ran = subprocess.run([str(executable)], capture_output=True, text=True, timeout=120,
+                         env=dict(os.environ, PATH="/nonexistent"))
+    assert (ran.returncode, ran.stdout, ran.stderr) == (0, expected.stdout, "")

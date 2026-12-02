@@ -41,13 +41,12 @@ def test_list_sort_key_detects_callback_mutation(tmp_path):
         env=env,
     )
     assert build.returncode == 0, build.stderr
-    run_env = {**env, "PCC_GC_BACKEND": "4"}
     run = subprocess.run(
         [str(executable)],
         text=True,
         capture_output=True,
         timeout=30,
-        env=run_env,
+        env=env,
     )
     assert run.returncode == 0, run.stderr
     assert run.stdout.splitlines() == [

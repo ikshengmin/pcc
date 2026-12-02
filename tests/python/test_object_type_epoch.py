@@ -69,7 +69,6 @@ PROBE = r'''
 #include <stdio.h>
 #include <stdlib.h>
 extern int64_t pcc_object_type_epoch;
-extern int64_t pcc_gc_set_backend(int64_t);
 typedef struct { PyObject_HEAD long value; } EpochObject;
 static PyTypeObject FirstType = {
     PyVarObject_HEAD_INIT(NULL, 0)
@@ -81,8 +80,7 @@ static PyTypeObject SecondType = {
     .tp_name = "epoch.Second", .tp_basicsize = sizeof(EpochObject),
     .tp_flags = Py_TPFLAGS_DEFAULT, .tp_new = PyType_GenericNew,
 };
-int main(int argc, char **argv) {
-    if (argc != 2 || pcc_gc_set_backend(atoi(argv[1])) != 0) return 1;
+int main(void) {
     if (PyType_Ready(&FirstType) < 0 || PyType_Ready(&SecondType) < 0) return 2;
     PyObject *object = PyType_GenericNew(&FirstType, NULL, NULL);
     if (!object || Py_TYPE(object) != &FirstType) return 3;

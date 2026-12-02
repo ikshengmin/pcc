@@ -730,20 +730,14 @@ class TestObligation5FixedPointContract:
 
 @pytest.mark.intent
 class TestObligation6FiveGCComparativeStatic:
-    """Five backends; one slot trace/update contract; per-backend gates."""
+    """The counted collector, common slot traversal, and bootstrap gate."""
 
-    _GC_KIND_RE = re.compile(r"PCC_GC_KIND_\w+\s*=\s*(\d+)")
-
-    def test_exactly_five_gc_backends(self):
-        header = _read("pcc/runtime/include/py_runtime.h")
-        values = sorted(int(m) for m in self._GC_KIND_RE.findall(header))
-        assert values == [0, 1, 2, 3, 4], f"5-GC matrix changed shape: {values}"
-
-    def test_all_five_backend_names_present(self):
-        header = _read("pcc/runtime/include/py_runtime.h")
-        for name in ("REFCOUNT_CYCLE", "INCREMENTAL_TRICOLOR", "CONCURRENT_MARK_SWEEP",
-                     "GENERATIONAL_MINOR_MAJOR", "COLORED_RELOCATING"):
-            assert f"PCC_GC_KIND_{name}" in header, f"backend slot missing: {name}"
+    def test_counted_collector_is_the_configured_runtime(self):
+        config = _read("pcc/runtime/py/freestanding_gc_public_collection.py")
+        ensure = config.split("def pcc_gc_config_ensure()", 1)[1]
+        assert "backend: i64 = 0" in ensure
+        assert 'store_i32(global_addr("pcc_gc_backend_selected"), 0, backend)' in ensure
+        assert "PCC_GC_BACKEND" not in ensure
 
     def test_single_slot_barrier_contract(self):
         header = _read("pcc/runtime/include/py_runtime.h")
@@ -752,7 +746,7 @@ class TestObligation6FiveGCComparativeStatic:
         assert "pcc_gc_store_ptr" in header
         assert "pcc_gc_slot_is_runtime_root" in internal
         mapped_roots = _read("pcc/runtime/py/freestanding_gc_mapped_roots.py")
-        assert '@c_abi_export("pcc_gc_visit_registered_root_slots")' in mapped_roots
+        assert '@c_abi_export("pcc_gc_visit_native_root_frames")' in mapped_roots
 
     def test_only_live_collector_has_a_bootstrap_gate(self):
         gc_dir = REPO_ROOT / "tests" / "python" / "gc"
@@ -761,8 +755,7 @@ class TestObligation6FiveGCComparativeStatic:
         }
 
     def test_gc_production_contract_suite_exists(self):
-        """Finalizer/weakref/cycle production-contract tests must exist for the
-        5-GC equality rule (none may win by weakening these)."""
+        """Keep the finalizer, weakref and cycle production contracts."""
         assert (REPO_ROOT / "tests/python/gc_production_contract").is_dir()
 
 

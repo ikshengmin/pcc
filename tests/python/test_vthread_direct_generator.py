@@ -52,8 +52,7 @@ static PyObject *fail_resume(PyObject *gen, PyObject *frame) {
     py_raise_owned(py_exc_new(2, "direct generator failed"));
     return NULL;
 }
-int main(int argc, char **argv) {
-    if (argc != 2 || pcc_gc_set_backend(atoi(argv[1])) != 0) return 1;
+int main(void) {
     PyObject *value = py_int_from_i64(42);
     PyObject *gen = py_gen_new((void *)resume, value);
     py_decref(value);
@@ -97,7 +96,6 @@ int main(int argc, char **argv) {
         str(source), str(archive), "-pthread", "-o", str(executable)],
         capture_output=True, text=True, timeout=30)
     assert built.returncode == 0, built.stdout + built.stderr
-    for backend in (0,):
-        ran = subprocess.run([str(executable), str(backend)], capture_output=True, text=True, timeout=15)
-        assert ran.returncode == 0, f"GC{backend}: " + ran.stdout + ran.stderr
-        assert ran.stdout.strip() == "direct-generator-task-ok"
+    ran = subprocess.run([str(executable)], capture_output=True, text=True, timeout=15)
+    assert ran.returncode == 0, ran.stdout + ran.stderr
+    assert ran.stdout.strip() == "direct-generator-task-ok"

@@ -34,7 +34,7 @@ _STACK_HANDLE = object()
 
 
 class _GetterMemory:
-    def __init__(self, backend=4, phase="unregister", prior_pin=False, fail_register=0,
+    def __init__(self, backend=0, phase="unregister", prior_pin=False, fail_register=0,
                  count_free=False):
         self.backend, self.phase, self.fail_register = backend, phase, fail_register
         # Count-free collectors scan every stack conservatively and move only
@@ -174,20 +174,11 @@ class _GetterMemory:
         self.stack_slots.append(slots)
         return slots
 
-    def stack_root_is_conservative(self, slot):
-        # pcc_gc_stack_slot_root_is_conservative: a count-free collector's
-        # stack scan already roots a slot in this thread's stack.
-        owner, _offset = self.pointer(slot)
-        return int(self.count_free and any(owner is frame for frame in self.stack_slots))
-
     def zero(self, slots, value, size):
         for offset in range(0, size, 8):
             self.write(slots, offset, value)
 
     def register(self, slot):
-        if self.stack_root_is_conservative(slot):
-            # The registry's conservative stack handle: nothing is linked.
-            return _STACK_HANDLE
         self.registrations += 1
         if self.registrations == self.fail_register:
             return None
@@ -266,7 +257,6 @@ class _GetterMemory:
             "is_tagged_int": lambda value: isinstance(value, int),
             "ptr_eq": lambda first, second: first is second,
             "ptr_add": self.add, "stack_alloc": self.stack_alloc, "memset": self.zero,
-            "pcc_gc_stack_slot_root_is_conservative": self.stack_root_is_conservative,
             "pcc_thread_no_park_enter": self.no_park_enter,
             "pcc_thread_no_park_exit": self.no_park_exit,
             "pcc_gc_native_frame_enter": self.native_enter,
@@ -339,20 +329,6 @@ def test_getter_model_loads_real_list_body_exports():
 
 
 @pytest.mark.parametrize("name", ("py_list_get", "py_list_getitem", "py_list_get_for_frame"))
-@pytest.mark.parametrize("backend", (4,))
-@pytest.mark.parametrize("phase", ("graph_unlock", "retain_finish", "no_park_exit", "read_barrier"))
-def test_count_free_list_getter_leaves_stack_slots_to_the_conservative_scan(name, backend, phase):
-    memory = _GetterMemory(backend=backend, phase=phase, count_free=True)
-    result = memory.namespace[name](memory.lst, 0)
-    assert result is memory.item and result.alive
-    # No result binding or pin: the stack slot's object stays in place.
-    assert memory.pins == 0 and not (memory.item.flags & abi.PY_FLAG_GC_PINNED)
-    assert memory.registrations == 0 and not memory.moves
-    assert not memory.native_ranges and not memory.handles
-    assert memory.depth == 0
-
-
-@pytest.mark.parametrize("name", ("py_list_get", "py_list_getitem", "py_list_get_for_frame"))
 def test_list_getter_nonmoving_paths_keep_reference_contract(name):
     # The one collector (item 2 (d)): the frame getter takes the slot's
     # reference; the other getters return a new one.
@@ -375,7 +351,7 @@ def test_list_getter_restores_existing_pin(name):
 
 
 @pytest.mark.parametrize("name", ("py_list_get", "py_list_getitem", "py_list_get_for_frame"))
-@pytest.mark.parametrize("backend", (4,))
+@pytest.mark.parametrize("backend", (0,))
 @pytest.mark.parametrize("value", (None, 85))
 def test_list_getter_null_and_tagged_elements_need_no_pin(name, backend, value):
     memory = _GetterMemory(backend=backend)
@@ -408,7 +384,7 @@ def test_list_getter_out_of_range_balances_roots_and_keeps_raising_contract(name
 
 
 class _FieldMemory(_GetterMemory):
-    def __init__(self, backend=4, count_free=False):
+    def __init__(self, backend=0, count_free=False):
         super().__init__(backend=backend, phase="before_call", count_free=count_free)
         self.klass = self.make(abi.PY_TYPE_CLASS, abi.PY_FLAG_IMMORTAL)
         self.klass.fields[abi.PYCLASSOBJECT_N_FIELDS_OFFSET] = 1
@@ -416,27 +392,11 @@ class _FieldMemory(_GetterMemory):
         self.record.fields[abi.PYINSTANCEOBJECT_CLS_OFFSET] = self.klass
         self.record.fields[abi.PYINSTANCEOBJECT_FIELDS_OFFSET] = self.item
         self.original = self.record
-        self.global_cell("pcc_gc_read_barrier_enabled").fields[0] = int(backend in (3, 4))
+        self.global_cell("pcc_gc_read_barrier_enabled").fields[0] = 0
         self.global_cell("pcc_gc_backend_selected").fields[0] = backend
         self.global_cell("pcc_gc_config_initialized").fields[0] = 1
         self.namespace.update({"pcc_gc_note_relocation_read": self.resolve})
         self.load("pcc/runtime/py/py_class.py")
-
-
-@pytest.mark.parametrize("backend", (4,))
-@pytest.mark.parametrize("name", ("py_instance_get_field", "py_valuebox_get_field"))
-def test_count_free_instance_field_getter_reads_in_one_transaction(backend, name):
-    memory = _FieldMemory(backend=backend, count_free=True)
-    locks = []
-    lock = memory.namespace["pcc_py_gc_minor_graph_lock"]
-    memory.namespace["pcc_py_gc_minor_graph_lock"] = lambda: (locks.append(1), lock())
-    result = memory.namespace[name](memory.record, 0)
-    assert result is memory.item and result.alive
-    # The receiver and result live in stack slots the conservative scan
-    # roots: no registration, result root or teardown pin, one transaction.
-    assert len(locks) == 1
-    assert memory.registrations == 0 and memory.pins == 0 and not memory.moves
-    assert not memory.handles and memory.depth == 0
 
 
 def test_instance_field_getter_keeps_nonmoving_fast_path():
@@ -448,7 +408,7 @@ def test_instance_field_getter_keeps_nonmoving_fast_path():
 
 class _MissingFieldMemory(_FieldMemory):
     """Execute the complete new field-null wrapper and semantic field walk."""
-    def __init__(self, backend=4, phase='lookup', cache=False, fail_register=0,
+    def __init__(self, backend=0, phase='lookup', cache=False, fail_register=0,
                  result='default', prior_pin=False):
         super().__init__(backend=backend)
         self.phase = phase
@@ -985,7 +945,7 @@ class _PropertyAccessorMemory(_GetterMemory):
     def __init__(self, phase, failure):
         self.leases, self.frames = {}, {}
         self.failure, self.copies = failure, 0
-        super().__init__(backend=4, phase=phase)
+        super().__init__(backend=0, phase=phase)
         self.none_object = self.make(abi.PY_TYPE_NONE)
         self.none_slot = _Slots(8)
         self.none_slot.fields[0] = self.none_object

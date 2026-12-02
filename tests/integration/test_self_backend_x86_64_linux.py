@@ -844,11 +844,6 @@ pcc_gc_alloc = extern(
     (c_int64, c_int32, c_int32),
     c_obj,
 )
-pcc_gc_backend4_zpage_register_owner_payload_span = extern(
-    "pcc_gc_backend4_zpage_register_owner_payload_span",
-    (c_ptr, c_ptr, c_int64),
-    c_int64,
-)
 pcc_threads_enabled = extern("pcc_threads_enabled", (), c_int64)
 pcc_current_native_thread_token = extern(
     "pcc_current_native_thread_token",
@@ -881,9 +876,6 @@ def main(argc: int, argv: c_ptr, envp: c_ptr) -> int:
         return 82
     store_ptr(obj, 32, items)
     write(1, cstr("S4\n"), 3)
-    write(1, cstr("Z0\n"), 3)
-    pcc_gc_backend4_zpage_register_owner_payload_span(obj, items, 32)
-    write(1, cstr("Z1\n"), 3)
     write(1, cstr("E0\n"), 3)
     threads_enabled = pcc_threads_enabled()
     write(1, cstr("E1\n"), 3)
@@ -892,7 +884,7 @@ def main(argc: int, argv: c_ptr, envp: c_ptr) -> int:
     write(1, cstr("G0\n"), 3)
     backend = gc_backend_current()
     write(1, cstr("G1\n"), 3)
-    if backend < 0 or backend > 4:
+    if backend != 0:
         return 84
     write(1, cstr("N0\n"), 3)
     token = pcc_current_native_thread_token()
@@ -901,7 +893,7 @@ def main(argc: int, argv: c_ptr, envp: c_ptr) -> int:
         return 85
     return 0
 PYEOF
-  printf 'LIST_DIAG_MAP=L0/L1:log,A0/A1:gc-alloc,S*:stores,M0/M1:malloc,Z0/Z1:payload-span,E0/E1:threads-enabled,G0/G1:gc-backend,N0/N1:native-thread-token\n'
+  printf 'LIST_DIAG_MAP=L0/L1:log,A0/A1:gc-alloc,S*:stores,M0/M1:malloc,E0/E1:threads-enabled,G0/G1:gc-backend,N0/N1:native-thread-token\n'
   if ! PCC_HOST_PYTHON="$python_bin" env -u LC_ALL "$pcc_bin" \
     --backend=self \
     --target __PCC_TARGET__ \

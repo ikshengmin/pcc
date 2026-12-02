@@ -89,12 +89,6 @@ def test_collection_counter_boundaries_width_reset_and_step_separation():
     for start, end in ((0, 100), (-1, 100), (20, 19)):
         record(start, end)
     assert [get(index) for index in range(119, 126)] == before
-    for name in METRICS:
-        memory.set(name, (1 << 40) + 31)
-    ns["pcc_gc_telemetry_reset"]()
-    assert [get(index) for index in range(119, 126)] == [0] * 7
-    record(10, 10)
-    assert [get(index) for index in range(119, 126)] == [1, 1, 1, 1, 0, 0, 0]
 
 
 @pytest.mark.parametrize("contending_value", [50, 150])
@@ -129,7 +123,6 @@ def test_collection_counter_accesses_are_atomic_and_read_scope_is_explicit():
             if addresses:
                 assert node.func.id in {"atomic_load_i64", "atomic_store_i64", "atomic_rmw_i64"}
     header = (ROOT / "pcc/runtime/include/py_runtime.h").read_text()
-    assert "Direct pcc_gc_step/pcc_gc_collect_tracing stops" in header
     assert "collectors quiescent" in header
 
 
@@ -168,26 +161,21 @@ class CollectionWindow:
             "pcc_resume_world": self.resume,
             "pcc_thread_safepoint": lambda: self.advance("retry", 41),
             "pcc_gc_reclaim_retired_index_tables": lambda: self.advance("reclaim", 3),
-            "pcc_gc_begin_explicit_tracing_collect": self.begin,
-            "pcc_gc_end_explicit_tracing_collect": self.end,
             "pcc_thread_owns_stopped_world": lambda: int(self.world),
-            "pcc_gc_deferred_free_begin": self.deferred_begin,
-            "pcc_gc_scalar_sweep_seal": self.scalar_seal,
-            "pcc_gc_deferred_free_close": self.deferred_close,
-            "pcc_gc_step": self.step,
-            "pcc_gc_sweep_owed": lambda: int(self.pending),
-            "pcc_gc_collect_tracing": self.sweep,
             "pcc_gc_external_resource_poll": lambda: self.advance("poll", 101),
-            "null": lambda: None,
+            "null": lambda: None, "ptr_is_null": lambda value: value is None,
             "pcc_gc_default_table_lock": lambda: self.advance("table_lock", 2),
             "pcc_gc_default_table_unlock": lambda: self.advance("table_unlock", 2),
             "pcc_gc_tracked_materialize": lambda: -1 if gc0_exit == "materialize" else 0,
             "pcc_gc_tracked_dematerialize": lambda acquired: self.advance("dematerialize", 2),
+            "pcc_gc_tracked_count_flush": lambda: None,
+            "stack_alloc": lambda _: "stack", "store_ptr": lambda *args: None,
+            "_gc_return_free_slabs": lambda: None,
             "pcc_gc_default_drain_deferred_nodes": lambda: self.advance("deferred", 2),
             "_finish_subset": lambda: self.advance("subset_finish", 2),
             "_prepare_subset": lambda pairs, count: count,
             "_recompute_reachability": lambda: self.advance("mark", 13),
-            "py_weakref_invalidate_gc0_candidates": lambda: self.advance("weak", 7) or 0,
+            "py_weakref_queue_gc0_batch": lambda *args: self.advance("weak", 7) or 0,
             # The late clear closes the early pass's weak window over the
             # late list only (empty here).
             "py_weakref_clear_gc0_candidates": lambda: 0,
@@ -201,8 +189,8 @@ class CollectionWindow:
         # path without exercising object geometry. Geometry/weakref/finalizer
         # semantics remain covered by their own collector suites.
         self.memory.set("py_gc_tracked_count", 0 if gc0_exit == "empty" else 1)
-        self.memory.pointers["py_gc_head"] = None
-        install(self.ns, RUNTIME / "py_obj.py", "pcc_gc_collect", "_gc_tracing_automatic_collect")
+        self.ns["global_load_ptr"] = lambda name: None
+        install(self.ns, RUNTIME / "py_obj.py", "pcc_gc_collect")
         install(self.ns, RUNTIME / "freestanding_gc_backend0_collector.py", "_collect", "py_gc_collect")
 
     def advance(self, name, duration):
@@ -275,7 +263,7 @@ class CollectionWindow:
         self.steps += 1
         if self.steps == 1:
             self.pending = True
-            self.memory.set("pcc_gc_tracing_finish_commits", 1)
+            self.pending = True
             return 1
         return 0
 
@@ -307,37 +295,10 @@ def test_explicit_collection_counts_one_complete_window_on_five_backends(backend
     assert state.events[-2:] == ["poll", "callback_stop"]
 
 
-@pytest.mark.parametrize("backend", range(1, 5))
-@pytest.mark.parametrize("mark", [0, 1])
-def test_automatic_collection_covers_mark_sweep_and_end_before_resume(backend, mark):
-    state = CollectionWindow(backend)
-    state.pending = not mark
-    assert state.ns["_gc_tracing_automatic_collect"](mark) == 7
-    state.assert_one_window()
-    state.assert_retirement_window()
-    assert state.events.index("sweep") < state.events.index("end") < state.events.index("record")
-    assert state.steps == mark
-
-
-@pytest.mark.parametrize("backend", range(1, 5))
-def test_left_remark_finishes_with_tracing_steps_and_sweeps_in_one_window(backend):
-    # A remark the collector thread left needs only its tracing finish. The
-    # full step's promotion would add gray copies for stopped walks to find.
-    state = CollectionWindow(backend)
-    traced = []
-    state.ns["pcc_gc_tracing_step_cycle"] = lambda budget: traced.append(budget) or state.step(budget)
-    state.ns["pcc_gc_step"] = lambda budget: pytest.fail("left remark ran a full collector step")
-    assert state.ns["_gc_tracing_automatic_collect"](2) == 7
-    state.assert_one_window()
-    state.assert_retirement_window()
-    assert traced == [1024] and state.steps == 1
-    assert state.events.index("sweep") < state.events.index("end") < state.events.index("record")
-
-
-@pytest.mark.parametrize("exit_kind", ["empty", "materialize", "allocation", "wrong_backend"])
+@pytest.mark.parametrize("exit_kind", ["empty", "materialize", "allocation"])
 def test_gc0_early_exits_count_the_acquired_stop_once(exit_kind):
-    state = CollectionWindow(0 if exit_kind != "wrong_backend" else 2, gc0_exit=exit_kind)
-    pairs = "pairs" if exit_kind == "wrong_backend" else None
+    state = CollectionWindow(0, gc0_exit=exit_kind)
+    pairs = None
     assert state.ns["_collect"](pairs, 1) == 0
     state.assert_one_window()
     assert state.memory.get("py_gc_collecting") == 0
@@ -372,38 +333,21 @@ def _native_counter_source():
             branches.append(statement)
     assert len(branches) == 7
     telemetry.body = branches + [ast.Return(value=ast.Constant(value=-1))]
-    reset = _function(RUNTIME / "py_gc_backend.py", "pcc_gc_telemetry_reset")
-    reset.body = [statement for statement in reset.body
-                  if isinstance(statement, ast.Expr)
-                  and isinstance(statement.value, ast.Call)
-                  and statement.value.func.id == "atomic_store_i64"
-                  and isinstance(statement.value.args[0], ast.Call)
-                  and statement.value.args[0].args[0].value in METRICS]
-    assert len(reset.body) == 7
-    # Only the real counter dispatch/reset statements are extracted. Collector
-    # configuration and unrelated reset owners are explicitly outside this ELF.
-    module = ast.fix_missing_locations(ast.Module(
-        body=[record, telemetry, reset], type_ignores=[],
-    ))
+    module = ast.fix_missing_locations(ast.Module(body=[record, telemetry], type_ignores=[]))
     return ("from pcc import i64\nfrom pcc.extern import c_abi_export\n"
             "from pcc.unsafe import (global_addr, load_i64, store_i64, store_i32, "
             "atomic_load_i64, atomic_store_i64, atomic_rmw_i64, atomic_cas_i64)\n"
             "__pcc_freestanding__ = True\n" + ast.unparse(module) + "\n" + '''
 @c_abi_export("collection_stw_probe")
 def collection_stw_probe() -> i64:
-    backend: i64 = 0
-    while backend < 5:
-        store_i32(global_addr("pcc_gc_backend_selected"), 0, backend)
-        pcc_gc_telemetry_reset()
-        pcc_gc_record_collection_stw_pause(10, 60)
-        pcc_gc_record_collection_stw_pause(10, 10)
-        if pcc_gc_telemetry(119) != 2 or pcc_gc_telemetry(120) != 51:
-            return 1 + backend
-        if pcc_gc_telemetry(121) != 50 or pcc_gc_telemetry(122) != 2:
-            return 6 + backend
-        if load_i64(global_addr("pcc_gc_metric_pause_count"), 0) != 0:
-            return 11 + backend
-        backend += 1
+    pcc_gc_record_collection_stw_pause(10, 60)
+    pcc_gc_record_collection_stw_pause(10, 10)
+    if pcc_gc_telemetry(119) != 2 or pcc_gc_telemetry(120) != 51:
+        return 1
+    if pcc_gc_telemetry(121) != 50 or pcc_gc_telemetry(122) != 2:
+        return 6
+    if load_i64(global_addr("pcc_gc_metric_pause_count"), 0) != 0:
+        return 11
     store_i64(global_addr("pcc_gc_metric_collection_stw_count"), 0, 2147483647)
     store_i64(global_addr("pcc_gc_metric_collection_stw_sum_us"), 0, 8589934592)
     pcc_gc_record_collection_stw_pause(10, 4294967316)
@@ -417,12 +361,6 @@ def collection_stw_probe() -> i64:
     pcc_gc_record_collection_stw_pause(20, 19)
     if pcc_gc_telemetry(119) != 2147483648:
         return 19
-    pcc_gc_telemetry_reset()
-    metric: i64 = 119
-    while metric <= 125:
-        if pcc_gc_telemetry(metric) != 0:
-            return 20
-        metric += 1
     return 0
 ''')
 
@@ -437,16 +375,20 @@ def test_owned_strict_collection_timing_objects_have_exact_symbol_closure(tmp_pa
     from pcc.frontends.python.pipeline import compile_python
     from pcc.tools.ir_to_obj import emit_object
     from tests.python import test_freestanding_gc_backend0_collector as collector
-    from tests.python import test_freestanding_gc_incremental_concurrent_scheduler as scheduler
 
     monkeypatch.setenv("PCC_IR_TO_OBJ_EMITTER", "pcc")
     target = "x86_64-unknown-linux-gnu"
     # Keep the full-source compiles in one test so default xdist does not run
     # them concurrently. The existing LLVM/clang tests remain reference lanes.
+    # The scheduler source still defines its two allocation-debt thread
+    # locals, so they are part of its exact definition closure.
     owners = ((collector.STRICT_SOURCE, collector.OWNED_SYMBOLS, collector.RAW_IMPORTS),
-              (scheduler.STRICT_SOURCE,
-               scheduler.OWNED_SYMBOLS | scheduler.OWNED_THREAD_LOCALS,
-               scheduler.RAW_FUNCTION_IMPORTS | scheduler.RAW_GLOBAL_IMPORTS))
+              (SCHEDULER, {"pcc_gc_tracing_record_pause", "pcc_gc_record_explicit_pause",
+                           "pcc_gc_record_collection_stw_pause", "pcc_gc_note_alloc",
+                           "pcc_gc_tls_alloc_debt", "pcc_gc_tls_alloc_pushes"},
+               {"pcc_gc_metric_pause_sum_us","pcc_gc_metric_pause_hist0","pcc_gc_metric_pause_hist1","pcc_gc_metric_pause_hist2","pcc_gc_metric_pause_hist3","pcc_gc_metric_max_pause_us",
+                "pcc_gc_metric_pause_count", "pcc_gc_metric_shards","pcc_gc_metric_shard","pcc_gc_config_initialized",
+                "pcc_gc_config_ensure", *METRICS}))
     with patch.object(subprocess, "Popen", side_effect=AssertionError("external build process")):
         for source, expected_definitions, expected_imports in owners:
             ir = tmp_path / (source.stem + ".ll")

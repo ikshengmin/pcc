@@ -20,14 +20,11 @@ from pcc.frontends.python.codegen.runtime_abi import (
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RUNTIME_DIR = REPO_ROOT / "pcc" / "runtime"
 STATE_SOURCE = RUNTIME_DIR / "py" / "freestanding_gc_state.py"
-SELECTOR_SOURCE = RUNTIME_DIR / "py" / "freestanding_gc_relocation_selector.py"
 ROOT_OPERATIONS_SOURCE = RUNTIME_DIR / "py" / "freestanding_gc_root_operations.py"
 # Other GC kernel objects that own registered scalar storage.
 PRESSURE_SOURCE = RUNTIME_DIR / "py" / "freestanding_gc_pressure.py"
 INDEX_TABLE_SOURCE = RUNTIME_DIR / "py" / "freestanding_gc_index_table.py"
-MARK_CYCLE_SOURCE = RUNTIME_DIR / "py" / "freestanding_gc_common_mark_cycle.py"
 DEFERRED_FREE_SOURCE = RUNTIME_DIR / "py" / "freestanding_gc_deferred_free.py"
-SCALAR_SWEEP_SOURCE = RUNTIME_DIR / "py" / "freestanding_gc_scalar_sweep.py"
 GRAY_WORKLIST_SOURCE = RUNTIME_DIR / "py" / "freestanding_gc_gray_worklist.py"
 ALLOC_STAGE_SOURCE = RUNTIME_DIR / "py" / "freestanding_gc_alloc_stage.py"
 SUBSTRATE_SOURCE = RUNTIME_DIR / "py" / "py_substrate.py"
@@ -126,11 +123,11 @@ extern int32_t pcc_gc_pause;
 extern int32_t pcc_gc_stepmul;
 extern int32_t pcc_gc_minor_heap_size;
 extern int32_t pcc_gc_minor_alloc_max;
-extern int32_t pcc_gc_next_object_id;
+extern int32_t pcc_gc_full_concurrent;
 extern int64_t pcc_gc_table_lock_owner_token;
 extern void *py_gc_head;
 extern void *pcc_gc_root_slots;
-extern void *pcc_gc_backend4_zpage_head;
+extern void *pcc_gc_young_handover_blocks;
 
 int main(void) {
     int marker = 0;
@@ -141,15 +138,15 @@ int main(void) {
     if (pcc_gc_pause != 1000 || pcc_gc_stepmul != 10000) return 5;
     if (pcc_gc_minor_heap_size != 1048576) return 6;
     if (pcc_gc_minor_alloc_max != 256) return 7;
-    if (pcc_gc_next_object_id != 1) return 8;
-    if (py_gc_head || pcc_gc_root_slots || pcc_gc_backend4_zpage_head) return 9;
+    if (pcc_gc_full_concurrent != 2) return 8;
+    if (py_gc_head || pcc_gc_root_slots || pcc_gc_young_handover_blocks) return 9;
     if (pcc_gc_table_lock_owner_token != 0) return 13;
 
-    pcc_gc_backend_selected = 4;
-    pcc_gc_next_object_id = 91;
+    pcc_gc_pause = 600;
+    pcc_gc_full_concurrent = 0;
     pcc_gc_root_slots = &marker;
-    if (pcc_gc_backend_selected != 4) return 10;
-    if (pcc_gc_next_object_id != 91) return 11;
+    if (pcc_gc_pause != 600) return 10;
+    if (pcc_gc_full_concurrent != 0) return 11;
     if (pcc_gc_root_slots != &marker) return 12;
     return 0;
 }
@@ -179,76 +176,18 @@ def test_freestanding_gc_state_has_complete_raw_abi_and_initial_values(
     tmp_path: Path, emitter: str
 ):
     expected = _state_definitions(STATE_SOURCE)
-    # Recycled GC-tracking nodes add one pointer plus one bounded-pool count;
-    # the refcount provenance probe adds its mode, first-miss report flag and
-    # unmanaged-operation counter, the in-place refcount gate
-    # (pcc_gc_refcount_fast) one more, the GC4 cross-thread medium-buffer
-    # flush counters (flushes, flushed entries) two more, and the GC4
-    # remembered-page table (head, entries, slot entries, high water) four.
-    # The source already held 201 against this 200 pin; the GC4 evacuation
-    # page find memo (page, node, revision) adds three, the published
-    # precise stack-map table pointer one, and the differential walk's
-    # mapped-object buffer (values, count, capacity) three, and the table's
-    # address index (entries, count, location base) three, and the cached
-    # stack-map rooting setting one; GC0's inline atomic refcount gate
-    # (pcc_gc_refcount_atomic) one more, GC0's automatic collection the
-    # survivors of the last collection, and tracing pacing the heap marked.
-    # Current committed storage has 223 symbols (the old 215 pin was stale).
-    # Mark completion now has its own flag, separate from moving work.
-    # Three collector-private fields bind GC0 candidate validation.
-    # GC3 records when a step must promote young objects in place.
-    # The pin balance and allocation count moved to the root-operations
-    # shard table (pcc_gc_metric_shards) with the pin word's padding.
-    # Sharded tracked lists added their table lock depth (503d32958).
-    # The first managed allocation fixes the collector (pcc_gc_backend_frozen)
-    # and with it the list lock discipline (pcc_gc_list_container_mode).
-    # Frame entries read the published registry word
-    # (pcc_gc_frame_registry_inactive) and the final stack-walk answer
-    # (pcc_gc_stackmap_walk_state).
-    # The opt-in GC4 tracing-only configuration adds one frozen mode word.
-    # The nonmoving count-free collectors (GC1/GC2) fix one word with the
-    # collector (pcc_gc_nonmoving_count_free), and their collector thread
-    # hands a traced mark's final remark to a mutator
-    # (pcc_gc_cms_finish_pending).
-    # Measurement added 39 counters: collection stopped-world windows (7),
-    # contended graph-lock waits by class (12) and the tracing sweep phases
-    # (20); GC3 steps publish their stopped-word pin snapshot (1).
-    # GC4 records the mark commit of its last relocation selection (1).
-    # GC1/GC2 deferred sweeps: allowed, state, the recorded objects, their
-    # count and next index, kept classes and freed objects (7).
-    # GC3's closed young domain: its proof state, the cut in progress and
-    # the cuts committed and objects freed (4, f2227175c).
-    # The stopped-world epoch a mark's roots were seeded in (1).
-    # GC3's remembered-owner queue, which no store reached, is gone (5,
-    # c2ea4d51a); GC4 owes a remap until the world resumes (1, 4e2feca72);
-    # object-slab GC pages alternate mark bitmaps by one epoch word (1,
-    # 0872e7cfd). A GC4 relocation copy allocates outside the slabs being
-    # evacuated while one word says so (1). Its evacuating object slabs have
-    # their own list, apart from the logical zpages' (1). A count-free
-    # mark's finish lists its candidates for the sweep: nodes, count,
-    # capacity and the finish commit (4).
-    assert len(expected) == 292
-    assert expected["pcc_gc_backend4_remap_owed"] == ("define_global_i32", 0)
-    assert expected["pcc_gc_page_mark_epoch_word"] == ("define_global_i64", 0)
-    assert expected["pcc_gc_nonmoving_count_free"] == ("define_global_i32", 0)
-    assert expected["pcc_gc_cms_finish_pending"] == ("define_global_i32", 0)
-    assert expected["pcc_gc_backend4_relocation_target_alloc"] == ("define_global_i32", 0)
-    assert expected["pcc_gc_backend4_no_refcounts"] == ("define_global_i32", 0)
-    assert expected["pcc_gc_frame_registry_inactive"] == ("define_global_i32", 0)
-    assert expected["pcc_gc_stackmap_walk_state"] == ("define_global_i32", 0)
-    assert expected["pcc_gc_backend3_oldify_suspended"] == ("define_global_i32", 0)
+    assert len(expected) == 183
+    assert expected["pcc_gc_full_concurrent"] == ("define_global_i32", 2)
+    assert expected["pcc_gc_full_slice_us"] == ("define_global_i64", 200)
+    assert expected["pcc_gc_young_handover_blocks"] == ("define_global_ptr_null", None)
     assert expected["pcc_gc_backend0_subset_active"] == ("define_global_i32", 0)
     assert expected["pcc_gc_backend0_subset_pairs"] == ("define_global_ptr_null", None)
     assert expected["pcc_gc_backend0_subset_count"] == ("define_global_i64", 0)
-    assert expected["pcc_gc_cms_sweep_pending"] == ("define_global_i32", 0)
     assert expected["pcc_gc_refcount_atomic"] == ("define_global_i32", 0)
-    assert expected["pcc_gc_tracked_after_collect"] == ("define_global_i64", 0)
-    assert expected["pcc_gc_tracing_marked_bytes"] == ("define_global_i64", 0)
+    for word in ("pcc_gc_tracked_after_collect", "pcc_gc_tracked_after_full", "pcc_gc_young_log_chunks"):
+        assert expected[word] == ("define_global_i64", 0)
+        assert word in FREESTANDING_GC_I64_GLOBALS
     assert expected["pcc_gc_precise_stackmap_table"] == ("define_global_ptr_null", None)
-    assert expected["pcc_gc_backend4_deferred_recycle_pages"] == (
-        "define_global_i64",
-        0,
-    )
     assert _state_definitions(SUBSTRATE_SOURCE) == {}
 
     obj = _build_object(tmp_path, emitter)
@@ -313,13 +252,10 @@ def test_gc_state_storage_types_are_registered_in_runtime_abi():
     definitions = _state_definitions(STATE_SOURCE)
     with_thread_locals = dict(definitions)
     for owner_source in (
-        SELECTOR_SOURCE,
         ROOT_OPERATIONS_SOURCE,
         PRESSURE_SOURCE,
         INDEX_TABLE_SOURCE,
-        MARK_CYCLE_SOURCE,
         DEFERRED_FREE_SOURCE,
-        SCALAR_SWEEP_SOURCE,
         GRAY_WORKLIST_SOURCE,
         ALLOC_STAGE_SOURCE,
     ):

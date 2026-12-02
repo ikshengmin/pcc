@@ -1,4 +1,4 @@
-"""Root readers preserve polling, slot healing, and all five collectors."""
+"""Owned and borrowed fused-GC root reads preserve slot values and safepoint policy."""
 import ast
 import os
 from pathlib import Path
@@ -14,86 +14,21 @@ NAMES = ("pcc_gc_load_ptr", "pcc_gc_load_borrowed_ptr")
 
 
 @pytest.mark.parametrize("name", NAMES)
-@pytest.mark.parametrize("backend,barrier,slot,value,forwarding", (
-    (0, 0, 0, 0, 0),
-    (0, 0, 100, 42, 0),
-    (1, 1, 100, 42, 0),
-    (3, 1, 100, 42, 0),
-    (3, 1, 100, 42, 1),
-    (4, 1, 100, 0, 1),
-    (4, 1, 100, 1, 1),
-    (4, 1, 100, 42, 1),
-))
-def test_root_reads_preserve_null_immediates_and_relocation(
-    name, backend, barrier, slot, value, forwarding,
-):
-    events = []
-    memory = {
-        "pcc_gc_config_initialized": 1,
-        "pcc_gc_backend_selected": backend,
-        "pcc_gc_read_barrier_enabled": barrier,
-        100: value,
-    }
-
+@pytest.mark.parametrize("slot,value", [(0, None), (100, 0), (100, 1), (100, 42)])
+def test_root_reads_preserve_slot_and_value(name, slot, value):
+    reads = []
     def read(source, offset):
-        events.append(("read", source, offset))
-        return memory[source]
-
-    def write(source, offset, resolved):
-        events.append(("write", source, offset, resolved))
-        memory[source] = resolved
-
-    def resolve(old):
-        events.append(("resolve", old))
-        return 242
-
-    def swap(source, offset, expected, desired, success, failure):
-        events.append(("swap", source, offset, expected, desired))
-        observed = memory[source]
-        if observed == expected:
-            memory[source] = desired
-        return observed
-
-    ns = {
-        "global_addr": lambda name: name,
-        "load_i32": lambda address, offset: memory[address],
-        "load_ptr": read,
-        "store_ptr": write,
-        "ptr_is_null": lambda pointer: pointer == 0,
-        "ptr_eq": lambda left, right: left == right,
-        "null": lambda: 0,
-        "is_tagged_int": lambda pointer: pointer == 1,
-        "_gc_backend_fast": lambda: backend,
-        "_gc_forwarding_population": lambda: forwarding,
-        "_gc_backend4_should_check_slot": lambda owner, source: 1,
-        "_gc_relocation_candidate": lambda pointer: pointer == 42,
-        "pcc_gc_backend4_slot_needs_resolve": lambda pointer: pointer == 42,
-        "pcc_gc_note_load": lambda: events.append(("note",)),
-        "pcc_gc_note_relocation_read": resolve,
-        "atomic_cas_i64": swap,
-        "ptr_to_int": lambda pointer: pointer,
-        "py_incref": lambda pointer: events.append(("incref", pointer)),
-        "py_decref": lambda pointer: events.append(("decref", pointer)),
-    }
+        reads.append((source, offset))
+        return value
+    ns = dict(load_ptr=read, ptr_is_null=lambda p: p == 0, null=lambda: 0,
+              global_addr=lambda name: name, load_i32=lambda addr, offset: 0)
     path = ROOT / "pcc/runtime/py/py_obj.py"
-    nodes = [node for node in ast.parse(path.read_text()).body
-             if isinstance(node, ast.FunctionDef) and node.name in (name, "_heal_forwarded_field")]
-    assert len(nodes) == 2
-    for node in nodes:
-        node.decorator_list = []
-    exec(compile(ast.Module(nodes, type_ignores=[]), str(path), "exec"), ns)
-    result = ns[name](200, slot)
-    if not slot:
-        assert result == 0 and events == []
-    elif barrier and forwarding and value == 42 and backend == 4:
-        # Only the relocating collector forwards; GC3 reads plainly.
-        assert result == 242 and memory[slot] == 242
-        assert events == [
-            ("read", slot, 0), ("note",), ("resolve", value),
-            ("write", slot, 0, 242),
-        ]
-    else:
-        assert result == value and events == [("read", slot, 0)]
+    node, = [node for node in ast.parse(path.read_text()).body
+             if isinstance(node, ast.FunctionDef) and node.name == name]
+    node.decorator_list = []
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), ns)
+    assert ns[name](None, slot) == (value if slot else 0)
+    assert reads == ([(slot, 0)] if slot else [])
 
 
 PROBE = r'''
@@ -101,8 +36,7 @@ PROBE = r'''
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
-int main(int argc, char **argv) {
-    if (argc != 2 || pcc_gc_set_backend(atoi(argv[1]))) return 1;
+int main(void) {
     PyObject *roots[2] = {NULL, NULL};
     int32_t map = 2;
     pcc_gc_frame_enter(&map, roots);
@@ -123,14 +57,13 @@ int main(int argc, char **argv) {
 '''
 
 
-def test_native_root_reads_execute_on_five_gc(tmp_path, pcc_runtime_archive):
+def test_native_root_reads_preserve_immediates_and_tracked_objects(tmp_path, pcc_runtime_archive):
     source=tmp_path/"read.c";source.write_text(PROBE)
     output=tmp_path/"read"
     compile_owned_c_with_runtime(source,output,runtime_archive=pcc_runtime_archive)
-    for gc in (0,):
-        ran=subprocess.run([str(output),str(gc)],capture_output=True,text=True,timeout=20,
-                           env=dict(os.environ,PATH="/nonexistent"))
-        assert (ran.returncode,ran.stdout,ran.stderr)==(0,"ROOT_READ_OK\n",""),gc
+    ran = subprocess.run([output], capture_output=True, text=True, timeout=20,
+                         env=dict(os.environ, PATH="/nonexistent"))
+    assert (ran.returncode, ran.stdout, ran.stderr) == (0, "ROOT_READ_OK\n", "")
 
 
 def _reader_module_ir(pcc_runtime_archive):
@@ -149,7 +82,7 @@ def _reader_module_ir(pcc_runtime_archive):
     return re.sub(r"^define [^\n]*\{\n.*?^}", keep_reader, text, flags=re.M | re.S)
 
 
-def test_compiled_read_entries_preserve_stop_poll_and_protection(pcc_runtime_archive):
+def test_compiled_read_entries_preserve_stop_poll_and_protection(pcc_runtime_archive, branch_protection_on):
     from pcc.backend.self_backend_aarch64_darwin import emit_aarch64_darwin_asm
 
     text = _reader_module_ir(pcc_runtime_archive)

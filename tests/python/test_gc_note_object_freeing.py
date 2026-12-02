@@ -14,7 +14,6 @@ class NoteRuntime(WatchRuntime):
     def __init__(self, backend, state=0, freeing=0, lease=0, minor=0):
         super().__init__()
         self.globals["pcc_gc_backend_selected"][0] = backend
-        self.globals["pcc_gc_scalar_sweep_state"] = {0: state}
         self.obj = self.allocate(64)
         self.memory[self.obj] = {12: 0}
         self.node = self.allocate(88)

@@ -49,7 +49,7 @@ def test_private_field_retains_once_and_preserves_source(kind):
         assert m.memory[value] == (2 if kind == "immortal" else 3)
 
 
-@pytest.mark.parametrize("settings", ({"fast": 0}, {"log": 1}, {"backend": 4}, {"active": -1}))
+@pytest.mark.parametrize("settings", ({"fast": 0}, {"log": 1}, {"active": -1}))
 def test_private_field_rejects_diagnostics_and_stale_transition_admission(settings):
     m = InitModel(**settings)
     value = m.object(2000, 2)
@@ -101,7 +101,7 @@ class CapacityModel(InitModel):
                                "_list_lock": lambda _list: self.lock(),
                                "_list_unlock": lambda _list: self.unlock(),
                                "_list_is_sane": self.validate,
-                               "pcc_gc_try_init_ptr_locked": (lambda *args: 0) if miss else self.namespace["pcc_gc_try_init_ptr_locked"],
+                               "pcc_gc_init_admitted_ptr_locked": (lambda *args: 0) if miss else self.namespace["pcc_gc_init_admitted_ptr_locked"],
                                # A full list is handed to the doubling path
                                # (test_list_append_growth_gc0's); declining
                                # here keeps this transaction's own contract.
@@ -168,9 +168,7 @@ C_PROBE = r'''
 extern void pcc_py_gc_minor_graph_lock(void);
 extern void pcc_py_gc_minor_graph_unlock(void);
 extern int32_t pcc_gc_refcount_atomic;
-extern int32_t pcc_gc_nonmoving_count_free;
-int main(int argc, char **argv) {
-    if (argc != 2 || pcc_gc_set_backend(atoi(argv[1]))) return 1;
+int main(void) {
     PyObject *roots[2] = {NULL, NULL};
     int32_t map = 2;
     pcc_gc_frame_enter(&map, roots);
@@ -178,9 +176,7 @@ int main(int argc, char **argv) {
     pcc_py_gc_minor_graph_lock();
     int64_t copied = pcc_gc_try_init_ptr_locked(&roots[1], &roots[0]);
     pcc_py_gc_minor_graph_unlock();
-    /* GC0's container transactions also serve the nonmoving count-free
-     * collectors (_container_fast_admitted): both admit the copy. */
-    if (pcc_gc_refcount_atomic || pcc_gc_nonmoving_count_free) {
+    if (pcc_gc_refcount_atomic) {
         if (copied != 1 || roots[1] != roots[0]) return 2;
         pcc_gc_store_root(&roots[0], NULL);
         py_list_append(roots[1], py_int_from_i64(7));
@@ -195,13 +191,12 @@ int main(int argc, char **argv) {
 '''
 
 
-def test_native_private_field_admission_and_retention_five_gc(tmp_path, pcc_runtime_archive):
+def test_native_private_field_admission_and_retention(tmp_path, pcc_runtime_archive):
     source = tmp_path / "field.c"
     source.write_text(C_PROBE)
     output = tmp_path / "field"
     compile_owned_c_with_runtime(source, output, runtime_archive=pcc_runtime_archive)
-    for gc in (0,):
-        for probe in ("0", "2"):
-            ran = subprocess.run([str(output), str(gc)], capture_output=True, text=True, timeout=20,
-                                 env=dict(os.environ, PATH="/nonexistent", PCC_GC_REFCOUNT_PROVENANCE_PROBE=probe))
-            assert (ran.returncode, ran.stdout, ran.stderr) == (0, "PRIVATE_FIELD_OK\n", ""), (gc, probe)
+    for probe in ("0", "2"):
+        ran = subprocess.run([str(output)], capture_output=True, text=True, timeout=20,
+                             env=dict(os.environ, PATH="/nonexistent", PCC_GC_REFCOUNT_PROVENANCE_PROBE=probe))
+        assert (ran.returncode, ran.stdout, ran.stderr) == (0, "PRIVATE_FIELD_OK\n", ""), probe

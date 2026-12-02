@@ -512,7 +512,7 @@ def test_owned_nested_string_binop_argument_is_pinned_across_list_append(tmp_pat
     assert any(append_pos < pos for pos in unpin_positions), body
 
 
-def test_incremental_collect_preserves_live_owned_object_local(tmp_path):
+def test_explicit_collect_preserves_live_owned_object_local(tmp_path):
     from pcc.frontends.python.pipeline import compile_python
 
     src = tmp_path / "owned_root_runtime.py"
@@ -521,7 +521,6 @@ def test_incremental_collect_preserves_live_owned_object_local(tmp_path):
         textwrap.dedent("""
         from pcc.extern import extern, c_int32, c_int64
 
-        pcc_gc_set_backend = extern("pcc_gc_set_backend", (c_int64,), c_int64)
         pcc_gc_collect = extern("pcc_gc_collect", (c_int32,), c_int64)
 
         def live_collect() -> int:
@@ -530,7 +529,6 @@ def test_incremental_collect_preserves_live_owned_object_local(tmp_path):
             return xs[0] + xs[1]
 
         def main() -> None:
-            pcc_gc_set_backend(1)
             print(live_collect())
 
         if __name__ == "__main__":

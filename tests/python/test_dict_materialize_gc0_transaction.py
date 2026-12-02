@@ -276,7 +276,7 @@ def test_gc0_items_are_one_reservation_and_one_transaction_per_entry():
 
 
 def test_a_fixed_collector_takes_no_reservation():
-    # Once an object exists pcc_gc_set_backend refuses every other collector,
+    # The collector is fixed for the lifetime of this object,
     # so the mode lease would fence nothing.
     heap = Heap()
     heap.flags["pcc_gc_backend_frozen"] = 1

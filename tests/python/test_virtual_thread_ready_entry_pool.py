@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.owned_runtime_c_fixture import link_c_harness
 from tests.python.vthread_pool_root_probe import CACHED_POOL_ROOT_PROBE
 
 REPO_ROOT = Path(__file__).absolute().parents[2]
@@ -23,24 +24,7 @@ def _compile(tmp_path: Path, source: str, runtime_archive: Path) -> Path:
     src = tmp_path / "vthread_ready_entry_pool_probe.c"
     exe = tmp_path / "vthread_ready_entry_pool_probe.out"
     src.write_text(CACHED_POOL_ROOT_PROBE + textwrap.dedent(source).lstrip(), encoding="utf-8")
-    build = subprocess.run(
-        [
-            os.environ.get("CC", "cc"),
-            "-std=c11",
-            f"-I{RUNTIME_DIR / 'include'}",
-            f"-I{RUNTIME_DIR / 'src'}",
-            str(src),
-            str(runtime_archive),
-            "-pthread",
-            "-lm",
-            "-o",
-            str(exe),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    assert build.returncode == 0, build.stdout + build.stderr
+    link_c_harness(src, exe, runtime_archive=runtime_archive, extra_include_dirs=(RUNTIME_DIR / "src",))
     return exe
 
 
@@ -68,7 +52,7 @@ def test_completed_steps_drop_continuations_after_the_callback_returns(
             return callback_kept_capture ? 0 : -3;
         }
         int main(int argc, char **argv) {
-            if (argc != 2 || pcc_gc_set_backend(atoi(argv[1])) != 0) return 2;
+
             int32_t map[1] = {1};
             PyObject *value = py_list_new(0);
             PyObject *slots[1] = {value};
@@ -89,21 +73,18 @@ def test_completed_steps_drop_continuations_after_the_callback_returns(
             return 0;
         }
     ''', threaded_pcc_runtime_archive)
-    for backend in (0,):
-        result = subprocess.run(
-            [str(exe), str(backend)], capture_output=True, text=True, timeout=30,
-            env=dict(os.environ, PCC_GC_BACKEND=str(backend)),
-        )
-        assert (result.returncode, result.stdout, result.stderr) == (
-            0, "TERMINAL_CAPTURE_RELEASE_OK\n", "",
-        ), backend
+    result = subprocess.run(
+        [str(exe)], capture_output=True, text=True, timeout=30,
+        env=dict(os.environ),
+    )
+    assert (result.returncode, result.stdout, result.stderr) == (
+        0, "TERMINAL_CAPTURE_RELEASE_OK\n", "",
+    )
 
 
 def test_virtual_thread_ready_entry_pool_preserves_roots_across_backends(
     tmp_path: Path, pcc_runtime_archive: Path,
 ) -> None:
-    # The collector is fixed by the first managed allocation, so each one
-    # runs in its own process, selected before anything is allocated.
     exe = _compile(
         tmp_path,
         """
@@ -116,9 +97,7 @@ def test_virtual_thread_ready_entry_pool_preserves_roots_across_backends(
             return cached_pool_roots() == 1 && pcc_gc_scheduler_root_count() == 1;
         }
 
-        static int check_backend(int64_t backend) {
-            if (pcc_gc_set_backend(backend) != 0) return 0;
-            pcc_gc_telemetry_reset();
+        static int check_ready_pool(void) {
             if (pcc_gc_scheduler_root_count() != 0) return 0;
 
             for (int64_t i = 0; i < 192; i++) {
@@ -161,22 +140,16 @@ def test_virtual_thread_ready_entry_pool_preserves_roots_across_backends(
             return 1;
         }
 
-        int main(int argc, char **argv) {
-            if (argc != 2) return 2;
-            int64_t backend = atoll(argv[1]);
-            int ok = check_backend(backend);
-            printf("%lld:%d\\n", (long long)backend, ok);
-            return ok ? 0 : (int)(40 + backend);
+        int main(void) {
+            if (!check_ready_pool()) return 40;
+            puts("READY_POOL_OK");
+            return 0;
         }
         """,
         pcc_runtime_archive,
     )
-    for backend, tracing in [(value, "0") for value in range(5)] + [(4, "1")]:
-        proc = subprocess.run([str(exe), str(backend)], capture_output=True, text=True,
-                              timeout=60, env=dict(os.environ, PCC_GC_BACKEND=str(backend),
-                                                   PCC_GC4_TRACING_ONLY=tracing))
-        assert proc.returncode == 0, proc.stdout + proc.stderr
-        assert proc.stdout.strip() == f"{backend}:1"
+    proc = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
+    assert (proc.returncode, proc.stdout.strip(), proc.stderr) == (0, "READY_POOL_OK", "")
 
 
 @pytest.mark.integration
@@ -253,7 +226,7 @@ def test_local_deque_overflow_and_queued_roots_on_five_collectors(
         }
 
         int main(int argc, char **argv) {
-            if (argc != 2 || pcc_gc_set_backend(atoll(argv[1])) != 0) return 2;
+
             uintptr_t storage = (uintptr_t)pcc_vthread_carrier_queues_py;
             for (int i = 0; i < 64; ++i) {
                 uintptr_t queue = (uintptr_t)user_py_virtual_thread_runtime__carrier_queue(i);
@@ -284,9 +257,8 @@ def test_local_deque_overflow_and_queued_roots_on_five_collectors(
             return 0;
         }
     ''', threaded_pcc_runtime_archive)
-    for backend in (0,):
-        result = subprocess.run([str(exe), str(backend)], capture_output=True,
-                                text=True, timeout=30)
-        assert (result.returncode, result.stdout, result.stderr) == (
-            0, "deque-overflow-roots-ok\n", "",
-        ), (backend, result.stdout, result.stderr)
+    result = subprocess.run([str(exe)], capture_output=True,
+                            text=True, timeout=30)
+    assert (result.returncode, result.stdout, result.stderr) == (
+        0, "deque-overflow-roots-ok\n", "",
+    ), (result.stdout, result.stderr)

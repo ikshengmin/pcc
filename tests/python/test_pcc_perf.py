@@ -303,13 +303,13 @@ def _record_order(monkeypatch, rates):
 
 def test_two_arms_alternate_their_order_every_pair(monkeypatch):
     order = _record_order(monkeypatch, {"a": 100, "b": 110})
-    PERF.compare("a", "b", 2, (3,), (1,), 10)
+    PERF.compare("a", "b", 2, (0,), (1,), 10)
     assert order == ["a", "b", "b", "a"]
 
 
 def test_a_duplicate_base_arm_rotates_with_the_two_arms(monkeypatch):
     order = _record_order(monkeypatch, {"a": 100, "b": 110, "a2": 101})
-    rows = PERF.compare("a", "b", 3, (3,), (1,), 10, control_arm="a2")
+    rows = PERF.compare("a", "b", 3, (0,), (1,), 10, control_arm="a2")
     assert order == ["a", "b", "a2", "b", "a2", "a", "a2", "a", "b"]
     assert rows[0]["control_ratios"] == [pytest.approx(1.01)] * 3
 
@@ -481,7 +481,7 @@ def test_an_arm_takes_head_and_only_the_named_working_tree_paths(tmp_path, monke
     write("scripts/unfinished.py", "another session's file\n")
 
     monkeypatch.setattr(PERF, "HOME", tmp_path / "home")
-    arm = PERF.seal("probe", ("pcc/runtime",), root=repository, gc2_pacer_percent=100)
+    arm = PERF.seal("probe", ("pcc/runtime",), root=repository)
     source = arm / "source"
     assert (source / "pcc/runtime/mine.py").read_text() == "my edit\n"
     assert (source / "pcc/runtime/new.py").read_text() == "my new file\n"
@@ -491,7 +491,7 @@ def test_an_arm_takes_head_and_only_the_named_working_tree_paths(tmp_path, monke
     assert not (source / "scripts/unfinished.py").exists()
     assert not (source / "docs").exists()
     identity = json.loads((arm / "source.json").read_text())
-    assert identity["gc2_pacer_percent"] == 100
+    assert "gc2_pacer_percent" not in identity
     assert identity["overlaid"] == [
         "pcc/runtime/gone.py", "pcc/runtime/mine.py", "pcc/runtime/new.py"]
     assert sorted(identity["left_out"]) == ["pcc/other.py", "scripts/unfinished.py"]
@@ -542,7 +542,7 @@ def test_arm_passes_its_preflight_reserve_and_reports_a_refused_start(
 
 @pytest.mark.parametrize("mode", ["failed", "missing", "invalid", "empty", "valid"])
 def test_profile_requires_a_fresh_successful_sampler_report(monkeypatch, tmp_path, mode):
-    target = tmp_path / "gc3w4loop.sample"
+    target = tmp_path / "gc0w4loop.sample"
     previous = "Call graph:\n    8 previous_function\nTotal number in stack\n"
     target.write_text(previous)
     binary = tmp_path / "benchmark"
@@ -573,12 +573,12 @@ def test_profile_requires_a_fresh_successful_sampler_report(monkeypatch, tmp_pat
     monkeypatch.setattr(PERF, "text_symbols", lambda path: [])
 
     if mode == "valid":
-        assert PERF.profile("base", 3, 4, 1, "loop") == (
+        assert PERF.profile("base", 0, 4, 1, "loop") == (
             [[4, 4, "current_function"]], 4_000_000.0, "operation")
         assert target.read_text() == fresh
     else:
         with pytest.raises(SystemExit, match="sample"):
-            PERF.profile("base", 3, 4, 1, "loop")
+            PERF.profile("base", 0, 4, 1, "loop")
         assert target.read_text() == previous
     assert waited == [900]
     assert sorted(tmp_path.iterdir()) == [target]
@@ -592,65 +592,45 @@ def test_gc2_pacer_environment_is_sealed_and_checks_build_attestation(tmp_path, 
     binary.write_bytes(b"owner")
     identity = arm / "source.json"
     report = arm / "build.json"
-    assert PERF._sealed_runtime_env(binary, 2) == {
-        "PATH": "/nonexistent", "PCC_GC_BACKEND": "2",
-    }
+    assert PERF._sealed_runtime_env(binary, 0) == {"PATH": "/nonexistent"}
+    with pytest.raises(SystemExit, match="only the fused collector"):
+        PERF._sealed_runtime_env(binary, 2)
     identity.write_text(json.dumps({"revision": "rev", "gc2_pacer_percent": 100}))
     with pytest.raises(SystemExit, match="no matching GC2 pacer attestation"):
-        PERF._sealed_runtime_env(binary, 2)
+        PERF._sealed_runtime_env(binary, 0)
     report.write_text(json.dumps({
         "complete": True, "revision": "rev", "gc2_pacer_percent": 100,
         "gc2_pacer_attested": {"on": 100, "off": -1, "gc0": -1},
         "programs": {"native_stats": {"sha256": PERF.hashlib.sha256(b"owner").hexdigest()}},
     }))
     assert PERF.binary_of("test") == binary
-    assert PERF._sealed_runtime_env(binary, 2)["PCC_GC2_PACER_PERCENT"] == "100"
-    for other in (0, 1, 3, 4):
-        assert "PCC_GC2_PACER_PERCENT" not in PERF._sealed_runtime_env(binary, other)
+    assert PERF._sealed_runtime_env(binary, 0) == {"PATH": "/nonexistent"}
     binary.write_bytes(b"unsealed")
     with pytest.raises(SystemExit, match="binary does not match"):
         PERF.binary_of("test")
     identity.write_text(json.dumps({"revision": "rev"}))
     with pytest.raises(SystemExit, match="no matching GC2 pacer attestation"):
-        PERF._sealed_runtime_env(binary, 2)
+        PERF._sealed_runtime_env(binary, 0)
 
 
-def test_gc2_attestation_requires_enabled_stock_and_other_collector(tmp_path, monkeypatch):
-    (tmp_path / "programs").mkdir()
-    built = []
-    seen = []
-
-    def compiler(source, binary, **kwargs):
-        built.append((Path(source).read_text(), Path(binary), kwargs))
-
-    def run(argv, *, env, **kwargs):
-        seen.append(env)
-        raw = env.get("PCC_GC2_PACER_PERCENT", "-1")
-        return subprocess.CompletedProcess(argv, 0, f"{raw}\n", "")
-
-    monkeypatch.setattr(PERF.subprocess, "run", run)
-    assert PERF._attest_gc2_pacer(tmp_path, tmp_path / "runtime.a", 0, compiler) == {
-        "on": 0, "off": -1, "gc0": -1,
-    }
-    assert "pcc_gc2_pacer_mode" in built[0][0]
-    assert [(item["PCC_GC_BACKEND"], item.get("PCC_GC2_PACER_PERCENT"))
-            for item in seen] == [("2", "0"), ("2", None), ("0", None)]
-    monkeypatch.setattr(PERF.subprocess, "run",
-                        lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, "-1\n", ""))
-    with pytest.raises(SystemExit, match="attestation on failed"):
-        PERF._attest_gc2_pacer(tmp_path, tmp_path / "runtime.a", 100, compiler)
+@pytest.mark.parametrize("argv", [
+    ["arm", "candidate", "--gc2-pacer-percent", "100"],
+    ["ab", "a", "b", "--gc", "2"],
+    ["prim", "candidate", "--gc", "2"],
+    ["gap", "candidate", "--gc", "2"],
+    ["top", "candidate", "--gc", "2"],
+    ["top", "candidate", "--against-gc", "2"],
+    ["locks", "candidate", "--gc", "2"],
+])
+def test_live_commands_reject_retired_collector_options(argv):
+    with pytest.raises(SystemExit) as error:
+        PERF.main(argv)
+    assert error.value.code == 2
 
 
-def test_comparison_records_sealed_mode_only_on_gc2_rows(tmp_path, monkeypatch):
-    for name, percent in (("base", None), ("candidate", 100)):
-        arm = tmp_path / name
-        arm.mkdir()
-        (arm / "source.json").write_text(json.dumps({"gc2_pacer_percent": percent}))
-    monkeypatch.setattr(PERF, "binary_of", lambda name: tmp_path / name / "native_stats")
-    monkeypatch.setattr(PERF, "run_once", lambda *args: _run(100))
-    rows = PERF.compare("base", "candidate", 1, (0, 2), (1,), 10)
-    assert "gc2_pacer_percent_by_arm" not in rows[0]
-    assert rows[1]["gc2_pacer_percent_by_arm"] == {"base": None, "candidate": 100}
+def test_new_comparison_rejects_retired_collectors_before_spawning():
+    with pytest.raises(SystemExit, match="only the fused collector"):
+        PERF.compare("base", "candidate", 1, (0, 2), (1,), 10)
 
 
 def test_handler_receipts_keep_peak_pause_memory_and_p99_per_pair(tmp_path, monkeypatch):
@@ -672,7 +652,7 @@ def test_handler_receipts_keep_peak_pause_memory_and_p99_per_pair(tmp_path, monk
             return json.dumps(payload), ""
 
     monkeypatch.setattr(PERF, "MeasuredPopen", Process)
-    results = PERF.run_once(tmp_path / "native_stats", 2, 4, 1, latency_receipts=True)
+    results = PERF.run_once(tmp_path / "native_stats", 0, 4, 1, latency_receipts=True)
     assert process_args[0][-2:] == ["--samples", "4"]
     assert results["latency_p99_ms"] == 98
     assert PERF._rss_bytes(2, "linux") == 2048
@@ -688,7 +668,7 @@ def test_handler_receipts_keep_peak_pause_memory_and_p99_per_pair(tmp_path, monk
     assert len(receipt["run_receipts"]["control"]) == 2
     payload["gc"].pop("121")
     with pytest.raises(SystemExit, match="missing required"):
-        PERF.run_once(tmp_path / "native_stats", 2, 4, 1, latency_receipts=True)
+        PERF.run_once(tmp_path / "native_stats", 0, 4, 1, latency_receipts=True)
 
 
 @pytest.mark.parametrize("samples", [[], [float("nan")], [-1], [True]])

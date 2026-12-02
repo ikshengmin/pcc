@@ -136,9 +136,8 @@ def explicit_runtime():
 def test_host_emitted_method_preserves_int_value_and_type(tmp_path, monkeypatch, explicit_runtime, split, scaffold):
     _configure(monkeypatch, explicit_runtime)
     binary = _compile(tmp_path, split, scaffold, ir_only=False, runtime=explicit_runtime)
-    for backend in (1, 4):
-        result = subprocess.run([str(binary)], cwd=tmp_path, capture_output=True, text=True, timeout=20,
-                                env=dict(os.environ, PCC_GC_BACKEND=str(backend), PATH="/nonexistent"))
-        (tmp_path / ("execute-gc" + str(backend) + ".stdout")).write_text(result.stdout)
-        (tmp_path / ("execute-gc" + str(backend) + ".stderr")).write_text(result.stderr)
-        assert result.returncode == 0 and result.stdout == "method-dyn-abi-ok\n", (backend, result.stdout, result.stderr)
+    result = subprocess.run([str(binary)], cwd=tmp_path, capture_output=True, text=True, timeout=20,
+                            env=dict(os.environ, PATH="/nonexistent"))
+    (tmp_path / ("execute.stdout")).write_text(result.stdout)
+    (tmp_path / ("execute.stderr")).write_text(result.stderr)
+    assert result.returncode == 0 and result.stdout == "method-dyn-abi-ok\n", (result.stdout, result.stderr)

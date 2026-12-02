@@ -7,7 +7,6 @@
 #include <string.h>
 
 extern int64_t pcc_gc_backend(void);
-extern int64_t pcc_gc_set_backend(int64_t);
 extern void *pcc_gc_frame_node_alloc(int64_t);
 extern void pcc_gc_frame_node_release(void *);
 extern int64_t pcc_gc_frame_node_tls_pool_cached_count(void);
@@ -178,7 +177,6 @@ static int thread_local_storage(void) {
 
 int main(void) {
     backend = (int)pcc_gc_backend();
-    CHECK(pcc_gc_set_backend(backend) == 0, 2, "backend-reset");
     pooled = backend == 3 || backend == 4;
     pcc_gc_frame_node_tls_pool_drain();
     int status = exact_bucket_reuse();

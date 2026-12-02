@@ -25,7 +25,9 @@ class PromotedRestoreOwners:
                        if ins.kind == "select" and ins.data[2] in self.phis}
         empty_addresses = {ins.data[4] for _, _, ins in roots.rows
                            if ins.kind == "select" and ins.data[2] in self.phis}
-        tracked = self.phis.keys() | projections | empty_addresses
+        widened = {ins.data[1] for _, _, ins in roots.rows
+                   if ins.kind == "cast" and ins.data[0] == "zext" and ins.data[3] in self.phis}
+        tracked = self.phis.keys() | projections | empty_addresses | widened
         for block in roots.blocks:
             term = block.terminator
             successors = ()
@@ -56,6 +58,7 @@ class PromotedRestoreOwners:
                 for kind, block, _, position in self.uses[value]
             )
         self.owners = {}
+        self.exit_guards = {}
 
     def _reachable(self, avoid=None):
         reached, pending = set(), [self.roots.blocks[0].name]
@@ -114,11 +117,56 @@ class PromotedRestoreOwners:
             assert self.roots.args(consumer) == [ins.data[0], "null"], "wrong projected cleanup"
         return output
 
+    def _guarded_clear(self, block, term):
+        release, continuation = term.data[1:]
+        cleanup = self.blocks[release]
+        assert self.predecessors[release] == {block}, "cleanup must have its ownership guard"
+        assert not cleanup.phis and len(cleanup.instructions) == 1, "unexpected guarded cleanup"
+        assert cleanup.terminator.kind == "br" and cleanup.terminator.data == (continuation,), (
+            "cleanup must join its false successor"
+        )
+        return self._clear(cleanup.instructions[0])
+
+    def _exit_guards(self, name):
+        """Resolve the suspend exit's cleanup flags by physical root cell.
+
+        A flag cleared along every path reaching the exit can have no PHI
+        operand in common with the restored family. The guarded release
+        still identifies the cell whose ownership must be zero on entry.
+        """
+        if name not in self.exit_guards:
+            result = defaultdict(list)
+            for phi in self.blocks[name].phis:
+                if phi.type.describe() != "i1":
+                    continue
+                for kind, block, use, position in self.uses[phi.dest]:
+                    if kind != "terminator" or use.kind != "br_cond" or use.data[0] != phi.dest:
+                        continue
+                    cleanup = self.blocks[use.data[1]].instructions
+                    if len(cleanup) == 1 and self.roots.called(cleanup[0], "pcc_gc_store_root"):
+                        result[self._guarded_clear(block, use)].append(phi)
+            self.exit_guards[name] = result
+        return self.exit_guards[name]
+
+    def _frame_transfer(self, flag, block, position, cast):
+        opcode, result, input_type, source, output_type = cast.data
+        assert (opcode, source) == ("zext", flag) and input_type.describe() == "i1"
+        assert output_type.describe() == "i64", "frame move needs a widened ownership flag"
+        uses = self.uses[result]
+        assert len(uses) == 1, "widened ownership flag must feed just one frame move"
+        kind, caller, move, ordinal = uses[0]
+        assert (kind, caller, ordinal) == ("instruction", block, position + 1)
+        assert self.roots.called(move, "py_gen_frame_move"), "owner must guard a frame move"
+        frame, index, address, owner = self.roots.args(move)
+        assert frame != "null" and index.isdecimal() and owner == result
+        return self.roots.slot(address)
+
     def owner(self, source):
         """Map all SSA uses to one owner, never by similar name or one witness."""
         if source in self.owners:
             return self.owners[source]
         family, pending, outputs, direct = set(), [source], set(), set()
+        transfers = []
         while pending:
             value = pending.pop()
             if value in family:
@@ -140,20 +188,30 @@ class PromotedRestoreOwners:
                     pending.append(use.dest)
                 elif kind == "terminator":
                     assert use.kind == "br_cond" and use.data[0] == value, "unsupported owner terminator"
-                    release, continuation = use.data[1:]
-                    cleanup = self.blocks[release]
-                    assert self.predecessors[release] == {block}, "cleanup must have its ownership guard"
-                    assert not cleanup.phis and len(cleanup.instructions) == 1, "unexpected guarded cleanup"
-                    assert cleanup.terminator.kind == "br" and cleanup.terminator.data == (continuation,), (
-                        "cleanup must join its false successor"
-                    )
-                    outputs.add(self._clear(cleanup.instructions[0]))
+                    outputs.add(self._guarded_clear(block, use))
+                    direct.add(value)
+                elif use.kind == "cast":
+                    cell = self._frame_transfer(value, block, position, use)
+                    outputs.add(cell)
+                    transfers.append((cell, block, position + 1))
                     direct.add(value)
                 else:
                     assert use.kind == "select" and use.data[2] == value, "unsupported promoted owner use"
                     outputs.add(self._projection(block, position, use))
         # Reverse only validated PHI def-use edges from guarded cleanup.
         # An ancestor/sibling guard is not a forward witness for this source.
+        for cell, block, move_position in transfers:
+            for value in family:
+                assert not any(kind != "phi" and caller == block and pos > move_position
+                               for kind, caller, _, pos in self.uses[value]), "owner reused after transfer"
+            successors = self.successors[block]
+            assert len(successors) == 1, "frame save must reach its suspend exit"
+            guards = self._exit_guards(successors[0])[cell]
+            forwarded = [incoming.value for phi in guards for incoming in phi.incoming
+                         if incoming.label == block]
+            assert forwarded and all(value == "0" for value in forwarded), (
+                "a frame move must clear the transferred owner on its outgoing edge"
+            )
         witnessed, pending = set(direct), list(direct)
         while pending:
             phi = self.phis[pending.pop()][1]

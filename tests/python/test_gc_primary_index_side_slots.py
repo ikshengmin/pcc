@@ -63,7 +63,6 @@ HARNESS = r'''
     }
 
     int main(void) {
-        if (pcc_gc_set_backend(atoi(getenv("PCC_GC_BACKEND"))) != 0) return 10;
         py_gc_init();
         void *base = mmap(NULL, 65536, PROT_READ | PROT_WRITE,
                           MAP_PRIVATE | MAP_ANON, -1, 0);

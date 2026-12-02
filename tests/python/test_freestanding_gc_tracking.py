@@ -381,14 +381,7 @@ TRACKING_EXPECTED = (
 # The threaded GC4 tracks the objects it allocates in its own object index;
 # the CPython-compatible table ignores track and untrack, so storage GC4 did
 # not allocate stays untracked and uncounted.
-TRACKING_EXPECTED_GC4 = (
-    "ignored:0\n"
-    "first:0,0\n"
-    "duplicate:0\n"
-    "second:0,0\n"
-    "untrack-first:0,0,0\n"
-    "empty:0\n"
-)
+
 
 
 def test_production_archive_uniquely_owns_tracking_gc0_to_gc4(
@@ -439,7 +432,7 @@ def test_production_archive_uniquely_owns_tracking_gc0_to_gc4(
             timeout=30,
         )
         assert result.returncode == 0, result.stdout + result.stderr
-        expected = TRACKING_EXPECTED_GC4 if backend == 4 else TRACKING_EXPECTED
+        expected = TRACKING_EXPECTED
         assert result.stdout == expected, f"GC{backend}"
 
 

@@ -40,7 +40,6 @@ class ListFactoryModel:
             'pcc_gc_native_frame_unbind_map': self.native_unbind_map,
             'pcc_gc_alloc': self.allocate, 'malloc': self.malloc,
             'pcc_gc_note_slot_write_barrier': self.barrier,
-            'pcc_gc_backend4_zpage_register_owner_payload_span': self.span,
             'py_gc_track': self.track, 'pcc_gc_publish_initialized': self.track,
             'pcc_py_gc_minor_graph_lock': self.boundary,
             'pcc_py_gc_minor_graph_unlock': self.boundary,

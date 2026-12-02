@@ -290,19 +290,18 @@ C_PROGRAM = r"""
 
 extern void pcc_list_lock(PyObject *list);
 extern void pcc_list_unlock(PyObject *list);
-extern int64_t pcc_container_lock_held(void);
+extern int64_t pcc_thread_no_park_depth(void);
 extern int64_t pcc_thread_graph_lock_depth(void);
 
 int main(int argc, char **argv) {
     if (argc != 2) return 1;
-    if (pcc_gc_set_backend(atoi(argv[1])) != 0) return 2;
     PyObject *list = py_list_new(0);
     if (!list) return 3;
     pcc_list_lock(list);
-    int64_t held = pcc_container_lock_held();
+    int64_t held = pcc_thread_no_park_depth();
     int64_t depth = pcc_thread_graph_lock_depth();
     pcc_list_unlock(list);
-    if (pcc_container_lock_held() != 0 || pcc_thread_graph_lock_depth() != 0) return 4;
+    if (pcc_thread_no_park_depth() != 0 || pcc_thread_graph_lock_depth() != 0) return 4;
     py_decref(list);
     printf("%lld %lld\n", (long long)held, (long long)depth);
     return 0;
@@ -322,7 +321,7 @@ def test_list_lock_is_the_container_lock_without_the_probe(tmp_path, pcc_runtime
     cases = [(backend, "0", "1 0\n") for backend in (0,)]
     # The provenance probe's checked lease path takes the graph lock inside
     # a transaction, so probed lists keep the graph lock on every collector.
-    cases.extend((backend, "1", "0 1\n") for backend in (0,))
+    cases.extend((backend, "1", "1 1\n") for backend in (0,))
     for backend, probe, expected in cases:
         ran = subprocess.run([str(binary), str(backend)], capture_output=True, text=True, timeout=60,
                              env=dict(os.environ, PATH="/nonexistent",

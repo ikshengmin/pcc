@@ -22,8 +22,6 @@ TELEMETRY_SOURCE = RUNTIME_DIR / "py" / "py_gc_telemetry.py"
 C_ORACLE_SOURCE = REPO_ROOT / "tests" / "data" / "gc_telemetry_counter_oracle.c"
 PUBLIC_SYMBOLS = {
     "pcc_gc_telemetry",
-    "pcc_gc_backend2_worker_buffer_score",
-    "pcc_gc_backend2_production_score",
 }
 VERIFIED_INTRINSIC_FUNCTIONS = {"pcc_gc_backend"}
 
@@ -175,7 +173,8 @@ def _differential_source() -> str:
             "extern int64_t pcc_gc_telemetry(int64_t metric);",
             "int main(void) {",
             "  for (int64_t metric = -1; metric <= 117; metric++) {",
-            "    int64_t expected = pcc_gc_telemetry_oracle(metric);",
+            "    int retired = (metric >= 24 && metric <= 27) || (metric >= 41 && metric <= 115);",
+            "    int64_t expected = retired ? -1 : pcc_gc_telemetry_oracle(metric);",
             "    int64_t actual = pcc_gc_telemetry(metric);",
             "    if (actual != expected) {",
             '      fprintf(stderr, "metric %lld: expected %lld, got %lld\\n",',
@@ -231,6 +230,10 @@ def test_freestanding_gc_telemetry_object_has_typed_cross_object_closure(
 ):
     obj = _compile_telemetry_object(tmp_path)
     expected_functions, expected_globals = _literal_runtime_imports()
+    tree = ast.parse(TELEMETRY_SOURCE.read_text())
+    dispatch = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "pcc_gc_telemetry")
+    called = {n.func.id for n in ast.walk(dispatch) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+    expected_functions &= called
     expected_functions |= VERIFIED_INTRINSIC_FUNCTIONS
 
     undefined_result = subprocess.run(
@@ -249,7 +252,7 @@ def test_freestanding_gc_telemetry_object_has_typed_cross_object_closure(
     # Every counter getter is a runtime "() -> i64"; before reading, the
     # telemetry publishes this thread's batched allocation debt and live-byte
     # change through registered cross-object calls.
-    flushes = {"pcc_gc_cms_note_alloc_flush", "pcc_gc_live_bytes_flush"}
+    flushes = {"pcc_gc_live_bytes_flush"}
     for flush in flushes:
         assert FREESTANDING_GC_CROSS_OBJECT_SIGNATURES[flush] == ((), "c_void")
     for symbol in expected_functions - flushes:
@@ -312,13 +315,12 @@ def test_production_archive_owns_and_runs_freestanding_gc_telemetry(
         "#include <stdio.h>\n"
         "int main(void) {\n"
         f"  for (int64_t metric = 0; metric <= {last_metric}; metric++) {{\n"
-        "    if (pcc_gc_telemetry(metric) < 0) {\n"
+        "    int retired = (metric >= 24 && metric <= 27) || (metric >= 41 && metric <= 115);\n"
+        "    if (retired ? pcc_gc_telemetry(metric) != -1 : pcc_gc_telemetry(metric) < 0) {\n"
         '      fprintf(stderr, "metric %lld < 0\\n", (long long)metric);\n'
         "      return 1;\n"
         "    }\n"
         "  }\n"
-        "  if (pcc_gc_backend2_worker_buffer_score() != pcc_gc_telemetry(29)) return 117;\n"
-        "  if (pcc_gc_backend2_production_score() != pcc_gc_telemetry(28)) return 118;\n"
         "  if (pcc_gc_telemetry(-1) != -1) return 121;\n"
         f"  if (pcc_gc_telemetry({last_metric + 1}) != -1) return 122;\n"
         "  return 0;\n"
@@ -354,14 +356,3 @@ def test_production_archive_owns_and_runs_freestanding_gc_telemetry(
         assert result.returncode == 0, (
             f"GC backend {backend}: " + result.stdout + result.stderr
         )
-
-
-def test_telemetry_reset_keeps_the_gc4_epoch_contract() -> None:
-    managed = (RUNTIME_DIR / "py" / "py_gc_backend.py").read_text(encoding="utf-8")
-    reset = managed.split('@c_abi_export("pcc_gc_telemetry_reset")', 1)[1].split(
-        "\n@c_abi_export", 1
-    )[0]
-    assert "_backend4_reset_store_buffer_epoch_state()" in reset
-    assert "_backend4_reset_remembered_set_epoch_state()" in reset
-    assert "_backend4_reseed_relocation_epoch_state()" in reset
-    assert "_backend4_clear_large_deferred_flags()" in reset
