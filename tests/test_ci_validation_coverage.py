@@ -10,6 +10,7 @@ import base64
 import hashlib
 import json
 from pathlib import Path
+import tomllib
 
 import pytest
 
@@ -33,19 +34,23 @@ def mutate(path, change):
 
 
 def model(tmp_path, monkeypatch, *, owner_deselected=False, owned_lane='reference', go_source=False, shared_handoff=False,
-          compile_batch=False):
+          compile_batch=False, cpp_policy=False):
     root = tmp_path / 'checkout'
     root.mkdir()
-    domain = 'shared' if shared_handoff else 'go'
-    module = 'tests/go/test_model.py'
+    domain = 'cpp' if cpp_policy else ('shared' if shared_handoff else 'go')
+    module = 'tests/cpp/test_cpp_algorithm_copy.py' if cpp_policy else 'tests/go/test_model.py'
     policy = '[tool.pcc-ci.group_policy]\n'
-    compile_workers, compile_files = 6, []
     if compile_batch:
         # The declared compile-worker module runs in its own batches with two
         # pytest workers and two exact worker inventories.
-        compile_workers, compile_files = 2, [module]
         policy += '[tool.pcc-ci.compile_worker_batches]\nworkers = 2\nfiles = ["%s"]\n' % module
+    if cpp_policy:
+        policy += ('[tool.pcc-ci.compile_worker_batches]\nworkers = 2\n'
+                   'files = ["tests/cpp/test_cpp_class_template_enums.py"]\n'
+                   '[tool.pcc-ci.cpp_integration_worker_batches]\n'
+                   'files = ["%s"]\n') % module
     (root / 'pyproject.toml').write_text(policy)
+    config = tomllib.loads(policy)
     node = module + '::test_reference'
     manifest = {'schema': 1, 'default_platform': 'linux-x86_64', 'overrides': [
         {'domain': 'go', 'lane': 'reference', 'nodeid': node,
@@ -53,12 +58,18 @@ def model(tmp_path, monkeypatch, *, owner_deselected=False, owned_lane='referenc
          'tools': {'linux-x86_64': [], 'macos-arm64': ['clang']}}]}
     manifest['overrides'].append({'domain': 'go', 'lane': owned_lane, 'nodeid': module + '::test_darwin',
         'platforms': ['macos-arm64'], 'tools': {'macos-arm64': ['clang']}})
+    if cpp_policy:
+        manifest['overrides'] = []
     if go_source:
         from tests.test_ci_validation_owners import ROOT, go_darwin_rows
         manifest, _ = owners.read_manifest(ROOT)
         manifest = dict(manifest, overrides=[rule for rule in manifest['overrides'] if rule['domain'] == 'go'])
         source_rows = go_darwin_rows()
     if shared_handoff:
+        # This observed-source fixture deliberately selects only the handoff
+        # owner; other actual shared compiler owners are outside its model.
+        # Their exact singleton guards are independently tested in the runner.
+        monkeypatch.setattr(runner, 'SHARED_SINGLETON_NODES', {})
         from tests.test_ci_validation_owners import ROOT, HANDOFF_NODE, handoff_darwin_rows
         manifest, _ = owners.read_manifest(ROOT)
         rules = [rule for rule in manifest['overrides'] if rule['nodeid'] == HANDOFF_NODE]
@@ -68,6 +79,9 @@ def model(tmp_path, monkeypatch, *, owner_deselected=False, owned_lane='referenc
         source_rows = handoff_darwin_rows()
     real_source = go_source or shared_handoff
     files = sorted({row['file'] for row in source_rows}) if real_source else [module]
+    if cpp_policy:
+        files = sorted([module, *[file for _label, file, _function, _nodes
+                                 in runner.CPP_REFERENCE_EXACT_OWNERS]])
     put(root / owners.MANIFEST, manifest)
     _, sha = owners.read_manifest(root)
     current = dict(repository='example/pcc', sha='a' * 40, run_id='17', run_attempt='2')
@@ -87,7 +101,7 @@ def model(tmp_path, monkeypatch, *, owner_deselected=False, owned_lane='referenc
     plan = dict(schema=1, context=current, after=current['sha'], domains=[domain], source=True,
                 ownership_manifest_sha256=sha, matrix={'include': matrix}, source_independent=bool(independent),
                 matrix_independent={'include': independent}, source_native=bool(native), matrix_native={'include': native},
-                source_platform=True, matrix_platform={'include': extra},
+                source_platform=bool(extra), matrix_platform={'include': extra},
                 source_platform_host=bool([row for row in extra if not coverage.requires_native_inputs(
                     row['domain'], row['lane'], platform=row['platform'])]),
                 matrix_platform_host={'include': [row for row in extra if not coverage.requires_native_inputs(
@@ -106,11 +120,22 @@ def model(tmp_path, monkeypatch, *, owner_deselected=False, owned_lane='referenc
     raw.append(dict(raw[-1], lane=owned_lane, function='test_darwin', nodeid=module + '::test_darwin',
                     canonical_nodeid=module + '::test_darwin'))
     base_rows = source_rows if real_source else raw
-    native_ids = ({rule['nodeid'] for rule in manifest['overrides']} if real_source else
+    if cpp_policy:
+        # Exact reference owner node identities and one integration-only
+        # module reproduce the producer scheduling paths, not compiler output.
+        base_rows = [entry for entry in raw if entry['function'] in {'test_ordinary', 'test_integration'}]
+        assert len(base_rows) == 2
+        for _label, file, function, exact_nodes in runner.CPP_REFERENCE_EXACT_OWNERS:
+            base_rows.extend(dict(file=file, function=function, nodeid=node,
+                canonical_nodeid=node, lane='reference', groups=[], gates=[],
+                reference_activity='model', selected_by_repository=True) for node in exact_nodes)
+    native_ids = ({rule['nodeid'] for rule in manifest['overrides']} if real_source or cpp_policy else
                   {module + '::test_darwin'})
     directories = {}
     for item in [dict(row, platform='linux-x86_64') for row in matrix] + extra:
         lane, platform = item['lane'], item['platform']
+        compile_workers, compile_files = runner.campaign_compile_worker_policy(config, domain, lane)
+        compile_files = list(compile_files)
         local_files = (files if platform == 'linux-x86_64' else
                        owners.owner_modules(manifest, domain, lane, platform))
         raw = copy.deepcopy([row for row in base_rows if row['file'] in local_files])
@@ -153,7 +178,8 @@ def model(tmp_path, monkeypatch, *, owner_deselected=False, owned_lane='referenc
                 ('required-tools-before', {'platform': platform, 'bindings': []}),
                 ('required-tools-after', {'platform': platform, 'bindings': []})]:
             put(directory / (filename + '.json'), value)
-        if shared_handoff and platform == 'linux-x86_64':
+        if (shared_handoff and platform == 'linux-x86_64' or
+                cpp_policy and coverage.requires_native_inputs(domain, lane, platform=platform)):
             # Authored same-run native-input lease shape only; never a real
             # Stage1 artifact claim. The aggregate's actual verifier runs.
             state = dict(
@@ -209,7 +235,8 @@ def model(tmp_path, monkeypatch, *, owner_deselected=False, owned_lane='referenc
                                        returncode=0, raw_count=len(raw), selected_count=len(selected))]
         local = set(partition['local_nodeids'])
         selected_rows = [dict(row, selected_by_repository=row['selected_by_repository'] and row['canonical_nodeid'] in local) for row in raw]
-        batches = runner.batches(selected_rows, lane, compile_files=tuple(compile_files))
+        batches = runner.campaign_batches(selected_rows, domain, lane,
+            compile_files=tuple(compile_files), platform=platform)
         put(directory / 'batch-plan.json', [[row['canonical_nodeid'] for row in batch] for batch in batches])
         for index, batch in enumerate(batches):
             path = directory / f'batch-{index:03}'
@@ -223,7 +250,8 @@ def model(tmp_path, monkeypatch, *, owner_deselected=False, owned_lane='referenc
                 for row in batch_rows:
                     row['nodeid'] = row['canonical_nodeid'] + ('@' + row['groups'][0] if row['groups'] else '')
                 scheduled = [row['nodeid'] for row in batch_rows if row['canonical_nodeid'] in selection]
-            workers = runner.batch_workers(batch, compile_files, compile_workers)
+            workers = runner.campaign_batch_workers(batch, domain, lane, compile_files,
+                compile_workers, platform=platform)
             execution = dict(collect_only=False, workers=workers, dist='loadgroup', rows=batch_rows,
                              raw_nodeids=[row['canonical_nodeid'] for row in batch_rows], selected=scheduled)
             for worker in range(workers):
@@ -317,6 +345,30 @@ def test_compile_worker_batches_replay_their_declared_worker_count(tmp_path, mon
     assert join(data)['status'] == 'PASS'
     mutate(directory / 'receipt.json', lambda row: row.update(compile_worker_batches={'workers': 6, 'files': []}))
     assert join(data)['status'] == 'FAIL'
+
+
+def test_cpp_replay_uses_actual_campaign_reference_and_integration_policy(tmp_path, monkeypatch):
+    data = model(tmp_path, monkeypatch, cpp_policy=True)
+    result = join(data)
+    assert result['status'] == 'PASS', result
+    directories = data['directories']
+    ordinary = coverage.read(directories[('ordinary', 'linux-x86_64')] / 'receipt.json')
+    integration = coverage.read(directories[('integration', 'linux-x86_64')] / 'receipt.json')
+    reference = coverage.read(directories[('reference', 'linux-x86_64')] / 'receipt.json')
+    assert [batch['workers'] for batch in ordinary['batches']] == [6]
+    assert [batch['workers'] for batch in integration['batches']] == [2]
+    assert [batch['workers'] for batch in reference['batches']] == [2, 2]
+    assert len(reference['batches'][0]['outcomes']) == len(reference['batches'][1]['outcomes']) == 6
+    # Neither an extra inventory in a narrow reference batch nor an absent
+    # inventory in an integration-only compile batch may become a PASS.
+    reference_inventory = directories[('reference', 'linux-x86_64')] / 'batch-000/inventory/gw2.json'
+    reference_inventory.write_bytes(reference_inventory.with_name('gw0.json').read_bytes())
+    assert any('exact worker inventories required' in e for e in join(data)['errors'])
+    reference_inventory.unlink()
+    assert join(data)['status'] == 'PASS'
+    integration_inventory = directories[('integration', 'linux-x86_64')] / 'batch-000/inventory/gw1.json'
+    integration_inventory.unlink()
+    assert any('exact worker inventories required' in e for e in join(data)['errors'])
 
 
 def test_consistent_owner_deselection_remains_unresolved(tmp_path, monkeypatch):
