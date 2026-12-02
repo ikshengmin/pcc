@@ -1192,8 +1192,9 @@ def _emit_prepared_aarch64_darwin_lines(
                     if sys.implementation.name == "cpython":
                         native_sink._span_owner_transfer.flat_sequence = native_sink._owns_window_mask
                         if native_sink._span_owner_transfer.flat_sequence:
-                            from .self_backend_aarch64_host_flat_sequence import initialize_private_packed_lanes
-                            initialize_private_packed_lanes(native_sink.fragments)
+                            from .self_backend_aarch64_host_flat_sequence import initialize_private_packed_lanes, begin_private_module_ids
+                            if initialize_private_packed_lanes(native_sink.fragments):
+                                begin_private_module_ids(native_sink)
                     native_sink._peephole_boundary_retirement = _PeepholeBoundaryRetirement(native_sink.fragments)
             return _emit_prepared_aarch64_darwin_lines_active(
                 prepared,
@@ -4031,7 +4032,8 @@ def _emit_dense_indexed_function_blocks(
 
 
 if sys.implementation.name == "cpython":
-    from .self_backend_aarch64_host_flat_sequence import register_flat_methods
+    from .self_backend_aarch64_host_flat_sequence import register_flat_methods, install_private_sink_bulk
+    install_private_sink_bulk(_NativeAArch64Emission)
     register_flat_methods(_NativeAArch64Emission, (
         "__init__", "finish_optimized_instructions", "publish_fragment", "close",
         "_capture_direct_host", "_capture_line", "_capture_event", "append",

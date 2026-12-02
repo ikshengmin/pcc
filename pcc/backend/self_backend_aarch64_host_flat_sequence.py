@@ -19,10 +19,12 @@ if sys.implementation.name == "cpython":
 
     from . import BackendUnavailable
     from .arm64_encode import EncodeError
-    from .self_backend_value_arena import CompilerIntArena, CompilerRecordSpanArena
+    from . import self_backend_value_arena as _arena_module
+    from . import self_backend_aarch64_semantics as _semantic_module
+    from .self_backend_value_arena import CompilerInt4, CompilerIntArena, CompilerRecordSpanArena
     from .self_backend_aarch64_semantics import (
         AArch64InstructionSemantics,
-        OPCODE_NAMES,
+        OPCODE_NAMES, FORM_CANONICAL, TOKEN_SYMBOL,
     )
 
     _CANONICAL_METHODS = []
@@ -48,6 +50,231 @@ if sys.implementation.name == "cpython":
     def is_packed_host_lane(values):
         return (type(values) is PackedHostLane
                 and values.typecode == "q" and values.itemsize == 8)
+
+    # The packed validator bypasses record projection, so keep the exact
+    # callback authority of its scalar lane and boxed record constructor too.
+    _CANONICAL_PACKED_LANE = PackedHostLane
+    _CANONICAL_INT4 = CompilerInt4
+    register_flat_methods(sys.modules[__name__], ("is_packed_host_lane",))
+    register_flat_methods(PackedHostLane, ("__getitem__", "__len__", "typecode", "itemsize"))
+    register_flat_methods(CompilerInt4, ("__new__", "__init__", "__getattribute__"))
+    register_flat_methods(_arena_module, ("CompilerInt4",))
+
+    def _record_field_callbacks_stable(owner: object) -> bool:
+        return (getattr(owner, "__getattr__", None) is None
+                and all(name not in owner.__dict__ for name in
+                        ("first", "second", "third", "fourth")))
+
+    def _packed_projection_stable():
+        return (PackedHostLane is _CANONICAL_PACKED_LANE
+                and _record_field_callbacks_stable(_CANONICAL_INT4)
+                and _semantic_module.OPCODE_NAMES is OPCODE_NAMES
+                and _semantic_module.FORM_CANONICAL == FORM_CANONICAL
+                and _semantic_module.TOKEN_SYMBOL == TOKEN_SYMBOL
+                and flat_methods_stable())
+
+    def require_complete_packed_host(semantics, records, symbol_count, first_record, record_count):
+        # Require the exact canonical packed lane storage; public, debug,
+        # closed, malformed/custom or callback-observed lanes retain the
+        # checked projection. Validate the complete new suffix, not a cache.
+        if (type(semantics) is not AArch64InstructionSemantics or semantics.verify_each
+                or type(symbol_count) is not int or type(first_record) is not int
+                or first_record < 0 or first_record > record_count
+                or not _packed_projection_stable()):
+            return False
+        for arena in (records, semantics.headers, semantics.tokens):
+            if (type(arena) is not CompilerIntArena or arena._address != 0
+                    or arena._closed or not is_packed_host_lane(arena._values)
+                    or arena._length != len(arena._values)):
+                return False
+        encoded = records._values
+        headers = semantics.headers._values
+        tokens = semantics.tokens._values
+        token_count = semantics.tokens._length // 4
+        first = first_record * 4
+        end = record_count * 4
+        for i in range(first, end, 4):
+            opcode, form, token_first, count = headers[i], headers[i+1], headers[i+2], headers[i+3]
+            if encoded[i+1] >= 0:
+                if opcode <= 0 or opcode >= len(OPCODE_NAMES) or form != FORM_CANONICAL:
+                    raise EncodeError("AArch64 instruction provenance is unproven")
+                if token_first < 0 or count < 0 or token_first + count > token_count:
+                    raise EncodeError("AArch64 semantic operand span is invalid")
+                for pos in range(token_first * 4, (token_first + count) * 4, 4):
+                    if tokens[pos] == TOKEN_SYMBOL and tokens[pos+1] >= symbol_count:
+                        raise EncodeError("AArch64 semantic symbol ID is invalid")
+            elif opcode != 0 or form != 0 or token_first != 0 or count != 0:
+                raise EncodeError("AArch64 event record has instruction provenance")
+        semantics.complete_records = record_count
+        semantics.complete_symbols = symbol_count
+        return True
+
+    def begin_private_module_ids(sink):
+        from .self_backend_aarch64_fragments import AArch64EmissionFragments
+        from .self_backend_aarch64_darwin import _NativeAArch64Emission
+        from .self_backend_aarch64_typed_peepholes import _SpanOwnerTransfer
+        f = sink.fragments
+        p = sink._span_owner_transfer
+        if (type(sink) is not _NativeAArch64Emission or not sink.collecting_optimized
+                or not sink._owned_stack_windows or not sink._owns_window_mask
+                or type(p) is not _SpanOwnerTransfer or not p.valid or not p.flat_sequence
+                or p.owner is not f.spans or not _packed_projection_stable()
+                or type(f) is not AArch64EmissionFragments or f.closed
+                or type(f.semantics) is not AArch64InstructionSemantics or f.semantics.verify_each
+                or f.records._length != 0 or f.semantics.headers._length != 0
+                or f.semantics.tokens._length != 0 or sink.direct_index != 0
+                or sink.direct_records._length != 0 or getattr(f, "_private_module_ids", None) is not None
+                or type(f.spans) is not CompilerRecordSpanArena
+                or f.spans.length(sink.module_span) != 0):
+            return False
+        for a in (f.records, f.semantics.headers, f.semantics.tokens):
+            if (type(a) is not CompilerIntArena or a._address != 0 or a._closed
+                    or not is_packed_host_lane(a._values) or len(a._values) != 0):
+                return False
+        f._private_module_span = sink.module_span
+        f._private_module_ids = []
+        return True
+
+    def _same_host_object(left: object, right: object) -> bool:
+        return left is right
+
+    def append_private_module_record(fragments, record):
+        # Same transaction as _append_record, with the validated private ID
+        # tape standing in for the one empty module root until its commit.
+        old_records = fragments.records._length
+        record_id = old_records // 4
+        added_header = False
+        semantics = fragments.semantics
+        if semantics is not None:
+            if semantics.headers._length == old_records:
+                semantics.append_unproven()
+                added_header = True
+            elif semantics.headers._length != old_records + 4:
+                raise EncodeError("AArch64 provenance record IDs do not match encoded records")
+        try:
+            fragments.records.append4(record.first, record.second, record.third, record.fourth)
+            fragments._private_module_ids.append(record_id)
+        except Exception:
+            fragments.records.truncate(old_records)
+            if semantics is not None and added_header:
+                semantics.headers.truncate(old_records)
+            raise
+
+    def publish_private_module_fragment(sink, fragment):
+        from .self_backend_aarch64_fragments import EMISSION_RECORD_MEMORY_PAIR_BARRIER
+        from .self_backend_aarch64_darwin import advance_aarch64_memory_pair_barrier
+        f = sink.fragments
+        f.start_cursor(fragment)
+        record_id = f.next_record_id()
+        selected = []
+        while record_id >= 0:
+            if record_id >= len(f.records) // 4:
+                raise BackendUnavailable("emission fragment record ID is invalid")
+            record = f.records.get4_unchecked(record_id)
+            if record.second == EMISSION_RECORD_MEMORY_PAIR_BARRIER:
+                sink.barrier_depth = advance_aarch64_memory_pair_barrier(sink.barrier_depth, record.first == 1)
+            selected.append(record_id)
+            record_id = f.next_record_id()
+        f._private_module_ids.extend(selected)
+
+    def commit_private_module_ids(sink):
+        f = sink.fragments
+        ids = getattr(f, "_private_module_ids", None)
+        if ids is None:
+            return
+        p = sink._span_owner_transfer
+        if (not _same_host_object(f._private_module_span, sink.module_span) or type(ids) is not list
+                or p is None or not p.valid or p.owner is not f.spans
+                or f.spans.length(sink.module_span) != 0 or not _packed_projection_stable()):
+            raise BackendUnavailable("private module ID owner changed")
+        if (sink.direct_index != 0 or sink.direct_records._length != 0
+                or sink.direct_semantics.headers._length != 0):
+            raise BackendUnavailable("private module IDs have pending direct records")
+        f.spans.append_id_list(sink.module_span, ids)
+        f._private_module_ids = None
+        f._private_module_span = None
+
+    def install_private_fragment_bulk(fragments_class, semantics_class):
+        # Install only in CPython's existing module-initialization guard. PCC1
+        # keeps its original methods, including hot record appends, without a
+        # runtime implementation-name test in those methods.
+        original_append = fragments_class._append_record
+        original_reset = fragments_class.reset
+        original_close = fragments_class.close
+        original_complete = semantics_class.require_complete
+
+        def append_record(self, fragment, record):
+            if (type(self) is fragments_class and getattr(self, "_private_module_ids", None) is not None
+                    and _same_host_object(fragment, self._private_module_span)):
+                self._require_open()
+                append_private_module_record(self, record)
+                return
+            original_append(self, fragment, record)
+
+        def reset(self):
+            if getattr(self, "_private_module_ids", None) is not None:
+                self._require_open()
+                raise RuntimeError("private module capture is active")
+            original_reset(self)
+
+        def close(self):
+            try:
+                original_close(self)
+            finally:
+                if getattr(self, "_private_module_ids", None) is not None:
+                    self._private_module_ids = None
+                    self._private_module_span = None
+
+        def require_complete(self, records, symbol_count):
+            if (type(self) is not semantics_class or self.verify_each
+                    or type(symbol_count) is not int
+                    or type(self.complete_records) is not int or type(self.complete_symbols) is not int
+                    or type(self.tokens) is not CompilerIntArena
+                    or type(self.tokens._values) is not _CANONICAL_PACKED_LANE
+                    or not _packed_projection_stable()):
+                return original_complete(self, records, symbol_count)
+            for arena in (records, self.headers, self.tokens):
+                if (type(arena) is not CompilerIntArena or arena._address != 0
+                        or arena._closed or type(arena._values) is not _CANONICAL_PACKED_LANE
+                        or type(arena._length) is not int):
+                    return original_complete(self, records, symbol_count)
+            if self.closed:
+                raise RuntimeError("AArch64 instruction semantics are closed")
+            if (len(records) % 4 or len(self.tokens) % 4
+                    or len(self.headers) != len(records) or symbol_count < 0):
+                raise EncodeError("AArch64 provenance record IDs do not match encoded records")
+            record_count = len(records) // 4
+            record_id = 0
+            if self.complete_records <= record_count and symbol_count >= self.complete_symbols:
+                record_id = self.complete_records
+            if require_complete_packed_host(self, records, symbol_count, record_id, record_count):
+                return
+            return original_complete(self, records, symbol_count)
+
+        # Register the installed methods as canonical at the caller, after
+        # installation. Observers replacing any checked callback revoke the
+        # fast route, just as with the other flat-owner paths.
+        fragments_class._append_record = append_record
+        fragments_class.reset = reset
+        fragments_class.close = close
+        semantics_class.require_complete = require_complete
+
+    def install_private_sink_bulk(sink_class):
+        original_finish = sink_class.finish_optimized_instructions
+        original_publish = sink_class.publish_fragment
+
+        def finish(self, metadata_labels, cold_fallthrough_edges, phase_timing=None):
+            commit_private_module_ids(self)
+            return original_finish(self, metadata_labels, cold_fallthrough_edges, phase_timing)
+
+        def publish(self, fragment):
+            if self.collecting_optimized and getattr(self.fragments, "_private_module_ids", None) is not None:
+                publish_private_module_fragment(self, fragment)
+                return
+            return original_publish(self, fragment)
+
+        sink_class.finish_optimized_instructions = finish
+        sink_class.publish_fragment = publish
 
     def initialize_private_packed_lanes(fragments):
         # Only the fresh source-owned factory invokes this. Empty lists have

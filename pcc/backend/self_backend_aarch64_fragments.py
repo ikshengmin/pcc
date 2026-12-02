@@ -496,7 +496,8 @@ class AArch64EmissionFragments:
 
 
 if sys.implementation.name == "cpython":
-    from .self_backend_aarch64_host_flat_sequence import register_flat_methods
+    from .self_backend_aarch64_host_flat_sequence import register_flat_methods, install_private_fragment_bulk
+    install_private_fragment_bulk(AArch64EmissionFragments, AArch64InstructionSemantics)
     register_flat_methods(AArch64EmissionFragments, (
         "copy_record_ids", "new_fragment", "extend_fragment", "drop_fallthrough_branches",
         "_append_record", "_require_open", "close",
@@ -505,7 +506,10 @@ if sys.implementation.name == "cpython":
         "__init__", "__len__", "append", "append4", "extend_list", "get_unchecked",
         "get4_unchecked", "extend_from", "truncate", "close",
     ))
-    register_flat_methods(CompilerRecordSpanArena, ("length", "copy_ids", "append", "append_ids", "_root"))
+    register_flat_methods(CompilerRecordSpanArena, (
+        "length", "copy_ids", "append", "append_ids", "append_id_list", "_publish_run",
+        "extend", "start_cursor", "next_record", "_root",
+    ))
     register_flat_methods(AArch64InstructionSemantics, (
         "require_complete", "append_header", "append_token", "append_unproven",
         "require_header", "_validate_tokens",
