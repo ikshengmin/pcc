@@ -9,6 +9,7 @@ guard. The ordinary Stage1 bundle is never rebuilt or relabeled as pressure.
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import hashlib
 import json
 import os
@@ -132,19 +133,29 @@ def run_guarded(directory, marker, env, platform_id, *, partition="all", timeout
     command = execution_command(directory, marker, partition)
     if platform_id == "windows-x86_64":
         from scripts.platform_process_watchdog import run
+        from scripts.ci_windows_test_temp import TEMP_ENV, owner
+        require(TEMP_ENV not in env, "refuse inherited Windows fixture owner")
+        fixture_owner = (nullcontext(command) if partition == "bootstrap" else
+                         owner(directory, "remainder" if partition == "remainder" else "marker", command))
         record = {"guard": "platform_process_watchdog.run", "status": "RUNNING",
                   "requested_rss_limit": 17179869184, "requested_timeout": timeout,
                   "outer_performance_lock": False}
         save(directory / "result.json", record)
         started = time.monotonic()
         try:
-            result = run(command, cwd=ROOT,
-                         env=dict(env, PCC_WORKER_TREE_BUDGET_BYTES="17179869184"),
-                         log_path=directory / "target.stdout", timeout=timeout,
-                         rss_limit=17179869184)
-            require(result["command"] == command
-                    and 0 <= result["peak_tree_rss"] <= 17179869184,
-                    "Windows guard command or tree budget differs")
+            with fixture_owner as actual:
+                if actual != command:
+                    # Keep the original argv field for existing receipt readers;
+                    # expose the exact Job command independently before admission.
+                    save(directory / "command.json", {"argv": command, "original_argv": command,
+                          "guarded_argv": actual, "timeout": timeout, "outer_performance_lock": False})
+                result = run(actual, cwd=ROOT,
+                             env=dict(env, PCC_WORKER_TREE_BUDGET_BYTES="17179869184"),
+                             log_path=directory / "target.stdout", timeout=timeout,
+                             rss_limit=17179869184)
+                require(result["command"] == actual
+                        and 0 <= result["peak_tree_rss"] <= 17179869184,
+                        "Windows guard command or tree budget differs")
             record.update(result, status="COMPLETE", returncode=0,
                           return_contract="normal return after child exit 0 and Job cleanup/final wait")
         except BaseException as error:
@@ -342,7 +353,23 @@ def pressure_build_environment(env):
     return value
 
 
-def verify_pressure_routing(path, compiler, runtime):
+def pressure_test_command(directory):
+    from scripts.ci_windows_test_temp import phase_command
+    return phase_command(marker_command(directory, "integration", runtime_phase="pressure"), "pressure")
+
+
+def pressure_fixture_root(directory, command):
+    # Use the actual owner's command, not any path reported by the compiler.
+    # The inner pressure controller and the in-guard remainder recheck must
+    # derive the same root from the active fixture capability context.
+    require(command == pressure_test_command(directory) and command.count("--basetemp") == 1,
+            "pressure fixture command differs from its active owner")
+    root = Path(command[command.index("--basetemp") + 1])
+    require(root.is_absolute(), "pressure fixture root must be absolute")
+    return root
+
+
+def verify_pressure_routing(path, compiler, runtime, *, fixture_root=None):
     """Require the fixture's one real native compile, not merely an attempt."""
     from tests.python.test_gc_pressure_native import PROGRAM
 
@@ -364,7 +391,7 @@ def verify_pressure_routing(path, compiler, runtime):
     require(inputs["compiler"] == {"path": str(compiler.resolve(strict=True)), "sha256": digest(compiler)}
             and inputs["runtime"] == {"path": str(runtime.resolve(strict=True)), "sha256": digest(runtime)},
             "pressure compiler or archive bytes differ")
-    root = (path.parent / "tmp").resolve(strict=True)
+    root = (path.parent / "tmp" if fixture_root is None else fixture_root).resolve(strict=True)
     output = complete["output"]
     require(attempt["output_path"] == complete["output_path"] == output["path"],
             "pressure output identity differs")
@@ -422,8 +449,13 @@ def execute_pressure_phase(directory):
             command = [sys.executable, "-m", "pcc.frontends.python.owned_runtime_build",
                        "--runtime-dir", str(ROOT / "pcc/runtime"), "--target", manifest["target"],
                        "--output", str(runtime)]
+            from scripts.ci_windows_test_temp import TEMP_ENV
+            tests = pressure_test_command(directory)
+            fixture_root = pressure_fixture_root(directory, tests)
+            tests_env = dict(os.environ)
+            tests_env.pop(TEMP_ENV, None)
             save(directory / "command.json", {"build": command,
-                 "tests": marker_command(directory, "integration", runtime_phase="pressure"),
+                 "tests": tests,
                  "budget": "inside the original integration guard; no fresh allowance"})
             receipt["build"] = "RUNNING"
             save(directory / "receipt.json", receipt)
@@ -434,12 +466,12 @@ def execute_pressure_phase(directory):
                 runtime, Path(str(runtime) + ".provenance.json"), Path(str(runtime) + ".capi_syms"))}
             receipt.update(build="PASS", archive_files=files, provenance=provenance, tests="RUNNING")
             save(directory / "receipt.json", receipt)
-            subprocess.run(marker_command(directory, "integration", runtime_phase="pressure"),
-                           cwd=ROOT, env=dict(os.environ), check=True)
+            subprocess.run(tests, cwd=ROOT, env=tests_env, check=True)
             summary = summarize(directory, "integration", runtime_phase="pressure")
             require(summary["status"] == "PASS" and summary["selected_count"] == 6,
                     "pressure cases missing, gated, skipped or xfailed")
-            routing = verify_pressure_routing(directory / "pcc1-routing.jsonl", compiler, runtime)
+            routing = verify_pressure_routing(directory / "pcc1-routing.jsonl", compiler, runtime,
+                                              fixture_root=fixture_root)
             _verified_test_runtime_archive(runtime, threads=True)
             require(all(digest(path) == value for path, value in files.items()),
                     "pressure archive bytes changed during tests")
@@ -490,12 +522,15 @@ def summarize_runtime_phases(directory):
             os.environ.pop("PCC_RUNTIME_GC_STRESS_EVERY", None)
         else:
             os.environ["PCC_RUNTIME_GC_STRESS_EVERY"] = previous
+    pressure_directory = directory / "pressure"
+    pressure_command = json.loads((pressure_directory / "command.json").read_text())["tests"]
+    fixture_root = pressure_fixture_root(pressure_directory, pressure_command)
     require(archive == runtime.resolve(strict=True) and receipt["provenance"] == provenance
             and provenance == json.loads(paths[1].read_text())
             and receipt["provenance"]["target_triple"] == manifest["target"]
             and receipt["interval"] == 3
             and receipt["routing"] == verify_pressure_routing(
-                directory / "pressure/pcc1-routing.jsonl", compiler, runtime),
+                directory / "pressure/pcc1-routing.jsonl", compiler, runtime, fixture_root=fixture_root),
             "pressure provenance or native routing evidence changed")
     combined = combine_runtime_inventory(
         json.loads((directory / "ordinary/inventory-gw0.json").read_text()),
@@ -609,8 +644,10 @@ def execute_runtime_phases(directory):
         save(directory / "receipt.json", receipt)
         ordinary_env.update(PCC_MARKER_RUNTIME_PHASE="ordinary", PCC_MARKER_REPORT_DIR=str(ordinary_dir),
                             PCC_TEST_COMPILER_LOG=str(ordinary_dir / "pcc1-routing.jsonl"))
-        subprocess.run(marker_command(ordinary_dir, "integration", "remainder", "ordinary"),
-                       cwd=ROOT, env=ordinary_env, check=True)
+        from scripts.ci_windows_test_temp import TEMP_ENV, phase_command
+        command = phase_command(marker_command(ordinary_dir, "integration", "remainder", "ordinary"), "ordinary")
+        ordinary_env.pop(TEMP_ENV, None)
+        subprocess.run(command, cwd=ROOT, env=ordinary_env, check=True)
         receipt.update(summarize_runtime_phases(directory), ordinary="PASS")
         receipt["proof_files"] = runtime_proof_files(directory)
     except BaseException as error:

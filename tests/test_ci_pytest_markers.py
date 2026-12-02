@@ -565,7 +565,10 @@ def test_platform_watchdogs_keep_original_limits_and_propagate_failure(tmp_path,
             assert command[command.index('--max-tree-rss-bytes') + 1] == '17179869184'
     with pytest.raises(ValueError, match='Job Object'):
         gate.watchdog_command(tmp_path, 'integration', 'windows-x86_64')
-    from scripts import platform_process_watchdog
+    from scripts import platform_process_watchdog, ci_windows_test_temp
+    # This test isolates the existing watchdog contract. The independent
+    # owner test below checks the guarded capability wrapper and retention.
+    monkeypatch.setattr(ci_windows_test_temp, "owner", lambda directory, policy, command: nullcontext(["guarded-owner", *command]))
     calls = []
     def windows_guard(command, **options):
         calls.append((command, options))
@@ -575,13 +578,19 @@ def test_platform_watchdogs_keep_original_limits_and_propagate_failure(tmp_path,
     monkeypatch.setattr(platform_process_watchdog, 'run', windows_guard)
     gate.run_guarded(tmp_path, 'integration', {}, 'windows-x86_64')
     assert len(calls) == 1
-    assert json.loads((tmp_path / 'result.json').read_text())['status'] == 'COMPLETE'
+    result = json.loads((tmp_path / 'result.json').read_text())
+    original = gate.execution_command(tmp_path, 'integration')
+    command = json.loads((tmp_path / 'command.json').read_text())
+    assert command == {'argv': original, 'original_argv': original, 'guarded_argv': ['guarded-owner', *original],
+                       'timeout': 1800, 'outer_performance_lock': False}
+    assert result['status'] == 'COMPLETE' and result['command'] == command['guarded_argv']
     def timeout(*args, **kwargs):
         raise TimeoutError('native Job timeout')
     monkeypatch.setattr(platform_process_watchdog, 'run', timeout)
     with pytest.raises(TimeoutError):
         gate.run_guarded(tmp_path, 'integration', {}, 'windows-x86_64')
     assert json.loads((tmp_path / 'result.json').read_text())['status'] == 'FAIL'
+    assert json.loads((tmp_path / 'command.json').read_text()) == command
 
 
 @pytest.mark.xdist_group(name="ci_marker_pytest_fixtures")
@@ -830,3 +839,215 @@ def test_marker_platform_compiler_uses_only_admitted_bundle(tmp_path, monkeypatc
     else:
         assert gate.run(args)['status'] == 'PASS'
         assert len(admitted) == len(executions) == 1
+
+
+@pytest.mark.parametrize("policy", ("marker", "remainder", "prior"))
+def test_windows_fixture_owner_wraps_original_command_and_retains_exact_reports(tmp_path, monkeypatch, policy):
+    from scripts import ci_windows_test_temp as owner
+    import tempfile
+    work = tmp_path / "work"
+    work.mkdir()
+    system = tmp_path / "system-temp"
+    system.mkdir()
+    real = tempfile.TemporaryDirectory
+    monkeypatch.setattr(owner.tempfile, "TemporaryDirectory", lambda **kwargs: real(dir=system, **kwargs))
+    command = [sys.executable, "-m", "pytest", "--basetemp", str(work / "tmp"), "-m", "not integration"]
+    if policy == "remainder":
+        command = [sys.executable, "marker-controller.py", "--runtime-phases", str(work)]
+    with owner.owner(work, policy, command) as actual:
+        assert actual[0] == sys.executable and actual[2] == policy and actual[5] == "--"
+        root = Path(actual[3]); assert root.parent == system
+        report = Path(actual[4]); report.parent.mkdir()
+        report.write_text(json.dumps({"status": "PASS", "policy": policy, "scopes": list(owner.SCOPES[policy])}))
+        for scope in owner.SCOPES[policy]:
+            if policy == "remainder":
+                (work / scope).mkdir()
+            base = root / scope / "tmp" / "sub"
+            base.mkdir(parents=True)
+            (base / "result.json").write_text("retained proof")
+            (base / "program.exe").write_bytes(b"not retained")
+        if policy != "remainder":
+            assert actual[6:][actual[6:].index("--basetemp") + 1] == str(root / "single/tmp")
+        else:
+            assert actual[6:] == command
+    assert not root.exists()
+    for scope in owner.SCOPES[policy]:
+        target = work / ("tests" if policy == "prior" else "tmp" if policy == "marker" else scope + "/tmp")
+        assert (target / "sub/result.json").read_text() == "retained proof"
+        assert not (target / "sub/program.exe").exists()
+    retained = json.loads((work / "windows-test-temp/result.json").read_text())
+    assert retained["original_command"] == command and retained["guarded_command"] == actual
+
+
+def test_windows_fixture_owner_missing_capability_proof_fails_closed(tmp_path):
+    from scripts import ci_windows_test_temp as owner
+    command = [sys.executable, "-m", "pytest", "--basetemp", str(tmp_path / "tmp")]
+    with pytest.raises(FileNotFoundError):
+        with owner.owner(tmp_path, "marker", command):
+            pass
+
+
+def test_windows_fixture_owner_guard_failure_is_not_replaced_by_retention(tmp_path, monkeypatch):
+    from scripts import ci_windows_test_temp as owner
+    command = [sys.executable, "-m", "pytest", "--basetemp", str(tmp_path / "tmp")]
+    def fail(*args):
+        raise ValueError("retention failed")
+    monkeypatch.setattr(owner, "_copy_receipts", fail)
+    with pytest.raises(TimeoutError, match="original guard") as error:
+        with owner.owner(tmp_path, "marker", command):
+            raise TimeoutError("original guard")
+    assert "retention failed" in error.value.__notes__[0]
+
+
+@pytest.mark.parametrize("external", (False, True))
+def test_pressure_routing_binds_live_exact_fixture_root(tmp_path, monkeypatch, external):
+    from scripts import ci_windows_test_temp as owner
+    from tests.python.test_gc_pressure_native import PROGRAM
+    reports = tmp_path / "report/pressure"
+    reports.mkdir(parents=True)
+    system = tmp_path / "system-owner"
+    root = system / "pressure/tmp" if external else reports / "tmp"
+    fixture = root / "worker-fixture"
+    fixture.mkdir(parents=True)
+    if external:
+        monkeypatch.setenv(owner.TEMP_ENV, str(system))
+        monkeypatch.setattr(owner, "sys", type("Platform", (), {"platform": "win32"}))
+        assert not (reports / "tmp").exists()
+    else:
+        monkeypatch.delenv(owner.TEMP_ENV, raising=False)
+    command = gate.pressure_test_command(reports)
+    assert gate.pressure_fixture_root(reports, command) == root
+    wrong_command = list(command)
+    wrong_command[wrong_command.index("--basetemp") + 1] = str(tmp_path / "wrong")
+    with pytest.raises(ValueError, match="active owner"):
+        gate.pressure_fixture_root(reports, wrong_command)
+    compiler, runtime = reports / "compiler", reports / "runtime.a"
+    source, helper, output = fixture / "pressure.py", fixture / "guards.o", fixture / "pressure"
+    for item, value in ((compiler, b"compiler"), (runtime, b"runtime"),
+                        (source, PROGRAM.encode()), (helper, b"guard object"), (output, b"output")):
+        item.write_bytes(value)
+    def identity(path):
+        return {"path": str(path.resolve()), "sha256": gate.digest(path)}
+    inputs = {"compiler": identity(compiler), "runtime": identity(runtime),
+              "source": identity(source), "objects": [identity(helper)]}
+    common = {"invocation": "one", "route": "native", "kind": "compile_python",
+              "compiler": str(compiler), "runtime_archive": str(runtime),
+              "test": gate.PRESSURE_MODULE + "::test_pressure_model", "inputs": inputs,
+              "output_path": str(output.resolve())}
+    log = reports / "pcc1-routing.jsonl"
+    rows = [dict(common, event="attempt"), dict(common, event="complete", outcome="passed",
+              returncode=0, inputs_after=inputs, output=identity(output))]
+    log.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    assert gate.verify_pressure_routing(log, compiler, runtime, fixture_root=root) == {
+        "status": "PASS", "log_sha256": gate.digest(log), "native_compiles": 1}
+    if not external:
+        assert gate.verify_pressure_routing(log, compiler, runtime)["status"] == "PASS"
+    wrong = tmp_path / "wrong"
+    wrong.mkdir()
+    with pytest.raises(ValueError, match="escapes its fixture directory"):
+        gate.verify_pressure_routing(log, compiler, runtime, fixture_root=wrong)
+    helper.write_bytes(b"changed")
+    with pytest.raises(ValueError, match="bytes changed"):
+        gate.verify_pressure_routing(log, compiler, runtime, fixture_root=root)
+
+
+def test_windows_capability_probe_preserves_original_publication_error(tmp_path, monkeypatch):
+    from scripts import ci_windows_test_temp as owner
+    from pcc.frontends.python import worker_resource_host_windows as production
+    primary = OSError(50, "actual publisher error")
+    monkeypatch.setattr(production, "open_worker_resource", lambda path: open(path, encoding="utf-8"))
+    def failed_publish(*paths):
+        raise primary
+    monkeypatch.setattr(production, "replace_worker_resource", failed_publish)
+    original = Path.unlink
+    def cleanup(path, *args, **kwargs):
+        if path.name == "positive-held-reader.json":
+            raise PermissionError("probe cleanup failure")
+        return original(path, *args, **kwargs)
+    monkeypatch.setattr(Path, "unlink", cleanup)
+    with pytest.raises(OSError) as caught:
+        owner._probe(tmp_path)
+    assert caught.value is primary
+    assert any("probe cleanup failure" in note for note in primary.__notes__)
+    assert not (tmp_path / "positive-held-reader.json.tmp").exists()
+
+
+def test_windows_fixture_owner_temp_cleanup_preserves_guard_timeout(tmp_path, monkeypatch):
+    from scripts import ci_windows_test_temp as owner
+    system = tmp_path / "system"
+    system.mkdir()
+    class Temp:
+        name = str(system)
+        def cleanup(self):
+            raise PermissionError("temp cleanup failed")
+    monkeypatch.setattr(owner.tempfile, "TemporaryDirectory", lambda **kwargs: Temp())
+    command = [sys.executable, "-m", "pytest", "--basetemp", str(tmp_path / "tmp")]
+    primary = TimeoutError("first guard timeout")
+    with pytest.raises(TimeoutError) as caught:
+        with owner.owner(tmp_path, "marker", command):
+            raise primary
+    assert caught.value is primary
+    assert any("temp cleanup failed" in note for note in primary.__notes__)
+
+
+def test_windows_capability_partial_receipt_failure_preserves_first_error(tmp_path, monkeypatch):
+    from scripts import ci_windows_test_temp as owner
+    from types import SimpleNamespace
+    root = tmp_path / "owner"
+    root.mkdir()
+    receipt = tmp_path / "receipt.json"
+    primary = OSError("first capability receipt error")
+    monkeypatch.setattr(owner, "sys", SimpleNamespace(platform="win32", executable=sys.executable))
+    monkeypatch.delenv(owner.TEMP_ENV, raising=False)
+    monkeypatch.setattr(owner, "_probe", lambda path: None)
+    def broken_json(path, value):
+        if value["status"] == "PASS":
+            path.write_text("partial")
+            raise primary
+        raise FileExistsError("secondary receipt error")
+    monkeypatch.setattr(owner, "_json", broken_json)
+    def forbidden(*args, **kwargs):
+        raise AssertionError("unproven fixture command ran")
+    monkeypatch.setattr(owner.subprocess, "run", forbidden)
+    command = ["marker", str(root), str(receipt), "--", sys.executable, "-m", "pytest",
+               "--basetemp", str(root / "single/tmp")]
+    with pytest.raises(OSError) as caught:
+        owner.main(command)
+    assert caught.value is primary and receipt.read_text() == "partial"
+    assert any("secondary receipt error" in note for note in primary.__notes__)
+
+
+def test_windows_fixture_receipt_allowlist_matches_declared_upload_contract():
+    from scripts import ci_windows_test_temp as owner
+    for name in ("a.json", "a.jsonl", "a.log", "a.stdout", "a.stderr", "a.tsv", "a.xml"):
+        assert owner._retained(Path(name), "prior")
+    assert not owner._retained(Path("unrelated.txt"), "prior")
+    for name in ("target.stdout", "target.stderr", "worker.resources.jsonl", "worker.windows-job.json",
+                 "inventory-gw0.json", "configuration.json", "weakset-owners/proof.txt"):
+        assert owner._retained(Path(name), "marker")
+    assert not owner._retained(Path("unrelated.txt"), "marker")
+    assert not owner._retained(Path("unrelated.stdout"), "marker")
+
+
+@pytest.mark.parametrize("ancestor", ("root", "scope"))
+def test_windows_fixture_retention_refuses_reparse_ancestor_before_copy(tmp_path, monkeypatch, ancestor):
+    from scripts import ci_windows_test_temp as owner
+    from types import SimpleNamespace
+    import stat
+    root = tmp_path / "owner"
+    scope = root / "single"
+    source = scope / "tmp"
+    source.mkdir(parents=True)
+    (source / "result.json").write_text("declared report")
+    target = tmp_path / "reported"
+    modified = root if ancestor == "root" else scope
+    original = Path.lstat
+    def lstat(path, *args, **kwargs):
+        if path == modified:
+            # A directory reparse (e.g. junction) is not necessarily S_ISLNK.
+            return SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=0x400)
+        return original(path, *args, **kwargs)
+    monkeypatch.setattr(Path, "lstat", lstat)
+    with pytest.raises(ValueError, match="reparse"):
+        owner._copy_receipts(source, target, "marker")
+    assert not target.exists()

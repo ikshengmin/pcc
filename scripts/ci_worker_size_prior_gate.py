@@ -405,7 +405,7 @@ def source_identity():
                            "tests/strict_exception_oracle.py", "tests/fixtures/strict_stackmap_catch.ll",
                            "tests/owned_ir_validation.py",
                            "tests/python/codegen_body_model.py",
-                           "tests/fixtures/native/worker_size_priors.py", "conftest.py")}
+                           "tests/fixtures/native/worker_size_priors.py", "conftest.py", "scripts/ci_windows_test_temp.py")}
     value["python"] = {"executable": sys.executable, "sha256": sha(sys.executable),
                        "version": sys.version}
     return value
@@ -585,7 +585,15 @@ def run_pytest(out, name, nodes, env, *, integration=False, counts=None, timeout
     directory = out / name
     if name == "default-xdist":
         assert not integration and nodes == HOST_FILES and counts == HOST_COUNTS
-        guarded(pytest_command(directory, nodes, collection_witness=True), directory, timeout, env)
+        command = pytest_command(directory, nodes, collection_witness=True)
+        if sys.platform == "win32":
+            from scripts.ci_windows_test_temp import TEMP_ENV, owner
+            if TEMP_ENV in env:
+                raise ValueError("refuse inherited Windows fixture owner")
+            with owner(directory, "prior", command) as actual:
+                guarded(actual, directory, timeout, env)
+        else:
+            guarded(command, directory, timeout, env)
         return verify_pytest(directory, nodes, counts, collection_witness=True)
     guarded(pytest_command(directory, nodes, integration), directory, timeout, env)
     return verify_pytest(directory, nodes, counts)

@@ -4539,3 +4539,30 @@ class _ClassificationProof:
     assert all(not isinstance(node, (ast.Import, ast.ImportFrom))
                or not any(alias.name in ("cProfile", "profile", "subprocess", "ctypes")
                           for alias in node.names) for node in ast.walk(observation))
+
+
+def test_windows_default_prior_uses_guarded_fixture_owner_without_changing_inventory(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from scripts import ci_windows_test_temp
+    events = []
+    original = gate.pytest_command(tmp_path / "default-xdist", gate.HOST_FILES, collection_witness=True)
+    monkeypatch.setattr(gate, "sys", SimpleNamespace(platform="win32", executable=original[0]))
+    @contextmanager
+    def owner(directory, policy, command):
+        assert directory == tmp_path / "default-xdist" and policy == "prior" and command == original
+        events.append("enter")
+        yield ["guarded-owner", *command]
+        events.append("retained")
+    def guarded(command, directory, timeout, env):
+        assert command == ["guarded-owner", *original]
+        assert directory == tmp_path / "default-xdist" and timeout == 300 and env == {}
+        events.append("guard")
+    def verify(directory, nodes, counts, *, collection_witness=False):
+        assert directory == tmp_path / "default-xdist" and nodes == gate.HOST_FILES
+        assert counts == gate.HOST_COUNTS and collection_witness
+        assert events == ["enter", "guard", "retained"]
+        return nodes
+    monkeypatch.setattr(ci_windows_test_temp, "owner", owner)
+    monkeypatch.setattr(gate, "guarded", guarded)
+    monkeypatch.setattr(gate, "verify_pytest", verify)
+    assert gate.run_pytest(tmp_path, "default-xdist", gate.HOST_FILES, {}, counts=gate.HOST_COUNTS) == gate.HOST_FILES
