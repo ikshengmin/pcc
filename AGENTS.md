@@ -30,38 +30,41 @@ over any procedure in this file, including its gates and checks.
    sibling repositories track work; dated handoffs and retired goal documents
    are not task queues. Preserve unfinished scope when handling a short subtask.
    Resume parent work after the subtask unless the user stops or replaces it.
-   Record new actionable work in the relevant issue. Keep [current status](docs/status.md)
-   up to date with source identity, unfinished goals, blockers and repro commands.
-   Keep raw logs, detailed receipts, recovery materials and credentials outside
-   Git. Fixed source-oriented entrypoints contain public source/test identities,
-   result boundaries and reproducible commands, never machine-specific recovery
-   paths or rejected payloads. Do not create another dated in-repository handoff.
+   Track a fix, its acceptance test and its blocker in the owning issue.
+   Update [current status](docs/status.md) only when the priority, acceptance
+   target or shared blocker changes. Link to the failing job or test once.
+   Keep run histories, manifests, checksums and raw logs with their producers.
 
 ## Continuing on "推进"
 
-A maintainer message that is only "推进" (Chinese for "advance"), "continue"
-or "proceed" means: do one round from the
-[work order](docs/status.md#work-order) without asking. This applies to every
-agent, Codex or Claude, on Linux or macOS, including a fresh session and
-several agents at once. One round is one unit: claim it there first through
-Git as the work order's claim rules say (the claim holds only once its push
-succeeds), carry it under this file's rules until it is validated and pushed
-or blocked with its reason recorded, rewrite the item's "Next", release the
-claim, report and stop. The same message followed by a target (an item
-number, issue or project, for example "advance 3") does one round on that
-target instead of the queue order; see the work order. Skip units this
-host cannot execute or that wait on the maintainer, and name them. Each concurrent agent works in its own
-worktree or clone. A continuous agent, including one running around the
-clock, repeats rounds one at a time under the work order's renewal,
-circuit-breaker and waiting-list rules; questions for the maintainer go to
-that waiting list, never into an idle wait. Maintainer decision of 2026-11-22: "推进" authorizes the
-claim, result and release commits and their push to `shenming/master` under
-the collaboration rule below. Full-suite runs, bootstrap runs and deletions
-still need the maintainer's explicit OK, except the checkpoint validation
-dispatch that the work order's checkpoint rule schedules, which the
-maintainer approved on 2026-11-22. Agents change this section and the work
-order's rules only on the maintainer's instruction; a proposed change goes
-to the work order's waiting list.
+A bare "推进", "continue" or "proceed" authorizes one round from the
+[work order](docs/status.md#work-order), including issue assignment and
+publication of the result to `shenming/master` under the collaboration rules
+below. A named item, issue or project selects that target. If the target has
+no executable unit, report its blocker and stop. Parallel agents use separate
+worktrees and choose issues with disjoint files. Heavy jobs share the existing
+performance lock.
+
+Choose one issue with an observable acceptance outcome. Use its GitHub
+assignee to claim it. Check ownership before work and publication, and release
+your assignment when the fix lands or the blocker is recorded. Claim, renewal
+and release require zero Git commits. For sessions sharing a GitHub login,
+the launcher gives each session a distinct issue before it starts.
+
+A round delivers a code change toward that outcome with the applicable
+validation, or records one concrete blocker, what would unblock it, and the
+next executable step on the issue. Diagnosis or evidence collection belongs
+to the fix it enables. Reuse the existing job or test link. A receipt audit,
+priority shuffle, renewed claim or handoff alone does not count as a round.
+An explicit maintainer request for documentation or diagnosis keeps its
+requested scope.
+
+Report and stop after one round. A continuous agent may take its next issue
+after release. After two rounds blocked on the same cause, leave that issue
+for the needed decision or changed prerequisite. After three consecutive
+blocked rounds, stop. The checkpoint dispatch in the work order retains its
+existing approval. Full-suite and bootstrap runs, deletions and changes to
+these rules still require explicit maintainer direction.
 
 This mechanism is provisional. It was set up while pcc changes every round.
 Once the self-host fixed point meets its completion bar (Stage2 and Stage3
