@@ -245,9 +245,34 @@ def test_marker_go_reference_cache_is_fresh_absolute_and_worker_local(tmp_path, 
     second = gate._marker_go_reference_cache(tmp_path, "gw1")
     assert first == tmp_path / "go-reference-cache/gw0"
     assert second == tmp_path / "go-reference-cache/gw1"
-    assert first.is_absolute() and first.is_dir() and second.is_dir()
+    assert first.is_absolute() and second.is_absolute()
+    assert not (tmp_path / "go-reference-cache").exists()
+    from tests.go.reference_build_cache import reference_build_slot
+    with reference_build_slot(str(first)):
+        assert first.is_dir() and (first / ".pcc-reference-build.lock").is_file()
+        assert not second.exists()
+    with reference_build_slot(str(first)):
+        assert first.is_dir()  # Repeated oracle work by the same owner is valid.
     with pytest.raises(FileExistsError):
         gate._marker_go_reference_cache(tmp_path, "gw0")
+    with reference_build_slot(str(second)):
+        assert second.is_dir() and (second / ".pcc-reference-build.lock").is_file()
+    invalid = tmp_path / "invalid"
+    invalid.mkdir()
+    (invalid / "go-reference-cache").write_text("not a directory")
+    with pytest.raises(ValueError, match="invalid Go reference cache root"):
+        gate._marker_go_reference_cache(invalid, "gw0")
+    if os.name != "nt":  # Symlink creation may require Windows runner privileges.
+        base = invalid / "go-reference-cache"
+        base.unlink()
+        base.symlink_to(invalid / "missing", target_is_directory=True)
+        with pytest.raises(ValueError, match="invalid Go reference cache root"):
+            gate._marker_go_reference_cache(invalid, "gw0")
+        base.unlink()
+        base.mkdir()
+        (base / "gw0").symlink_to(invalid / "missing", target_is_directory=True)
+        with pytest.raises(FileExistsError):
+            gate._marker_go_reference_cache(invalid, "gw0")
     monkeypatch.chdir(tmp_path)
     with pytest.raises(ValueError, match="absolute marker report directory"):
         gate._marker_go_reference_cache(".", "gw2")
@@ -264,12 +289,15 @@ def test_complete_marker_entry_real_six_worker_execution(tmp_path, monkeypatch):
         'markers = ["integration: native group"]\n')
     (corpus / "conftest.py").write_text(
         'import os\nfrom pathlib import Path\n'
+        'from tests.go.reference_build_cache import reference_build_slot\n'
         'def pytest_collection_modifyitems(config, items):\n'
         '    worker = config.workerinput["workerid"]\n'
         '    report = Path(os.environ["PCC_MARKER_REPORT_DIR"])\n'
         '    cache = Path(os.environ["PCC_GO_REFERENCE_CACHE"])\n'
         '    assert cache == report / "go-reference-cache" / worker\n'
-        '    assert cache.is_absolute() and cache.is_dir()\n'
+        '    assert cache.is_absolute() and not cache.exists()\n'
+        '    with reference_build_slot(str(cache)):\n'
+        '        assert cache.is_dir() and (cache / ".pcc-reference-build.lock").is_file()\n'
         '    (report / ("go-cache-" + worker)).write_text(str(cache))\n'
         '    dropped = [item for item in items if item.name == "test_unavailable"]\n'
         '    if dropped:\n'

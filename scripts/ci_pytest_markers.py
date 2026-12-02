@@ -205,17 +205,20 @@ def admitted_stage1(root, manifest_path, runtime_archive):
 
 
 def _marker_go_reference_cache(directory, worker):
-    """One fresh cache per marker worker; never contend across xdist workers."""
+    """Declare a fresh worker-local path; the first Go build owns materialization."""
     directory = Path(directory)
     require(directory.is_absolute() and directory.is_dir(),
             "Go reference cache requires an absolute marker report directory")
     require(isinstance(worker, str) and re.fullmatch(r"gw[0-9]+", worker),
             "invalid marker worker ID for Go reference cache")
     base = directory / "go-reference-cache"
-    base.mkdir(exist_ok=True)
-    require(not base.is_symlink(), "refuse symlink Go reference cache root")
+    require(not base.is_symlink() and (not base.exists() or base.is_dir()),
+            "refuse invalid Go reference cache root")
     cache = base / worker
-    cache.mkdir()  # Existing leaf means stale/reused owner, never silently reuse it.
+    if os.path.lexists(cache):
+        raise FileExistsError("refuse stale Go reference cache: " + str(cache))
+    # The existing reference_build_slot enters exclusive_file_lock exactly
+    # when a Go oracle is invoked, creating its parent directories then.
     return cache
 
 
