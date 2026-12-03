@@ -67,9 +67,12 @@ def test_unimplemented_random_or_locale_policy_is_not_fake_numeric_value(name):
     ('int main(){return RAND_MAX;}', 'cpp.incomplete-class'),
 ])
 def test_header_acquisition_does_not_erase_unsupported_runtime_contracts(tail,code):
-    source=preprocess_cpp('#include <cstdlib>\n'+tail,target_triple='x86_64-unknown-linux-gnu')
+    # Parse for the target the header was acquired for: on a host whose long
+    # double is binary64 (Darwin arm64) strtold has a supported value ABI.
+    target='x86_64-unknown-linux-gnu'
+    source=preprocess_cpp('#include <cstdlib>\n'+tail,target_triple=target)
     with pytest.raises(CppDiagnostic) as error:
-        CppParser().parse(source)
+        CppParser(target).parse(source)
     assert error.value.code==code
 
 
