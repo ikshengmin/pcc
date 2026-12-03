@@ -524,7 +524,7 @@ class CppParser:
                     from pcc.frontends.cpp.class_templates import specialize
                     dtype = specialize(self, symbol, name.coord)
                     from pcc.frontends.cpp.template_id_members import member_type_if_present
-                    member = member_type_if_present(self, dtype, name.coord)
+                    member = member_type_if_present(self, dtype, name.coord, requires_typename=requires_typename)
                     if member is not None:
                         dtype = member
                         requires_typename = False
@@ -567,7 +567,7 @@ class CppParser:
                 if name_path.global_scope or len(name_path.parts) != 1:
                     raise CppDiagnostic("cpp.invalid-alias", "alias name must be unqualified", name_path.coord)
                 name = name_path.identifier
-                dtype = self._type()
+                dtype = self._type(check_lowering=False)
                 declaration = DeclaratorParser(
                     self.cursor, self._identifier,
                     parse_parameters=self._sizeof_parameter_syntax,
@@ -588,7 +588,7 @@ class CppParser:
                 self._expect(";")
                 return
         else:
-            dtype = self._type()
+            dtype = self._type(check_lowering=False)
             declaration = DeclaratorParser(
                 self.cursor, self._identifier,
                 parse_parameters=self._sizeof_parameter_syntax,
@@ -908,8 +908,12 @@ class CppParser:
         self.parsing_template = True
         parameters = []
         try:
-            if self._peek().value == ">":
-                self._unsupported(keyword, "explicit specializations are not implemented")
+            if self._accept(">"):
+                if member_definition is not None or self._peek().value not in ("class", "struct"):
+                    self._unsupported(keyword, "only bounded explicit class specializations are implemented")
+                from pcc.frontends.cpp.class_templates import parse_declaration
+                parse_declaration(self, (), parent, explicit=True)
+                return
             while True:
                 if self._peek().value in ("class", "typename"):
                     self.cursor.take()

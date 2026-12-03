@@ -61,21 +61,43 @@ def member_expression(parser, symbol, coord):
     return call_static_member(parser, group, parser._call_arguments(), member.coord)
 
 
-def member_type_if_present(parser, owner, coord):
+class TemplateMemberTypePattern:
+    """One definition-bound dependent qualified type in a class alias."""
+    cpp_dependent_type = True
+    cpp_template_member_type_pattern = True
+
+    def __init__(self, owner, name, scope, coord):
+        self.owner, self.name, self.scope, self.coord = owner, name, scope, coord
+
+
+def select_member_type(owner, name, scope, coord):
+    require_complete(owner, coord)
+    from pcc.frontends.cpp.inheritance import find_member, require_member_access
+    symbol, declaring = find_member(owner, name)
+    if symbol is None:
+        raise CppDiagnostic('cpp.no-member', 'class template specialization has no member ' + name, coord)
+    if symbol.kind != 'type':
+        raise CppDiagnostic('cpp.template-member-not-type', 'qualified template member does not name a type', coord)
+    if declaring is owner:
+        scope.check_member_access(symbol, coord)
+    else:
+        require_member_access(scope, symbol, owner, None, coord)
+    return symbol.dtype
+
+
+def member_type_if_present(parser, owner, coord, *, requires_typename=False):
     if _scope_separator(parser.cursor) is None:
         return None
     if getattr(owner, 'cpp_dependent_type', False):
-        raise CppDiagnostic('cpp.unsupported.class-templates', 'dependent qualified template member types require typed substitution', coord)
+        if (not requires_typename and getattr(parser, 'class_template_member_alias', False)
+                and getattr(owner, 'cpp_template_id_pattern', False)):
+            # Tentative type argument parsing must leave a dependent static
+            # value to the ordinary expression owner, not accept it as a type.
+            raise CppDiagnostic('cpp.template-member-not-type', 'dependent qualified type requires typename', coord)
+        if (not requires_typename or not getattr(parser, 'class_template_member_alias', False)
+                or not getattr(owner, 'cpp_template_id_pattern', False)):
+            raise CppDiagnostic('cpp.unsupported.class-templates', 'dependent qualified template member types require typed alias substitution', coord)
+        member = parser._identifier()
+        return TemplateMemberTypePattern(owner, member.value, parser.scope, member.coord)
     member = parser._identifier()
-    require_complete(owner, member.coord)
-    from pcc.frontends.cpp.inheritance import find_member, require_member_access
-    symbol, declaring = find_member(owner, member.value)
-    if symbol is None:
-        raise CppDiagnostic('cpp.no-member', 'class template specialization has no member ' + member.value, member.coord)
-    if symbol.kind != 'type':
-        raise CppDiagnostic('cpp.template-member-not-type', 'qualified template member does not name a type', member.coord)
-    if declaring is owner:
-        parser.scope.check_member_access(symbol, member.coord)
-    else:
-        require_member_access(parser.scope, symbol, owner, None, member.coord)
-    return symbol.dtype
+    return select_member_type(owner, member.value, parser.scope, member.coord)

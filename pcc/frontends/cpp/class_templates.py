@@ -292,7 +292,7 @@ def pattern_array_type(parser, element, expression, coord, nested_element=False)
     return make_array_type(element, expression, parser.types, coord, allow_class)
 
 
-def parse_declaration(parser, parameters, parent):
+def parse_declaration(parser, parameters, parent, *, explicit=False):
     keyword = parser.cursor.take()
     name = parser._identifier()
     if any(parameter.name == name.value for parameter in parameters):
@@ -301,6 +301,8 @@ def parse_declaration(parser, parameters, parent):
         unsupported(keyword.coord, 'nested/local class templates are not implemented')
     previous = parent.names.get(name.value)
     partial = parser._peek().value == '<'
+    if explicit and not partial:
+        unsupported(name.coord, 'explicit class specialization requires a complete template-id')
     if partial:
         from pcc.frontends.cpp.class_template_partials import parse_partial
         pattern = parse_partial(parser, previous, parameters, parent, keyword, name)
@@ -508,13 +510,26 @@ def parse_alias_pattern(parser, owner, access):
     if name.value == owner.name or name.value in owner.member_scope.names or any(p.name == name.value for p in owner.parameters):
         raise CppDiagnostic('cpp.redeclaration', 'duplicate or shadowing class template alias', name.coord)
     parser._expect('=')
-    dtype = parser._abstract_pointer_type(member_declaration_type(parser))
+    previous = getattr(parser, 'class_template_member_alias', False)
+    parser.class_template_member_alias = owner
+    try:
+        dtype = parser._abstract_pointer_type(member_declaration_type(parser))
+    finally:
+        parser.class_template_member_alias = previous
     if getattr(dtype, 'cpp_template_id_pattern', False):
         unsupported(keyword.coord, 'dependent template-id aliases require a separate qualified substitution owner')
     parser._expect(';')
     symbol = owner.member_scope.declare(Symbol(name.value, 'type', name.coord, dtype=dtype))
     symbol.class_owner, symbol.access = owner.injected, access
     owner.aliases.append(symbol)
+
+
+class DependentIntegralArgumentPattern:
+    cpp_dependent_type = True
+    cpp_dependent_integral_argument = True
+
+    def __init__(self, expression, destination, coord):
+        self.expression, self.destination, self.coord = expression, destination, coord
 
 
 class TemplateIdPattern:
@@ -537,7 +552,14 @@ class TemplateIdPattern:
 
 def bind_arguments(parser, pattern, allow_dependent=False, allow_function_patterns=False,
                    allow_default_patterns=False):
-    explicit = parser._explicit_template_arguments(allow_class_types=True)
+    alias_owner = getattr(parser, 'class_template_member_alias', False)
+    previous_function = parser.template_function
+    if alias_owner:
+        parser.template_function = alias_owner
+    try:
+        explicit = parser._explicit_template_arguments(allow_class_types=True)
+    finally:
+        parser.template_function = previous_function
     if (len(explicit) > len(pattern.parameters)
             or any(not isinstance(parameter, TypeParameter) or parameter.default_type is None
                    for parameter in pattern.parameters[len(explicit):])):
@@ -563,6 +585,12 @@ def bind_arguments(parser, pattern, allow_dependent=False, allow_function_patter
                 # owner and are not interchangeable with the parameter N.
                 if not (isinstance(node, Pattern) and node.kind == 'template-value'
                         and isinstance(node.value, ValueParameter)):
+                    destination = substitute(parameter.dtype, bindings)
+                    if (alias_owner and isinstance(node, Pattern)
+                            and node.kind in ('sizeof', 'dependent-qualified-value')
+                            and not dependent(destination) and parser.types.integral(destination)):
+                        bindings.append(DependentIntegralArgumentPattern(argument.value, destination, argument.coord))
+                        continue
                     unsupported(argument.coord, 'dependent class template arguments require a directly named integral parameter')
                 destination = substitute(parameter.dtype, bindings)
                 source = node.value.dtype
@@ -592,7 +620,8 @@ def bind_arguments(parser, pattern, allow_dependent=False, allow_function_patter
 def specialize(parser, symbol, coord):
     pattern = symbol.dtype
     member_declaration = getattr(parser, 'class_template_member_declaration', False)
-    function_patterns = getattr(parser, 'function_template_type_patterns', False)
+    function_patterns = (getattr(parser, 'function_template_type_patterns', False)
+                         or getattr(parser, 'class_template_member_alias', False))
     default_patterns = getattr(parser, 'class_template_default_pattern', False)
     if parser.parsing_template and not (member_declaration or function_patterns or default_patterns):
         unsupported(coord, 'dependent/nested template-id member type patterns are not implemented')
@@ -632,8 +661,19 @@ def specialization(parser, symbol, arguments, coord):
 
 
 def substitute_member(dtype, arguments, instance, coord, parser=None):
-    if isinstance(dtype, TypeParameter):
+    if isinstance(dtype, (TypeParameter, ValueParameter)):
         return arguments[dtype.index]
+    if getattr(dtype, 'cpp_dependent_integral_argument', False):
+        if parser is None:
+            unsupported(coord, 'dependent integral alias arguments require a typed instantiation context')
+        expression = parser._instantiate_expression(dtype.expression, arguments, {})
+        return convert_integral_argument(expression, dtype.destination, parser.types, dtype.coord)
+    if getattr(dtype, 'cpp_template_member_type_pattern', False):
+        if parser is None:
+            unsupported(coord, 'qualified dependent type aliases require a typed instantiation context')
+        owner = substitute_member(dtype.owner, arguments, instance, coord, parser)
+        from pcc.frontends.cpp.template_id_members import select_member_type
+        return select_member_type(owner, dtype.name, dtype.scope, dtype.coord)
     if getattr(dtype, 'cpp_enum_pattern', False):
         return instance.definition.template_enums[dtype]
     if getattr(dtype, 'cpp_nested_class_pattern', False):

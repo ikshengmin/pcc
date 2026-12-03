@@ -41,6 +41,7 @@ def parse_partial(parser, previous, parameters, parent, keyword, name):
         raise CppDiagnostic('cpp.redeclaration', 'duplicate class template partial specialization', name.coord)
     result = ClassTemplatePattern(name.value, parameters, parent, keyword.value, name.coord)
     result.partial_arguments = args
+    result.full_specialization = not parameters
     return result
 
 
@@ -62,6 +63,9 @@ def select(primary, arguments, coord):
             if any(binding is None for binding in bindings):
                 unsupported(coord, 'partial class template deduction remained incomplete')
             matches.append((partial, tuple(bindings)))
+    full = [match for match in matches if getattr(match[0], 'full_specialization', False)]
+    if len(full) == 1:
+        return full[0]
     if len(matches) > 1:
         unsupported(coord, 'overlapping class partial specializations require partial ordering')
     return matches[0] if matches else (primary, arguments)
