@@ -1986,6 +1986,34 @@ def _classgen_owned_module_base_error(class_name: str, qualified: str) -> ClassL
     )
 
 
+def _classgen_subscripted_base_error(class_name: str, detail: str) -> ClassLoweringError:
+    return ClassLoweringError(
+        "PCC-PY-SUBSCRIPTED-BASE-UNIMPLEMENTED: class " + repr(class_name) + " " + detail
+    )
+
+
+# Builtin types whose subscription CPython 3.15 answers with __class_getitem__
+# (types.GenericAlias, whose __mro_entries__ is the origin type). ``type`` is
+# subscribed through its metaclass slot instead and behaves the same way.
+_CLASSGEN_SUBSCRIPTABLE_BUILTIN_TYPES = (
+    "list", "dict", "set", "frozenset", "tuple", "type", "frozendict",
+    "enumerate", "memoryview", "slice", "classmethod", "staticmethod",
+    "BaseExceptionGroup", "ExceptionGroup",
+)
+_CLASSGEN_UNSUBSCRIPTABLE_BUILTIN_TYPES = (
+    "object", "int", "float", "complex", "bool", "str", "bytes", "bytearray",
+    "range", "property", "super", "zip", "map", "filter", "reversed",
+)
+
+
+def _classgen_builtin_type_is_unsubscriptable(ident: str) -> bool:
+    if ident in _CLASSGEN_SUBSCRIPTABLE_BUILTIN_TYPES:
+        return False
+    if ident in _CLASSGEN_UNSUBSCRIPTABLE_BUILTIN_TYPES:
+        return True
+    return _builtin_exception_tag_for_base_name(ident) is not None
+
+
 def _classgen_module_import_origins(body) -> dict:
     """Local name -> (module, attribute) for the imports a module body binds.
 
@@ -2283,39 +2311,139 @@ class ClassLowering:
             owned_base_module,
         )
 
-        origins = self._module_import_origins
-        if origins is None:
-            origins = _classgen_module_import_origins(self.parent.ast_module.body)
-            self._module_import_origins = origins
         for index, base in enumerate(cd.bases):
             if index < len(runtime_bases) and runtime_bases[index]:
                 continue
             target = base
             if _is_ast_node(target, Subscript):
                 target = target.obj
-            qualified = ""
-            if _is_ast_node(target, Name):
-                origin = origins.get(target.ident)
-                if target.ident not in self.classes and origin is not None and origin[1]:
-                    qualified = origin[0] + "." + origin[1]
-            elif _is_ast_node(target, Attr):
-                parts = []
-                node = target
-                while _is_ast_node(node, Attr):
-                    parts.insert(0, node.name)
-                    node = node.obj
-                if _is_ast_node(node, Name) and node.ident not in self.classes:
-                    origin = origins.get(node.ident)
-                    if origin is not None and not origin[1]:
-                        qualified = origin[0]
-                        for part in parts:
-                            qualified = qualified + "." + part
+            qualified = self._base_import_qualified(target)
             if not qualified or qualified in CLASS_LOWERING_OWNED_BASES:
                 continue
             separator = qualified.rfind(".")
             if not owned_base_module(qualified[:separator]):
                 continue
             raise _classgen_owned_module_base_error(cd.name, qualified)
+
+    def _base_import_qualified(self, target) -> str:
+        """The dotted import name a Name or Attr base expression denotes.
+
+        "" when the expression does not start at an import binding of this
+        module, or a class statement of this module rebinds its root name.
+        """
+        origins = self._module_import_origins
+        if origins is None:
+            origins = _classgen_module_import_origins(self.parent.ast_module.body)
+            self._module_import_origins = origins
+        qualified = ""
+        if _is_ast_node(target, Name):
+            origin = origins.get(target.ident)
+            if target.ident not in self.classes and origin is not None and origin[1]:
+                qualified = origin[0] + "." + origin[1]
+        elif _is_ast_node(target, Attr):
+            parts = []
+            node = target
+            while _is_ast_node(node, Attr):
+                parts.insert(0, node.name)
+                node = node.obj
+            if _is_ast_node(node, Name) and node.ident not in self.classes:
+                origin = origins.get(node.ident)
+                if origin is not None and not origin[1]:
+                    qualified = origin[0]
+                    for part in parts:
+                        qualified = qualified + "." + part
+        return qualified
+
+    def _base_is_owned_module_name(self, target) -> bool:
+        from pcc.frontends.python.pipeline_import_policy import owned_base_module
+
+        qualified = self._base_import_qualified(target)
+        separator = qualified.rfind(".")
+        return separator > 0 and owned_base_module(qualified[:separator])
+
+    def _subscripted_base_origin(self, cd: ClassDef, base):
+        """The base a subscripted base ``X[...]`` contributes, or None.
+
+        A base that is not a class is replaced by its ``__mro_entries__``
+        result (Language Reference 3.3.3.1). For the alias subscribing a
+        typing generic class makes, and for a builtin's types.GenericAlias,
+        that is the origin ``X`` alone: ``class G(B[int])`` has the bases of
+        ``class G(B)``. typing's own subscripted forms (Generic[T],
+        Protocol[T], List[int], ...) stay with owned-base lowering (None).
+        """
+        target = base.obj
+        if not (_is_ast_node(target, Name) or _is_ast_node(target, Attr)):
+            raise _classgen_subscripted_base_error(
+                cd.name, "subscripts a computed value as a base; only a named class is lowered"
+            )
+        if self._base_is_owned_module_name(target):
+            return None
+        if not _is_ast_node(target, Name):
+            return target
+        ident = target.ident
+        if ident in self.classes:
+            kind = self._class_subscription_kind(ident, set())
+            if kind == "custom":
+                raise _classgen_subscripted_base_error(
+                    cd.name, "subscripts " + repr(ident)
+                    + ", whose __class_getitem__ result and __mro_entries__ are not lowered"
+                )
+            if kind == "":
+                raise _classgen_subscripted_base_error(
+                    cd.name, "subscripts " + repr(ident)
+                    + ", which is not subscriptable (CPython raises TypeError)"
+                )
+            return target
+        if (
+            not self._base_import_qualified(target)
+            and not self.parent._iterator_builtin_is_shadowed(ident)
+            and _classgen_builtin_type_is_unsubscriptable(ident)
+        ):
+            raise _classgen_subscripted_base_error(
+                cd.name, "subscripts builtin " + repr(ident)
+                + ", which is not subscriptable (CPython raises TypeError)"
+            )
+        return target
+
+    def _class_subscription_kind(self, ident: str, seen: set) -> str:
+        """How CPython subscribes this module's class ``ident``.
+
+        "custom" when it or a base of this module defines __class_getitem__,
+        "" when nothing in its bases provides subscription, else "generic":
+        a typing generic base, a builtin generic container, or a base only
+        known elsewhere (an import or a run-time value).
+        """
+        if ident in seen:
+            return ""
+        seen.add(ident)
+        info = self.classes[ident]
+        if info.owning_module is not None and info.owning_module != self.parent.ast_module.name:
+            # An imported class: its export lists base names without the
+            # typing markers, so its own module decides its subscription.
+            return "generic"
+        if self._find_method_def(info.name, "__class_getitem__") is not None:
+            return "custom"
+        kind = ""
+        for base in info.bases_ast:
+            base_kind = "generic"
+            if _is_ast_node(base, Name) and base.ident in self.classes:
+                base_kind = self._class_subscription_kind(base.ident, seen)
+            elif _is_ast_node(base, Name) or _is_ast_node(base, Attr):
+                if self._base_is_owned_module_name(base):
+                    # Bare typing/abc/enum markers: Protocol, ABC, Enum.
+                    base_kind = ""
+                elif (
+                    _is_ast_node(base, Name)
+                    and not self._base_import_qualified(base)
+                    and not self.parent._iterator_builtin_is_shadowed(base.ident)
+                    and _classgen_builtin_type_is_unsubscriptable(base.ident)
+                ):
+                    base_kind = ""
+            if base_kind == "custom":
+                return "custom"
+            if base_kind == "generic":
+                kind = "generic"
+        return kind
 
     def _abc_marker(self, expr) -> str:
         """"abc.ABC" or "abc.ABCMeta" when ``expr`` names that abc value.
@@ -2411,6 +2539,11 @@ class ClassLowering:
         bases = []
         changed = False
         for base in cd.bases:
+            if _is_ast_node(base, Subscript):
+                origin_base = self._subscripted_base_origin(cd, base)
+                if origin_base is not None:
+                    base = origin_base
+                    changed = True
             export = None
             if _is_ast_node(base, Attr):
                 export = self.parent._native_module_expr_export_info(base.obj, base.name)
@@ -9122,6 +9255,10 @@ class ClassLowering:
             [cls_ptr],
             name=self._fresh("inst." + class_name),
         )
+        # object.__new__ refuses an abstract class with NULL and a pending
+        # TypeError; without __init__ nothing else would take that edge, so
+        # the statement's handler never saw the exception.
+        parent._emit_post_call_err_check(None, error_value=inst)
         # ``py_instance_new`` returns an owned object; the one collector
         # never moves it while argument lowering and ``__init__`` run.
         init_info = info

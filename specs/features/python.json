@@ -66,6 +66,11 @@
       "id": "library.abc",
       "title": "abc: Abstract Base Classes",
       "url": "https://docs.python.org/3.15/library/abc.html"
+    },
+    {
+      "id": "datamodel.mro-entries",
+      "title": "Resolving MRO entries",
+      "url": "https://docs.python.org/3.15/reference/datamodel.html#resolving-mro-entries"
     }
   ],
   "features": [
@@ -208,11 +213,11 @@
         "sources": [
           {
             "path": "pcc/frontends/python/codegen/class_gen.py",
-            "sha256": "cf600333e597ae81bea8c556f40d12eb9e94ce12b4522f7c51d910c51f942adb"
+            "sha256": "36e0624828e291a10a47009320562e122d0e0d63e5f4ec604f99aada9d06a6e8"
           },
           {
             "path": "pcc/runtime/py/py_class.py",
-            "sha256": "57992c0dff06aef9192fb43ad78c4978344151c5ae5c6afefb29f5ee68dd2641"
+            "sha256": "e5770ab196d7dc4130e49b5d4f441af2ad3d62684d76ec2149807b309a319415"
           },
           {
             "path": "pcc/runtime/py/py_obj_ops_dispatch.py",
@@ -269,7 +274,7 @@
         "sources": [
           {
             "path": "pcc/frontends/python/codegen/class_gen.py",
-            "sha256": "cf600333e597ae81bea8c556f40d12eb9e94ce12b4522f7c51d910c51f942adb"
+            "sha256": "36e0624828e291a10a47009320562e122d0e0d63e5f4ec604f99aada9d06a6e8"
           },
           {
             "path": "pcc/frontends/python/codegen/class_model_lowering.py",
@@ -326,7 +331,7 @@
         "sources": [
           {
             "path": "pcc/frontends/python/codegen/class_gen.py",
-            "sha256": "cf600333e597ae81bea8c556f40d12eb9e94ce12b4522f7c51d910c51f942adb"
+            "sha256": "36e0624828e291a10a47009320562e122d0e0d63e5f4ec604f99aada9d06a6e8"
           },
           {
             "path": "pcc/frontends/python/pipeline_context.py",
@@ -363,7 +368,7 @@
         "sources": [
           {
             "path": "pcc/frontends/python/codegen/class_gen.py",
-            "sha256": "cf600333e597ae81bea8c556f40d12eb9e94ce12b4522f7c51d910c51f942adb"
+            "sha256": "36e0624828e291a10a47009320562e122d0e0d63e5f4ec604f99aada9d06a6e8"
           }
         ]
       },
@@ -430,7 +435,7 @@
           },
           {
             "path": "pcc/frontends/python/codegen/class_gen.py",
-            "sha256": "cf600333e597ae81bea8c556f40d12eb9e94ce12b4522f7c51d910c51f942adb"
+            "sha256": "36e0624828e291a10a47009320562e122d0e0d63e5f4ec604f99aada9d06a6e8"
           },
           {
             "path": "pcc/frontends/python/codegen/class_model_lowering.py",
@@ -454,7 +459,7 @@
           },
           {
             "path": "pcc/runtime/py/py_class.py",
-            "sha256": "57992c0dff06aef9192fb43ad78c4978344151c5ae5c6afefb29f5ee68dd2641"
+            "sha256": "e5770ab196d7dc4130e49b5d4f441af2ad3d62684d76ec2149807b309a319415"
           }
         ]
       },
@@ -478,6 +483,54 @@
       ],
       "diagnostics": [
         "PCC-PY-ABC-VALUE-UNIMPLEMENTED"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "python.classes.subscripted-bases",
+      "title": "Subscripted class bases: user generic classes and builtin generic aliases",
+      "chapter_ids": [
+        "datamodel.mro-entries",
+        "compound.class-definitions",
+        "stdtypes.generic-alias"
+      ],
+      "scope": "A class base X[...] whose X names a class (a class statement of this module, a compiled class imported by name or reached as a module attribute, a run-time value, or a builtin generic type such as list, tuple, set, dict or type) contributes X itself, as the __mro_entries__ of typing's generic alias and of types.GenericAlias do: the class inherits X's methods and fields, super() and X.__init__(self, ...) reach X, X is in __mro__ and __bases__ and isinstance holds, also across modules. typing's own subscripted forms keep their lowering: the Generic[...] and Protocol[...] markers, and other typing aliases as python.classes.owned-module-bases. C.__bases__ is the class's bases tuple, (object,) for a class without bases, and a namespace entry named __bases__ does not shadow it. Unlowered shapes are python.classes.subscripted-bases-unlowered. Gaps: typing.Generic is not in __mro__ or __bases__ because the marker is dropped from the native class, so a class listing Generic[...] beside another base has one base fewer than in CPython; __orig_bases__ and __parameters__ are not set; subscribing a class with no free type parameter left (IntBox[str] after class IntBox(Box[int])) is not rejected. Host-pcc0 IR obligations and native programs (one module and three modules) matched with CPython are present; native-pcc1 acceptance is unrecorded.",
+      "implementation": {
+        "status": "supported",
+        "source_revision": "sha256:37d111a6fce9bb38b68c1386868fa9782ce25d7ff71e4790cf5c3c50a57bab87",
+        "sources": [
+          {
+            "path": "pcc/frontends/python/codegen/class_gen.py",
+            "sha256": "36e0624828e291a10a47009320562e122d0e0d63e5f4ec604f99aada9d06a6e8"
+          },
+          {
+            "path": "pcc/runtime/py/py_class.py",
+            "sha256": "e5770ab196d7dc4130e49b5d4f441af2ad3d62684d76ec2149807b309a319415"
+          }
+        ]
+      },
+      "acceptance": [],
+      "tests": [
+        "tests/python/test_subscripted_class_bases.py"
+      ],
+      "diagnostics": [],
+      "evidence": []
+    },
+    {
+      "id": "python.classes.subscripted-bases-unlowered",
+      "title": "Subscripted class bases without a lowered __mro_entries__",
+      "chapter_ids": [
+        "datamodel.mro-entries",
+        "compound.class-definitions"
+      ],
+      "scope": "A subscripted class base pcc does not lower is rejected explicitly instead of dropped from the native class: a subscript of a computed value (make()[int]); a class of this module that defines or inherits __class_getitem__, whose result and its __mro_entries__ are not modelled; and a class of this module or a builtin type that is not subscriptable, for which CPython raises TypeError when the class statement runs. No runtime support is claimed.",
+      "status": "explicitly_unimplemented",
+      "tests": [
+        "tests/python/test_subscripted_class_bases.py::test_unlowered_subscripted_base_is_rejected",
+        "tests/python/test_subscripted_class_bases.py::test_inherited_custom_class_getitem_is_rejected"
+      ],
+      "diagnostics": [
+        "PCC-PY-SUBSCRIPTED-BASE-UNIMPLEMENTED"
       ],
       "evidence": []
     }
@@ -507,7 +560,7 @@
         "feature_id": "python.classes.builtin-container-bases",
         "source": {
           "path": "pcc/frontends/python/codegen/class_gen.py",
-          "sha256": "cf600333e597ae81bea8c556f40d12eb9e94ce12b4522f7c51d910c51f942adb"
+          "sha256": "36e0624828e291a10a47009320562e122d0e0d63e5f4ec604f99aada9d06a6e8"
         }
       },
       {
@@ -515,7 +568,7 @@
         "feature_id": "python.classes.owned-module-bases",
         "source": {
           "path": "pcc/frontends/python/codegen/class_gen.py",
-          "sha256": "cf600333e597ae81bea8c556f40d12eb9e94ce12b4522f7c51d910c51f942adb"
+          "sha256": "36e0624828e291a10a47009320562e122d0e0d63e5f4ec604f99aada9d06a6e8"
         }
       },
       {
@@ -524,6 +577,14 @@
         "source": {
           "path": "pcc/frontends/python/codegen/name_lowering.py",
           "sha256": "e5bd003b4fba2ec2967c4585186ab29277e4394e6dda788c50b22e89dfbfb122"
+        }
+      },
+      {
+        "code": "PCC-PY-SUBSCRIPTED-BASE-UNIMPLEMENTED",
+        "feature_id": "python.classes.subscripted-bases-unlowered",
+        "source": {
+          "path": "pcc/frontends/python/codegen/class_gen.py",
+          "sha256": "36e0624828e291a10a47009320562e122d0e0d63e5f4ec604f99aada9d06a6e8"
         }
       }
     ],

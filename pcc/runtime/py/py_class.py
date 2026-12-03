@@ -2352,6 +2352,25 @@ def py_class_metaclass_call(cls, args, kwargs):
     return pcc_gc_take_slot(slots)
 
 
+def _class_bases_tuple(cls):
+    """NEW tuple: ``cls.__bases__``, ``(object,)`` for a class without bases."""
+    n_bases: int = load_i32(cls, PYCLASSOBJECT_N_BASES_OFFSET)
+    bases = load_ptr(cls, PYCLASSOBJECT_BASES_OFFSET)
+    if n_bases <= 0 or ptr_is_null(bases) != 0:
+        result = py_tuple_new(1)
+        if ptr_is_null(result) == 0:
+            py_tuple_set_item(result, 0, py_subs_object_root())
+        return result
+    result = py_tuple_new(n_bases)
+    if ptr_is_null(result) != 0:
+        return result
+    index: int = 0
+    while index < n_bases:
+        py_tuple_set_item(result, index, pcc_gc_load_ptr(cls, ptr_add(bases, index * C_POINTER_SIZE)))
+        index = index + 1
+    return result
+
+
 @c_abi_export("py_class_getattr")
 def py_class_getattr(cls, name):
     if not _ptr_is_class(cls) or ptr_is_null(name) != 0:
@@ -2374,6 +2393,10 @@ def py_class_getattr(cls, name):
                     return out
             else:
                 py_decref(meta_attr)
+    if _strs_eq(name, cstr("__bases__")) != 0:
+        # type.__bases__ is a data descriptor of the metaclass, so a class
+        # namespace entry of that name does not shadow it.
+        return _class_bases_tuple(cls)
     if _strs_eq(name, cstr("__new__")) != 0:
         value = _class_new_lookup(cls)
     else:
