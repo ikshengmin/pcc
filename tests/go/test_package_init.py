@@ -27,6 +27,7 @@ from pcc.driver.cli_go_program import host_go_target, link_go_program
 from pcc.frontends.go import GO_MAIN_SYMBOL, GoDiagnostic, compile_go, compile_go_packages, function_symbol
 from tests.go.test_diagnostics import GRADUATED_INIT_FUNCTION_CASE
 from tests.go.test_execution import forbid_external_compiler
+from tests.go.reference_build_cache import reference_build_slot
 
 HOST = host_go_target()
 NO_HOST = None if HOST else "requires an arm64 Darwin or x86_64 Linux host for owned linking"
@@ -170,15 +171,66 @@ def build_reference(packages, directory):
             (folder / filename).write_text(text)
             if import_path == "main":
                 main_files.append(str(folder / filename))
+    # Source CI already provides a shared oracle cache. Do not rebuild the
+    # cold Go runtime in every test directory (especially across xdist workers).
+    shared_cache = os.environ.get("PCC_GO_REFERENCE_CACHE")
+    cache = shared_cache or str(directory / "gocache")
     env = dict(os.environ, GOTOOLCHAIN="local", GOPROXY="off", GOSUMDB="off", GOWORK="off",
-               GO111MODULE="off", CGO_ENABLED="0", GOPATH=str(gopath), GOCACHE=str(directory / "gocache"))
+               GO111MODULE="off", CGO_ENABLED="0", GOPATH=str(gopath), GOCACHE=cache,
+               GOMAXPROCS="2")
     # A version-manager shim may replace GOPATH; run the toolchain's own go.
     goroot = subprocess.run([REFERENCE, "env", "GOROOT"], env=env, capture_output=True, text=True,
                             check=True, timeout=60).stdout.strip()
     binary = directory / "reference"
-    built = subprocess.run([os.path.join(goroot, "bin", "go"), "build", "-o", str(binary), *main_files],
-                           cwd=directory, env=env, capture_output=True, timeout=300)
+    with reference_build_slot(shared_cache):
+        built = subprocess.run([os.path.join(goroot, "bin", "go"), "build", "-p=2", "-o", str(binary), *main_files],
+                               cwd=directory, env=env, capture_output=True, timeout=300)
     return built, binary
+
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_package_graph_reference_build_uses_the_shared_cache_slot_and_bounded_compiler(tmp_path, monkeypatch, shared):
+    """Protocol witness: independent package source paths, exactly one selected oracle slot."""
+    from contextlib import contextmanager
+    cache = tmp_path / "shared-cache"
+    directory = tmp_path / "reference"
+    monkeypatch.delenv("PCC_GO_REFERENCE_CACHE", raising=False)
+    if shared:
+        monkeypatch.setenv("PCC_GO_REFERENCE_CACHE", str(cache))
+    monkeypatch.setitem(globals(), "REFERENCE", "/mock/reference-go")
+    state = []
+
+    @contextmanager
+    def slot(selected):
+        assert selected == (str(cache) if shared else None)
+        state.append("entered")
+        try:
+            yield
+        finally:
+            state.append("released")
+
+    def invoke(command, **options):
+        env = options["env"]
+        assert env["GOCACHE"] == str(cache if shared else directory / "gocache")
+        assert env["GOPATH"] == str(directory / "gopath")
+        assert env["GOMAXPROCS"] == "2"
+        if command == ["/mock/reference-go", "env", "GOROOT"]:
+            assert not state
+            return subprocess.CompletedProcess(command, 0, "/mock/goroot\n", "")
+        assert state == ["entered"]
+        assert command == [os.path.join("/mock/goroot", "bin", "go"), "build", "-p=2", "-o",
+                           str(directory / "reference"), str(directory / "gopath/src/main/main.go")]
+        assert options["cwd"] == directory
+        return subprocess.CompletedProcess(command, 0, b"", b"")
+
+    monkeypatch.setitem(globals(), "reference_build_slot", slot)
+    monkeypatch.setattr(subprocess, "run", invoke)
+    source = "package main; func main() {}"
+    result, binary = build_reference({"main": [("main.go", source)]}, directory)
+    assert result.returncode == 0 and binary == directory / "reference"
+    assert (directory / "gopath/src/main/main.go").read_text() == source
+    assert state == ["entered", "released"]
 
 
 def run(binary):
