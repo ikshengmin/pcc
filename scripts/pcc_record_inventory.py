@@ -121,6 +121,11 @@ DATA_PLANE_CLASS_CONTRACT = {
     # explicit slots; block/function/allocation and emission/frame owners
     # retain their bounded collections. Only the packed u32 graph arena owns
     # native integer storage (the host oracle uses bytearray).
+    # Optional x64 per-module observation owners aggregate bounded phase and
+    # row counts. Their ordinary scalar/list diagnostics never own production
+    # rows or publish a projected per-instruction object/packed arena.
+    "self_backend_x86_64_linux.py:_X86FunctionEmitDetail": "phase_shell",
+    "self_backend_x86_64_linux.py:_X86FunctionLineCensus": "phase_shell",
     "self_backend_x86_mir.py:X86MIRValue": "semantic_record",
     "self_backend_x86_mir.py:X86MIRInstruction": "semantic_record",
     "self_backend_x86_mir.py:X86MIRBlock": "phase_shell",
