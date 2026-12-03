@@ -36,8 +36,16 @@ PROGRAMS = {
 }
 SIGNED_SHIFT = ("package main\n\nfunc f(n int) int { return 1 << n }\n\n"
                 "func main() {\n\tprintln(f(3))\n\tprintln(f(-1))\n}\n")
-if HOST.endswith("linux-gnu"):
-    PROGRAMS["negative-shift"] = (SIGNED_SHIFT, 2, "8\npanic: runtime error: negative shift amount\n")
+# Collect the same source identities on every platform. Only Linux currently
+# executes the dynamic signed-shift panic; Darwin's rejection remains a
+# separately owned assertion below, not an omitted raw inventory row.
+PROGRAMS["negative-shift"] = (SIGNED_SHIFT, 2, "8\npanic: runtime error: negative shift amount\n")
+PROGRAM_CASES = [
+    pytest.param(name, id=name, marks=pytest.mark.pcc_gate(
+        unavailable=None if HOST.endswith("linux-gnu") else "negative shift panic execution requires Linux",
+    )) if name == "negative-shift" else name
+    for name in sorted(PROGRAMS)
+]
 
 
 def build(tmp_path, name, text):
@@ -57,7 +65,7 @@ def first_lines(text, count):
 
 
 @pytest.mark.skipif(UNAVAILABLE is not None, reason=str(UNAVAILABLE))
-@pytest.mark.parametrize("name", sorted(PROGRAMS))
+@pytest.mark.parametrize("name", PROGRAM_CASES)
 def test_owned_go_program_runs_with_go_output_semantics(name, tmp_path):
     text, status, stderr = PROGRAMS[name]
     built, binary = build(tmp_path, name, text)
@@ -67,7 +75,7 @@ def test_owned_go_program_runs_with_go_output_semantics(name, tmp_path):
 
 @pytest.mark.skipif(UNAVAILABLE is not None or not REFERENCE,
                     reason=str(UNAVAILABLE or "reference unrun: no Go toolchain (PCC_GO_REFERENCE or go)"))
-@pytest.mark.parametrize("name", sorted(PROGRAMS))
+@pytest.mark.parametrize("name", PROGRAM_CASES)
 def test_owned_go_program_matches_the_go_reference(name, tmp_path):
     text, status, stderr = PROGRAMS[name]
     built, binary = build(tmp_path, name, text)
