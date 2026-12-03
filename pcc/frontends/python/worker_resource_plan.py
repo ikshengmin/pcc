@@ -637,8 +637,197 @@ def validate_handoff_slots(tasks):
             raise WorkerMemoryError("invalid resource handoff slot release")
 
 
+def indexed_adaptive_prior_bytes(model: str, inputs: list[int]) -> int:
+    """Recent measured indexed-worker shape forecast, not an RSS bound.
+
+    Fit #686/#689 completed peaks with nonnegative size coefficients and
+    upward-rounded 10% coefficient margin; #691 is an independent held-out
+    inventory. The older #682 backend has counterexamples, so this forecast
+    is never used solely because the model was requested. The common live
+    scheduler first requires two current completed covering observations.
+    """
+    if type(model) is not str or type(inputs) is not list or any(type(v) is not int or v < 0 for v in inputs):
+        return 0
+    mib = 1024 * 1024
+    if model == "host-indexed-frontend-v1":
+        if len(inputs) != 6 or inputs[0] != inputs[1] or inputs[2] != inputs[3] or inputs[5] != 1:
+            return 0
+        return peak_reservation(141 * mib + 194 * (inputs[0] + inputs[2]) + 6 * inputs[4])
+    if model == "host-indexed-backend-v4":
+        if len(inputs) != 47:
+            return 0
+        return peak_reservation(71 * mib + 15 * inputs[0] + 82 * sum(inputs[3::2]) + 137 * sum(inputs[4::2]))
+    return 0
+
+
+def _indexed_cover_digest(value):
+    return type(value) is str and len(value) == 64 and all(char in "0123456789abcdef" for char in value)
+
+
+class CompletedIndexedPriorCover:
+    """One invocation-local ledger of actual verified completed handoffs.
+
+    The original calibrated scheduler owns every launch. A lower soft
+    forecast is authorized only for a sealed ready task with two distinct
+    same-class complete input envelopes. Every original cap, headroom,
+    explicit floor and bounded live-growth cancellation remains in force.
+    Neither external/preexisting observations nor incomplete/live RSS can
+    authorize a lower reservation. An observed candidate excess disables the
+    exact class for the rest of this invocation; any retry revokes the owner.
+    """
+
+    def __init__(self, tasks):
+        self.tasks = tasks
+        self.valid = True
+        self.signatures = {}
+        self.cursors = {}
+        self.completed = set()
+        self.records = {}
+        self.bad = set()
+
+    @classmethod
+    def create(cls, tasks, observations):
+        if (type(tasks) is not list or not 4 <= len(tasks) <= 4096 or len(tasks) % 2
+                or type(observations) is not list):
+            return None
+        frontend_classes = set()
+        backend_classes = set()
+        for index in range(len(tasks)):
+            task = tasks[index]
+            if (type(task) is not dict or any(type(key) is not str for key in task)
+                    or task.get("adaptive_indexed_prior") is not True
+                    or type(task.get("class")) is not str
+                    or type(task.get("startup_prior_model")) is not str
+                    or type(task.get("diagnostic_phase")) is not str
+                    or task.get("restartable") is not True
+                    or type(task.get("estimate_bytes")) is not int or task["estimate_bytes"] != 0
+                    or task.get("retry_calibration", False)
+                    or task.get("incomplete_peak_bytes", 0) != 0):
+                return None
+            if index % 2 == 0:
+                if (task.get("diagnostic_phase") != "indexed-frontend"
+                        or task.get("startup_prior_model") != "host-indexed-frontend-v1"
+                        or task.get("handoff_slot") != index or task.get("depends_on") != -1
+                        or task.get("handoff_request", "")):
+                    return None
+                frontend_classes.add(task["class"])
+            else:
+                if (task.get("diagnostic_phase") != "indexed-backend"
+                        or task.get("startup_prior_model") != "host-indexed-backend-v4"
+                        or task.get("handoff_slot") != index - 1 or task.get("depends_on") != index - 1
+                        or not task.get("handoff_request", "")
+                        or task.get("input_ready") is not False):
+                    return None
+                backend_classes.add(task["class"])
+        # The new downward permission cannot borrow prior samples, even from
+        # the same textual execution owner. Keep the ordinary upward history.
+        for sample in observations:
+            if type(sample) is not tuple or len(sample) not in (3, 4) or type(sample[0]) is not str:
+                return None
+            if sample[0] in frontend_classes or any(sample[0].startswith(key + "|indexed-handoff|") for key in backend_classes):
+                return None
+        cover = cls(tasks)
+        sources = set()
+        for index in range(0, len(tasks), 2):
+            task = tasks[index]
+            signature = cover._signature(index, task)
+            if signature is None or signature[3] in sources:
+                return None
+            sources.add(signature[3])
+            backend = tasks[index + 1]
+            if (type(backend.get("handoff_request")) is not str
+                    or backend.get("handoff_source_identity") != task["source_identity"]):
+                return None
+        return cover
+
+    def _signature(self, index, task):
+        if (not self.valid or type(index) is not int or not 0 <= index < len(self.tasks)
+                or self.tasks[index] is not task or type(task) is not dict
+                or task.get("adaptive_indexed_prior") is not True
+                or task.get("retry_calibration", False) or task.get("incomplete_peak_bytes", 0) != 0
+                or type(task.get("class")) is not str or type(task.get("source_identity")) is not str
+                or type(task.get("estimate_bytes")) is not int or task["estimate_bytes"] != 0):
+            return None
+        model = task.get("startup_prior_model", "")
+        inputs = task.get("inputs")
+        forecast = indexed_adaptive_prior_bytes(model, inputs)
+        if not forecast:
+            return None
+        if index % 2 == 0:
+            if (task.get("diagnostic_phase") != "indexed-frontend"
+                    or model != "host-indexed-frontend-v1"
+                    or task.get("handoff_slot") != index or task.get("depends_on") != -1):
+                return None
+            source = task["source_identity"].split("|")
+            if len(source) != 4 or any(not _indexed_cover_digest(value) for value in source):
+                return None
+            seal = ""
+        else:
+            if (task.get("diagnostic_phase") != "indexed-backend"
+                    or model != "host-indexed-backend-v4" or task.get("input_ready") is not True
+                    or task.get("handoff_slot") != index - 1 or task.get("depends_on") != index - 1
+                    or task.get("handoff_source_identity") != self.tasks[index - 1].get("source_identity")
+                    or type(task.get("prior_input_bytes")) is not int or task["prior_input_bytes"] <= 0
+                    or not _indexed_cover_digest(task["source_identity"])):
+                return None
+            seal = task.get("handoff_seal_sha256", "")
+            if not _indexed_cover_digest(seal) or "|indexed-handoff|" not in task["class"]:
+                return None
+        signature = (task["class"], model, tuple(inputs), task["source_identity"], seal, forecast)
+        before = self.signatures.get(index)
+        if before is not None and before != signature:
+            return None
+        self.signatures[index] = signature
+        return signature
+
+    def record(self, index, task, peak):
+        # Only the process pool's fresh PID/token-bound successful retire path
+        # invokes this method. Repeated identities cannot count twice.
+        if not self.valid:
+            return
+        signature = self._signature(index, task)
+        if signature is None or index in self.completed or type(peak) is not int or peak <= 0:
+            self.valid = False
+            return
+        self.completed.add(index)
+        execution_class, _model, inputs, _source, _seal, forecast = signature
+        if peak_reservation(peak) > forecast:
+            self.bad.add(execution_class)
+            return
+        self.records.setdefault(execution_class, []).append(inputs)
+
+    def overrides(self, ready, tasks):
+        if not self.valid or tasks is not self.tasks or type(ready) is not list:
+            return {}
+        result = {}
+        for index in ready:
+            if type(index) is not int or not 0 <= index < len(tasks):
+                self.valid = False
+                return {}
+            signature = self._signature(index, tasks[index])
+            if signature is None or index in self.completed:
+                self.valid = False
+                return {}
+            execution_class, _model, inputs, _source, _seal, forecast = signature
+            if execution_class in self.bad:
+                continue
+            records = self.records.get(execution_class, [])
+            cursor, covered = self.cursors.get(index, (0, 0))
+            # Each ready task examines each new completed envelope only
+            # once; after two witnesses it need not scan history again.
+            while covered < 2 and cursor < len(records):
+                if input_envelope_covers(records[cursor], inputs):
+                    covered += 1
+                cursor += 1
+            self.cursors[index] = (cursor, covered)
+            if covered >= 2:
+                result[index] = forecast
+        return result
+
+
 def choose_task(pending, tasks, observations, active_reservations,
-                width: int, available: int, guarded_calibration: bool = False):
+                width: int, available: int, guarded_calibration: bool = False,
+                _indexed_cover: CompletedIndexedPriorCover | None = None):
     """Pick a fitting task or reserve idle capacity for a calibration.
 
     Modeled host tasks use empirical byte priors, refreshed for each ready
@@ -655,18 +844,35 @@ def choose_task(pending, tasks, observations, active_reservations,
             if active_reservations:
                 return -1, 0, False
             return index, max(available, estimated_task_bytes(tasks[index], observations)), True
+    covered_demands = None
+    if guarded_calibration and type(_indexed_cover) is CompletedIndexedPriorCover:
+        overrides = _indexed_cover.overrides(pending, tasks)
+        if overrides:
+            # One common decision path: lower only the proven soft forecast;
+            # never lower explicit reservations or an incomplete task floor.
+            covered_demands = {}
+            ratio_cache = {}
+            for index in pending:
+                demand = _choose_task_estimate(tasks[index], observations, ratio_cache)
+                if index in overrides:
+                    demand = max(minimum_task_bytes(tasks[index]), min(demand, overrides[index]))
+                covered_demands[index] = demand
     if any(tasks[index].get("startup_prior_model", "") for index in pending):
         # Re-evaluate after dependency/input preparation and after every live
         # observation. Select the largest fitting ready forecast, not a stale
         # initial ordering with zero-sized backend placeholders.
-        pending = _sort_modeled_tasks(pending, tasks, observations)
-        if (pending and guarded_calibration and available > 0
-                and tasks[pending[0]].get("startup_prior_model", "")
-                and estimated_task_bytes(tasks[pending[0]], observations) > available):
-            if active_reservations:
-                return -1, 0, False
+        if covered_demands is None:
+            pending = _sort_modeled_tasks(pending, tasks, observations)
+        else:
+            pending = sorted(pending, key=lambda index: (-covered_demands[index], index))
+        if pending and guarded_calibration and available > 0 and tasks[pending[0]].get("startup_prior_model", ""):
             index = pending[0]
-            return index, estimated_task_bytes(tasks[index], observations), True
+            head = (estimated_task_bytes(tasks[index], observations) if covered_demands is None
+                    else covered_demands[index])
+            if head > available:
+                if active_reservations:
+                    return -1, 0, False
+                return index, head, True
     # Split dependency heads must not wait behind an indefinitely refilled
     # known-work lane. Only ready, explicitly marked, genuinely unknown tasks
     # participate; retry calibration above keeps its original priority.
@@ -697,7 +903,9 @@ def choose_task(pending, tasks, observations, active_reservations,
         if type(index) is not int:
             fit_ratio_cache = None
         demand = None
-        if fit_ratio_cache is not None:
+        if covered_demands is not None:
+            demand = covered_demands[index]
+        elif fit_ratio_cache is not None:
             demand = _foldable_fit_estimate(tasks[index], observations, fit_ratio_cache)
         if demand is None:
             # Deoptimize permanently before any fallback callback. Retain the

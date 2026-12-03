@@ -47,7 +47,7 @@ def _host_indexed_prior_models(target, worker_prefix, env):
     darwin = host_owner and target == "arm64-apple-darwin"
     mode = str(env.get(HOST_PRIOR_V4_ENV, "") or "").strip().lower()
     experimental = darwin and mode in _TRUE
-    backend_experimental = darwin and (experimental or mode == "backend-only")
+    backend_experimental = darwin and (experimental or mode in ("backend-only", "adaptive"))
     frontend = "host-indexed-frontend-v2" if experimental else "host-indexed-frontend-v1"
     backend = "host-indexed-backend-v4" if backend_experimental else (
         "host-indexed-backend-v3" if darwin else "host-indexed-backend-v2")
@@ -90,6 +90,8 @@ def run_host_indexed_stage(commands, manifest_paths, result_paths, chunks,
     frontend_model, backend_model, backend_host_prior = _host_indexed_prior_models(
         target, worker_prefix, os.environ,
     )
+    adaptive_prior = (backend_host_prior and target == "arm64-apple-darwin"
+                      and str(os.environ.get(HOST_PRIOR_V4_ENV, "") or "").strip().lower() == "adaptive")
     frontend_tasks = [dict(task) for task in frontend_tasks]
     for task in frontend_tasks:
         if task.get("startup_prior_model", "") in ("host-codegen-v1", "host-codegen-module-v1"):
@@ -130,6 +132,8 @@ def run_host_indexed_stage(commands, manifest_paths, result_paths, chunks,
         task["calibrate_before_peers"] = True
         task["depends_on"] = -1
         task["handoff_slot"] = 2 * position
+        if adaptive_prior:
+            task["adaptive_indexed_prior"] = True
         frontend_command = ENV_REQUEST + "=" + shell_quote_arg(request_path) + " " + commands[source_position]
         all_commands.append(frontend_command)
         if failure_result_bindings is not None:
@@ -160,6 +164,8 @@ def run_host_indexed_stage(commands, manifest_paths, result_paths, chunks,
         })
         if backend_host_prior:
             all_tasks[-1]["startup_prior_model"] = backend_model
+        if adaptive_prior:
+            all_tasks[-1]["adaptive_indexed_prior"] = True
         outputs[index] = (sidecar, output)
     budget = worker_tree_budget_bytes(os.environ.get("PCC_WORKER_TREE_BUDGET_BYTES", ""))
     run_resource_worker_processes(

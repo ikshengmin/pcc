@@ -788,7 +788,7 @@ def admission_metrics(text, compile_wall, *, dedicated=False):
 
 
 
-def replay_indexed_priors(text, width=6):
+def replay_indexed_priors(text, width=6, *, adaptive_only=False):
     """Screen completed real host split traces, not a wall/RSS qualification.
 
     This counterfactual freezes each measured duration and peak, the median
@@ -877,8 +877,9 @@ def replay_indexed_priors(text, width=6):
     actual_span = max(row[2] for row in completed.values()) - min(
         row[1] for row in completed.values())
 
-    def simulate(models):
+    def simulate(models, adaptive=False):
         demand, peaks, durations = [], [], []
+        low, shapes, classes = [], [], []
         for task in range(count):
             identity, start, end, _available, peak = completed[task]
             model = models[task % 2]
@@ -892,6 +893,13 @@ def replay_indexed_priors(text, width=6):
             demand.append(reservation)
             peaks.append(peak)
             durations.append(end - start)
+            low.append(policy.indexed_adaptive_prior_bytes(model, entry["inputs"]) if adaptive else 0)
+            shapes.append(entry["inputs"])
+            classes.append(identity[1])  # inventory enforces one class per phase
+        cover_count = [0] * count
+        bad_classes = set()
+        lowered = 0
+        padded_misses = 0
         pending = list(range(count))
         active, slots, retired = [], set(), set()
         now = 0.0
@@ -902,10 +910,15 @@ def replay_indexed_priors(text, width=6):
                 ready = [task for task in pending
                          if ((task % 2 == 1 and task - 1 in retired)
                              or (task % 2 == 0 and len(slots) < width))]
-                ready.sort(key=lambda task: (-demand[task], task))
+                def current_demand(task):
+                    if (adaptive and low[task] > 0 and cover_count[task] >= 2
+                            and classes[task] not in bad_classes):
+                        return min(demand[task], low[task])
+                    return demand[task]
+                ready.sort(key=lambda task: (-current_demand(task), task))
                 if not ready:
                     break
-                exclusive = demand[ready[0]] > cap
+                exclusive = current_demand(ready[0]) > cap
                 if exclusive:
                     if active:
                         break
@@ -913,13 +926,18 @@ def replay_indexed_priors(text, width=6):
                     calibrations += 1
                 else:
                     free = cap - sum(item[2] for item in active)
-                    task = next((task for task in ready if demand[task] <= free), -1)
+                    task = next((task for task in ready if current_demand(task) <= free), -1)
                     if task < 0:
                         break
                 if task % 2 == 0:
                     slots.add(task)
                 pending.remove(task)
-                heapq.heappush(active, (now + durations[task], task, demand[task], exclusive))
+                reservation = current_demand(task)
+                if reservation < demand[task]:
+                    lowered += 1
+                    if reservation < policy.peak_reservation(peaks[task]):
+                        padded_misses += 1
+                heapq.heappush(active, (now + durations[task], task, reservation, exclusive))
                 max_sum_peaks = max(max_sum_peaks, sum(peaks[item[1]] for item in active))
             if not active:
                 raise ValueError("indexed replay cannot make progress")
@@ -929,6 +947,14 @@ def replay_indexed_priors(text, width=6):
             while active and active[0][0] <= now:
                 _end, task, _reservation, _exclusive = heapq.heappop(active)
                 retired.add(task)
+                if adaptive and low[task]:
+                    if policy.peak_reservation(peaks[task]) > low[task]:
+                        bad_classes.add(classes[task])
+                    elif classes[task] not in bad_classes:
+                        for later in pending:
+                            if (classes[later] == classes[task] and cover_count[later] < 2
+                                    and policy.input_envelope_covers(shapes[task], shapes[later])):
+                                cover_count[later] += 1
                 if task % 2:
                     slots.remove(task - 1)
         if max_sum_peaks > cap:
@@ -936,14 +962,97 @@ def replay_indexed_priors(text, width=6):
         return {"models": list(models), "replayed_s": now,
                 "exclusive_calibrations": calibrations,
                 "max_sum_observed_worker_peaks": max_sum_peaks,
-                "width_seconds": occupancy}
+                "width_seconds": occupancy,
+                "lowered_admissions": lowered,
+                "lowered_padded_misses": padded_misses,
+                "disabled_adaptive_classes": sorted(bad_classes)}
 
-    return {"schema": "pcc.indexed-prior-replay.v1", "complete_modules": count // 2,
-            "log_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
-            "actual_observed_span_s": actual_span, "assumed_worker_space_bytes": cap,
-            "width": width, "baseline": simulate(prior_models[0]),
-            "candidate": simulate(prior_models[1]),
-            "scope": "counterfactual using frozen completed durations/peaks; not measured A/B or tree RSS"}
+    result = {"schema": "pcc.indexed-prior-replay.v1", "complete_modules": count // 2,
+              "log_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+              "actual_observed_span_s": actual_span, "assumed_worker_space_bytes": cap,
+              "width": width,
+              "scope": "counterfactual using frozen completed durations/peaks; not measured A/B or tree RSS"}
+    # Old FEv2 had a held-out miss (#682). Preserve its original failing
+    # validation; explicit adaptive-only replay must not pretend it passed.
+    if not adaptive_only:
+        result.update(baseline=simulate(prior_models[0]), candidate=simulate(prior_models[1]))
+    result["adaptive_candidate"] = simulate((prior_models[0][0], prior_models[1][1]), adaptive=True)
+    return result
+
+
+def observe_adaptive_admissions(text):
+    """Actual lower reservations in a checked original dedicated log.
+
+    Caller must first run the existing complete dedicated-log validator.
+    This experiment receipt never substitutes a simulation for wall/RSS,
+    changes admission, or treats a missing witness as a speed qualification.
+    """
+    from pcc.frontends.python import worker_resource_plan as policy
+
+    models = {"indexed-frontend": "host-indexed-frontend-v1",
+              "indexed-backend": "host-indexed-backend-v4"}
+    classes, active, done, records, bad = {}, {}, set(), {}, set()
+    revoked = False
+    lowered = dict.fromkeys(models, 0)
+    misses = dict.fromkeys(models, 0)
+    attempts = dict.fromkeys(models, 0)
+    for line in text.splitlines():
+        row = {}
+        for key, value in re.findall(r'(\w+)=(.*?)(?= \w+=|$)', line):
+            try:
+                row[key] = value if key == "class_sha256" else ast.literal_eval(value)
+            except (ValueError, SyntaxError):
+                row[key] = value
+        phase = row.get("phase")
+        if phase not in models:
+            continue
+        assert row["mapping_offset"] == 0 and row["module_count"] == 1
+        assert row["input_count"] == len(row["inputs"])
+        assert all(type(value) is int and value >= 0 for value in row["inputs"])
+        cls = (phase, row["class_sha256"])
+        assert classes.setdefault(phase, cls) == cls
+        event, identity = row["event"], (phase, row["task"], row["pid"])
+        task = {"startup_prior_model": models[phase], "inputs": row["inputs"],
+                "input_ready": True, "prior_input_bytes": 1}
+        low = policy.indexed_adaptive_prior_bytes(models[phase], row["inputs"])
+        raw = policy.task_startup_prior_bytes(task)
+        assert low > 0 and raw > 0
+        if event in ("start", "calibrate"):
+            attempts[phase] += 1
+            assert identity not in active
+            is_lowered = row["reservation_bytes"] < raw
+            if is_lowered:
+                assert not revoked and cls not in bad
+                assert row["reservation_bytes"] == low
+                assert sum(policy.input_envelope_covers(shape, row["inputs"])
+                           for shape in records.get(cls, [])) >= 2
+                lowered[phase] += 1
+            active[identity] = is_lowered
+        elif event in ("retire", "cancel", "failed", "unverified-retire"):
+            assert identity in active
+            is_lowered = active.pop(identity)
+            if event != "retire":
+                revoked = True
+                continue
+            assert (phase, row["task"]) not in done and row["peak_bytes"] > 0
+            done.add((phase, row["task"]))
+            padded_peak = policy.peak_reservation(row["peak_bytes"])
+            if padded_peak > low:
+                bad.add(cls)
+                if is_lowered:
+                    misses[phase] += 1
+            elif not revoked and cls not in bad:
+                records.setdefault(cls, []).append(row["inputs"])
+        else:
+            assert event == "exclusive" and identity in active
+    assert not active and all(attempts.values())
+    return {"scope": "actual original indexed worker admission and successful-completion witnesses",
+            "attempts": attempts, "lowered_admissions": lowered,
+            "lowered_padded_misses": misses,
+            "disabled_classes": sorted(phase for phase, _sha in bad),
+            "revoked": revoked,
+            "qualified_reservation_evidence": bool(sum(lowered.values())) and not any(misses.values()) and not revoked}
+
 
 
 def read_stage1_admission(path, compile_wall):
@@ -985,13 +1094,13 @@ def _consume_mac_prior_request(env, phase, platform_name, machine):
         raise ValueError("ambient Mac Stage1 prior selector is not an explicit request")
     if requested is None:
         return False
-    if not mac_stage1 or requested not in ("0", "1", "backend-only"):
-        raise ValueError("Mac Stage1 prior request requires Darwin arm64 stage1 and 0, 1 or backend-only")
+    if not mac_stage1 or requested not in ("0", "1", "backend-only", "adaptive"):
+        raise ValueError("Mac Stage1 prior request requires Darwin arm64 stage1 and 0, 1, backend-only or adaptive")
     return requested if requested != "0" else False
 
 
 def _observe_mac_prior_guard(destination, requested_mode):
-    if requested_mode not in ("1", "backend-only"):
+    if requested_mode not in ("1", "backend-only", "adaptive"):
         raise ValueError("invalid observed Mac Stage1 prior mode")
     originals = list(destination.glob("stage1.process.*/result.json"))
     if len(originals) != 1:
@@ -1028,7 +1137,7 @@ def run(out, phase, *, strict_closure_timeout=300, full_chain=False):
     if mac_prior_requested:
         receipt["mac_stage1_prior_experiment"] = {
             "requested": True, "configured": False, "mode": mac_prior_requested,
-            "models": ["host-indexed-frontend-v1" if mac_prior_requested == "backend-only"
+            "models": ["host-indexed-frontend-v1" if mac_prior_requested in ("backend-only", "adaptive")
                        else "host-indexed-frontend-v2", "host-indexed-backend-v4"],
             "guard_selector_status": "unavailable",
             "scope": "configuration receipt only; no performance qualification",
@@ -1163,6 +1272,12 @@ def run(out, phase, *, strict_closure_timeout=300, full_chain=False):
                 evidence = read_stage1_admission(admission_log, wall)
                 receipt["admission_evidence"] = evidence["evidence"]
                 receipt["metrics"] = evidence["metrics"]
+                if mac_prior_requested == "adaptive":
+                    receipt["mac_stage1_prior_experiment"].update(
+                        observe_adaptive_admissions(admission_log.read_bytes().decode("utf-8")))
+                    receipt["mac_stage1_prior_experiment"]["matches_691_guard_cap"] = (
+                        receipt["stage_guard"]["max_tree_rss_bytes"] == 2826240000)
+                    receipt["mac_stage1_prior_experiment"]["same_source_ab_qualified"] = False
                 save(receipt_path, receipt)
                 assert receipt["metrics"]["open_attempts"] == 0
                 assert receipt["metrics"]["source_bytes_complete"] == receipt["metrics"]["source_bytes_total"]
@@ -1196,8 +1311,11 @@ def main(argv=None):
         parser = argparse.ArgumentParser(description="Replay completed indexed host admission priors")
         parser.add_argument("admission_log", type=Path)
         parser.add_argument("--width", type=int, default=6)
+        parser.add_argument("--adaptive-only", action="store_true",
+                            help="screen adaptive FEv1/BEv4 only; old FEv2 failure is not waived")
         args = parser.parse_args(argv[1:])
-        print(json.dumps(replay_indexed_priors(args.admission_log.read_bytes().decode("utf-8"), args.width),
+        print(json.dumps(replay_indexed_priors(args.admission_log.read_bytes().decode("utf-8"), args.width,
+                                              adaptive_only=args.adaptive_only),
                          indent=2, sort_keys=True))
         return
     parser = argparse.ArgumentParser(description=__doc__)

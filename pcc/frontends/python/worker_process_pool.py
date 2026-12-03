@@ -305,7 +305,7 @@ def run_resource_worker_processes(commands, tasks, width, tree_budget,
         acquire_shared_pool_slot, available_worker_bytes, choose_task, completed_task_observation,
         estimated_task_bytes, minimum_task_bytes, peak_reservation, read_tree_state,
         read_worker_resource, ready_resource_cohort, require_task_fits,
-        resource_task_order, validate_handoff_slots,
+        resource_task_order, validate_handoff_slots, CompletedIndexedPriorCover,
     )
 
     if len(commands) != len(tasks) or width <= 0 or tree_budget <= 0:
@@ -340,6 +340,9 @@ def run_resource_worker_processes(commands, tasks, width, tree_budget,
     guard_deadline = -1.0
     configured_recovery = False
     host_completed_cover = None
+    indexed_cover = None
+    if tree_path and diagnostics is None and any(task.get("adaptive_indexed_prior") is True for task in tasks):
+        indexed_cover = CompletedIndexedPriorCover.create(tasks, observations)
     # Host recovery and native admission retain their separate ownership.
     # Snapshot freshness and the observation schema are shared and unchanged.
     import sys as execution_runtime
@@ -455,6 +458,8 @@ def run_resource_worker_processes(commands, tasks, width, tree_budget,
 
                         retire_sidecar_request(retired_sidecar)
                 observations.append(completed_task_observation(tasks[index], observed_peak))
+                if indexed_cover is not None:
+                    indexed_cover.record(index, tasks[index], observed_peak)
                 if execution_runtime.implementation.name == "cpython" and host_completed_cover is not None:
                     host_completed_cover.record(index, tasks[index], observed_peak)
                 if diagnostics is not None:
@@ -615,6 +620,7 @@ def run_resource_worker_processes(commands, tasks, width, tree_budget,
                 # A cancelled attempt is not a completed forecast witness.
                 # Any instability disables lowering for the whole invocation.
                 host_completed_cover = None
+                indexed_cover = None
                 tasks[index]["retry_calibration"] = True
                 if observed_peak > 0:
                     tasks[index]["incomplete_peak_bytes"] = max(
@@ -692,10 +698,16 @@ def run_resource_worker_processes(commands, tasks, width, tree_budget,
                         ready, tasks, reservations, width, available,
                     )
                 if covered_choice is None:
-                    index, demand, exclusive = choose_task(
-                        ready, tasks, observations, reservations, width, available,
-                        guarded_calibration=state is not None,
-                    )
+                    if indexed_cover is None:
+                        index, demand, exclusive = choose_task(
+                            ready, tasks, observations, reservations, width, available,
+                            guarded_calibration=state is not None,
+                        )
+                    else:
+                        index, demand, exclusive = choose_task(
+                            ready, tasks, observations, reservations, width, available,
+                            guarded_calibration=state is not None, _indexed_cover=indexed_cover,
+                        )
                 else:
                     index, demand, exclusive = covered_choice
                 if index < 0:
