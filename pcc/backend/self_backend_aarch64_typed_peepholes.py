@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import sys
 
+from pcc.unsafe import int_to_ptr, load_i64
+
 from . import self_backend_aarch64_semantics as sem
 from .arm64_encode import (
     EMITTED_INSTRUCTION_MOVE, EMITTED_INSTRUCTION_SCALAR, EMITTED_INSTRUCTION_UNSCALED,
@@ -160,6 +162,114 @@ def _host_copy_to_candidate(p, positions, cursor: int, index: int, copy: bool):
     if stop > index and copy:
         p.output.extend_from(p.ids, index, stop - index)
     return cursor, max(stop, index)
+
+
+# Necessary producer-header predicates only. These opcodes are the same
+# validated semantic IDs used by the exact ordinary matchers; encoded words
+# are never decoded or used to establish eligibility.
+_NATIVE_STUR = sem.semantic_opcode_id("stur")
+_NATIVE_LDUR = sem.semantic_opcode_id("ldur")
+_NATIVE_STURB = sem.semantic_opcode_id("sturb")
+_NATIVE_LDURB = sem.semantic_opcode_id("ldurb")
+_NATIVE_STR = sem.semantic_opcode_id("str")
+_NATIVE_STRB = sem.semantic_opcode_id("strb")
+_NATIVE_MOVZ = sem.semantic_opcode_id("movz")
+_NATIVE_CSET = sem.semantic_opcode_id("cset")
+_NATIVE_AND = sem.semantic_opcode_id("and")
+_NATIVE_CBZ = sem.semantic_opcode_id("cbz")
+_NATIVE_CBNZ = sem.semantic_opcode_id("cbnz")
+
+
+def _native_sparse_window_ready(p, mode: int, retained_start: int) -> bool:
+    # This authority is not the CPython owned-timer/owner-transfer guard.
+    # The private module-sink window summary has survived stable producer
+    # observation and this _Pass's complete live validation. A public call,
+    # verification-each run, custom observer, lost proof or host projection
+    # retains the ordinary matcher and all its reads.
+    mask = p.window_mask
+    return (mode in (1, 2, 3, 12) and retained_start >= 0
+            and mask is not None and mask.valid and mask.ready
+            and type(p.fragments) is AArch64EmissionFragments
+            and p.semantics is p.fragments.semantics
+            and type(p.semantics) is sem.AArch64InstructionSemantics
+            and not p.semantics.verify_each
+            and type(p.ids) is CompilerIntArena
+            and type(p.semantics.headers) is CompilerIntArena
+            and p.ids._address != 0 and p.semantics.headers._address != 0)
+
+
+def _native_next_peephole_candidate(ids: CompilerIntArena, headers: CompilerIntArena,
+                                     start: int, mode: int) -> int:
+    """First possible exact matcher start, len(ids), or -1 to fall back.
+
+    The caller owns a flat private scratch copy of live record IDs. Headers
+    are the append-only semantic owner for those IDs. Both raw addresses are
+    borrowed only for this bounded read-only scalar scan; neither arena grows,
+    closes, escapes, or stores a raw pointer here. The next scan reacquires
+    addresses after a matcher may append new provenance. The scalar bounds
+    check precedes every header load; a denied scan resumes the original
+    matcher at the original requested start.
+    """
+    n: int = ids._length
+    header_words: int = headers._length
+    if ((mode != 1 and mode != 2 and mode != 3 and mode != 12) or start < 0 or start > n
+            or n < 0 or n > ids._capacity or header_words < 0
+            or header_words > headers._capacity or header_words % 4
+            or ids._closed or headers._closed
+            or ids._address == 0 or headers._address == 0):
+        return -1
+    count: int = header_words // 4
+    id_base = int_to_ptr(ids._address)
+    header_base = int_to_ptr(headers._address)
+    width: int = 4 if mode == 12 else (3 if mode == 2 else 2)
+    stop: int = n - width + 1
+    index: int = start
+    while index < stop:
+        a: int = load_i64(id_base, index * 8)
+        if a < 0 or a >= count:
+            return -1
+        first: int = load_i64(header_base, a * 32)
+        possible: bool = False
+        if mode == 1 or mode == 2:
+            possible = first == _NATIVE_STUR or first == _NATIVE_STURB
+        elif mode == 3:
+            possible = first == _NATIVE_MOVZ
+        else:
+            possible = first == _NATIVE_CSET
+        if possible:
+            b: int = load_i64(id_base, (index + 1) * 8)
+            if b < 0 or b >= count:
+                return -1
+            second: int = load_i64(header_base, b * 32)
+            if mode == 1:
+                if ((first == _NATIVE_STUR and second == _NATIVE_LDUR)
+                        or (first == _NATIVE_STURB and second == _NATIVE_LDURB)):
+                    return index
+            elif mode == 3:
+                if (second == _NATIVE_STUR or second == _NATIVE_STR
+                        or second == _NATIVE_STURB or second == _NATIVE_STRB):
+                    return index
+            elif mode == 2 and (second == _NATIVE_LDUR or second == _NATIVE_LDURB):
+                c: int = load_i64(id_base, (index + 2) * 8)
+                if c < 0 or c >= count:
+                    return -1
+                third: int = load_i64(header_base, c * 32)
+                if ((first == _NATIVE_STUR and third == _NATIVE_LDUR)
+                        or (first == _NATIVE_STURB and third == _NATIVE_LDURB)):
+                    return index
+            elif mode == 12 and second == _NATIVE_STURB:
+                c: int = load_i64(id_base, (index + 2) * 8)
+                if c < 0 or c >= count:
+                    return -1
+                if load_i64(header_base, c * 32) == _NATIVE_AND:
+                    d: int = load_i64(id_base, (index + 3) * 8)
+                    if d < 0 or d >= count:
+                        return -1
+                    fourth: int = load_i64(header_base, d * 32)
+                    if fourth == _NATIVE_CBZ or fourth == _NATIVE_CBNZ:
+                        return index
+        index += 1
+    return n
 
 
 class _SpanOwnerTransfer:
@@ -705,7 +815,27 @@ def _run(fragments, semantics, span, mode, owned_matcher_only: bool = False, win
             sparse_positions = _host_positions(p, first_opcodes)
             if sparse_positions is None:
                 sparse_positions = list(range(len(p.ids)))
+        native_sparse: bool = _native_sparse_window_ready(p, mode, retained_start)
         while index < len(p.ids):
+            if native_sparse and (window_mask is None or not window_mask.valid or not window_mask.ready):
+                # Selected rewrites publish their dirty window through the
+                # same monotone summary; revocation is irreversible. Resume
+                # the exact ordinary scan at the current index, never reusing
+                # native prefilter authority after it was lost.
+                native_sparse = False
+            if native_sparse:
+                # Skipped IDs stay in the already-proved retained prefix.
+                # Original rewrite sites replay that prefix in one bulk copy;
+                # a no-rewrite pass snapshots the unchanged root in O(1).
+                next_index: int = _native_next_peephole_candidate(
+                    p.ids, p.semantics.headers, index, mode,
+                )
+                if next_index < 0:
+                    native_sparse = False
+                elif next_index > index:
+                    index = next_index
+                    if index >= len(p.ids):
+                        break
             if owned_matcher_only and mode in (3, 4, 6, 7, 9, 10, 13, 14):
                 while sparse_cursor < len(sparse_positions) and sparse_positions[sparse_cursor] < index:
                     sparse_cursor += 1

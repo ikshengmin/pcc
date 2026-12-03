@@ -1,0 +1,369 @@
+"""Native sparse windows are necessary-only producer proofs, not new rewrites."""
+from itertools import product
+from types import SimpleNamespace
+
+import pytest
+
+from pcc.backend import self_backend_aarch64_semantics as sem
+from pcc.backend import self_backend_aarch64_typed_peepholes as typed
+from pcc.backend.self_backend_aarch64_window_mask import NecessaryWindowMask
+from pcc.backend.self_backend_value_arena import CompilerIntArena
+from tests.python import test_aarch64_typed_peepholes as oracle
+from tests.python.test_aarch64_owned_cset import window as cset_window
+
+
+class _RawModel:
+    """Every read must be scalar, aligned, and within its exact arena."""
+    def __init__(self, ids, header_words):
+        self.buffers = {100: list(ids), 200: list(header_words)}
+        self.loads = []
+        self.ids = self._arena(100)
+        self.headers = self._arena(200)
+
+    def _arena(self, address):
+        words = self.buffers[address]
+        return SimpleNamespace(_address=address, _length=len(words),
+                               _capacity=len(words), _closed=False)
+
+    def load(self, address, offset):
+        assert address in self.buffers and offset % 8 == 0 and offset >= 0
+        assert offset // 8 < len(self.buffers[address]), (address, offset)
+        self.loads.append((address, offset))
+        return self.buffers[address][offset // 8]
+
+    def bind(self, monkeypatch):
+        monkeypatch.setattr(typed, "int_to_ptr", lambda address: address)
+        monkeypatch.setattr(typed, "load_i64", self.load)
+
+
+def _op(name):
+    return 0 if name == "event" else sem.semantic_opcode_id(name)
+
+
+def _headers(names):
+    return [x for name in names for x in (_op(name), 0, 0, 0)]
+
+
+def _possible(mode, seq, i):
+    a = seq[i:]
+    if mode == 1:
+        return a[:2] in [("stur", "ldur"), ("sturb", "ldurb")]
+    if mode == 2:
+        return (len(a) >= 3 and a[1] in ("ldur", "ldurb") and
+                (a[0], a[2]) in (("stur", "ldur"), ("sturb", "ldurb")))
+    if mode == 3:
+        return len(a) >= 2 and a[0] == "movz" and a[1] in ("stur", "str", "sturb", "strb")
+    return len(a) >= 4 and a[:3] == ("cset", "sturb", "and") and a[3] in ("cbz", "cbnz")
+
+
+@pytest.mark.parametrize("mode,alphabet,width", [
+    (1, ("event", "stur", "sturb", "ldur", "ldurb", "mov"), 3),
+    (2, ("event", "stur", "sturb", "ldur", "ldurb"), 4),
+    (3, ("event", "movz", "mov", "stur", "str", "sturb", "strb"), 3),
+    (12, ("event", "cset", "sturb", "and", "cbz", "cbnz"), 4),
+])
+def test_native_necessary_predicate_exhaustive_live_order(monkeypatch, mode, alphabet, width):
+    for seq in product(alphabet, repeat=width):
+        # Live order is deliberately not creation order; repeated/opcode-zero
+        # records are ordinary retained events, never synthesized windows.
+        names = tuple(reversed(seq))
+        ids = list(reversed(range(width)))
+        model = _RawModel(ids, _headers(names))
+        model.bind(monkeypatch)
+        for start in range(width + 1):
+            expected = next((i for i in range(start, width) if _possible(mode, seq, i)), width)
+            actual = typed._native_next_peephole_candidate(model.ids, model.headers, start, mode)
+            assert actual == expected, (mode, seq, start)
+
+
+@pytest.mark.parametrize("mode,ids,names", [
+    (1, [-1, 0], ("ldur",)),
+    (1, [0, 2], ("stur", "ldur")),
+    (2, [0, 1, -1], ("stur", "ldur")),
+    (3, [0, 2], ("movz", "str")),
+    (12, [0, 1, 2, 4], ("cset", "sturb", "and", "cbnz")),
+])
+def test_native_scan_denies_invalid_record_before_header_load(monkeypatch, mode, ids, names):
+    model = _RawModel(ids, _headers(names))
+    model.bind(monkeypatch)
+    assert typed._native_next_peephole_candidate(model.ids, model.headers, 0, mode) == -1
+
+
+@pytest.mark.parametrize("field,value", [("_closed", True), ("_address", 0), ("_capacity", 0), ("_length", -1)])
+def test_native_scan_denies_bad_owner_metadata_without_load(monkeypatch, field, value):
+    model = _RawModel([0, 1], _headers(("stur", "ldur")))
+    model.bind(monkeypatch)
+    setattr(model.ids, field, value)
+    assert typed._native_next_peephole_candidate(model.ids, model.headers, 0, 1) == -1
+    assert not model.loads
+
+
+def _stack_items(mode):
+    I, R, A, N = oracle.I, oracle.R, oracle.A, oracle.N
+    if mode == 1:
+        return [I("stur", R("x9"), A(-8)), I("ldur", R("x10"), A(-8))]
+    if mode == 2:
+        return [I("stur", R("x9"), A(-8)), I("ldur", R("x11"), A(-16)),
+                I("ldur", R("x10"), A(-8))]
+    if mode == 3:
+        return [I("movz", R("x9"), N(0)), I("stur", R("x9"), A(-8)),
+                I("mov", R("x9"), R("x10"))]
+    return cset_window()
+
+
+@pytest.mark.parametrize("mode", (1, 2, 3, 12))
+@pytest.mark.parametrize("gap", (False, True))
+def test_native_sparse_selection_preserves_actual_machine_records(monkeypatch, mode, gap):
+    items = _stack_items(mode)
+    if gap:
+        items.insert(1, "")
+    items = [oracle.I("nop"), "", "L_begin:"] + items + [oracle.I("nop"), "L_end:"] + items
+    expected = []
+    exact_scan = typed._native_next_peephole_candidate
+    observed = []
+    for sparse in (False, True):
+        f, s, span, _ = oracle._fixture(items, owned=True)
+        try:
+            s.require_complete(f.records, len(f.symbol_names))
+            mask = NecessaryWindowMask()
+            mask.finish_initial()
+            # Host-model activation is explicit in this test only. The
+            # production gate cannot admit host addresses or custom sinks.
+            monkeypatch.setattr(typed, "_native_sparse_window_ready", lambda p, mode, retained: sparse)
+            def scan(ids, headers, start, which):
+                model = _RawModel(ids._values, headers._values)
+                model.bind(monkeypatch)
+                n = exact_scan(model.ids, model.headers, start, which)
+                observed.append((start, n))
+                return n
+            monkeypatch.setattr(typed, "_native_next_peephole_candidate", scan)
+            old = oracle._ids(f, span)
+            owner = f.spans
+            cursor = CompilerIntArena()
+            try:
+                owner.start_cursor(span, cursor)
+                first = owner.next_record(cursor)
+                result = typed._run(f, s, span, mode, window_mask=mask)
+                s.require_complete(f.records, len(f.symbol_names))
+                remaining = []
+                next_id = owner.next_record(cursor)
+                while next_id >= 0:
+                    remaining.append(next_id)
+                    next_id = owner.next_record(cursor)
+                # Old span and cursor retain their exact original generation.
+                assert f.spans is owner and [first] + remaining == old
+            finally:
+                cursor.close()
+            assert oracle._ids(f, span) == old
+            expected.append((oracle._ids(f, result), list(f.records._values),
+                             list(s.headers._values), list(s.tokens._values), list(f.symbol_names)))
+        finally:
+            f.close()
+    assert observed and any(n > start for start, n in observed)
+    assert expected[0] == expected[1]
+
+
+def test_native_sparse_gate_requires_exact_private_validated_state():
+    items = _stack_items(1)
+    f, s, span, _ = oracle._fixture(items, owned=True)
+    try:
+        s.require_complete(f.records, len(f.symbol_names))
+        mask = NecessaryWindowMask()
+        p = typed._Pass(f, s, span, mask)
+        try:
+            assert not typed._native_sparse_window_ready(p, 1, 0)  # host storage
+            # Model only the storage admission check, never dereference these
+            # sentinel addresses or close the arenas while they are installed.
+            p.ids._address = 1
+            s.headers._address = 2
+            try:
+                assert not typed._native_sparse_window_ready(p, 1, 0)  # not ready
+                mask.finish_initial()
+                assert typed._native_sparse_window_ready(p, 1, 0)
+                assert not typed._native_sparse_window_ready(p, 1, -1)
+                assert not typed._native_sparse_window_ready(p, 9, 0)
+                p.window_mask = None
+                assert not typed._native_sparse_window_ready(p, 1, 0)
+                p.window_mask = mask
+                s.verify_each = True
+                assert not typed._native_sparse_window_ready(p, 1, 0)
+                s.verify_each = False
+                mask.revoke()
+                assert not typed._native_sparse_window_ready(p, 1, 0)
+            finally:
+                p.ids._address = 0
+                s.headers._address = 0
+        finally:
+            p.close()
+    finally:
+        f.close()
+
+
+@pytest.mark.parametrize("denial", ("invalid_scan", "mask_revoke"))
+def test_native_sparse_denial_resumes_ordinary_state_without_losing_prefix(monkeypatch, denial):
+    items = [oracle.I("nop"), ""] + _stack_items(1) + [oracle.I("nop")] + _stack_items(1)
+    outputs = []
+    exact_scan = typed._native_next_peephole_candidate
+    calls = []
+    for sparse in (False, True):
+        f, s, span, _ = oracle._fixture(items, owned=True)
+        try:
+            s.require_complete(f.records, len(f.symbol_names))
+            mask = NecessaryWindowMask()
+            mask.finish_initial()
+            if denial == "mask_revoke":
+                original_note = mask.note_edit
+                def revoke_after_note(start, end):
+                    original_note(start, end)
+                    mask.revoke()
+                monkeypatch.setattr(mask, "note_edit", revoke_after_note)
+            monkeypatch.setattr(typed, "_native_sparse_window_ready", lambda p, mode, retained: sparse)
+            def scan(ids, headers, start, mode):
+                calls.append(start)
+                if denial == "invalid_scan":
+                    return -1
+                model = _RawModel(ids._values, headers._values)
+                model.bind(monkeypatch)
+                return exact_scan(model.ids, model.headers, start, mode)
+            monkeypatch.setattr(typed, "_native_next_peephole_candidate", scan)
+            result = typed._run(f, s, span, 1, window_mask=mask)
+            outputs.append((oracle._ids(f, result), list(f.records._values),
+                            list(s.headers._values), list(s.tokens._values)))
+        finally:
+            f.close()
+    assert calls == [0]  # never reuse a denied or revoked authority
+    assert outputs[0] == outputs[1]
+
+
+def _native_raw_helper_source():
+    import ast
+    from pathlib import Path
+    source = Path(typed.__file__).read_text(encoding="utf-8")
+    lines = source.splitlines()
+    body = []
+    for node in ast.parse(source).body:
+        take = isinstance(node, ast.FunctionDef) and node.name == "_native_next_peephole_candidate"
+        if isinstance(node, ast.Assign):
+            take = any(isinstance(t, ast.Name) and t.id.startswith("_NATIVE_")
+                       for t in node.targets)
+        if take:
+            body.append("\n".join(lines[node.lineno-1:node.end_lineno]))
+    return '''from __future__ import annotations
+import sys
+from pcc.backend import self_backend_aarch64_semantics as sem
+from pcc.backend.self_backend_value_arena import CompilerIntArena
+from pcc.unsafe import int_to_ptr, load_i64
+''' + "\n\n".join(body) + '''
+
+
+def add_header(headers: CompilerIntArena, opcode: int) -> int:
+    record_id: int = len(headers) // 4
+    headers.append4(opcode, 0, 0, 0)
+    return record_id
+
+
+def main() -> int:
+    if sys.implementation.name != "pcc":
+        print(10)
+        return 10
+    ids = CompilerIntArena(1)
+    headers = CompilerIntArena(4)
+    try:
+        if ids._address == 0 or headers._address == 0:
+            print(11)
+            return 11
+        event = add_header(headers, 0)
+        stur = add_header(headers, _NATIVE_STUR)
+        ldur = add_header(headers, _NATIVE_LDUR)
+        movz = add_header(headers, _NATIVE_MOVZ)
+        storeb = add_header(headers, _NATIVE_STRB)
+        cset = add_header(headers, _NATIVE_CSET)
+        sturb = add_header(headers, _NATIVE_STURB)
+        and_op = add_header(headers, _NATIVE_AND)
+        cbnz = add_header(headers, _NATIVE_CBNZ)
+        ids.append(event)
+        ids.append(stur)
+        ids.append(ldur)
+        ids.append(event)
+        ids.append(stur)
+        ids.append(ldur)
+        ids.append(ldur)
+        ids.append(movz)
+        ids.append(storeb)
+        ids.append(cset)
+        ids.append(sturb)
+        ids.append(and_op)
+        ids.append(cbnz)
+        if _native_next_peephole_candidate(ids, headers, 0, 1) != 1:
+            print(12)
+            return 12
+        if _native_next_peephole_candidate(ids, headers, 0, 2) != 4:
+            print(13)
+            return 13
+        if _native_next_peephole_candidate(ids, headers, 0, 3) != 7:
+            print(14)
+            return 14
+        if _native_next_peephole_candidate(ids, headers, 0, 12) != 9:
+            print(15)
+            return 15
+        # Grow both actual raw owners. Scanner must reacquire addresses.
+        i: int = 0
+        while i < 1024:
+            ids.append(event)
+            add_header(headers, 0)
+            i += 1
+        ids.append(cset)
+        ids.append(sturb)
+        ids.append(and_op)
+        ids.append(cbnz)
+        if _native_next_peephole_candidate(ids, headers, 13, 12) != 1037:
+            print(16)
+            return 16
+        if _native_next_peephole_candidate(ids, headers, 0, 99) != -1:
+            print(17)
+            return 17
+        ids.clear()
+        ids.append(cset)
+        ids.append(sturb)
+        ids.append(and_op)
+        ids.append(len(headers) // 4)  # invalid header ID
+        if _native_next_peephole_candidate(ids, headers, 0, 12) != -1:
+            print(18)
+            return 18
+        ids.set_unchecked(3, -1)
+        if _native_next_peephole_candidate(ids, headers, 0, 12) != -1:
+            print(19)
+            return 19
+        if len(ids) != 4 or ids.get_unchecked(0) != cset:
+            print(20)
+            return 20
+        print(42)
+        return 0
+    finally:
+        headers.close()
+        ids.close()
+
+main()
+'''
+
+
+@pytest.mark.integration
+def test_owned_native_raw_window_helper(tmp_path, threaded_pcc_runtime_archive):
+    from pcc.frontends.python.pipeline import compile_python_multi
+    from pcc.backend import self_backend_value_arena as arena
+    import os
+    import subprocess
+    source = tmp_path / "native_window.py"
+    source.write_text(_native_raw_helper_source(), encoding="utf-8")
+    binary = tmp_path / ("native_window.exe" if os.name == "nt" else "native_window")
+    # The synthetic entry lives outside the repository. Explicitly admit the
+    # actual arena and semantic providers, rooted in their ordinary source
+    # tree, rather than silently lowering pcc.backend to a dynamic import.
+    compile_python_multi([str(arena.__file__), str(sem.__file__), str(source)], str(binary),
+                         module_names=["pcc.backend.self_backend_value_arena",
+                                       "pcc.backend.self_backend_aarch64_semantics",
+                                       "native_window"], entry_module="native_window",
+                         backend="self", ir_scaffold_mode="on", recursive_stdlib=True,
+                         runtime_archive=str(threaded_pcc_runtime_archive))
+    run = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
+    assert (run.returncode, run.stdout) == (0, "42\n"), run.stderr
