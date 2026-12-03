@@ -165,7 +165,9 @@ def start(buffer, capacity:i64, period_ns:i64) -> i64:
     event=stack_alloc(64)
     memset(event,0,64)
     store_i64(event,0,5260100)
-    store_i32(event,8,27)
+    # struct sigevent's sigev_signo, not an object header's type tag.
+    sigev_signo:i64 = 27  # SIGPROF
+    store_i32(event,8,sigev_signo)
     store_i32(event,12,4)
     owner_tid:i64 = syscall6(186,0,0,0,0,0,0)
     if owner_tid <= 0:
