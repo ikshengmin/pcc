@@ -214,6 +214,7 @@ files = [
     "tests/cpp/test_cpp_class_template_members_execution.py",
     "tests/cpp/test_cpp_class_template_nested_class_execution.py",
     "tests/cpp/test_cpp_class_template_static_casts.py",
+    "tests/cpp/test_cpp_class_template_static_constants.py",
     "tests/cpp/test_cpp_class_templates_execution.py",
     "tests/cpp/test_cpp_closed_member_construction_execution.py",
     "tests/cpp/test_cpp_composite_placement_execution.py",
