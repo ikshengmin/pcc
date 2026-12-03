@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass
 
 from .syntax import ConstItem, Enumeration, Expr, Function, Record, RustError, StaticItem, Token
-from .standard_enums import STANDARD_ENUM_TYPES
+from .standard_enums import RESULT, STANDARD_ENUM_IDS, STANDARD_ENUM_TYPES
 from .types import (
     CORE_PHANTOM_DATA, INTEGER_TYPES, RUST_CHAR, RUST_U8, STATIC_STR, STR_POINTEE, FixedArrayType, SharedReference, TupleType, TypeApplication, TypeParameter, integer_bits,
     is_borrowed_str, is_static_str,
@@ -467,6 +467,57 @@ class Checker:
             expr.kind, expr.value, expr.binding, expr.children = "enum_construct", variant.name, None, children
         expr.ty = ty
         return ty
+
+    def require_finite_try_value(self, ty, token):
+        """No borrowed storage or unowned destruction crosses the new exit.
+
+        The admitted owned value graph has no canonical Drop implementations.
+        Generic body replay still validates every concrete substitution.
+        """
+        from .call_inference import partial
+        from .generics import children, MAX_LAYOUT_STEPS
+        pending, seen = [ty], set()
+        while pending:
+            item = partial(pending.pop())
+            if isinstance(item, (TypeParameter, InferredInteger, InferredType)):
+                continue
+            if item in seen:
+                continue
+            seen.add(item)
+            if len(seen) > MAX_LAYOUT_STEPS:
+                raise token.error("question-mark value graph exceeds implementation limit")
+            if isinstance(item, SharedReference):
+                raise token.error("question-mark borrowed payloads require owned lifetime and destruction analysis")
+            name = item.name if isinstance(item, TypeApplication) else item
+            declaration = self.generics.definitions.get(name)
+            if declaration is not None:
+                if declaration.lifetime_parameters:
+                    raise token.error("question-mark borrowed payloads require owned lifetime and destruction analysis")
+                pending.extend(self.generics.specialized_fields(item))
+            else:
+                pending.extend(children(item))
+
+    def question_mark(self, expr):
+        from .call_inference import partial, pending_integer
+        operand = partial(self.expression(expr.children[0]))
+        result = partial(self.result)
+        if not isinstance(operand, TypeApplication) or operand.name not in STANDARD_ENUM_IDS:
+            raise expr.token.error("the ? operator requires canonical owned Option or Result; custom Try implementations are unsupported")
+        if not isinstance(result, TypeApplication) or result.name != operand.name:
+            raise expr.token.error("the ? operator requires the same canonical Option/Result return kind; residual conversions are unsupported")
+        if self.evaluating_consts or self.const_evaluation:
+            raise expr.token.error("the ? operator is not implemented in constant evaluation")
+        if operand.name == RESULT.identity:
+            source_error, return_error = operand.arguments[1], result.arguments[1]
+            # Reflexive From<T> for T is exact, not a constraint that may
+            # silently decide an ambiguous source error before Rust trait solving.
+            if pending_integer(source_error) or pending_integer(return_error):
+                raise expr.token.error("the ? Result error types must be determined before residual propagation; From inference is unsupported")
+            if source_error != return_error:
+                raise expr.token.error("the ? Result error types must match exactly; From conversion is unsupported")
+        # The complete resolved value graph is checked by validate before moves/lowering.
+        expr.binding = result
+        return operand.arguments[0]
 
     def phantom_constructor(self, path, token, arguments=None):
         if self.module_resolution is None:
@@ -1647,10 +1698,7 @@ class Checker:
                 self.loops[-1].has_break = True
             ty = NEVER
         elif kind == "try":
-            # Its operand is a core Try implementor (Result, Option, ...); the
-            # early return converts errors through From. No core model exists.
-            raise expr.token.error("the ? operator requires owned core Try/Result/Option and From lowering, "
-                                   "which is not implemented")
+            ty = self.question_mark(expr)
         elif kind in STANDARD_MACRO_NODES:
             ty = self.standard_macro(expr)
         elif kind == "closure":
@@ -1802,6 +1850,11 @@ class Checker:
             self.standard_markers.require_sized(expr.ty, expr.token)
             for operand in expr.children[1:]:
                 self.standard_markers.require_sized(operand.ty, operand.token)
+        if kind == "try":
+            expr.binding = resolve(expr.binding)
+            self.valid_type(expr.binding, expr.token)
+            self.require_finite_try_value(expr.children[0].ty, expr.token)
+            self.require_finite_try_value(expr.binding, expr.token)
         if kind == "core_primitive_min":
             if expr.ty not in INTEGERS | {"bool"}:
                 raise expr.token.error("owned core::cmp::min requires a supported primitive integer or bool Ord type")

@@ -1097,6 +1097,14 @@ class MoveChecker:
             edges = self.loops[-1]
             (edges.breaks if kind == "break" else edges.continues).append(self.leave(edges, state))
             return None
+        if kind == "try":
+            # Consuming the owned operand happens on both outcomes. The
+            # residual exits the whole function; the success edge retains
+            # the exact post-consumption state, not a fresh match binding.
+            current = self.expression(children[0], state)
+            if current is not None:
+                self.exit(current)
+            return current
         if kind == "return":
             if children:
                 state = self.expression(children[0], state)

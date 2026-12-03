@@ -229,6 +229,8 @@ class Lowerer:
         if (expr.kind in {"tuple", "construct", "enum_construct", "array", "array_repeat"}
                 or expr.kind == "variant" and self.checker.enums[expr.ty].payloads):
             self.temps[id(expr)] = self.builder.alloca(self.type(expr.ty), name="aggregate")
+        if expr.kind == "try":
+            self.temps[("try_return", id(expr))] = self.builder.alloca(self.type(expr.binding), name="try.residual")
         if expr.kind == "index" and not isinstance(expr.children[0].ty, SharedReference) and self.checker.place(expr.children[0]) is None:
             self.temps[("index", id(expr))] = self.builder.alloca(self.type(expr.children[0].ty), name="indexed_array")
         if expr.kind == "derived_eq":
@@ -287,6 +289,52 @@ class Lowerer:
                 value = (b.sext if signed else b.zext)(value, ir.IntType(64))
             b.call(writer.integer_helper(), [fd, value, ir.Constant(ir.IntType(1), int(signed))])
 
+    def enum_value(self, ty, variant, values, storage):
+        """Construct only the active payload; inactive slots are zero bits."""
+        enum = self.checker.enums[ty]
+        self.builder.store(ir.Constant(self.type(ty), None), storage)
+        tag = self.builder.gep(storage, [ir.Constant(ir.IntType(32), 0), ir.Constant(ir.IntType(32), 0)])
+        self.builder.store(ir.Constant(ir_type(enum.representation or "i64"), enum.discriminants[variant]), tag)
+        if variant in enum.payloads:
+            index = list(enum.payloads).index(variant) + 1
+            payload = self.builder.gep(storage, [ir.Constant(ir.IntType(32), 0), ir.Constant(ir.IntType(32), index)])
+            for position, value in values:
+                if value is not None:
+                    field = self.builder.gep(payload, [ir.Constant(ir.IntType(32), 0), ir.Constant(ir.IntType(32), position)])
+                    self.builder.store(value, field)
+        return self.builder.load(storage)
+
+    def try_payload(self, ty, variant, value):
+        enum = self.checker.enums[ty]
+        if enum.payloads[variant][0] == "()":
+            return None
+        index = list(enum.payloads).index(variant) + 1
+        payload = self.builder.extract_value(value, index)
+        return self.builder.extract_value(payload, 0)
+
+    def question_mark(self, expr):
+        """One operand, one tag test, and a real function-exit residual edge."""
+        from .standard_enums import OPTION
+        operand = expr.children[0]
+        value = self.expression(operand)
+        if self.builder.block.is_terminated:
+            return None
+        enum = self.checker.enums[operand.ty]
+        is_option = operand.ty.name == OPTION.identity
+        success, residual = ("Some", "None") if is_option else ("Ok", "Err")
+        tag = self.builder.extract_value(value, 0)
+        succeeds = self.builder.icmp_unsigned("==", tag, ir.Constant(tag.type, enum.discriminants[success]))
+        output = self.function.append_basic_block("try.output")
+        failure = self.function.append_basic_block("try.return")
+        self.builder.cbranch(succeeds, output, failure)
+        self.builder.position_at_end(failure)
+        fields = () if is_option else ((0, self.try_payload(operand.ty, residual, value)),)
+        returned = self.enum_value(expr.binding, residual, fields, self.temps[("try_return", id(expr))])
+        self.finish_iteration_scopes(0)
+        self.builder.ret(returned)
+        self.builder.position_at_end(output)
+        return self.try_payload(operand.ty, success, value)
+
     def expression(self, expr: Expr):
         if self.builder.block.is_terminated:
             return None
@@ -342,29 +390,17 @@ class Lowerer:
             return self.place_pointer(children[0])
         if kind == "deref":
             return self.builder.load(self.expression(children[0]))
+        if kind == "try":
+            return self.question_mark(expr)
         if kind == "enum_construct" or kind == "variant" and self.checker.enums[expr.ty].payloads:
-            enum = self.checker.enums[expr.ty]
             variant = expr.value if kind == "enum_construct" else expr.binding
             values = [self.expression(child) for child in children]
             if self.builder.block.is_terminated:
                 return None
-            storage = self.temps[id(expr)]
-            # Unused physical storage is defined zero bits, not initialized
-            # Rust values. Only the tagged active payload may be inspected.
-            self.builder.store(ir.Constant(self.type(expr.ty), None), storage)
-            tag = self.builder.gep(storage, [ir.Constant(ir.IntType(32), 0), ir.Constant(ir.IntType(32), 0)])
-            self.builder.store(ir.Constant(ir_type(enum.representation or "i64"), enum.discriminants[variant]), tag)
-            if kind == "enum_construct":
-                index = list(enum.payloads).index(variant) + 1
-                payload = self.builder.gep(storage, [ir.Constant(ir.IntType(32), 0), ir.Constant(ir.IntType(32), index)])
-                # A struct-like variant literal keeps source evaluation order
-                # and stores each value at its declaration position.
-                positions = expr.binding if isinstance(expr.binding, tuple) else range(len(children))
-                for i, value, child in zip(positions, values, children):
-                    if child.ty != "()":
-                        field = self.builder.gep(payload, [ir.Constant(ir.IntType(32), 0), ir.Constant(ir.IntType(32), i)])
-                        self.builder.store(value, field)
-            return self.builder.load(storage)
+            # Preserve evaluation in source order and declaration-order field placement.
+            positions = expr.binding if kind == "enum_construct" and isinstance(expr.binding, tuple) else range(len(children))
+            fields = ((i, value) for i, value, child in zip(positions, values, children) if child.ty != "()")
+            return self.enum_value(expr.ty, variant, fields, self.temps[id(expr)])
         if kind in {"integer", "variant"}:
             return ir.Constant(self.type(expr.ty), expr.value)
         if kind == "std_output":
