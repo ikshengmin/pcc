@@ -192,8 +192,8 @@ class _Loader:
         for item in body.records + body.enums + body.traits + body.modules + body.crate_aliases:
             register('type', item)
         for record in body.records:
-            if record.tuple_fields:
-                # A tuple struct's constructor also names it in the value namespace.
+            if record.tuple_fields or record.unit_struct:
+                # Tuple constructors and unit values occupy the value namespace.
                 register('value', record)
         for function in body.functions:
             if function.implementation is None:

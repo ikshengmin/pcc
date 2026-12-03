@@ -1006,3 +1006,50 @@ def test_owned_borrowed_sum_associated_projection_default():
     assert result.emit_object().startswith(b'\x7fELF')
     arm=compile_source(source,target_triple='aarch64-apple-darwin')
     assert arm.emit_object().startswith(b'\xcf\xfa\xed\xfe')
+
+
+@pytest.mark.parametrize("source", [
+    "struct S;fn f()->S{S}",
+    "struct S;fn f()->S{S{}}",
+    "struct S;fn f(x:S)->S{x}",
+    "struct S;impl S{fn value(&self)->i64{42}}fn f()->i64{let s=S;s.value()}",
+    "struct StdEnvGetter;trait EnvGetter{fn get(&self)->i64;}impl EnvGetter for StdEnvGetter{fn get(&self)->i64{42}}fn f()->i64{let s=StdEnvGetter;s.get()}",
+    "mod foo{pub struct S;}use foo::S as X;fn f()->X{X}",
+    "mod foo{pub struct S;}fn f()->foo::S{foo::S}",
+    "mod foo{pub struct S;}fn f()->i64{let S=42;S}",
+    "struct None;fn f()->None{None}",
+    "#[derive(Clone,Copy)]struct S;fn f()->S{let s=S;let t=s;s.clone()}",
+    "struct S;struct Wrap{val:S,other:i64}fn f()->i64{let w=Wrap{val:S,other:42};w.other}",
+    "struct S;fn take(x:S)->i64{42}fn f()->i64{take(S)}",
+])
+def test_owned_unit_struct_values(source):
+    result = compile_source(source)
+    assert result.emit_object().startswith(b'\x7fELF')
+
+
+@pytest.mark.parametrize("source,message", [
+    ("struct S;fn f()->S{S()}", "expected function, tuple struct"),
+    ("struct S;fn f()->S{()}", "type mismatch"),
+    ("struct S;struct T;fn f()->T{S}", "type mismatch"),
+    ("struct S;fn f(){let s=S;let t=s;let u=s;}", "use of moved"),
+    ("struct S;fn f(){let S=S;}", "unit-struct patterns"),
+    ("struct S<T>;fn f(){}", "unused generic parameter"),
+    ("struct S<'a>;fn f(){}", "lifetime parameter"),
+    ("mod foo{struct S;}fn f(){let s=foo::S;}", "private item"),
+    ("struct S{} fn f(){}", "zero-field structs"),
+    ("struct S();fn f(){}", "zero-field structs"),
+    ("struct S;fn f()->S{S{x:1}}", "unknown struct field"),
+    ("struct S;fn S(){}", "multiple times in the value namespace"),
+    ("struct S;const S:i64=1;fn f(){}", "multiple times in the value namespace"),
+    ('struct S;extern "C" {fn f(x:S);}', "aggregate ABI"),
+])
+def test_owned_unit_struct_nominality_and_admission(source,message):
+    with pytest.raises(RustError, match=message):
+        compile_source(source)
+
+
+def test_owned_unit_struct_arm64_and_reference_abi():
+    source = "struct S;trait T{fn f(&self)->i64;}impl T for S{fn f(&self)->i64{42}}fn f()->i64{let s=S;s.f()}"
+    result = compile_source(source,target_triple='aarch64-apple-darwin')
+    assert "{}" in result.ir_text.replace(" ", "")
+    assert result.emit_object().startswith(b'\xcf\xfa\xed\xfe')

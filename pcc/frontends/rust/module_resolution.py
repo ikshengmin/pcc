@@ -628,6 +628,12 @@ class ModuleResolution(ModuleNamespaces):
             return declaration.syntax if isinstance(declaration.syntax, StandardEnumVariant) else None
         return STANDARD_ENUM_VARIANTS.get(name) if self.policy.standard_prelude_path is not None else None
 
+    def unit_struct_value(self, path, requester, token):
+        declaration = self.resolve(path, 'value', requester, token, _optional_final=True)
+        if declaration is not None and isinstance(declaration.syntax, Record) and declaration.syntax.unit_struct:
+            return declaration.syntax
+        return None
+
     def phantom_value(self, path, requester, token):
         declaration = self.resolve(path, 'value', requester, token, _optional_final=True)
         return declaration is not None and isinstance(declaration.syntax, OwnedCorePhantomData)

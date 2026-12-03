@@ -436,6 +436,9 @@ class Record:
     # `struct S(T, U);`: positional fields named 0, 1, ... and a constructor
     # in the value namespace (Rust Reference items/structs.html).
     tuple_fields: bool = False
+    # `struct S;` has a unit constructor in the value namespace, distinct
+    # from an empty braced or tuple struct.
+    unit_struct: bool = False
 
     @property
     def declaration_name(self):
@@ -1162,6 +1165,7 @@ class Parser:
         from .derives import helper_attributes
         fields, field_docs, field_public, retained = [], [], [], []
         tuple_fields = self.accept("(")
+        unit_struct = not tuple_fields and self.accept(";")
         if tuple_fields:
             # TupleStruct: `struct S<..>(Vis? Type, ..) WhereClause? ;`. Field
             # names are the decimal indices that `s.0` uses.
@@ -1179,9 +1183,9 @@ class Parser:
             if self.token.text == "where":
                 raise self.token.error("generic where constraints and traits are not implemented")
             self.expect(";")
-        else:
+        elif not unit_struct:
             self.expect("{")
-        while not tuple_fields and not self.accept("}"):
+        while not tuple_fields and not unit_struct and not self.accept("}"):
             field_docs.append(self.documentation())
             retained.extend(helper_attributes(self, helpers))
             field_public.append(parse_visibility(self))
@@ -1194,7 +1198,7 @@ class Parser:
         self.records.append(Record(name, fields, repr_c, parameters, documentation, tuple(field_docs), public,
                                    tuple(field_public), lifetime_parameters=lifetime_parameters,
                                    helper_attributes=tuple(retained), outlives_bounds=outlives_bounds,
-                                   tuple_fields=tuple_fields))
+                                   tuple_fields=tuple_fields, unit_struct=unit_struct))
 
     def module_body(self):
         # Reuse the exact token/source coordinate space. No slicing, rewriting,

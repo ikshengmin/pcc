@@ -345,7 +345,7 @@ class GenericDeclarations:
                 names = [field.text for field, _ in declaration.fields]
                 if len(set(names)) != len(names):
                     raise declaration.token.error("duplicate struct field")
-                if not names:
+                if not names and not declaration.unit_struct:
                     raise declaration.token.error("zero-field structs are not implemented")
                 fields = [t for _, t in declaration.fields]
             pending, used = list(fields), set()

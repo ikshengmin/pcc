@@ -230,6 +230,11 @@ class Checker:
         self.const_names = {}
         if module_resolution is None:
             function_names = {fn.token.text for fn in functions if fn.implementation is None}
+            for record in records:
+                if record.unit_struct:
+                    if record.token.text in function_names:
+                        raise record.token.error(f'the name {record.token.text!r} is defined multiple times in the value namespace')
+                    function_names.add(record.token.text)
             for const in self.consts:
                 if const.token.text in self.const_names or const.token.text in function_names:
                     raise const.token.error(f'the name {const.token.text!r} is defined multiple times in the value namespace')
@@ -302,6 +307,8 @@ class Checker:
         if (self.module_resolution is not None and token.text != 'self'
                 and self.module_resolution.phantom_value(token.text, self.current_module, token)):
             raise token.error("PhantomData unit-struct patterns and shadowing bindings are not implemented")
+        if self.unit_struct_named(token.text, token) is not None:
+            raise token.error("unit-struct patterns are not implemented; a binding cannot shadow a unit constructor")
         if self.standard_variant_named(token.text, token) is not None:
             raise token.error("binding cannot shadow a standard enum variant; refutable patterns are not supported here")
         item = self.constant_named(token.text, token)
@@ -441,7 +448,7 @@ class Checker:
             return self.module_resolution.standard_variant(name, self.current_module, token)
         if (name in self.names or name in self.const_names
                 or isinstance(self.generics.definitions.get(name), Record) and
-                self.generics.definitions[name].tuple_fields):
+                (self.generics.definitions[name].tuple_fields or self.generics.definitions[name].unit_struct)):
             return None
         from .standard_enums import STANDARD_ENUM_VARIANTS
         return STANDARD_ENUM_VARIANTS.get(name) if self.standard_markers.policy.standard_prelude_path is not None else None
@@ -553,6 +560,33 @@ class Checker:
         if self.module_resolution is not None:
             return self.module_resolution.constant(name, self.current_module, token)
         return self.const_names.get(name)
+
+    def unit_struct_named(self, name, token):
+        if name == 'self':
+            return None
+        if self.module_resolution is not None:
+            return self.module_resolution.unit_struct_value(name, self.current_module, token)
+        declaration = self.generics.definitions.get(name)
+        if isinstance(declaration, Record) and declaration.unit_struct:
+            return declaration
+        return None
+
+    def qualified_unit_struct(self, owner, name, token):
+        if isinstance(owner, TypeApplication):
+            return None
+        if self.module_resolution is None:
+            return self.unit_struct_named(name, token) if owner in {'crate', 'self'} else None
+        if self.module_resolution.module_path(owner, self.current_module, token):
+            return self.unit_struct_named(owner + '::' + name, token)
+        return None
+
+    def construct_unit_struct(self, expr, declaration, arguments=None):
+        if arguments is not None:
+            raise expr.token.error('type arguments on a unit struct value are not implemented')
+        # Lower via the ordinary record representation. This is a typed
+        # zero-sized value, not the primitive unit type or a function call.
+        expr.kind, expr.binding, expr.children, expr.value = 'construct', declaration.declaration_name, [], []
+        return self.expression(expr)
 
     def constant_path(self, owner, name, token):
         """The const item `owner::name` denotes when `owner` is a module path."""
@@ -778,7 +812,7 @@ class Checker:
         if ty in stack:
             raise token.error("recursive aggregate has infinite size")
         record = self.records[ty]
-        if not record.fields:
+        if not record.fields and not record.unit_struct:
             raise record.token.error("zero-field structs are not implemented")
         names = set()
         with self.declaration_lifetimes(record):
@@ -1125,6 +1159,8 @@ class Checker:
                 expr.value[0], expr.value[1], expr.token, expr.type_arguments)) is not None:
             expr.kind, expr.value = "phantom_data", None
             ty = phantom_ty
+        elif kind == "variant" and (unit := self.qualified_unit_struct(expr.value[0], expr.value[1], expr.token)) is not None:
+            return self.construct_unit_struct(expr, unit, expr.type_arguments)
         elif kind == "variant" and self.constant_path(expr.value[0], expr.value[1], expr.token) is not None:
             const = self.evaluate_const(self.constant_path(expr.value[0], expr.value[1], expr.token), expr.token)
             expr.kind, expr.binding, expr.value = self.item_value_kind(const, expr.token), const, None
@@ -1302,6 +1338,9 @@ class Checker:
             path = expr.value
             name = path.name if isinstance(path, TypeApplication) else str(path)
             binding = self.local(str(path), expr.token)
+            unit = self.unit_struct_named(name, expr.token) if binding is None else None
+            if unit is not None:
+                return self.construct_unit_struct(expr, unit, path.arguments if isinstance(path, TypeApplication) else None)
             variant = self.standard_variant_named(name, expr.token) if binding is None else None
             if variant is not None:
                 return self.construct_standard_variant(expr, variant,
