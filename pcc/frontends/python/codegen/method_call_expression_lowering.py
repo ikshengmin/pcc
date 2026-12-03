@@ -493,10 +493,24 @@ class MethodCallExpressionLoweringMixin:
     def _emit_slot_method_call(self, expr, label):
         """``obj.name(args)`` whose result an expression consumes as an object.
 
-        Positional calls load the method without binding it; keywords and
-        unpacked operands bind through the generic object call."""
-        if expr.kwargs or self._has_unpacked_operands(expr.args, expr.kwargs):
+        Positional calls load the method without binding it. Explicit keyword
+        calls use the rooted target too. Complex operands keep a checked
+        lookup-time captures snapshot or materialize the original bound
+        object. Unpacking remains on the general call path."""
+        if self._has_unpacked_operands(expr.args, expr.kwargs):
             return self._emit_slot_call_object(expr, label)
+        if expr.kwargs:
+            operands = expr.args + tuple(value for _, value in expr.kwargs)
+            eligible = (not self._expr_looks_cpython(expr.func.obj)
+                        and not self._expr_returns_unsafe_raw_pointer(expr.func.obj)
+                        and not any(self._expr_returns_unsafe_raw_pointer(arg) for arg in operands))
+            if eligible and getattr(self, "_generator_ctx_stack", ()):
+                from pcc.frontends.python.codegen.generator_lowering import (
+                    _spill_function, generator_expr_suspends,
+                )
+                context = _spill_function(self)
+                eligible = context is not None and not generator_expr_suspends(self, expr, context[0], context[1])
+            return self._emit_slot_call_object(expr, label, loaded_positional_method=eligible)
         return self._emit_slot_loaded_method_call(expr, label)
 
     def _emit_slot_loaded_method_call(self, expr, label):
@@ -1069,20 +1083,16 @@ class MethodCallExpressionLoweringMixin:
                         loaded_positional = (
                             class_object is None and kind == "instance"
                             and binding_fd is not None and not binding_fd.is_async
-                            and not expr.kwargs
                             and not self._has_unpacked_operands(expr.args, expr.kwargs)
                             and not self._resumable_may_park_method(binding_owner, attr.name)
                             and attr.name not in getattr(binding_owner, "may_park_methods", set())
-                            and isinstance(attr.obj, Name)
+                            and isinstance(attr.obj, (Name, Attr))
                             and not self._expr_looks_cpython(attr.obj)
                             and not self._expr_returns_unsafe_raw_pointer(attr.obj)
-                            # The original bound signature is a lookup-time
-                            # snapshot. Do not move binder selection across
-                            # arbitrary argument callbacks in this first lane.
-                            and all(isinstance(arg, (IntLit, FloatLit, BoolLit, NoneLit, StrLit))
-                                    or isinstance(arg, Name) and arg.ident in self.env
-                                    for arg in expr.args)
-                            and not any(self._expr_returns_unsafe_raw_pointer(arg) for arg in expr.args)
+                            # Complex operands use the checked owning capture
+                            # snapshot; unsupported signatures bind at lookup.
+                            and not any(self._expr_returns_unsafe_raw_pointer(arg)
+                                        for arg in expr.args + tuple(value for _, value in expr.kwargs))
                         )
                         if loaded_positional and getattr(self, "_generator_ctx_stack", ()):
                             from pcc.frontends.python.codegen.generator_lowering import (

@@ -2244,17 +2244,25 @@ class CallObjectLoweringMixin:
             self._try_err_block = self._slot_call_cleanup_block(tuple(roots), target)
             self._cpy_operand_cleanup_block = self._try_err_block
             bound_self = None
+            method_snapshot = None
             if loaded_positional_method:
                 if (receiver_slot is not None or module_name is not None
-                        or not isinstance(expr.func, Attr) or expr.kwargs
+                        or not isinstance(expr.func, Attr)
                         or self._has_unpacked_operands(expr.args, expr.kwargs)):
-                    raise L1CodegenError("invalid loaded positional method request")
-                callable_root, bound_self = self._emit_slot_call_method_target(
-                    expr.func, label + ".callable",
+                    raise L1CodegenError("invalid loaded method request")
+                operands = expr.args + tuple(value for _, value in expr.kwargs)
+                snapshot_required = not all(
+                    isinstance(arg, (IntLit, FloatLit, BoolLit, NoneLit, StrLit))
+                    or isinstance(arg, Name) and arg.ident in self.env
+                    for arg in operands)
+                callable_root, bound_self, method_snapshot = self._emit_slot_call_method_target(
+                    expr.func, label + ".callable", snapshot_required,
                 )
                 roots.append(callable_root)
                 if bound_self is not None:
                     roots.append(bound_self)
+                if method_snapshot is not None:
+                    roots.append(method_snapshot)
             elif receiver_slot is not None:
                 callable_root = self._new_slot_call_root(label + ".callable")
                 roots.append(callable_root)
@@ -2312,10 +2320,21 @@ class CallObjectLoweringMixin:
                 )
                 self.builder.cbranch(has_self, loaded, ordinary)
                 self.builder.position_at_end(loaded)
-                self._slot_call_runtime_call(
-                    "py_obj_call_method", (callable_root, bound_self, args),
-                    result_slot=output, span=expr.span,
-                )
+                if method_snapshot is not None:
+                    self._slot_call_runtime_call(
+                        "py_obj_call_method_snapshot", (callable_root, bound_self, args, kwargs, method_snapshot),
+                        result_slot=output, span=expr.span,
+                    )
+                elif keywords:
+                    self._slot_call_runtime_call(
+                        "py_obj_call_method_kwargs", (callable_root, bound_self, args, kwargs),
+                        result_slot=output, span=expr.span,
+                    )
+                else:
+                    self._slot_call_runtime_call(
+                        "py_obj_call_method", (callable_root, bound_self, args),
+                        result_slot=output, span=expr.span,
+                    )
                 self.builder.branch(loaded_ready)
                 self.builder.position_at_end(ordinary)
             status = self.builder.call(
@@ -2891,7 +2910,7 @@ class CallObjectLoweringMixin:
             self._cpy_operand_cleanup_block = saved_cpy
         return output
 
-    def _emit_slot_call_method_target(self, expr, label):
+    def _emit_slot_call_method_target(self, expr, label, snapshot_required=False):
         """Load a callable plus its optional bound receiver before arguments.
 
         Both outputs are owning roots. No borrowed pointer or binding flag
@@ -2901,7 +2920,7 @@ class CallObjectLoweringMixin:
         """
         projected = self._emit_slot_attribute_projection(expr, label)
         if projected is not None:
-            return projected, None
+            return projected, None, None
         previous = self._current_try_err_block()
         target = previous if previous is not None else self._ensure_fn_err_exit()
         saved_cpy = self._cpy_operand_cleanup_block
@@ -2910,6 +2929,10 @@ class CallObjectLoweringMixin:
         roots.append(method)
         bound_self = self._new_slot_call_root(label + ".self")
         roots.append(bound_self)
+        snapshot = None
+        if snapshot_required:
+            snapshot = self._new_slot_call_root(label + ".signature.snapshot")
+            roots.append(snapshot)
         try:
             self._try_err_block = self._slot_call_cleanup_block(tuple(roots), target)
             self._cpy_operand_cleanup_block = self._try_err_block
@@ -2919,10 +2942,18 @@ class CallObjectLoweringMixin:
             self._cpy_operand_cleanup_block = self._try_err_block
             loaded_self = self._alloca_in_entry(_CSTR, self._fresh(label + ".loaded.self"), init_null=True)
             runtime_name = self._slot_attribute_runtime_name(expr)
-            self._slot_call_runtime_call(
-                "py_obj_load_method", (receiver,), result_slot=method,
-                suffix_args=(self._attr_name_ptr(runtime_name), loaded_self), span=expr.span,
-            )
+            if snapshot is not None:
+                self._slot_call_runtime_call(
+                    "py_obj_load_method_snapshot", (receiver,), result_slot=method,
+                    suffix_args=(self._attr_name_ptr(runtime_name), loaded_self, self._as_gc_ptr(snapshot)),
+                    span=expr.span,
+                )
+                self._slot_call_note_published(snapshot)
+            else:
+                self._slot_call_runtime_call(
+                    "py_obj_load_method", (receiver,), result_slot=method,
+                    suffix_args=(self._attr_name_ptr(runtime_name), loaded_self), span=expr.span,
+                )
             self._emit_attribute_error_if_null(self.builder.load(method), runtime_name, expr.span)
             has_self = self.builder.icmp_unsigned(
                 "!=", self.builder.load(loaded_self), ir.Constant(_CSTR, None),
@@ -2949,7 +2980,7 @@ class CallObjectLoweringMixin:
         finally:
             self._try_err_block = previous
             self._cpy_operand_cleanup_block = saved_cpy
-        return method, bound_self
+        return method, bound_self, snapshot
 
     def _emit_slot_call_kwargs_object(self, kwargs, kwargs_expr, span, label="call.kwargs", callable_root=None):
         self._reject_kwargs_merge_with_explicit_keywords(kwargs_expr, kwargs)

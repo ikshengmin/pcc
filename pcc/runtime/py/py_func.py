@@ -623,6 +623,72 @@ def _signature_valid(sig) -> int:
     return 1
 
 
+# The capture-free prepared signature is a compiler-owned immutable tuple
+# graph. Keep its actual captures tuple alive across argument callbacks; no
+# bound method or copied vector is needed. Legacy/captureful/role-bearing
+# functions are deliberately not admitted to this snapshot lane.
+def _prepared_method_captures_valid(captures) -> int:
+    if _is_tuple(captures) == 0 or py_tuple_len(captures) != 2:
+        return 0
+    inner = _tuple_borrow_known(captures, 0)
+    if _is_tuple(inner) == 0 or py_tuple_len(inner) != 0:
+        return 0
+    sig = _tuple_borrow_known(captures, 1)
+    if _signature_valid(sig) == 0 or py_tuple_len(sig) != 6:
+        return 0
+    projected = _tuple_borrow_known(sig, 5)
+    if _signature_valid(projected) == 0 or py_tuple_len(projected) != 5:
+        return 0
+    count: int = 0
+    part: int = 1
+    while part <= 4:
+        source = _tuple_borrow_known(sig, part)
+        target = _tuple_borrow_known(projected, part)
+        if _is_tuple(source) == 0 or _is_tuple(target) == 0:
+            return 0
+        n: int = py_tuple_len(source)
+        if part == 1:
+            count = n
+        if count <= 0 or n != count or py_tuple_len(target) != count - 1:
+            return 0
+        if part == 2:
+            # A real receiver consumes one ordinary positional formal, not a
+            # starred or keyword-only parameter. The full binder is exact.
+            receiver_kind = _tuple_borrow_known(source, 0)
+            if ptr_eq(receiver_kind, int_to_ptr(1)) == 0 and ptr_eq(receiver_kind, int_to_ptr(3)) == 0:
+                return 0
+        i: int = 1
+        while i < count:
+            if ptr_eq(_tuple_borrow_known(source, i), _tuple_borrow_known(target, i - 1)) == 0:
+                return 0
+            i = i + 1
+        part = part + 1
+    return 1
+
+
+define_global_i32("pcc_prepared_method_snapshot_frame_map", 1)
+
+
+@c_abi_export("py_func_snapshot_method_captures")
+def py_func_snapshot_method_captures(method):
+    fn = _checked_func(method)
+    if ptr_is_null(fn) != 0:
+        return null()
+    roles: int = load_i32(fn, PYOBJECTHEADER_FLAGS_OFFSET)
+    if (roles & (PY_FLAG_FUNC_TRANSPARENT_CALL | PY_FLAG_FUNC_AUTO_PARK | PY_FLAG_FUNC_CONTINUATION_FACTORY)) != 0:
+        return null()
+    if ptr_is_null(load_ptr(fn, 80)) == 0:
+        return null()
+    slots = stack_alloc(C_POINTER_SIZE)
+    store_ptr(slots, 0, null())
+    pcc_gc_frame_enter(global_addr("pcc_prepared_method_snapshot_frame_map"), slots)
+    pcc_gc_store_root(slots, pcc_gc_load_ptr(fn, ptr_add(fn, 64)))
+    if _prepared_method_captures_valid(load_ptr(slots, 0)) == 0:
+        pcc_gc_store_root(slots, null())
+    pcc_gc_frame_leave(slots)
+    return pcc_gc_take_slot(slots)
+
+
 def _code_set_owned_attr(code, name, value) -> int:
     if ptr_is_null(value):
         return -1
@@ -2486,7 +2552,66 @@ def py_func_call_kwargs(callable_obj, args_tuple, kwargs):
     # pending exception protected across all owner cleanup. Slots3..7 own
     # captures, signature, inner captures, synthesized args and bound args.
     output_offset: int = 0 if drive else 8
-    _func_call_kwargs_body(slots, output_offset, context & 2)
+    _func_call_kwargs_body(slots, output_offset, context & 2, 0)
+    if drive and ptr_is_null(load_ptr(slots, 0)) == 0:
+        store_ptr(slots, 8, py_gen_run_may_park_sync(load_ptr(slots, 0)))
+        _func_call_adopt_owned(slots, tokens, 8)
+    if ptr_is_null(load_ptr(slots, 8)):
+        _func_call_keep_error(slots, tokens)
+    _func_call_drop(slots, tokens, 0)
+    _func_call_drop(slots, tokens, 56)
+    _func_call_drop(slots, tokens, 48)
+    _func_call_drop(slots, tokens, 40)
+    _func_call_drop(slots, tokens, 32)
+    _func_call_drop(slots, tokens, 24)
+    _func_call_drop(slots, tokens, 80)
+    _func_call_drop(slots, tokens, 72)
+    _func_call_drop(slots, tokens, 64)
+    _func_call_restore_error(slots, tokens)
+    pcc_gc_frame_leave(slots)
+    store_i32(global_addr("pcc_native_callable_forward_context"), 0, previous_forward)
+    store_i32(global_addr("pcc_native_callable_sync_context"), 0, context)
+    # This is the strictly terminal raw-ABI bridge. The counted output owner
+    # stayed live through every callback; its last lease release precedes
+    # the nonparking transfer to the caller.
+    if pcc_gc_foreign_lease_release(ptr_add(slots, 8), load_i64(tokens, 8)) != 0:
+        pcc_platform_abort()
+        return null()
+    store_i64(tokens, 8, 0)
+    return pcc_gc_take_slot(ptr_add(slots, 8))
+
+
+@c_abi_export("py_func_call_kwargs_snapshot")
+def py_func_call_kwargs_snapshot(callable_obj, args_tuple, kwargs, captures_snapshot):
+    # A compiler-owned capture-free snapshot is selected before evaluating
+    # arguments. Bind its full signature, retaining the exact original tuple.
+    if _prepared_method_captures_valid(captures_snapshot) == 0:
+        return _func_type_error(cstr("invalid prepared method snapshot"))
+    roles: int = 0
+    if ptr_is_null(callable_obj) == 0 and is_tagged_int(callable_obj) == 0:
+        if load_i32(callable_obj, 8) == PY_TYPE_FUNC:
+            roles = load_i32(callable_obj, 12)
+    context: int = load_i32(global_addr("pcc_native_callable_sync_context"), 0)
+    previous_forward: int = load_i32(global_addr("pcc_native_callable_forward_context"), 0)
+    store_i32(global_addr("pcc_native_callable_sync_context"), 0, 1)
+    forward: int = (context & 1) if (roles & PY_FLAG_FUNC_TRANSPARENT_CALL) != 0 else 1
+    store_i32(global_addr("pcc_native_callable_forward_context"), 0, forward)
+    drive: int = 1 if (context & 1) != 0 and (roles & (PY_FLAG_FUNC_AUTO_PARK | PY_FLAG_FUNC_CONTINUATION_FACTORY)) != 0 and (roles & PY_FLAG_FUNC_TRANSPARENT_CALL) == 0 else 0
+    slots = stack_alloc(88)
+    # Counted leases for extracted children and NEW results, by slot offset.
+    tokens = stack_alloc(88)
+    memset(slots, 0, 88)
+    memset(tokens, 0, 88)
+    pcc_gc_frame_enter(global_addr("pcc_native_callable_result_frame_map"), slots)
+    pcc_gc_store_root(ptr_add(slots, 24), captures_snapshot)
+    pcc_gc_store_root(ptr_add(slots, 64), callable_obj)
+    pcc_gc_store_root(ptr_add(slots, 72), args_tuple)
+    pcc_gc_store_root(ptr_add(slots, 80), kwargs)
+    # slot0 = compiler-created child; slot1 = returned user value; slot2 =
+    # pending exception protected across all owner cleanup. Slots3..7 own
+    # captures, signature, inner captures, synthesized args and bound args.
+    output_offset: int = 0 if drive else 8
+    _func_call_kwargs_body(slots, output_offset, context & 2, 1)
     if drive and ptr_is_null(load_ptr(slots, 0)) == 0:
         store_ptr(slots, 8, py_gen_run_may_park_sync(load_ptr(slots, 0)))
         _func_call_adopt_owned(slots, tokens, 8)
@@ -2600,7 +2725,7 @@ def py_func_call_bound_forward(callable_obj, args):
     return result
 
 
-def _func_call_kwargs_body(slots, output_offset: int, already_bound: int) -> None:
+def _func_call_kwargs_body(slots, output_offset: int, already_bound: int, use_snapshot: int) -> None:
     callable_obj = load_ptr(slots, 64)
     args_tuple = load_ptr(slots, 72)
     kwargs = load_ptr(slots, 80)
@@ -2636,11 +2761,14 @@ def _func_call_kwargs_body(slots, output_offset: int, already_bound: int) -> Non
                 cstr("native function could not create its argument tuple")
             )
             return
-    captures = pcc_gc_load_ptr(fn, ptr_add(fn, 64))
-    # This field load borrows from the function; the owned slot then protects
-    # it independently of function mutation.
-    py_incref(captures)
-    store_ptr(slots, 24, captures)
+    if use_snapshot != 0:
+        captures = load_ptr(slots, 24)
+    else:
+        captures = pcc_gc_load_ptr(fn, ptr_add(fn, 64))
+        # This field load borrows from the function; the owned slot protects
+        # it independently of function mutation.
+        py_incref(captures)
+        store_ptr(slots, 24, captures)
     actual_captures = captures
     sig = null()
     owns_actual_captures: int = 0

@@ -203,6 +203,8 @@ pcc_gc_resolve_root_slot_unlocked = extern("pcc_gc_resolve_root_slot_unlocked", 
 py_obj_getattr = extern("py_obj_getattr", (c_ptr, c_ptr), c_ptr)
 py_obj_getattr_for_call = extern("py_obj_getattr_for_call", (c_ptr, c_ptr, c_ptr), c_ptr)
 py_func_call_kwargs = extern("py_func_call_kwargs", (c_ptr, c_ptr, c_ptr), c_ptr)
+py_func_snapshot_method_captures = extern("py_func_snapshot_method_captures", (c_ptr,), c_ptr)
+py_func_call_kwargs_snapshot = extern("py_func_call_kwargs_snapshot", (c_ptr, c_ptr, c_ptr, c_ptr), c_ptr)
 py_func_try_vector_call_method = extern(
     "py_func_try_vector_call_method", (c_ptr, c_ptr, c_ptr, c_ptr), c_ptr
 )
@@ -7602,6 +7604,39 @@ def py_obj_load_method(obj, name, out_self):
     return py_obj_getattr_for_call(obj, name, out_self)
 
 
+define_global_i32("pcc_load_method_snapshot_frame_map", 4)
+
+
+@c_abi_export("py_obj_load_method_snapshot")
+def py_obj_load_method_snapshot(obj, name, out_self, snapshot_slot):
+    # The caller registers an empty owning snapshot slot. Resolve exactly
+    # once, before argument evaluation. Legacy, malformed and role-bearing
+    # functions materialize the old bound object at precisely this boundary.
+    if ptr_is_null(snapshot_slot) != 0 or ptr_is_null(load_ptr(snapshot_slot, 0)) == 0:
+        _special_error(cstr("invalid method snapshot slot"))
+        return null()
+    slots = stack_alloc(4 * C_POINTER_SIZE)
+    memset(slots, 0, 4 * C_POINTER_SIZE)
+    pcc_gc_frame_enter(global_addr("pcc_load_method_snapshot_frame_map"), slots)
+    pcc_gc_store_root(ptr_add(slots, C_POINTER_SIZE), obj)
+    store_ptr(slots, 0, py_obj_load_method(load_ptr(slots, C_POINTER_SIZE), name, out_self))
+    if ptr_is_null(load_ptr(slots, 0)) == 0 and ptr_is_null(load_ptr(out_self, 0)) == 0:
+        store_ptr(slots, 2 * C_POINTER_SIZE, py_func_snapshot_method_captures(load_ptr(slots, 0)))
+        if ptr_is_null(load_ptr(slots, 2 * C_POINTER_SIZE)) == 0:
+            pcc_gc_store_root(snapshot_slot, load_ptr(slots, 2 * C_POINTER_SIZE))
+        else:
+            store_ptr(out_self, 0, null())
+            if py_err_occurred() == 0:
+                store_ptr(slots, 3 * C_POINTER_SIZE, py_instance_bind_method(
+                    load_ptr(slots, 0), load_ptr(slots, C_POINTER_SIZE), name))
+            pcc_gc_store_root(slots, null())
+            store_ptr(slots, 0, pcc_gc_take_slot(ptr_add(slots, 3 * C_POINTER_SIZE)))
+    pcc_gc_store_root(ptr_add(slots, 2 * C_POINTER_SIZE), null())
+    pcc_gc_store_root(ptr_add(slots, C_POINTER_SIZE), null())
+    pcc_gc_frame_leave(slots)
+    return pcc_gc_take_slot(slots)
+
+
 @c_abi_export("py_obj_call_method")
 def py_obj_call_method(method, self_obj, args):
     """Call what `py_obj_load_method` returned, with positional `args`."""
@@ -7677,6 +7712,44 @@ def py_obj_call_method_kwargs(method, self_obj, args, kwargs):
     out = py_func_call_kwargs(method, full_args, kwargs)
     py_decref(full_args)
     return out
+
+
+define_global_i32("pcc_call_method_snapshot_frame_map", 3)
+
+
+@c_abi_export("py_obj_call_method_snapshot")
+def py_obj_call_method_snapshot(method, self_obj, args, kwargs, snapshot):
+    if ptr_is_null(self_obj) != 0 or ptr_is_null(snapshot) != 0:
+        _special_error(cstr("missing prepared method snapshot"))
+        return null()
+    slots = stack_alloc(3 * C_POINTER_SIZE)
+    memset(slots, 0, 3 * C_POINTER_SIZE)
+    pcc_gc_frame_enter(global_addr("pcc_call_method_snapshot_frame_map"), slots)
+    n: int = 0
+    if ptr_is_null(args) == 0:
+        n = py_tuple_len(args)
+    store_ptr(slots, 0, py_tuple_new(n + 1))
+    if ptr_is_null(load_ptr(slots, 0)) != 0:
+        _class_require_result(null(), cstr("py_tuple_new"), cstr("method call argument tuple allocation failed"))
+    else:
+        py_tuple_set_item(load_ptr(slots, 0), 0, self_obj)
+        i: int = 0
+        while i < n and py_err_occurred() == 0:
+            store_ptr(slots, C_POINTER_SIZE, py_tuple_get(args, i))
+            if ptr_is_null(load_ptr(slots, C_POINTER_SIZE)) != 0:
+                break
+            py_tuple_set_item(load_ptr(slots, 0), i + 1, load_ptr(slots, C_POINTER_SIZE))
+            pcc_gc_store_root(ptr_add(slots, C_POINTER_SIZE), null())
+            i = i + 1
+        if i == n and py_err_occurred() == 0:
+            store_ptr(slots, 2 * C_POINTER_SIZE, py_func_call_kwargs_snapshot(
+                method, load_ptr(slots, 0), kwargs, snapshot))
+    if ptr_is_null(load_ptr(slots, 2 * C_POINTER_SIZE)) != 0:
+        _class_require_result(null(), cstr("prepared method call"), cstr("method snapshot call returned NULL without exception"))
+    pcc_gc_store_root(ptr_add(slots, C_POINTER_SIZE), null())
+    pcc_gc_store_root(slots, null())
+    pcc_gc_frame_leave(slots)
+    return pcc_gc_take_slot(ptr_add(slots, 2 * C_POINTER_SIZE))
 
 
 def _instance_method_call_fallback(inst, name, full_args):

@@ -300,7 +300,16 @@ def test_nonescaping_bound_method_keeps_loaded_and_fallback_paths(tmp_path):
         body = _body(text, name)
         assert ".loaded.invoke" not in body and ".intercepted." in body, name
         assert _calls(body, "py_obj_getattr") and _calls(body, "py_obj_call_slots"), name
-    for name in ("plain_mutation", "classes", "escaping"):
+    body = _body(text, "plain_mutation")
+    # Complex argument evaluation requires the lookup-time captures snapshot,
+    # not the ordinary loaded route. Runtime falls back to a bound object if
+    # the live function does not have an exact prepared capture-free signature.
+    assert ".loaded.invoke" in body
+    assert _calls(body, "py_obj_load_method_snapshot") == 1
+    assert _calls(body, "py_obj_call_method_snapshot") == 1
+    assert _calls(body, "py_obj_call_slots") == 1
+    assert _calls(body, "py_obj_getattr") == 0
+    for name in ("classes", "escaping"):
         body = _body(text, name)
         assert ".loaded.invoke" not in body, name
         assert _calls(body, "py_obj_getattr") and _calls(body, "py_obj_call_slots"), name
