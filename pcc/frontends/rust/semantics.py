@@ -1,8 +1,6 @@
 """Name resolution, monomorphic scalar inference, and Rust type checking."""
 from __future__ import annotations
 
-from contextlib import contextmanager
-
 import re
 from dataclasses import dataclass
 
@@ -164,6 +162,39 @@ def shift_value(op: str, value: int, amount: int, ty: str, pointer_bits=None) ->
     bits shifted out are lost (not an overflow), `>>` is arithmetic for a
     signed type and logical for an unsigned one (its value is nonnegative)."""
     return cast_constant(value << amount if op == "<<" else value >> amount, ty, pointer_bits)
+
+
+class _DeclarationLifetimeScope:
+    """Restore the exact previous signature scope, including on exceptions."""
+
+    def __init__(self, checker, declaration):
+        self.checker = checker
+        self.declaration = declaration
+        self.previous = None
+
+    def __enter__(self):
+        self.previous = self.checker.signature_lifetimes
+        self.checker.signature_lifetimes = {
+            token.text for token in self.declaration.lifetime_parameters
+        }
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.checker.signature_lifetimes = self.previous
+        return False
+
+
+class _ConstantEvaluationScope:
+    """Count nested mandatory evaluations and restore on every exit."""
+
+    def __init__(self, checker):
+        self.checker = checker
+
+    def __enter__(self):
+        self.checker.const_evaluation += 1
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.checker.const_evaluation -= 1
+        return False
 
 
 class Checker:
@@ -678,15 +709,9 @@ class Checker:
         return Expr("borrow", expr.token, (TWO_PHASE if two_phase else True) if mutable else False,
                     children=[deref], ty=SharedReference(ty.referent, mutable))
 
-    @contextmanager
     def declaration_lifetimes(self, declaration):
         """Validate inside a data declaration's own lifetime scope."""
-        previous = self.signature_lifetimes
-        self.signature_lifetimes = {token.text for token in declaration.lifetime_parameters}
-        try:
-            yield
-        finally:
-            self.signature_lifetimes = previous
+        return _DeclarationLifetimeScope(self, declaration)
 
     def require_lifetime(self, lifetime, token):
         """A written lifetime outside an actual check: 'static, '_ or one the
@@ -1523,14 +1548,9 @@ class Checker:
         expr.ty = ty
         return ty
 
-    @contextmanager
     def constant_evaluation(self):
         """Evaluate a value rustc's const evaluator must produce."""
-        self.const_evaluation += 1
-        try:
-            yield
-        finally:
-            self.const_evaluation -= 1
+        return _ConstantEvaluationScope(self)
 
     def shift_overflow(self, expr: Expr, amount, amount_ty, ty) -> bool:
         """Whether a shift by a folded amount overflows. Mandatory constant
