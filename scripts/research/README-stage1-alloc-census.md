@@ -45,3 +45,41 @@ both full helper translation units passed with the original native Stage1
 compiler and unchanged guards. The next ordinary cumulative run must still
 prove the diagnostic sibling, the identical frozen worker output, and complete
 allocation totals. No Stage2 performance improvement is claimed from this fix.
+
+## Complete run 695: allocation evidence and next comparison
+
+[Run 695](https://github.com/ikshengmin/pcc/actions/runs/47131178409) at
+`b8f929700c90254fc780033520cbfd73a628ff44` produced the successful
+whole frontend-only class_gen allocation artifact (15742910350). The exact
+control relink and diagnostic worker emitted identical PIDX bytes. There were
+72,360,273 managed allocations (3,893,212,242 requested bytes), including
+41,269,842 canonical tuple allocations (1,670,777,816 bytes), 13,309,508
+string allocations, and 5,846,510 list allocations. No tuple call sites were
+unresolved, and the shared tag-7 residual was zero. Empty allocations were
+2,453,201; arities 1 and 2 were 14,906,020 and 15,338,134 respectively.
+The largest direct tuple caller was bound-signature wrapping, 20,380,338
+allocations, on 3,396,723 binds. This is process-start through successful
+main return, not an instrumented timing or a full Stage2 measurement.
+
+The following production changes are now in master: canonical empty tuples
+(`37444c9d`), immutable prepared receiver-elided signatures (`c75a87587`
+plus strict oracle `98c96e693`), cold/dynamic loaded methods (`d10911c5f`),
+and lookup-time prepared signature snapshots for complex immediate method
+calls (`417649f7`). The latter changes 56 classified static attribute call
+sites in the real 741-function class_gen module to loaded paths, including
+52 snapshot routes; static sites are not dynamic call counts.
+Their isolated native performance and correctness were validated, not a
+whole Stage2 speedup. Re-run the same complete singleton worker on the next
+new Stage1 image before drawing a conclusion about actual allocation reduction.
+The empty singleton early return is deliberately excluded from the heap
+allocation counter, not counted as a new allocation.
+
+Diagnostic v2 (`0e2a55856`) retains the original tag and tuple totals and
+adds two bounded string PC planes: direct ordinary allocator callers for tag
+4 and canonical `py_str_new` callers, with independent count/byte
+reconciliation, residual accounting, and machine direct-target validation.
+In an actual owned linked fixture, 200 direct calls and 100 concatenations
+were attributed exactly; unknowns remain explicit. Older v1 raw receipts
+are still accepted by the decoder. The next complete worker must prove
+these planes under the same correctness and process-window requirements;
+no diagnostic timing is promoted as production speed.
