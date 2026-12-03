@@ -126,6 +126,9 @@ pcc_stdio_float_exact_digits = extern(
 pcc_stdio_float_round_digits = extern(
     "pcc_stdio_float_round_digits", (c_ptr, c_int64, c_ptr, c_int64), c_int64
 )
+pcc_numeric_shortest_f64 = extern(
+    "pcc_numeric_shortest_f64", (c_int64, c_ptr), c_int64
+)
 strtod_c = extern("strtod", (c_ptr, c_ptr), c_double)
 pow_c = extern("pow", (c_double, c_double), c_double)
 rint_c = extern("rint", (c_double,), c_double)
@@ -1032,44 +1035,43 @@ def _float_shortest_digits(absolute: float, meta) -> int:
     """Shortest round-tripping digits of a finite, positive double.
 
     Returns them as an integer of ``meta[0]`` significant digits and stores
-    the decimal exponent of the first digit at ``meta[8]``.  Each candidate is
-    the exact expansion rounded half to even to one more digit; strtod is only
-    the acceptance oracle.  (This used to rebuild the value as a bignum
-    fraction whose denominator reached 1 << 1074.)
+    the decimal exponent of the first digit at ``meta[8]``.  The digits come
+    from unrounded scaling (``pcc_numeric_shortest_f64``): shortest, nearest
+    among equally short ones and even on a tie, as CPython's repr.  The old
+    search rounded the exact expansion to k = 1..17 digits and asked strtod
+    at each k; at a power of two the nearest k-digit decimal can miss while
+    its other k-digit neighbour reads back, so it printed 17 digits for 46
+    powers of two that CPython prints with 16.
     """
-    exact = stack_alloc(800)
-    work = stack_alloc(800)
-    point_box = stack_alloc(8)
-    total: int = pcc_stdio_float_exact_digits(f64_bits(absolute), exact, point_box)
-    point: int = load_i64(point_box, 0)
-    candidate = stack_alloc(96)
-    significant: int = 1
-    digits: int = 0
-    exponent: int = point - 1
-    found: int = 0
-    while significant <= 17 and found == 0:
-        index: int = 0
-        while index < total:
-            store_i8(work, index, load_i8(exact, index))
-            index = index + 1
-        store_i64(point_box, 0, point)
-        count: int = pcc_stdio_float_round_digits(work, total, point_box, significant)
+    exponent_box = stack_alloc(8)
+    digits: int = pcc_numeric_shortest_f64(f64_bits(absolute), exponent_box)
+    significant: int = 0
+    exponent: int = 0
+    if digits > 0:
+        rest: int = digits
+        while rest > 0:
+            rest = rest // 10
+            significant = significant + 1
+        exponent = load_i64(exponent_box, 0) + significant - 1
+    else:
+        # uscale declined, which Cox's proof rules out for these inputs:
+        # 17 correctly rounded digits always read back.
+        exact = stack_alloc(800)
+        point_box = stack_alloc(8)
+        total: int = pcc_stdio_float_exact_digits(
+            f64_bits(absolute), exact, point_box
+        )
+        count: int = pcc_stdio_float_round_digits(exact, total, point_box, 17)
+        significant = 17
         digits = 0
-        index = 0
-        while index < significant:
+        index: int = 0
+        while index < 17:
             digit: int = 0
             if index < count:
-                digit = load_i8(work, index)
+                digit = load_i8(exact, index)
             digits = digits * 10 + digit
             index = index + 1
         exponent = load_i64(point_box, 0) - 1
-        _write_exact_scientific(candidate, 0, digits, significant, exponent)
-        if strtod_c(candidate, null()) == absolute:
-            found = 1
-        else:
-            significant = significant + 1
-    if significant > 17:
-        significant = 17
     store_i64(meta, 0, significant)
     store_i64(meta, 8, exponent)
     return digits

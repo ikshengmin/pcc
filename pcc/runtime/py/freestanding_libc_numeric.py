@@ -16,14 +16,17 @@ from pcc.extern import (
 )
 from pcc.unsafe import (
     cstr,
+    define_global_i64_array,
     f64_div,
     f64_bits,
     f64_signbit,
     float_to_i64,
+    global_addr,
     i64_to_float,
     load_f64,
     load_i64,
     load_i8,
+    logical_shift_left_i64,
     logical_shift_right_i64,
     null,
     ptr_add,
@@ -34,7 +37,9 @@ from pcc.unsafe import (
     store_i64,
     store_ptr,
     unsigned_div_i64,
+    unsigned_greater_i64,
     unsigned_rem_i64,
+    wrapping_mul_i64,
 )
 
 __pcc_freestanding__ = True
@@ -249,6 +254,293 @@ def _floor_div_positive(value: i64, divisor: i64) -> i64:
     if unsigned_rem_i64(absolute, divisor) != 0:
         quotient = quotient + 1
     return 0 - quotient
+
+
+# Unrounded scaling, after Russ Cox, "Floating-Point Printing and Parsing Can
+# Be Simple And Fast" (https://research.swtch.com/fp).  An unrounded value u
+# stands for a real v >= 0 as floor(4 v), with bit 0 also set when any bit
+# below v's half bit is set: u >> 2 is floor(v), bit 1 is the half bit and
+# bit 0 is sticky, so floor, ceiling and round-half-even of v are all exact
+# from u.  One 64 x 128-bit product against pcc_numeric_pow10_table (defined
+# at the end of this module) gives u for x * 2**e * 10**p.
+
+
+@c_abi_export("pcc_numeric_bit_length")
+def _bit_length(value: i64) -> i64:
+    # Bits in a positive signed lane: floor(log2 value) + 1.
+    length: i64 = 0
+    if value >= 4294967296:
+        value = logical_shift_right_i64(value, 32)
+        length = length + 32
+    if value >= 65536:
+        value = logical_shift_right_i64(value, 16)
+        length = length + 16
+    if value >= 256:
+        value = logical_shift_right_i64(value, 8)
+        length = length + 8
+    if value >= 16:
+        value = logical_shift_right_i64(value, 4)
+        length = length + 4
+    if value >= 4:
+        value = logical_shift_right_i64(value, 2)
+        length = length + 2
+    if value >= 2:
+        value = logical_shift_right_i64(value, 1)
+        length = length + 1
+    return length + value
+
+
+@c_abi_export("pcc_numeric_mul_high")
+def _mul_high(left: i64, right: i64) -> i64:
+    # High 64 bits of the 128-bit product of two unsigned 64-bit lanes.
+    left_low: i64 = left & 4294967295
+    left_high: i64 = logical_shift_right_i64(left, 32)
+    right_low: i64 = right & 4294967295
+    right_high: i64 = logical_shift_right_i64(right, 32)
+    low_low: i64 = wrapping_mul_i64(left_low, right_low)
+    low_high: i64 = wrapping_mul_i64(left_low, right_high)
+    high_low: i64 = wrapping_mul_i64(left_high, right_low)
+    high_high: i64 = wrapping_mul_i64(left_high, right_high)
+    middle: i64 = (
+        logical_shift_right_i64(low_low, 32)
+        + (low_high & 4294967295)
+        + (high_low & 4294967295)
+    )
+    return (
+        high_high
+        + logical_shift_right_i64(low_high, 32)
+        + logical_shift_right_i64(high_low, 32)
+        + logical_shift_right_i64(middle, 32)
+    )
+
+
+@c_abi_export("pcc_numeric_uscale")
+def _uscale(value: i64, binary_exponent: i64, power: i64) -> i64:
+    # The unrounded value of value * 2**binary_exponent * 10**power for an
+    # unsigned 64-bit ``value`` at (or near) full width, or -1 when the
+    # product cannot decide the sticky bit.  The table entry for ``power`` is
+    # pm = ceil(10**power / 2**pe), pe = floor(log2 10**power) - 127, so the
+    # 192-bit product value * pm exceeds the exact value * 10**power / 2**pe
+    # by less than 2**64; callers keep power in [-343, 341].
+    log2_power: i64 = (power * 108853) >> 15
+    shift: i64 = 0 - (binary_exponent + log2_power + 3)
+    entry = ptr_add(global_addr("pcc_numeric_pow10_table"), (power + 343) * 16)
+    power_high: i64 = load_i64(entry, 0)
+    power_low: i64 = load_i64(entry, 8)
+    top: i64 = _mul_high(value, power_high)
+    middle: i64 = wrapping_mul_i64(value, power_high)
+    middle_sum: i64 = middle + _mul_high(value, power_low)
+    if unsigned_greater_i64(middle, middle_sum):
+        top = top + 1
+    floor4: i64 = logical_shift_right_i64(top, shift)
+    if (top & (logical_shift_left_i64(1, shift) - 1)) != 0 or middle_sum != 0:
+        # At least 2**64 below the quarter unit outweighs the error: the
+        # exact value has the same floor and is inexact.
+        return floor4 | 1
+    if power >= 0 and power <= 55:
+        # pm is exactly 10**power, so the product is exact.
+        if wrapping_mul_i64(value, power_low) != 0:
+            return floor4 | 1
+        return floor4
+    if power < 0 and power >= -27:
+        # value * 2**e / 10**-power is dyadic exactly when 5**-power
+        # divides value; 5**27 still fits a signed lane.
+        five: i64 = 1
+        count: i64 = 0 - power
+        while count > 0:
+            five = five * 5
+            count = count - 1
+        if unsigned_rem_i64(value, five) == 0:
+            quotient: i64 = unsigned_div_i64(value, five)
+            scale: i64 = binary_exponent + 2 + power
+            if scale >= 0:
+                return logical_shift_left_i64(quotient, scale)
+            scale = 0 - scale
+            if scale >= 64:
+                return 1
+            exact: i64 = logical_shift_right_i64(quotient, scale)
+            if (quotient & (logical_shift_left_i64(1, scale) - 1)) != 0:
+                return exact | 1
+            return exact
+    return -1
+
+
+@c_abi_export("pcc_numeric_shortest_f64")
+def _shortest_f64(bits: i64, exponent_out) -> i64:
+    # Shortest decimal digits that read back as the finite nonzero double
+    # with these bits (sign ignored), nearest to it when several are equally
+    # short and even on an exact tie: CPython's repr (David Gay's mode 0).
+    # Returns the digits and stores the decimal exponent, so the value is
+    # digits * 10**exponent, or returns -1 if uscale declines, which Cox's
+    # proof rules out for these inputs.
+    biased: i64 = logical_shift_right_i64(bits, 52) & 2047
+    fraction: i64 = bits & 4503599627370495
+    significand: i64 = fraction
+    ulp_exponent: i64 = -1074
+    if biased != 0:
+        significand = fraction | 4503599627370496
+        ulp_exponent = biased - 1075
+    zeros: i64 = 64 - _bit_length(significand)
+    mantissa: i64 = logical_shift_left_i64(significand, zeros)
+    binary_exponent: i64 = ulp_exponent - zeros
+    # 10**power times the rounding interval's width lies in [1, 10): the
+    # interval holds at most one multiple of ten and at least one integer.
+    power: i64 = 0
+    lower: i64 = 0
+    if fraction == 0 and biased > 1:
+        # A power of two: the gap below is half the gap above, and the
+        # interval is three quarters of an ulp wide.
+        power = 0 - ((ulp_exponent * 631305 - 261663) >> 21)
+        lower = mantissa - logical_shift_left_i64(1, zeros - 2)
+    else:
+        power = 0 - ((ulp_exponent * 78913) >> 18)
+        lower = mantissa - logical_shift_left_i64(1, zeros - 1)
+    upper: i64 = mantissa + logical_shift_left_i64(1, zeros - 1)
+    lower_unrounded: i64 = _uscale(lower, binary_exponent, power)
+    upper_unrounded: i64 = _uscale(upper, binary_exponent, power)
+    if lower_unrounded < 0 or upper_unrounded < 0:
+        return -1
+    # Reading rounds a midpoint to the even neighbour, so the interval is
+    # closed for an even significand and open for an odd one.
+    odd: i64 = significand & 1
+    smallest: i64 = (lower_unrounded + odd + 3) >> 2
+    largest: i64 = (upper_unrounded - odd) >> 2
+    tens: i64 = unsigned_div_i64(largest, 10)
+    if tens * 10 >= smallest:
+        exponent: i64 = 1 - power
+        while unsigned_rem_i64(tens, 10) == 0:
+            tens = unsigned_div_i64(tens, 10)
+            exponent = exponent + 1
+        store_i64(exponent_out, 0, exponent)
+        return tens
+    digits: i64 = smallest
+    if smallest < largest:
+        nearest: i64 = _uscale(mantissa, binary_exponent, power)
+        if nearest < 0:
+            return -1
+        digits = (nearest + 1 + (logical_shift_right_i64(nearest, 2) & 1)) >> 2
+    store_i64(exponent_out, 0, 0 - power)
+    return digits
+
+
+@c_abi_export("pcc_numeric_decimal_fast")
+def _decimal_fast(text, end_pointer, negative: i64, result) -> i64:
+    # Read at most 19 significant digits d < 2**63 and an exponent p, and
+    # round d * 10**p with one uscale.  Returns 1 after storing the double
+    # at ``result`` and the end pointer, or 0 without touching either (or
+    # errno) for anything else: more digits, no digits, an exact value below
+    # DBL_MIN or a result past DBL_MAX, where the bignum scanner applies
+    # ERANGE and subnormal rounding.
+    cursor = text
+    significand: i64 = 0
+    digit_count: i64 = 0
+    decimal_exponent: i64 = 0
+    got_digit: i64 = 0
+    character: i64 = load_i8(cursor, 0) & 255
+    while character == 48:
+        got_digit = 1
+        cursor = ptr_add(cursor, 1)
+        character = load_i8(cursor, 0) & 255
+    while character >= 48 and character <= 57:
+        if digit_count == 19:
+            return 0
+        got_digit = 1
+        significand = significand * 10 + character - 48
+        digit_count = digit_count + 1
+        cursor = ptr_add(cursor, 1)
+        character = load_i8(cursor, 0) & 255
+    if character == 46:
+        cursor = ptr_add(cursor, 1)
+        character = load_i8(cursor, 0) & 255
+        if digit_count == 0:
+            while character == 48:
+                got_digit = 1
+                decimal_exponent = decimal_exponent - 1
+                cursor = ptr_add(cursor, 1)
+                character = load_i8(cursor, 0) & 255
+        while character >= 48 and character <= 57:
+            if digit_count == 19:
+                return 0
+            got_digit = 1
+            significand = significand * 10 + character - 48
+            digit_count = digit_count + 1
+            decimal_exponent = decimal_exponent - 1
+            cursor = ptr_add(cursor, 1)
+            character = load_i8(cursor, 0) & 255
+    if got_digit == 0 or significand < 0:
+        # No digits, or 19 digits at or above 2**63 (the lane wrapped).
+        return 0
+    if character == 101 or character == 69:
+        exponent_cursor = ptr_add(cursor, 1)
+        exponent_negative: i64 = 0
+        character = load_i8(exponent_cursor, 0) & 255
+        if character == 45:
+            exponent_negative = 1
+            exponent_cursor = ptr_add(exponent_cursor, 1)
+            character = load_i8(exponent_cursor, 0) & 255
+        elif character == 43:
+            exponent_cursor = ptr_add(exponent_cursor, 1)
+            character = load_i8(exponent_cursor, 0) & 255
+        exponent_value: i64 = 0
+        exponent_digits: i64 = 0
+        while character >= 48 and character <= 57:
+            exponent_digits = exponent_digits + 1
+            if exponent_value < 100000:
+                exponent_value = exponent_value * 10 + character - 48
+            exponent_cursor = ptr_add(exponent_cursor, 1)
+            character = load_i8(exponent_cursor, 0) & 255
+        if exponent_digits != 0:
+            if exponent_negative != 0:
+                exponent_value = 0 - exponent_value
+            decimal_exponent = decimal_exponent + exponent_value
+            cursor = exponent_cursor
+    if significand == 0:
+        if ptr_is_null(end_pointer) == 0:
+            store_ptr(end_pointer, 0, cursor)
+        if negative != 0:
+            store_f64(result, 0, -0.0)
+        else:
+            store_f64(result, 0, 0.0)
+        return 1
+    if decimal_exponent < -343 or decimal_exponent > 341:
+        return 0
+    # d * 10**p * 2**exponent lies in [2**52, 2**54).
+    length: i64 = _bit_length(significand)
+    exponent: i64 = 53 - length - ((decimal_exponent * 108853) >> 15)
+    unrounded: i64 = _uscale(
+        logical_shift_left_i64(significand, 64 - length),
+        exponent - 64 + length,
+        decimal_exponent,
+    )
+    if unrounded < 0:
+        return 0
+    # The exact value's binade, before rounding: below DBL_MIN, subnormal
+    # rounding and the scanner's ERANGE (tininess before rounding) apply
+    # even when the result rounds up to DBL_MIN.
+    exact_biased: i64 = 1075 - exponent
+    if logical_shift_right_i64(unrounded, 2) >= 9007199254740992:
+        exact_biased = exact_biased + 1
+    if exact_biased < 1:
+        return 0
+    mantissa: i64 = (unrounded + 1 + (logical_shift_right_i64(unrounded, 2) & 1)) >> 2
+    if mantissa >= 9007199254740992:
+        # Halve the unrounded value, keeping the dropped bit sticky.
+        unrounded = logical_shift_right_i64(unrounded, 1) | (unrounded & 1)
+        mantissa = (unrounded + 1 + (logical_shift_right_i64(unrounded, 2) & 1)) >> 2
+        exponent = exponent - 1
+        if mantissa == 9007199254740992:
+            mantissa = 4503599627370496
+            exponent = exponent - 1
+    biased: i64 = 1075 - exponent
+    if biased < 1 or biased > 2046:
+        return 0
+    bits: i64 = logical_shift_left_i64(biased, 52) | (mantissa - 4503599627370496)
+    if negative != 0:
+        bits = bits | logical_shift_left_i64(1, 63)
+    if ptr_is_null(end_pointer) == 0:
+        store_ptr(end_pointer, 0, cursor)
+    store_f64(result, 0, _float_from_bits(bits))
+    return 1
 
 
 @c_abi_export("pcc_numeric_decimal")
@@ -756,6 +1048,9 @@ def pcc_strtod(text, end_pointer) -> float:
             and _digit_value(load_i8(hexadecimal_start, 1)) >= 0
         ):
             return _hexadecimal(hexadecimal_start, end_pointer, negative)
+    fast_result = stack_alloc(8)
+    if _decimal_fast(number_start, end_pointer, negative, fast_result) != 0:
+        return load_f64(fast_result, 0)
     return _decimal(number_start, original, end_pointer, negative)
 
 
@@ -2674,3 +2969,695 @@ def _complex_tanh_into(a: float, b: float, out) -> None:
     _complex_store_pair(out, real_part, imag_part)
     return
 
+
+# ceil(10**p / 2**(floor(log2 10**p) - 127)) as (high, low) signed i64 lanes
+# for p = -343 .. 341; tests/python/test_freestanding_libc_numeric.py checks
+# every entry against that formula.
+define_global_i64_array(
+    "pcc_numeric_pow10_table",
+    -0x40D6235457D02152, 0x7432EE873880FC34,  # 1e-343
+    -0x110BAC296DC429A6, 0x113FAA2906A13B40,  # 1e-342
+    -0x6AA74B99E49A9A08, 0x4AC7CA59A424C508,  # 1e-341
+    -0x45511E805DC1408A, 0x5D79BCF00D2DF64A,  # 1e-340
+    -0x16A56620753190AD, -0x0B27D3D3EF868C23,  # 1e-339
+    -0x6E275FD4493EFA6C, 0x79071B9B8A4BE86A,  # 1e-338
+    -0x49B137C95B8EB907, -0x68B71D7D93211D7B,  # 1e-337
+    -0x1C1D85BBB2726749, -0x02E4E4DCF7E964DA,  # 1e-336
+    -0x719273954F87808E, -0x01CF0F0A1AF1DF08,  # 1e-335
+    -0x4DF7107AA36960B1, -0x4242D2CCA1AE56CA,  # 1e-334
+    -0x2174D4994C43B8DD, -0x52D3877FCA19EC7D,  # 1e-333
+    -0x74E904DFCFAA538A, 0x4C3BCB5021AFCC32,  # 1e-332
+    -0x52234617C394E86D, -0x20B541DBD5E440C2,  # 1e-331
+    -0x26AC179DB47A2288, -0x28E29252CB5D50F2,  # 1e-330
+    -0x782B8EC290CC5595, -0x798D9B73BF1A5297,  # 1e-329
+    -0x5636727334FF6AFA, 0x680EFDAF511F18C3,  # 1e-328
+    -0x2BC40F10023F45B8, 0x0212BD1B2566DEF3,  # 1e-327
+    -0x7B5A896A01678B93, 0x014BB630F7604B58,  # 1e-326
+    -0x5A312BC481C16E78, 0x419EA3BD35385E2E,  # 1e-325
+    -0x30BD76B5A231CA16, 0x52064CAC828675BA,  # 1e-324
+    -0x7E766A31855F1E4E, 0x7343EFEBD1940994,  # 1e-323
+    -0x5E1404BDE6B6E5E1, 0x1014EBE6C5F90BF9,  # 1e-322
+    -0x359905ED60649F5A, -0x2BE5D91F8888B109,  # 1e-321
+    -0x02FF4768B87DC730, -0x76DF4F676AAADD4B,  # 1e-320
+    -0x61DF8CA1734E9C7E, 0x55B46E5F5D5535B1,  # 1e-319
+    -0x3A576FC9D022439E, -0x14DE7608CB557CE2,  # 1e-318
+    -0x08ED4BBC442AD485, -0x5A16138AFE2ADC1B,  # 1e-317
+    -0x65944F55AA9AC4D3, 0x47B233C92125366F,  # 1e-316
+    -0x3EF9632B15417608, -0x66613F4496917BF5,  # 1e-315
+    -0x0EB7BBF5DA91D38A, -0x3FF98F15BC35DAF2,  # 1e-314
+    -0x6932D579A89B2436, 0x380406926A5E5729,  # 1e-313
+    -0x437F8AD812C1ED44, -0x39FAF7C8FB0A130D,  # 1e-312
+    -0x145F6D8E17726895, -0x0879B5BB39CC97D1,  # 1e-311
+    -0x6CBBA478CEA7815D, 0x7AB3EE6AFBE0211E,  # 1e-310
+    -0x47EA8D97025161B4, 0x5960EA05BAD82965,  # 1e-309
+    -0x19E530FCC2E5BA21, 0x6FB92487298E33BE,  # 1e-308
+    -0x702F3E9DF9CF9455, -0x5A2C492B86071FA9,  # 1e-307
+    -0x4C3B0E457843796A, -0x70B75B766788E793,  # 1e-306
+    -0x1F49D1D6D65457C4, 0x331ACDABFE94DE88,  # 1e-305
+    -0x738E232645F4B6DB, -0x600F3F7480E2F4EB,  # 1e-304
+    -0x5071ABEFD771E491, 0x07ECF0AE5EE44DDA,  # 1e-303
+    -0x248E16EBCD4E5DB6, -0x3617D32609629EAF,  # 1e-302
+    -0x76D8CE536050FA92, -0x41CEE3F7C5DDA32D,  # 1e-301
+    -0x548F01E838653936, 0x6DBD630A48AAF407,  # 1e-300
+    -0x29B2C262467E8783, 0x092CBBCCDAD5B109,  # 1e-299
+    -0x7A0FB97D6C0F14B2, 0x25BBF56008C58EA6,  # 1e-298
+    -0x5893A7DCC712D9DF, -0x50D50D47F5090DB1,  # 1e-297
+    -0x2EB891D3F8D79056, 0x1AF5AF660DB4AEE2,  # 1e-296
+    -0x7D335B247B86BA36, 0x50D98D9FC890ED4E,  # 1e-295
+    -0x5C8031ED9A6868C4, -0x1AF00EF8454AD75F,  # 1e-294
+    -0x33A03E69010282F4, 0x1E53ED49A96272C9,  # 1e-293
+    -0x00884E03414323B1, 0x25E8E89C13BB0F7B,  # 1e-292
+    -0x605530C208C9F64F, 0x77B191618C54E9AD,  # 1e-291
+    -0x386A7CF28AFC73E3, -0x2A620A461095DBE8,  # 1e-290
+    -0x06851C2F2DBB90DB, 0x4B0573286B44AD1E,  # 1e-289
+    -0x6413319D7C953A89, 0x4EE367F9430AEC33,  # 1e-288
+    -0x3D17FE04DBBA892B, 0x229C41F793CDA740,  # 1e-287
+    -0x0C5DFD8612A92B76, 0x6B43527578C11110,  # 1e-286
+    -0x67BABE73CBA9BB2A, -0x7CF5EC7694875556,  # 1e-285
+    -0x41A96E10BE9429F4, 0x23CC986BC656D554,  # 1e-284
+    -0x1213C994EE393471, 0x2CBFBE86B7EC8AA9,  # 1e-283
+    -0x6B4C5DFD14E3C0C7, 0x7BF7D71432F3D6AA,  # 1e-282
+    -0x461F757C5A1CB0F9, -0x250A3326C04F33AC,  # 1e-281
+    -0x17A752DB70A3DD37, -0x2E4CBFF070630097,  # 1e-280
+    -0x6EC893C926666A42, 0x23100809B9C21FA2,  # 1e-279
+    -0x4A7AB8BB700004D3, -0x542BF5F3D7CD5875,  # 1e-278
+    -0x1D1966EA4C000607, 0x16C90C8F323F516D,  # 1e-277
+    -0x722FE0526F8003C5, -0x51C2582680986D1C,  # 1e-276
+    -0x4EBBD8670B6004B6, -0x6632EE3020BE8863,  # 1e-275
+    -0x226ACE80CE3805E3, 0x40405643D711D584,  # 1e-274
+    -0x7582C11080E303AE, 0x482835EA666B2573,  # 1e-273
+    -0x52E37154A11BC49A, -0x25CDBC9AFFFA1130,  # 1e-272
+    -0x279C4DA9C962B5C0, -0x6F412BC1BFF8957D,  # 1e-271
+    -0x78C1B08A1DDDB198, 0x5A7744A6E804A292,  # 1e-270
+    -0x56F21CACA5551DFE, 0x711515D0A205CB37,  # 1e-269
+    -0x2CAEA3D7CEAA657D, 0x0D5A5B44CA873E04,  # 1e-268
+    -0x7BED2666E12A7F6F, -0x17A786F5016B793D,  # 1e-267
+    -0x5AE8700099751F4A, 0x626E974DBE39A873,  # 1e-266
+    -0x31A28C00BFD2671D, -0x04F5C2DED237ED70,  # 1e-265
+    -0x7F05978077E38072, 0x7CE66634BC9D0B9A,  # 1e-264
+    -0x5EC6FD6095DC608E, 0x1C1FFFC1EBC44E81,  # 1e-263
+    -0x3678BCB8BB5378B2, -0x5CD8004D994A9DDF,  # 1e-262
+    -0x0416EBE6EA2856DE, 0x4BF1FF9F0062BAA9,  # 1e-261
+    -0x628E53705259364B, 0x6F773FC3603DB4AA,  # 1e-260
+    -0x3B31E84C66EF83DE, -0x34AAF04BC7B2DE2C,  # 1e-259
+    -0x09FE625F80AB64D5, 0x7E2A53A146606A49,  # 1e-258
+    -0x663EFD7BB06B1F05, 0x2EDA7444CBFC426E,  # 1e-257
+    -0x3FCEBCDA9C85E6C7, -0x056EEEAA0104ACF7,  # 1e-256
+    -0x0FC26C1143A76078, 0x793555AB7EBA27CB,  # 1e-255
+    -0x69D9838ACA489C4B, 0x4BC1558B2F3458DF,  # 1e-254
+    -0x444FE46D7CDAC35E, -0x614E551204FE90E9,  # 1e-253
+    -0x1563DD88DC117435, 0x465E15A979C1CADD,  # 1e-252
+    -0x6D5E6A75898AE8A1, 0x0BFACD89EC191ECA,  # 1e-251
+    -0x48B60512EBEDA2CA, -0x31067F1398E09984,  # 1e-250
+    -0x1AE38657A6E90B7C, -0x7D481ED87F18BFE5,  # 1e-249
+    -0x70CE33F6C851A72E, -0x2E4D13474F6F77EF,  # 1e-248
+    -0x4D01C0F47A6610F9, -0x79E05819234B55EA,  # 1e-247
+    -0x2042313198FF9537, 0x67A791E093E1D49B,  # 1e-246
+    -0x74295EBEFF9FBD43, -0x1F3744D3A392DB1F,  # 1e-245
+    -0x5133B66EBF87AC93, 0x58FAE9F773886E19,  # 1e-244
+    -0x2580A40A6F6997B8, -0x50C65B8AAF957661,  # 1e-243
+    -0x7770668685A1FED3, 0x6D8406C952429604,  # 1e-242
+    -0x554C8028270A7E88, -0x371AF784592CC47C,  # 1e-241
+    -0x2A9FA03230CD1E2A, -0x04E1B5656F77F59B,  # 1e-240
+    -0x7AA3C41F5E8032DA, 0x5CF2EEA09A550680,  # 1e-239
+    -0x594CB52736203F91, -0x0BD055B73F15B7E1,  # 1e-238
+    -0x2F9FE27103A84F75, -0x0EC46B250EDB25D9,  # 1e-237
+    -0x7DC3ED86A24931A9, 0x76C53D08D6B70859,  # 1e-236
+    -0x5D34E8E84ADB7E13, 0x54768C4B0C64CA6F,  # 1e-235
+    -0x348223225D925D98, -0x566BD0A2308202F6,  # 1e-234
+    -0x01A2ABEAF4F6F4FE, -0x2C06C4CABCA283B3,  # 1e-233
+    -0x6105AB72D91A591F, -0x3B843AFEB5E59250,  # 1e-232
+    -0x3947164F8F60EF66, 0x359AB6419CA1091C,  # 1e-231
+    -0x0798DBE373392B40, -0x3CFE9C2DFC36B49D,  # 1e-230
+    -0x64BF896E2803BB08, 0x79E0DE63425DCF1E,  # 1e-229
+    -0x3DEF6BC9B204A9CA, -0x67A6EA03ED0ABD1B,  # 1e-228
+    -0x0D6B46BC1E85D43C, 0x3E6F5B7B17B2939E,  # 1e-227
+    -0x68630C359313A4A6, -0x58FA66D3113063BD,  # 1e-226
+    -0x427BCF42F7D88DCF, 0x50C6FF782A838354,  # 1e-225
+    -0x131AC313B5CEB143, -0x5B0740A9CADB9BD7,  # 1e-224
+    -0x6BF0B9EC51A12ECA, -0x78E4886A1EC94166,  # 1e-223
+    -0x46ECE86766097A7C, 0x28E2557B59846E40,  # 1e-222
+    -0x18A822813F8BD91B, 0x331AEADA2FE589D0,  # 1e-221
+    -0x6F691590C7B767B1, 0x3FF0D2C85DEF7622,  # 1e-220
+    -0x4B435AF4F9A5419D, 0x0FED077A756B53AA,  # 1e-219
+    -0x1E1431B2380E9205, -0x2C17B6A6ED39D76B,  # 1e-218
+    -0x72CC9F0F63091B43, 0x64712DD7ABBBD95D,  # 1e-217
+    -0x4F7FC6D33BCB6214, -0x427286B26955304C,  # 1e-216
+    -0x235FB8880ABE3A99, -0x130F285F03AA7C5F,  # 1e-215
+    -0x761BD35506B6E4A0, -0x0BE9793B624A8DBB,  # 1e-214
+    -0x53A2C82A48649DC7, 0x311C2875C522CED6,  # 1e-213
+    -0x288B7A34DA7DC539, 0x7D633293366B828C,  # 1e-212
+    -0x79572C61088E9B44, -0x51A20063FDFCCE68,  # 1e-211
+    -0x57ACF7794AB24215, -0x260A807CFD7C0203,  # 1e-210
+    -0x2D9835579D5ED29A, -0x2F8D209C3CDB0284,  # 1e-209
+    -0x7C7F2156C25B43A0, 0x4247CB9E59F71E6E,  # 1e-208
+    -0x5B9EE9AC72F21488, 0x52D9BE85F074E609,  # 1e-207
+    -0x3286A4178FAE99AA, 0x67902E276C921F8C,  # 1e-206
+    -0x7F94268EB9CD200A, 0x00BA1CD8A3DB53B7,  # 1e-205
+    -0x5F7930326840680D, -0x7F175BF1332DD75B,  # 1e-204
+    -0x37577C3F02508210, 0x6122CD128006B2CE,  # 1e-203
+    -0x052D5B4EC2E4A294, 0x796B805720085F82,  # 1e-202
+    -0x633C591139CEE59D, -0x341CCFC98BFAC44F,  # 1e-201
+    -0x3C0B6F5588429F04, -0x412403BBEEF97563,  # 1e-200
+    -0x0B0E4B2AEA5346C5, -0x116D04AAEAB7D2BB,  # 1e-199
+    -0x66E8EEFAD2740C3B, 0x751BDD152D4D1C4B,  # 1e-198
+    -0x40A32AB987110F4A, -0x2D9D2BA5875F9CA2,  # 1e-197
+    -0x10CBF567E8D5531C, -0x7904768EE93783CB,  # 1e-196
+    -0x6A7F7960F18553F2, -0x2BA2CA1951C2B25F,  # 1e-195
+    -0x451F57B92DE6A8EE, -0x768B7C9FA6335EF6,  # 1e-194
+    -0x16672DA779605329, 0x2BD1A438703FC94C,  # 1e-193
+    -0x6E007C88ABDC33FA, 0x7B6306A34627DDD0,  # 1e-192
+    -0x49809BAAD6D340F8, 0x1A3BC84C17B1D543,  # 1e-191
+    -0x1BE0C2958C881136, 0x20CABA5F1D9E4A94,  # 1e-190
+    -0x716C799D77D50AC2, 0x547EB47B7282EE9D,  # 1e-189
+    -0x4DC79804D5CA4D73, -0x16619E65B0DC55BC,  # 1e-188
+    -0x21397E060B3CE0CF, 0x6405FA00E2EC94D5,  # 1e-187
+    -0x74C3EEC3C7060C82, -0x217C43BF722C22FB,  # 1e-186
+    -0x51F4EA74B8C78FA2, -0x69DB54AF4EB72BBA,  # 1e-185
+    -0x26722511E6F9738A, 0x3BADD624DD9B0958,  # 1e-184
+    -0x7807572B305BE837, -0x1AB35A28F57F1A29,  # 1e-183
+    -0x56092CF5FC72E244, 0x5E9FCF4CCD211F4D,  # 1e-182
+    -0x2B8B78337B8F9AD5, 0x7647C32000696720,  # 1e-181
+    -0x7B372B202D39C0C5, 0x29ECD9F40041E074,  # 1e-180
+    -0x5A04F5E8388830F7, -0x0B97EF8EFFADA76F,  # 1e-179
+    -0x3086336246AA3D34, 0x7182148D4066EEB5,  # 1e-178
+    -0x7E53E01D6C2A6641, -0x390EB327B7BFAACF,  # 1e-177
+    -0x5DE8D824C734FFD1, -0x47525FF1A5AF9583,  # 1e-176
+    -0x35630E2DF9023FC5, -0x5926F7EE0F1B7AE3,  # 1e-175
+    -0x02BBD1B97742CFB6, -0x6F70B5E992E2599C,  # 1e-174
+    -0x61B56313EA89C1D2, -0x65A671B1FBCD7801,  # 1e-173
+    -0x3A22BBD8E52C3246, 0x40EFF1E1853F29FE,  # 1e-172
+    -0x08AB6ACF1E773ED8, -0x2ED411A619710B83,  # 1e-171
+    -0x656B22C1730A8747, -0x7D448B07CFE6A731,  # 1e-170
+    -0x3EC5EB71CFCD2919, -0x1C95ADC9C3E050FE,  # 1e-169
+    -0x0E77664E43C0735F, -0x23BB193C34D8653E,  # 1e-168
+    -0x690A9FF0EA58481B, 0x29AB103A5EF8C0BA,  # 1e-167
+    -0x434D47ED24EE5A22, 0x7415D448F6B6F0E8,  # 1e-166
+    -0x142099E86E29F0AA, 0x111B495B3464AD22,  # 1e-165
+    -0x6C94603144DA366B, -0x354EF226FF4113CB,  # 1e-164
+    -0x47B9783D9610C405, 0x3D5D514F40EEA743,  # 1e-163
+    -0x19A7D64CFB94F506, 0x0CB4A5A3112A5113,  # 1e-162
+    -0x7008E5F01D3D1924, 0x47F0E785EABA72AC,  # 1e-161
+    -0x4C0B1F6C248C5F6D, 0x59ED216765690F57,  # 1e-160
+    -0x1F0DE7472DAF7748, 0x306869C13EC3532D,  # 1e-159
+    -0x7368B08C7C8DAA8D, 0x1E414218C73A13FC,  # 1e-158
+    -0x5042DCAF9BB11531, -0x1A2E6D6106F76705,  # 1e-157
+    -0x245393DB829D5A7D, -0x20BA08B948B540C6,  # 1e-156
+    -0x76B43C6931A2588E, 0x6B8BBA8C328EB784,  # 1e-155
+    -0x54614B837E0AEEB1, 0x066EA92F3F326565,  # 1e-154
+    -0x29799E645D8DAA5E, -0x37F5AC84F1010142,  # 1e-153
+    -0x79EC02FEBA788A7B, -0x42F98BD316A0A0C9,  # 1e-152
+    -0x586703BE6916AD19, 0x2C48113823B73705,  # 1e-151
+    -0x2E80C4AE035C5860, -0x08A5EA79D35AFB3A,  # 1e-150
+    -0x7D107AECC219B73C, -0x6567B28C2418DD04,  # 1e-149
+    -0x5C5499A7F2A0250B, -0x3EC19F2F2D1F1445,  # 1e-148
+    -0x3369C011EF482E4D, 0x318DF905079926A9,  # 1e-147
+    -0x004430166B1A39E1, -0x020E88B9B6808FAD,  # 1e-146
+    -0x602A9E0E02F0642D, -0x01491574121059CC,  # 1e-145
+    -0x3835459183AC7D38, -0x019B5AD11694703F,  # 1e-144
+    -0x064296F5E4979C85, 0x3DFDCE7AA3C673B1,  # 1e-143
+    -0x63E99E59AEDEC1D3, 0x06BEA10CA65C084F,  # 1e-142
+    -0x3CE405F01A967248, 0x486E494FCFF30A63,  # 1e-141
+    -0x0C1D076C213C0EDA, 0x5A89DBA3C3EFCCFB,  # 1e-140
+    -0x679224A394C58949, -0x0769D6B9A58A1FE3,  # 1e-139
+    -0x4176ADCC79F6EB9B, -0x09444C680EECA7DC,  # 1e-138
+    -0x11D4593F9874A681, 0x746AA07DED582E2D,  # 1e-137
+    -0x6B24B7C7BF48E811, -0x573D5BB14BA8E323,  # 1e-136
+    -0x45EDE5B9AF1B2215, -0x6D0CB29D9E931BEC,  # 1e-135
+    -0x17695F281AE1EA9A, 0x77B020BAF9C81D18,  # 1e-134
+    -0x6EA1DB7910CD32A0, 0x0ACE1474DC1D122F,  # 1e-133
+    -0x4A4A525755007F48, 0x0D819992132456BB,  # 1e-132
+    -0x1CDCE6ED2A409F1A, 0x10E1FFF697ED6C6A,  # 1e-131
+    -0x720A10543A686371, -0x3572C005E10B9C3E,  # 1e-130
+    -0x4E8C946949027C4D, -0x42CF7007594E834D,  # 1e-129
+    -0x222FB9839B431B60, -0x53834C092FA22421,  # 1e-128
+    -0x755DD3F24109F11C, 0x6BCDF07A423AA96C,  # 1e-127
+    -0x52B548EED14C6D63, -0x793E93672D36AC39,  # 1e-126
+    -0x27629B2A859F88BC, -0x178E3840F8845748,  # 1e-125
+    -0x789DA0FA9383B575, 0x11471CD764AD4973,  # 1e-124
+    -0x56C509393864A2D3, -0x2A671BF2C2276430,  # 1e-123
+    -0x2C764B87867DCB87, 0x4AFF1D108D4EC2C4,  # 1e-122
+    -0x7BC9EF34B40E9F35, -0x31208DD5A7AEC645,  # 1e-121
+    -0x5ABC6B01E1124702, -0x3D68B14B119A77D7,  # 1e-120
+    -0x316B85C25956D8C2, 0x733D226229FEEA33,  # 1e-119
+    -0x7EE3339977D64779, 0x0806357D5A3F5260,  # 1e-118
+    -0x5E9C007FD5CBD958, -0x35F83D234F30D908,  # 1e-117
+    -0x3643009FCB3ECFAE, -0x03764C6C22FD0F4A,  # 1e-116
+    -0x03D3C0C7BE0E8399, -0x4453DF872BBC531D,  # 1e-115
+    -0x6264587CD6C91240, -0x2AB46BB47B55B3F2,  # 1e-114
+    -0x3AFD6E9C0C7B56CF, 0x0A9E795E65D4DF12,  # 1e-113
+    -0x09BCCA430F9A2C83, 0x4D4617B5FF4A16D6,  # 1e-112
+    -0x6615FE69E9C05BD2, 0x504BCED1BF8E4E46,  # 1e-111
+    -0x3F9B7E04643072C7, -0x1BA13D79D08E1E29,  # 1e-110
+    -0x0F825D857D3C8F78, 0x5D767327BB4E5A4D,  # 1e-109
+    -0x69B17A736E45D9AB, 0x3A6A07F8D510F870,  # 1e-108
+    -0x441DD91049D75016, -0x76FB7608F5AAC974,  # 1e-107
+    -0x15254F545C4D241B, 0x2B45AC74CCEA842F,  # 1e-106
+    -0x6D375194B9B03691, 0x3B0B8BC90012929E,  # 1e-105
+    -0x488525F9E81C4435, 0x09CE6EBB40173745,  # 1e-104
+    -0x1AA66F7862235543, -0x33BDF595EFE2FAEA,  # 1e-103
+    -0x70A805AB3D56154A, -0x6056B97DB5EDDCD2,  # 1e-102
+    -0x4CD207160CAB9A9C, 0x47939822DC96ABFA,  # 1e-101
+    -0x200688DB8FD68143, 0x59787E2B93BC56F8,  # 1e-100
+    -0x7404158939E610CA, 0x57EB4EDB3C55B65B,  # 1e-99
+    -0x51051AEB885F94FD, -0x1219DD6DF494DC0E,  # 1e-98
+    -0x254661A66A777A3C, -0x16A054C971BA1312,  # 1e-97
+    -0x774BFD08028AAC65, 0x11DBCB0218EBB415,  # 1e-96
+    -0x551EFC4A032D577F, -0x29AD423D60D95EE6,  # 1e-95
+    -0x2A66BB5C83F8AD5E, 0x4BE76D3346F04960,  # 1e-94
+    -0x7A803519D27B6C5B, 0x6F70A4400C562DDC,  # 1e-93
+    -0x59204260471A4772, -0x34B332AFF09446AD,  # 1e-92
+    -0x2F6852F858E0D94E, 0x7E2000A41346A7A8,  # 1e-91
+    -0x7DA133DB378C87D1, -0x712BFF9973F3D737,  # 1e-90
+    -0x5D0980D2056FA9C5, 0x728900802F0F32FB,  # 1e-89
+    -0x344BE10686CB9436, 0x4F2B40A03AD2FFBA,  # 1e-88
+    -0x015ED948287E7944, -0x1D09EF37B6784057,  # 1e-87
+    -0x60DB47CD194F0BCA, 0x0DD9CA7D2DF4D7CA,  # 1e-86
+    -0x391219C05FA2CEBD, -0x6EAFC2E3868DF244,  # 1e-85
+    -0x0756A030778B826C, 0x75A44C6397CE912B,  # 1e-84
+    -0x6496241E4AB73184, -0x36795041C11EE545,  # 1e-83
+    -0x3DBBAD25DD64FDE5, -0x0417A45231669E97,  # 1e-82
+    -0x0D2A986F54BE3D5E, -0x051D8D66BDC0463C,  # 1e-81
+    -0x683A9F4594F6E65B, -0x2332786036982BE5,  # 1e-80
+    -0x42494716FA349FF1, 0x5400E987BBC1C921,  # 1e-79
+    -0x12DB98DCB8C1C7ED, 0x290123E9AAB23B69,  # 1e-78
+    -0x6BC93F89F3791CF5, -0x065F498DF5509ADE,  # 1e-77
+    -0x46BB8F6C70576432, -0x07F71BF172A4C196,  # 1e-76
+    -0x186A73478C6D3D3E, -0x49F4E2EDCF4DF1FB,  # 1e-75
+    -0x6F42880CB7C44647, -0x4E390DD4A190B73D,  # 1e-74
+    -0x4B132A0FE5B557D8, 0x1E38AEB6360B1AF4,  # 1e-73
+    -0x1DD7F493DF22ADCE, 0x25C6DA63C38DE1B1,  # 1e-72
+    -0x72A6F8DC6B75ACA1, 0x579C487E5A38AD0F,  # 1e-71
+    -0x4F50B713865317C9, 0x2D835A9DF0C6D852,  # 1e-70
+    -0x2324E4D867E7DDBC, -0x071BCEBA9307719A,  # 1e-69
+    -0x75F70F0740F0EA95, 0x1B8E9ECB641B5900,  # 1e-68
+    -0x5374D2C9112D253B, -0x1D8DB981C2DDD0C0,  # 1e-67
+    -0x2852077B55786E89, 0x5B0ED81DCC6ABB10,  # 1e-66
+    -0x793344AD156B4516, -0x6716B8ED603D4B16,  # 1e-65
+    -0x578015D85AC6165B, 0x3F2398D747B36225,  # 1e-64
+    -0x2D601B4E71779BF2, -0x711380F2E65FC552,  # 1e-63
+    -0x7C5C111106EAC177, 0x1953CF68300424AD,  # 1e-62
+    -0x5B73155548A571D5, 0x5FA8C3423C052DD8,  # 1e-61
+    -0x324FDAAA9ACECE4A, 0x3792F412CB06794E,  # 1e-60
+    -0x7F71E8AAA0C140EF, -0x1D442774411BF42F,  # 1e-59
+    -0x5F4E62D548F1912A, 0x5B6ACEAEAE9D0EC5,  # 1e-58
+    -0x3721FB8A9B2DF575, -0x0DBA7DA5A5BBAD8A,  # 1e-57
+    -0x04EA7A6D41F972D2, -0x11291D0F0F2A98ED,  # 1e-56
+    -0x63128C84493BE7C3, 0x55464DD69685606C,  # 1e-55
+    -0x3BD72FA55B8AE1B4, -0x55681EB3C3D94779,  # 1e-54
+    -0x0ACCFB8EB26D9A21, -0x2AC22660B4CF9957,  # 1e-53
+    -0x66C01D392F848055, -0x1AB957FC7101BFD6,  # 1e-52
+    -0x407024877B65A06A, -0x2167ADFB8D422FCC,  # 1e-51
+    -0x108C2DA95A3F0884, -0x69C1997A7092BBBF,  # 1e-50
+    -0x6A579C89D8676553, -0x2218FFEC865BB557,  # 1e-49
+    -0x44ED83AC4E813EA7, 0x5560C018580D5D53,  # 1e-48
+    -0x1628E49762218E51, -0x55470FE191EF4B59,  # 1e-47
+    -0x6DD98EDE9D54F8F3, -0x354C69ECFB358F17,  # 1e-46
+    -0x494FF29644AA372F, 0x3D607B97C5FD0D23,  # 1e-45
+    -0x1BA3EF3BD5D4C4FB, -0x734765824883AF95,  # 1e-44
+    -0x7146758565A4FB1D, 0x77F3608E92ADB243,  # 1e-43
+    -0x4D9812E6BF0E39E4, 0x55F038B237591ED4,  # 1e-42
+    -0x20FE17A06ED1C85D, 0x6B6C46DEC52F6689,  # 1e-41
+    -0x749ECEC445431D3A, 0x2323AC4B3B3DA016,  # 1e-40
+    -0x51C682755693E489, -0x541368A1F5F2F7E5,  # 1e-39
+    -0x26382312AC38DDAB, -0x691842CA736FB5DE,  # 1e-38
+    -0x77E315EBABA38A8B, 0x7E50D64177DA2E55,  # 1e-37
+    -0x55DBDB66968C6D2E, -0x221AF42E2A2F4616,  # 1e-36
+    -0x2B52D2403C2F8879, -0x6AA1B139B4BB179B,  # 1e-35
+    -0x7B13C368259DB54C, -0x42A50EC410F4EEC1,  # 1e-34
+    -0x59D8B4422F05229F, -0x134E527515322A71,  # 1e-33
+    -0x304EE152BAC66B46, 0x67DE18EDA5814AF3,  # 1e-32
+    -0x7E314CD3B4BC030C, -0x7F15306B788F3128,  # 1e-31
+    -0x5DBDA008A1EB03CF, -0x5EDA7C8656B2FD72,  # 1e-30
+    -0x352D080ACA65C4C2, 0x096EE45813A04331,  # 1e-29
+    -0x02784A0D7CFF35F3, -0x74356291E777AC03,  # 1e-28
+    -0x618B2E486E1F81B8, 0x775EA264CF55347E,  # 1e-27
+    -0x39EDF9DA89A76226, -0x6AC9B501FCD57E62,  # 1e-26
+    -0x086978512C113AAF, 0x3A83DDBD83F52205,  # 1e-25
+    -0x6541EB32BB8AC4AE, -0x3B6D95698D86CABD,  # 1e-24
+    -0x3E9265FF6A6D75D9, 0x75B7053C0F178294,  # 1e-23
+    -0x0E36FF7F4508D34F, 0x5324C68B12DD6339,  # 1e-22
+    -0x68E25FAF8B258412, -0x2C0903E91435A1FC,  # 1e-21
+    -0x431AF79B6DEEE516, -0x770B44E359430A7B,  # 1e-20
+    -0x13E1B582496A9E5B, 0x2B31E9E3D06C32E6,  # 1e-19
+    -0x6C6D11716DE2A2F9, 0x3AFF322E62439FD0,  # 1e-18
+    -0x478855CDC95B4BB7, 0x09BEFEB9FAD487C3,  # 1e-17
+    -0x196A6B413BB21EA5, 0x4C2EBE687989A9B4,  # 1e-16
+    -0x6FE28308C54F5327, 0x0F9D37014BF60A11,  # 1e-15
+    -0x4BDB23CAF6A327F1, 0x538484C19EF38C95,  # 1e-14
+    -0x1ED1ECBDB44BF1ED, 0x2865A5F206B06FBA,  # 1e-13
+    -0x734333F690AF7735, -0x06C07848BBD1BA2C,  # 1e-12
+    -0x501400F434DB5502, -0x0870965AEAC628B7,  # 1e-11
+    -0x2419013142122A42, -0x4A8CBBF1A577B2E4,  # 1e-10
+    -0x768FA0BEC94B5A69, 0x31680A88F8953031,  # 1e-9
+    -0x543388EE7B9E3104, -0x023DF2D4C94583C2,  # 1e-8
+    -0x29406B2A1A85BD44, 0x3D32907604691B4D,  # 1e-7
+    -0x79C842FA5093964B, -0x59C065B63D3E4EF0,  # 1e-6
+    -0x583A53B8E4B87BDD, 0x0FCF80DC33721D54,  # 1e-5
+    -0x2E48E8A71DE69AD5, -0x2C3C9EECBFB15B57,  # 1e-4
+    -0x7CED916872B020C5, 0x645A1CAC083126EA,  # 1e-3
+    -0x5C28F5C28F5C28F6, 0x3D70A3D70A3D70A4,  # 1e-2
+    -0x3333333333333334, -0x3333333333333333,  # 1e-1
+    -0x8000000000000000, 0x0000000000000000,  # 1e0
+    -0x6000000000000000, 0x0000000000000000,  # 1e1
+    -0x3800000000000000, 0x0000000000000000,  # 1e2
+    -0x0600000000000000, 0x0000000000000000,  # 1e3
+    -0x63C0000000000000, 0x0000000000000000,  # 1e4
+    -0x3CB0000000000000, 0x0000000000000000,  # 1e5
+    -0x0BDC000000000000, 0x0000000000000000,  # 1e6
+    -0x6769800000000000, 0x0000000000000000,  # 1e7
+    -0x4143E00000000000, 0x0000000000000000,  # 1e8
+    -0x1194D80000000000, 0x0000000000000000,  # 1e9
+    -0x6AFD070000000000, 0x0000000000000000,  # 1e10
+    -0x45BC48C000000000, 0x0000000000000000,  # 1e11
+    -0x172B5AF000000000, 0x0000000000000000,  # 1e12
+    -0x6E7B18D600000000, 0x0000000000000000,  # 1e13
+    -0x4A19DF0B80000000, 0x0000000000000000,  # 1e14
+    -0x1CA056CE60000000, 0x0000000000000000,  # 1e15
+    -0x71E43640FC000000, 0x0000000000000000,  # 1e16
+    -0x4E5D43D13B000000, 0x0000000000000000,  # 1e17
+    -0x21F494C589C00000, 0x0000000000000000,  # 1e18
+    -0x7538DCFB76180000, 0x0000000000000000,  # 1e19
+    -0x5287143A539E0000, 0x0000000000000000,  # 1e20
+    -0x2728D948E8858000, 0x0000000000000000,  # 1e21
+    -0x787987CD91537000, 0x0000000000000000,  # 1e22
+    -0x5697E9C0F5A84C00, 0x0000000000000000,  # 1e23
+    -0x2C3DE43133125F00, 0x0000000000000000,  # 1e24
+    -0x7BA6AE9EBFEB7B60, 0x0000000000000000,  # 1e25
+    -0x5A905A466FE65A38, 0x0000000000000000,  # 1e26
+    -0x313470D80BDFF0C6, 0x0000000000000000,  # 1e27
+    -0x7EC0C687076BF67C, 0x4000000000000000,  # 1e28
+    -0x5E70F828C946F41B, 0x5000000000000000,  # 1e29
+    -0x360D3632FB98B122, -0x5C00000000000000,  # 1e30
+    -0x039083BFBA7EDD6A, 0x4D00000000000000,  # 1e31
+    -0x623A5257D48F4A63, -0x0FE0000000000000,  # 1e32
+    -0x3AC8E6EDC9B31CFB, 0x6C28000000000000,  # 1e33
+    -0x097B20A93C1FE43A, -0x38CE000000000000,  # 1e34
+    -0x65ECF469C593EEA4, 0x3C7F400000000000,  # 1e35
+    -0x3F68318436F8EA4D, 0x4B9F100000000000,  # 1e36
+    -0x0F423DE544B724E0, 0x1E86D40000000000,  # 1e37
+    -0x698966AF4AF2770C, 0x1314448000000000,  # 1e38
+    -0x43EBC05B1DAF14CF, 0x17D955A000000000,  # 1e39
+    -0x14E6B071E51ADA03, 0x5DCFAB0800000000,  # 1e40
+    -0x6D102E472F30C842, 0x5AA1CAE500000000,  # 1e41
+    -0x485439D8FAFCFA53, -0x0EB5C261C0000000,  # 1e42
+    -0x1A69484F39BC38E7, 0x6D9CCD05D0000000,  # 1e43
+    -0x7081CD318415A391, -0x1B7DFFDC5E000000,  # 1e44
+    -0x4CA2407DE51B0C75, -0x225D7FD375800000,  # 1e45
+    -0x1FCAD09D5E61CF92, -0x2AF4DFC852E00000,  # 1e46
+    -0x73DEC2625AFD21BB, 0x4526F422CC340000,  # 1e47
+    -0x50D672FAF1BC6A2A, -0x698F4ED480BF0000,  # 1e48
+    -0x250C0FB9AE2B84B4, 0x3C0CDD765F114000,  # 1e49
+    -0x772789D40CDB32F1, -0x5A77F59604953800,  # 1e50
+    -0x54F16C491011FFAD, -0x7115F2FB85BA8600,  # 1e51
+    -0x2A2DC75B54167F98, 0x72A4904598D6D880,  # 1e52
+    -0x7A5C9C99148E0FBF, 0x47A6DA2B7F864750,  # 1e53
+    -0x58F3C3BF59B193AF, -0x666F6F49A09826DC,  # 1e54
+    -0x2F30B4AF301DF89B, -0x000B4B1C08BE3093,  # 1e55
+    -0x7D7E70ED7E12BB61, -0x40070EF18576DE5B,  # 1e56
+    -0x5CDE0D28DD976A39, -0x5008D2ADE6D495F2,  # 1e57
+    -0x3415907314FD44C7, -0x640B07596089BB6F,  # 1e58
+    -0x011AF48FDA3C95F8, 0x02F236D04753D5B5,  # 1e59
+    -0x60B0D8D9E865DDBB, 0x01D762422C946591,  # 1e60
+    -0x38DD0F10627F552A, 0x424D3AD2B7B97EF6,  # 1e61
+    -0x071452D47B1F2A75, -0x2D1F76789A58214D,  # 1e62
+    -0x646CB3C4CCF37A89, 0x63CC55F49F88EB30,  # 1e63
+    -0x3D87E0B60030592B, 0x3CBF6B71C76B25FC,  # 1e64
+    -0x0CE9D8E3803C6F76, -0x7410B9B1C6BA1085,  # 1e65
+    -0x6812278E3025C5AA, -0x688A740F1C344A53,  # 1e66
+    -0x4216B171BC2F3714, 0x3D52EEED1CBEA318,  # 1e67
+    -0x129C5DCE2B3B04D9, 0x4CA7AAA863EE4BDE,  # 1e68
+    -0x6BA1BAA0DB04E308, -0x70173556C18B1095,  # 1e69
+    -0x468A294911C61BCA, -0x4C1D02AC71EDD4BB,  # 1e70
+    -0x182CB39B5637A2BC, 0x60DBBCA87196B617,  # 1e71
+    -0x6F1BF04115E2C5B6, -0x4376AA16B901CE32,  # 1e72
+    -0x4AE2EC515B5B7723, 0x6BABAB6398BDBE42,  # 1e73
+    -0x1D9BA765B23254EC, -0x396969C38112D22E,  # 1e74
+    -0x7281489F8F5F7514, -0x03E1E21A30ABC35D,  # 1e75
+    -0x4F219AC773375258, 0x3B25A55F43294BCC,  # 1e76
+    -0x22EA0179500526EE, 0x49EF0EB713F39EBF,  # 1e77
+    -0x75D240EBD2033855, 0x6E3569326C784338,  # 1e78
+    -0x5346D126C684066A, 0x49C2C37F07965405,  # 1e79
+    -0x2818857078250805, -0x23CC8BA1368416F9,  # 1e80
+    -0x790F53664B172503, 0x69A028BB3DED71A4,  # 1e81
+    -0x5753283FDDDCEE44, -0x3BF7CD15F29731F3,  # 1e82
+    -0x2D27F24FD55429D5, -0x0AF5C05B6F3CFE6F,  # 1e83
+    -0x7C38F771E5549A25, 0x792667C6DA79E0FB,  # 1e84
+    -0x5B47354E5EA9C0AE, 0x577001B891185939,  # 1e85
+    -0x321902A1F65430DA, -0x12B3FDD94AA19079,  # 1e86
+    -0x7F4FA1A539F49E88, 0x544F8158315B05B5,  # 1e87
+    -0x5F238A0E8871C62A, 0x696361AE3DB1C722,  # 1e88
+    -0x36EC6C922A8E37B4, 0x03BC3A19CD1E38EA,  # 1e89
+    -0x04A787B6B531C5A1, 0x04AB48A04065C724,  # 1e90
+    -0x62E8B4D2313F1B85, 0x62EB0D64283F9C77,  # 1e91
+    -0x3BA2E206BD8EE266, 0x3BA5D0BD324F8395,  # 1e92
+    -0x0A8B9A886CF29B00, -0x3570BB13811C9B86,  # 1e93
+    -0x669740954417A0E0, 0x7E998B13CF4E1ECC,  # 1e94
+    -0x403D10BA951D8918, -0x61C012273CDE5981,  # 1e95
+    -0x104C54E93A64EB5E, -0x3A3016B10C15EFE1,  # 1e96
+    -0x6A2FB511C47F131B, -0x445E0E2EA78DB5ED,  # 1e97
+    -0x44BBA256359ED7E1, 0x2A8A6E45AE8EDC98,  # 1e98
+    -0x15EA8AEBC3068DDA, -0x0AD2F628E5CD6C42,  # 1e99
+    -0x6DB296D359E418A8, 0x593C2626705F9C57,  # 1e100
+    -0x491F3C88305D1ED2, 0x6F8B2FB00C77836D,  # 1e101
+    -0x1B670BAA3C746686, 0x0B6DFB9C0F956448,  # 1e102
+    -0x7120674A65C8C014, 0x4724BD4189BD5EAD,  # 1e103
+    -0x4D68811CFF3AF019, 0x58EDEC91EC2CB658,  # 1e104
+    -0x20C2A1643F09AC1F, 0x2F2967B66737E3EE,  # 1e105
+    -0x7479A4DEA7660B94, -0x42861F2DFF7D118B,  # 1e106
+    -0x51980E16513F8E79, -0x1327A6F97F5C55EE,  # 1e107
+    -0x25FE119BE58F7217, -0x17F190B7DF336B6A,  # 1e108
+    -0x77BECB016F79A74E, 0x3109058D147FDCDE,  # 1e109
+    -0x55AE7DC1CB581122, -0x42B4B90FA6602BEA,  # 1e110
+    -0x2B1A1D323E2E156A, 0x6C9E18AC7007C91B,  # 1e111
+    -0x7AF0523F66DCCD62, 0x03E2CF6BC604DDB1,  # 1e112
+    -0x59AC66CF409400BB, -0x7B247CB94879EAE3,  # 1e113
+    -0x3017808310B900EA, -0x19ED9BE79A98659C,  # 1e114
+    -0x7E0EB051EA73A092, 0x4FCB7E8F3F60C07F,  # 1e115
+    -0x5D925C66651088B7, -0x1C41A1CCF0C70F62,  # 1e116
+    -0x34F6F37FFE54AAE4, 0x5CADF5BFD3072CC6,  # 1e117
+    -0x0234B05FFDE9D59D, 0x73D9732FC7C8F7F7,  # 1e118
+    -0x6160EE3BFEB22582, 0x2867E7FDDCDD9AFB,  # 1e119
+    -0x39B929CAFE5EAEE3, -0x4D7E1E02ABEAFE47,  # 1e120
+    -0x0827743DBDF65A9B, 0x1F225A7CA91A4227,  # 1e121
+    -0x6518A8A696B9F8A1, 0x3375788DE9B06959,  # 1e122
+    -0x3E5ED2D03C6876C9, 0x0052D6B1641C83AF,  # 1e123
+    -0x0DF687844B82947C, -0x3F9873A242DC5B65,  # 1e124
+    -0x68BA14B2AF319CCE, -0x07BF484569C9B91F,  # 1e125
+    -0x42E899DF5AFE0401, -0x49AF1A56C43C2767,  # 1e126
+    -0x13A2C05731BD8501, -0x5C1AE0EC754B3141,  # 1e127
+    -0x6C45B8367F167321, -0x3990CC93C94EFEC8,  # 1e128
+    -0x475726441EDC0FE9, -0x47F4FFB8BBA2BE7B,  # 1e129
+    -0x192CEFD5269313E3, -0x59F23FA6EA8B6E1A,  # 1e130
+    -0x6FBC15E5381BEC6E, -0x783767C8529724D0,  # 1e131
+    -0x4BAB1B5E8622E789, 0x29BABE4598C311FC,  # 1e132
+    -0x1E95E23627ABA16C, -0x0BD69229010C2985,  # 1e133
+    -0x731DAD61D8CB44E3, 0x1899E4A65F58660D,  # 1e134
+    -0x4FE518BA4EFE161C, 0x5EC05DCFF72E7F90,  # 1e135
+    -0x23DE5EE8E2BD9BA3, 0x76707543F4FA1F74,  # 1e136
+    -0x766AFB518DB68146, 0x6A06494A791C53A9,  # 1e137
+    -0x5405BA25F1242197, 0x0487DB9D17636893,  # 1e138
+    -0x290728AF6D6D29FD, 0x45A9D2845D3C42B7,  # 1e139
+    -0x79A4796DA4643A3E, 0x0B8A2392BA45A9B3,  # 1e140
+    -0x580D97C90D7D48CE, -0x719353889728EBE1,  # 1e141
+    -0x2E10FDBB50DC9B01, 0x3207D795430CD927,  # 1e142
+    -0x7CCA9E951289E0E1, 0x7F44E6BD49E807B9,  # 1e143
+    -0x5BFD463A572C5919, 0x5F16206C9C6209A7,  # 1e144
+    -0x32FC97C8ECF76F5F, 0x36DBA887C37A8C10,  # 1e145
+    -0x7FDDDEDD941AA59C, -0x3DB6B6AB25D36876,  # 1e146
+    -0x5FD55694F9214F03, -0x0D246455EF484293,  # 1e147
+    -0x37CAAC3A3769A2C3, 0x6F92829494E5ACC8,  # 1e148
+    -0x05BD5748C5440B74, -0x3488DCC645E0E806,  # 1e149
+    -0x6396568D7B4A8729, -0x00D589FBEBAC9104,  # 1e150
+    -0x3C7BEC30DA1D28F3, -0x010AEC7AE697B545,  # 1e151
+    -0x0B9AE73D10A4732F, 0x7EB258665FC25D6A,  # 1e152
+    -0x6740D0862A66C7FE, -0x10D088C00426859E,  # 1e153
+    -0x411104A7B50079FD, -0x5504AAF005302705,  # 1e154
+    -0x115545D1A240987C, -0x6A45D5AC067C30C7,  # 1e155
+    -0x6AD54BA305685F4E, -0x226BA58B840D9E7C,  # 1e156
+    -0x458A9E8BC6C27721, -0x6B068EEE6511061B,  # 1e157
+    -0x16ED462EB87314E9, 0x7A37CD5601AAB85E,  # 1e158
+    -0x6E544BDD3347ED12, -0x539D1FAA3EF54CC5,  # 1e159
+    -0x49E95ED48019E856, 0x577B986B314D600A,  # 1e160
+    -0x1C63B689A020626C, -0x12A5817A025F47F4,  # 1e161
+    -0x71BE521604143D83, 0x14588F13BE847308,  # 1e162
+    -0x4E2DE69B85194CE4, 0x596EB2D8AE258FC9,  # 1e163
+    -0x21B96042665FA01D, 0x6FCA5F8ED9AEF3BC,  # 1e164
+    -0x7513DC297FFBC412, 0x25DE7BB9480D5855,  # 1e165
+    -0x5258D333DFFAB517, -0x50A9E55865EF5195,  # 1e166
+    -0x26EF0800D7F9625C, 0x1B2BA1518094DA05,  # 1e167
+    -0x7855650086FBDD7A, -0x6F04BB2D0FA2F7BD,  # 1e168
+    -0x566ABE40A8BAD4D8, 0x353A1607AC744A54,  # 1e169
+    -0x2C056DD0D2E98A0E, 0x42889B8997915CE9,  # 1e170
+    -0x7B8364A283D1F649, 0x69956135FEBADA12,  # 1e171
+    -0x5A643DCB24C673DB, 0x43FAB9837E699096,  # 1e172
+    -0x30FD4D3DEDF810D2, -0x6B06981BA1FC0B44,  # 1e173
+    -0x7E9E5046B4BB0A83, 0x1D1BE0EEBAC278F6,  # 1e174
+    -0x5E45E45861E9CD24, 0x6462D92A69731733,  # 1e175
+    -0x35D75D6E7A64406D, 0x7D7B8F7503CFDCFF,  # 1e176
+    -0x034D34CA18FD5088, 0x5CDA735244C3D43F,  # 1e177
+    -0x621040FE4F9E5255, 0x3A0888136AFA64A8,  # 1e178
+    -0x3A94513DE385E6EA, 0x088AAA1845B8FDD1,  # 1e179
+    -0x0939658D5C6760A5, -0x7552AB61A8D8C2BA,  # 1e180
+    -0x65C3DF7859C09C67, 0x36AC54E2F678864C,  # 1e181
+    -0x3F34D7567030C381, -0x7BA895E44BE95822,  # 1e182
+    -0x0F020D2C0C3CF461, 0x656D44A2A11C51D6,  # 1e183
+    -0x6961483B87A618BD, -0x609BB51A5B4E4CDA,  # 1e184
+    -0x43B99A4A698F9EEC, -0x78C2A260F221E011,  # 1e185
+    -0x14A800DD03F386A7, -0x56F34AF92EAA5815,  # 1e186
+    -0x6CE9008A22783428, 0x09A7F12442D588F3,  # 1e187
+    -0x482340ACAB164132, 0x0C11ED6D538AEB30,  # 1e188
+    -0x1A2C10D7D5DBD17F, -0x70E9973757925A05,  # 1e189
+    -0x705B8A86E5A962F0, -0x0691FE8296BB7843,  # 1e190
+    -0x4C726D289F13BBAB, 0x37C981DCC395A9AD,  # 1e191
+    -0x1F8F0872C6D8AA96, -0x7A441DAC0B84EBE8,  # 1e192
+    -0x73B96547BC476A9E, -0x6C6A928B87331371,  # 1e193
+    -0x50A7BE99AB594545, 0x387AC8D1970027B3,  # 1e194
+    -0x24D1AE40162F9696, 0x06997B05FCC0319F,  # 1e195
+    -0x77030CE80DDDBE1E, 0x441FECE3BDF81F04,  # 1e196
+    -0x54C3D02211552DA6, -0x2AD817E35289D93C,  # 1e197
+    -0x29F4C42A95AA790F, -0x758E1DDC272C4F8B,  # 1e198
+    -0x7A38FA9A9D8A8BAA, -0x0978D2A9987BB1B6,  # 1e199
+    -0x58C7394144ED2E94, -0x4BD70753FE9A9E24,  # 1e200
+    -0x2EF9079196287A39, -0x1ECCC928FE4145AD,  # 1e201
+    -0x7D5BA4BAFDD94C64, -0x133FFDB99EE8CB8C,  # 1e202
+    -0x5CB28DE9BD4F9F7C, 0x27F002D7F95D0191,  # 1e203
+    -0x33DF31642CA3875B, 0x31EC038DF7B441F5,  # 1e204
+    -0x00D6FDBD37CC6932, 0x7E67047175A15272,  # 1e205
+    -0x60865E9642DFC1BF, 0x0F0062C6E984D387,  # 1e206
+    -0x38A7F63BD397B22F, 0x52C07B78A3E60869,  # 1e207
+    -0x06D1F3CAC87D9EBB, -0x588F65A93320757D,  # 1e208
+    -0x6443385EBD4E8335, -0x77599F89BFF4496E,  # 1e209
+    -0x3D5406766CA22402, 0x6ACFF893D00EA436,  # 1e210
+    -0x0CA9081407CAAD02, 0x0583F6B8C4124D44,  # 1e211
+    -0x67E9A50C84DEAC22, -0x3C8D85CC85748FB5,  # 1e212
+    -0x41E40E4FA616572A, 0x744F18C0592E4C5D,  # 1e213
+    -0x125D11E38F9BECF4, 0x1162DEF06F79DF74,  # 1e214
+    -0x6B7A2B2E39C17419, -0x752234A9BA53D457,  # 1e215
+    -0x4658B5F9C831D11F, 0x6D953E2BD7173693,  # 1e216
+    -0x17EEE3783A3E4567, -0x370572493322FBC8,  # 1e217
+    -0x6EF54E2B2466EB60, 0x1D9C9892400A22A3,  # 1e218
+    -0x4AB2A1B5ED80A638, 0x2503BEB6D00CAB4C,  # 1e219
+    -0x1D5F4A2368E0CFC6, 0x2E44AE64840FD61E,  # 1e220
+    -0x725B8E56218C81DC, 0x5CEAECFED289E5D3,  # 1e221
+    -0x4EF271EBA9EFA253, 0x7425A83E872C5F48,  # 1e222
+    -0x22AF0E66946B8AE8, -0x2ED0EDB1D70888E6,  # 1e223
+    -0x75AD69001CC336D1, -0x7D42948F26655590,  # 1e224
+    -0x5318C34023F40485, 0x636CC64D1001550C,  # 1e225
+    -0x27DEF4102CF105A6, 0x3C47F7E05401AA4F,  # 1e226
+    -0x78EB588A1C16A388, 0x65ACFAEC34810A72,  # 1e227
+    -0x57262EACA31C4C6A, 0x7F1839A741A14D0E,  # 1e228
+    -0x2CEFBA57CBE35F84, 0x1EDE48111209A051,  # 1e229
+    -0x7C15D476DF6E1BB3, -0x6CB512F554B9FBCD,  # 1e230
+    -0x5B1B49949749A2A0, -0x07E257B2A9E87AC0,  # 1e231
+    -0x31E21BF9BD1C0B47, 0x36251260AB9D668F,  # 1e232
+    -0x7F2D517C1631870D, -0x3E28D48394BD9FE6,  # 1e233
+    -0x5EF8A5DB1BBDE8D0, -0x4DB309A479ED07E0,  # 1e234
+    -0x36B6CF51E2AD6304, -0x211FCC0D986849D8,  # 1e235
+    -0x046483265B58BBC4, 0x169840EF017DA3B2,  # 1e236
+    -0x62BED1F7F917755B, -0x71E0D76A9F1179B1,  # 1e237
+    -0x3B6E8675F75D52B2, -0x0E590D4546D5D81D,  # 1e238
+    -0x0A4A28137534A75E, -0x51EF5096988B4E24,  # 1e239
+    -0x666E590C2940E89B, -0x5335925E1F5710D6,  # 1e240
+    -0x4009EF4F339122C1, 0x17FD090A58D32AF4,  # 1e241
+    -0x100C6B2300756B72, -0x2203B4B310F80A4F,  # 1e242
+    -0x6A07C2F5E0496327, 0x4ABDAF101564F98F,  # 1e243
+    -0x4489B3B3585BBBF1, -0x6292E52BE541C80E,  # 1e244
+    -0x15AC20A02E72AAED, -0x7B379E76DE923A12,  # 1e245
+    -0x6D8B94641D07AAD4, 0x32FD3CF5B4E49BB5,  # 1e246
+    -0x48EE797D24499589, 0x3FBC8C33221DC2A2,  # 1e247
+    -0x1B2A17DC6D5BFAEB, 0x0FABAF3FEAA5334B,  # 1e248
+    -0x70FA4EE9C4597CD3, 0x29CB4D87F2A7400F,  # 1e249
+    -0x4D38E2A4356FDC08, 0x743E20E9EF511013,  # 1e250
+    -0x20871B4D42CBD30A, -0x6EB256DB94DAABE9,  # 1e251
+    -0x7454711049BF63E6, 0x1AD089B6C2F7548F,  # 1e252
+    -0x51698D545C2F3CE0, -0x5E7B53DB8C4AD64E,  # 1e253
+    -0x25C3F0A9733B0C18, -0x361A28D26F5D8BE1,  # 1e254
+    -0x779A7669E804E78F, 0x7E2FA67C7A658893,  # 1e255
+    -0x5581140462062173, -0x22446FE467011548,  # 1e256
+    -0x2AE159057A87A9CF, 0x552A74227F3EA566,  # 1e257
+    -0x7ACCD7A36C94CA22, -0x2AC5776A7078D8A0,  # 1e258
+    -0x59800D8C47B9FCAA, -0x7576D5450C970EC8,  # 1e259
+    -0x2FE010EF59A87BD4, 0x2D2B7569B0432D86,  # 1e260
+    -0x7DEC0A9598094D65, -0x63C4D69DF1D6038C,  # 1e261
+    -0x5D670D3AFE0BA0BE, -0x7CB60C456E4B8470,  # 1e262
+    -0x34C0D089BD8E88ED, 0x241C70A936219A74,  # 1e263
+    -0x01F104AC2CF22B29, -0x12DC732C7C55FEEF,  # 1e264
+    -0x6136A2EB9C175AFA, -0x0BC9C7FBCDB5BF55,  # 1e265
+    -0x39844BA6831D31B8, -0x4EBC39FAC1232F2A,  # 1e266
+    -0x07E55E9023E47E26, -0x226B4879716BFAF5,  # 1e267
+    -0x64EF5B1A166ECED8, -0x35830D4BE6E37CD9,  # 1e268
+    -0x3E2B31E09C0A828E, -0x02E3D09EE09C5C0F,  # 1e269
+    -0x0DB5FE58C30D2331, -0x439CC4C698C37313,  # 1e270
+    -0x6891BEF779E835FF, -0x2A41FAFC1F7A27EC,  # 1e271
+    -0x42B62EB55862437E, 0x4B2D8644D8A74E19,  # 1e272
+    -0x1363BA62AE7AD45E, -0x22071829F12EDE61,  # 1e273
+    -0x6C1E547DAD0CC4BB, -0x35446F1A36BD4AFC,  # 1e274
+    -0x4725E99D184FF5E9, 0x3D6A751F3B936244,  # 1e275
+    -0x18EF64045E63F363, 0x0CC512670A783AD5,  # 1e276
+    -0x6F959E82BAFE781E, 0x27FB2B80668B24C6,  # 1e277
+    -0x4B7B062369BE1626, -0x4E06099F7FD21209,  # 1e278
+    -0x1E59C7AC442D9BAF, 0x5E7873F8A0396974,  # 1e279
+    -0x72F81CCBAA9C814E, -0x24F4B7849BDC1E17,  # 1e280
+    -0x4FB623FE9543A1A1, -0x6E31E565C2D3259D,  # 1e281
+    -0x23A3ACFE3A948A09, 0x7641A140CC7810FC,  # 1e282
+    -0x76464C1EE49CD646, -0x5616FB378034F562,  # 1e283
+    -0x53D7DF269DC40BD7, 0x546345FA9FBDCD45,  # 1e284
+    -0x28CDD6F045350ECD, -0x5683E886B852BF6A,  # 1e285
+    -0x7980A6562B412940, 0x49ED8EABCCCC485E,  # 1e286
+    -0x57E0CFEBB6117390, 0x5C68F256BFFF5A75,  # 1e287
+    -0x2DD903E6A395D074, 0x73832EEC6FFF3112,  # 1e288
+    -0x7CA7A270263DA249, -0x37CE02AC3A008154,  # 1e289
+    -0x5BD18B0C2FCD0ADB, -0x45C183574880A1AA,  # 1e290
+    -0x32C5EDCF3BC04D91, 0x28CE1BD2E55F35EC,  # 1e291
+    -0x7FBBB4A18558307B, 0x7980D163CF5B81B4,  # 1e292
+    -0x5FAAA1C9E6AE3C9A, -0x281EFA433CCD9DE0,  # 1e293
+    -0x37954A3C6059CBC0, -0x7226B8D40C010558,  # 1e294
+    -0x057A9CCB78703EB0, -0x4EB067090F0146AE,  # 1e295
+    -0x636CA1FF2B46272E, 0x6ED1BF9A569F33D4,  # 1e296
+    -0x3C47CA7EF617B0F9, 0x0A862F80EC4700C9,  # 1e297
+    -0x0B59BD1EB39D9D38, -0x32D8449ED8A73F05,  # 1e298
+    -0x6718163330428243, -0x7FC72AE347688763,  # 1e299
+    -0x40DE1BBFFC5322D4, -0x1FB8F59C1942A93C,  # 1e300
+    -0x1115A2AFFB67EB88, 0x1858CCFCE06CAC75,  # 1e301
+    -0x6AAD85ADFD20F335, 0x0F37801E0C43EBC9,  # 1e302
+    -0x4558E7197C693003, -0x2CFA9FDA70AB1945,  # 1e303
+    -0x16AF20DFDB837C03, 0x47C6B82EF32A206A,  # 1e304
+    -0x6E2D748BE9322D82, 0x4CDC331D57FA5442,  # 1e305
+    -0x49B8D1AEE37EB8E3, -0x1FECC01B520716AD,  # 1e306
+    -0x1C27061A9C5E671B, 0x58180FDDD97723A7,  # 1e307
+    -0x719863D0A1BB0071, 0x570F09EAA7EA7649,  # 1e308
+    -0x4DFE7CC4CA29C08D, 0x2CD2CC6551E513DB,  # 1e309
+    -0x217E1BF5FCB430B1, -0x07F8808159A1A72E,  # 1e310
+    -0x74EED179BDF09E6F, -0x04FB5050D805087D,  # 1e311
+    -0x522A85D82D6CC60A, 0x79C5DB9AF1F9B564,  # 1e312
+    -0x26B5274E38C7F78C, 0x18375281AE7822BD,  # 1e313
+    -0x78313890E37CFAB8, -0x70DD6C6EF2F4EA4A,  # 1e314
+    -0x563D86B51C5C3966, -0x4D14C78AAFB224DD,  # 1e315
+    -0x2BCCE862637347BF, 0x5FA60692A46151EC,  # 1e316
+    -0x7B60113D7E280CD8, -0x24383BE459432CCC,  # 1e317
+    -0x5A38158CDDB2100D, 0x12B9B522906C0801,  # 1e318
+    -0x30C61AF0151E9411, -0x2897DD94CB78F5FF,  # 1e319
+    -0x7E7BD0D60D331C8B, -0x195EEA7CFF2B99BF,  # 1e320
+    -0x5E1AC50B907FE3AD, 0x60495AE3C1097FD1,  # 1e321
+    -0x35A1764E749FDC98, 0x385BB19CB14BDFC5,  # 1e322
+    -0x0309D3E211C7D3BE, 0x46729E03DD9ED7B6,  # 1e323
+    -0x61E6246D4B1CE457, 0x6C07A2C26A8346D2,  # 1e324
+    -0x3A5FAD889DE41D6D, -0x38F6748CFADBE77A,  # 1e325
+    -0x08F798EAC55D24C8, -0x473411B03992E158,  # 1e326
+    -0x659ABF92BB5A36FD, 0x737F74F1DC043329,  # 1e327
+    -0x3F016F776A30C4BC, 0x505F522E53053FF3,  # 1e328
+    -0x0EC1CB5544BCF5EB, 0x647726B9E7C68FF0,  # 1e329
+    -0x69391F154AF619B3, 0x5ECA783430DC19F6,  # 1e330
+    -0x438766DA9DB3A020, -0x4982E9BEC2ECDF8D,  # 1e331
+    -0x1469409145208828, -0x1BE3A42E73A81770,  # 1e332
+    -0x6CC1C85ACB345519, -0x716E469D08490EA6,  # 1e333
+    -0x47F23A717E016A5F, 0x723627BBB5A4ADB1,  # 1e334
+    -0x19EEC90DDD81C4F7, -0x313C4E555CF226E3,  # 1e335
+    -0x70353DA8AA711B1A, 0x213A4F0AA5E8A7B2,  # 1e336
+    -0x4C428D12D50D61E1, -0x56771D32B09D2E62,  # 1e337
+    -0x1F5330578A50BA59, -0x6C14E47F5CC479FA,  # 1e338
+    -0x7393FE36B6727478, -0x438D0ECF99FACC3C,  # 1e339
+    -0x5078FDC4640F1196, -0x1470528380797F4B,  # 1e340
+    -0x24973D357D12D5FB, -0x598C67246097DF1E,  # 1e341
+)
