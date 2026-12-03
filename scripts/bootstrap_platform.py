@@ -424,6 +424,8 @@ def _stage_compiler_environment(environment, out_dir, stage, gc_backend, *, stag
     # previous diagnostic's path into a different stage or its canary.
     stage_env.pop("PCC_OWNED_ELF_FUNCTION_MAP_FOR", None)
     stage_env.pop("PCC_BOOTSTRAP_STAGE1_FUNCTION_MAP", None)
+    stage_env.pop("PCC_BOOTSTRAP_STAGE1_PCO_INPUTS", None)
+    stage_env.pop("PCC_HOST_STAGE1_PCO_CAPTURE_CONFIG", None)
     stage_env.pop("PCC_BOOTSTRAP_STAGE1_ADMISSION_LOG", None)
     stage_env.pop("PCC_WORKER_ADMISSION_LOG", None)
     if stage == 1 and stage1_admission_log:
@@ -493,6 +495,9 @@ def run_chain(gc_backend, out_dir, *, stage_limit=3, timeout=2400, stage1_timeou
     environment.pop("PCC_WORKER_ADMISSION_LOG", None)
     stage1_function_map = (environment.pop("PCC_BOOTSTRAP_STAGE1_FUNCTION_MAP", "") == "1"
                            and target == "x86_64-unknown-linux-gnu" and shared is None)
+    stage1_pco_inputs = (environment.pop("PCC_BOOTSTRAP_STAGE1_PCO_INPUTS", "") == "1"
+                         and stage1_function_map)
+    environment.pop("PCC_HOST_STAGE1_PCO_CAPTURE_CONFIG", None)
     environment.pop("PCC_OWNED_ELF_FUNCTION_MAP_FOR", None)
     suffix = ".exe" if os.name == "nt" else ""
     records = []
@@ -593,6 +598,18 @@ def run_chain(gc_backend, out_dir, *, stage_limit=3, timeout=2400, stage1_timeou
                         )
                         profile_installed = profiled_env is not stage_env
                         stage_env = profiled_env
+                    if stage == 1 and stage1_pco_inputs and profile_directory is None:
+                        # Only the existing normal Stage1 host invocation.
+                        # Diagnostic setup refusal never changes the command,
+                        # guard, output publication or native canary.
+                        try:
+                            from scripts.host_stage1_pco_capture import prepare_environment as prepare_pco_capture
+                            stage_env = prepare_pco_capture(
+                                ROOT, out_dir / "stage1-pco-input-capture", stage_env,
+                                source, runtime_identity, compiler_digest, target, command=command,
+                            )
+                        except Exception:
+                            pass
                     output.unlink(missing_ok=True)
                     stage2_observation = {}
                     if (stage2_worker_cpu_pc in ("1", "backend") and stage == 2 and str(gc_backend) == "0"
