@@ -16,6 +16,9 @@ typedef struct row {uint64_t attempt,requested,success,successful_bytes,failure;
 typedef struct sparse_row {uint64_t key;row counts;} sparse_row;
 typedef struct snapshot {uint64_t id,rejected_ordinary,rejected_described,invalid;row dense[DENSE];sparse_row sparse[SPARSE];} snapshot;
 typedef struct tuple_site {uint64_t pc,success,failure,sum_n,bytes,n2;} tuple_site;
+typedef struct string_site {uint64_t pc,success,bytes;} string_site;
+extern const void*pcc_perf_string_sites(void);
+extern uint64_t pcc_perf_string_sites_size(void);
 static int admitted(void){const char*m=pcc_platform_getenv("PCC_PERF_ALLOC_WHOLE_FD");const char*expected="91:class_gen";if(!m)return 0;for(uint32_t i=0;i<13;i++)if(m[i]!=expected[i])return 0;return 1;}
 static int ready(void){return __atomic_load_n(&pcc_world_init_state_py,__ATOMIC_ACQUIRE)==2&&__atomic_load_n(&pcc_thread_stop_requested,__ATOMIC_ACQUIRE)==0&&__atomic_load_n(&pcc_thread_world_stop_py,__ATOMIC_ACQUIRE)==0&&pcc_thread_registered()==1&&pcc_thread_is_running()==1&&pcc_thread_no_park_depth()==0&&pcc_thread_live_count()==1;}
 static int plus(uint64_t*a,uint64_t b){if(b>LIMIT||*a>LIMIT-b)return 0;*a+=b;return 1;}
@@ -38,10 +41,21 @@ void pcc_perf_alloc_whole_finish(void){
     }
     for(uint32_t i=0;i<66;i++)if(arity_fail[i]||!plus(&arity_total,arity[i]))return;
     if(arity_total!=canonical||canonical>s->dense[7].success||canonical_bytes>s->dense[7].successful_bytes)return;
+    const string_site*string_sites=(const string_site*)pcc_perf_string_sites();
+    if(!string_sites||pcc_perf_string_sites_size()!=2*SITE_CAP*sizeof(string_site))return;
+    uint64_t string_n[2]={0,0},string_bytes[2]={0,0};
+    for(uint32_t kind=0;kind<2;kind++)for(uint32_t i=0;i<SITE_CAP;i++) {
+        const string_site*t=&string_sites[kind*SITE_CAP+i];
+        if(!t->pc){if(t->success||t->bytes)return;continue;}
+        if(!t->success||t->success>LIMIT/41||t->bytes<t->success*41||!plus(&string_n[kind],t->success)||!plus(&string_bytes[kind],t->bytes))return;
+    }
+    if(string_n[0]!=s->dense[4].success||string_bytes[0]!=s->dense[4].successful_bytes||string_n[1]>string_n[0]||string_bytes[1]>string_bytes[0])return;
+    uint64_t residual_n=string_n[0]-string_n[1],residual_bytes=string_bytes[0]-string_bytes[1];
+    if(residual_n>LIMIT/41||residual_bytes<41*residual_n||(!residual_n&&residual_bytes))return;
     uint64_t names_n=pcc_perf_alloc_names_size();const void*off=pcc_perf_alloc_name_offsets(),*len=pcc_perf_alloc_name_lengths(),*names=pcc_perf_alloc_names();if(names_n>1048576u||!off||!len||!names)return;
-    /* version1 whole-only; no per-phase or terminal-pair entries synthesized */
-    uint64_t h[16]={UINT64_C(0x314c4f48454c4f57),1,1,sizeof(snapshot),DENSE*8u,names_n,SITE_CAP*sizeof(tuple_site),66,success,bytes,canonical,canonical_bytes,s->dense[7].success-canonical,s->dense[7].successful_bytes-canonical_bytes,0,0};
-    if(!write_all(h,sizeof(h))||!write_all(s,sizeof(snapshot))||!write_all(off,DENSE*8u)||!write_all(len,DENSE*8u)||!write_all(names,names_n)||!write_all(sites,SITE_CAP*sizeof(tuple_site))||!write_all(arity,66*8u)||!write_all(arity_fail,66*8u))return;
+    /* Version 2 adds two string origin planes. Existing tuple and tag data are unchanged. */
+    uint64_t h[16]={UINT64_C(0x314c4f48454c4f57),2,1,sizeof(snapshot),DENSE*8u,names_n,SITE_CAP*sizeof(tuple_site),66,success,bytes,canonical,canonical_bytes,s->dense[7].success-canonical,s->dense[7].successful_bytes-canonical_bytes,2*SITE_CAP*sizeof(string_site),0};
+    if(!write_all(h,sizeof(h))||!write_all(s,sizeof(snapshot))||!write_all(off,DENSE*8u)||!write_all(len,DENSE*8u)||!write_all(names,names_n)||!write_all(sites,SITE_CAP*sizeof(tuple_site))||!write_all(arity,66*8u)||!write_all(arity_fail,66*8u)||!write_all(string_sites,2*SITE_CAP*sizeof(string_site)))return;
     if(pcc_perf_alloc_error()||!ready()||pcc_gc_metric_allocation_count()!=metric)return;
     uint64_t terminal=UINT64_C(0x3154454c504d4f43);(void)write_all(&terminal,sizeof(terminal));
 }

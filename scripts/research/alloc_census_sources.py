@@ -1,7 +1,7 @@
 """Exact owner-bound source overlays for opt-in allocation diagnostic only."""
 import ast,hashlib
 from pathlib import Path
-OWNERS={'pcc/runtime/py/py_obj.py':'d5c0ab35de2644ffec8fac1885b1248a41224dff','pcc/runtime/py/py_class.py':'b21a8398c3f4864f6da4568196c045bde0c7bf37','pcc/runtime/py/py_tuple.py':'027fbd04ee28b7771825c54494bec2b25fbe544a','pcc/runtime/py/freestanding_c_linux_start.py':'057afe2b220e08c1c8d770c0d42eb8b8f9c3a3d0'}
+OWNERS={'pcc/runtime/py/py_obj.py':'d5c0ab35de2644ffec8fac1885b1248a41224dff','pcc/runtime/py/py_class.py':'b21a8398c3f4864f6da4568196c045bde0c7bf37','pcc/runtime/py/py_tuple.py':'027fbd04ee28b7771825c54494bec2b25fbe544a','pcc/runtime/py/py_str.py':'bed81000795291cc5a67992f30146f324393203b','pcc/runtime/py/freestanding_c_linux_start.py':'057afe2b220e08c1c8d770c0d42eb8b8f9c3a3d0'}
 def blob(raw:bytes)->str:return hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest()
 def exact(s,a,b,n=1):
     if s.count(a)!=n:raise ValueError(f'anchor {a!r} expected {n}, got {s.count(a)}')
@@ -21,7 +21,7 @@ def ordinary(s):
     # Match the final physical return, never a nested return substring.
     lines=s.splitlines(keepends=True)
     if lines[-1] != '    return obj\n':raise ValueError('ordinary final return')
-    lines.insert(-1,'    pcc_perf_alloc_end(receipt, size, 1)\n')
+    lines.insert(-1,'    pcc_perf_alloc_end(receipt, size, 1)\n    if type_tag == PY_TYPE_STR:\n        pcc_perf_string_note(0, i64(load_i64(frame_address(), 8)), size)\n')
     return ''.join(lines)
 def described(s):
     # Three validation rejections before any accounting or no-park.
@@ -34,8 +34,9 @@ def described(s):
     s=exact(s,'    return 1\n','    pcc_perf_alloc_end(receipt, size, 1)\n    return 1\n')
     return s
 def edit_obj(s):
+    s=exact(s,'from pcc.unsafe import (\n    cstr,','from pcc.unsafe import (\n    frame_address,\n    cstr,')
     anchor='py_dealloc_int = extern("py_dealloc_int", (c_ptr,), c_void)'
-    s=exact(s,anchor,'pcc_perf_alloc_begin = extern("pcc_perf_alloc_begin", (c_int32, c_int64), c_int64)\npcc_perf_alloc_end = extern("pcc_perf_alloc_end", (c_int64, c_int64, c_int32), c_void)\npcc_perf_alloc_reject = extern("pcc_perf_alloc_reject", (c_int32,), c_void)\n\n'+anchor)
+    s=exact(s,anchor,'pcc_perf_alloc_begin = extern("pcc_perf_alloc_begin", (c_int32, c_int64), c_int64)\npcc_perf_alloc_end = extern("pcc_perf_alloc_end", (c_int64, c_int64, c_int32), c_void)\npcc_perf_alloc_reject = extern("pcc_perf_alloc_reject", (c_int32,), c_void)\npcc_perf_string_note = extern("pcc_perf_string_note", (c_int32, c_int64, c_int64), c_void)\n\n'+anchor)
     return edit_fn(edit_fn(s,'pcc_gc_alloc',ordinary),'pcc_gc_described_alloc_into_root',described)
 def edit_class(s):
     anchor='def _class_construct_finish(roots, borrowed, success: int):'
@@ -52,11 +53,21 @@ def edit_tuple(s):
     a='        memset(items_ptr, 0, n * 8)\n    return t';s=exact(s,a,'        memset(items_ptr, 0, n * 8)\n    pcc_perf_tuple_note(caller_pc, n, 1)\n    return t')
     return s
 
+def edit_string(s):
+    s=exact(s,'from pcc.extern import extern, c_abi_export, c_int32, c_int64, c_ptr','from pcc.extern import extern, c_abi_export, c_int32, c_int64, c_ptr, c_void')
+    s=exact(s,'from pcc.unsafe import (\n    memmove,','from pcc.unsafe import (\n    frame_address,\n    load_i64,\n    memmove,')
+    marker='@c_abi_export("py_str_new")'
+    s=exact(s,marker,'pcc_perf_string_note = extern("pcc_perf_string_note", (c_int32, c_int64, c_int64), c_void)\n\n\n'+marker)
+    def edit(f):
+        return exact(f,'    return s\n','    pcc_perf_string_note(1, load_i64(frame_address(), 8), PYSTROBJECT_SIZE + byte_len + 1)\n    return s\n')
+    return edit_fn(s,'py_str_new',edit)
+
 def overlay_source(relative, raw):
     if relative not in OWNERS or blob(raw)!=OWNERS[relative]:raise ValueError('allocation diagnostic owner drift: '+relative)
     s=raw.decode('utf8')
     if relative.endswith('py_obj.py'):v=edit_obj(s)
     elif relative.endswith('py_class.py'):v=edit_class(s)
     elif relative.endswith('py_tuple.py'):v=edit_tuple(s)
+    elif relative.endswith('py_str.py'):v=edit_string(s)
     else:v=s # _start is separately exact IR diagnostic overlay.
     ast.parse(v);return v.encode('utf8')

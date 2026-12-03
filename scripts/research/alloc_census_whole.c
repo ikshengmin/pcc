@@ -30,6 +30,8 @@ static snapshot whole_snapshot;
 #define SITE_CAP 8192u
 typedef struct tuple_site {uint64_t pc,success,failure,sum_n,bytes,n2;} tuple_site;
 static tuple_site sites[SITE_CAP];
+typedef struct string_site {uint64_t pc,success,bytes;} string_site;
+static string_site string_sites[2*SITE_CAP];
 static uint64_t tuple_arity_success[66],tuple_arity_failure[66];
 
 /* Each reason is an independent sticky idempotent store: no unbounded RMW retry. */
@@ -168,6 +170,23 @@ void pcc_perf_tuple_note(int64_t pc,int64_t n,int32_t success) {
     else{(void)add(&site->failure,1);(void)add(&tuple_arity_failure[bucket],1);}
     leave();
 }
+/* Both planes count only successful allocated strings: ordinary allocation
+ * origin, and canonical py_str_new return PC. No heap or managed callbacks. */
+void pcc_perf_string_note(int32_t kind,int64_t pc,int64_t size) {
+    if(!enter())return;
+    if(!active()){leave();return;}
+    if(kind<0||kind>1||pc<=0||size<41){bad(E_RECEIPT);leave();return;}
+    uint64_t key=(uint64_t)pc;uint32_t start=(uint32_t)(key>>4)&(SITE_CAP-1);string_site*site=0;
+    for(uint32_t step=0;step<SITE_CAP;step++) {
+        uint32_t i=(start+step)&(SITE_CAP-1);string_site*t=&string_sites[kind*SITE_CAP+i];
+        uint64_t old=__atomic_load_n(&t->pc,__ATOMIC_ACQUIRE);
+        if(!old&&__atomic_compare_exchange_n(&t->pc,&old,key,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)){site=t;break;}
+        if(old==key){site=t;break;}
+    }
+    if(!site){bad(E_CAPACITY);leave();return;}
+    (void)add(&site->success,1);(void)add(&site->bytes,(uint64_t)size);
+    leave();
+}
 int32_t pcc_perf_alloc_whole_snapshot(void) {
     uint64_t expect=0;
     if(!__atomic_compare_exchange_n(&gate,&expect,CLOSED,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)){bad(E_PHASE);return 0;}
@@ -193,3 +212,6 @@ const void*pcc_perf_tuple_sites(void){return pcc_perf_alloc_whole_view()?sites:0
 uint64_t pcc_perf_tuple_sites_size(void){return sizeof(sites);}
 const void*pcc_perf_tuple_arity_success(void){return pcc_perf_alloc_whole_view()?tuple_arity_success:0;}
 const void*pcc_perf_tuple_arity_failure(void){return pcc_perf_alloc_whole_view()?tuple_arity_failure:0;}
+
+const void*pcc_perf_string_sites(void){return pcc_perf_alloc_whole_view()?string_sites:0;}
+uint64_t pcc_perf_string_sites_size(void){return sizeof(string_sites);}
