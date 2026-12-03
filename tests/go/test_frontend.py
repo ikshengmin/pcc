@@ -134,7 +134,7 @@ def test_former_dynamic_division_boundary_now_lowers_with_its_panic_check():
     ("package main\nfunc main(x int) {}", "main must have no"),
     ("package main\nfunc main() int {return 0}", "main must have no"),
     ("package main\nfunc f() {}", "requires func main"),
-    ("package main\nfunc init() {}\nfunc main() {}", "initialization support"),
+    ("package main\nfunc init(x int) {}\nfunc main() {}", "func init must have no arguments"),
     ("package main\nfunc main() {}\nfunc main() {}", "duplicate package"),
     ("package main\nconst a = b\nconst b = a\nfunc main() {}", "initialization cycle"),
     ("package main\nfunc f(x int,x int) {}\nfunc main() {}", "duplicate parameter"),

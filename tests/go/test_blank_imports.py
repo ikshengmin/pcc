@@ -59,8 +59,17 @@ def flattened(packages):
     return tuple((package+'/'+name, text) for package, units in packages.items() for name, text in units)
 
 
+# Blank-imported packages are initialized: their init functions now run before
+# main.main (test_package_init). Only the dynamic initializer stays a frontier.
+GRADUATED_INIT_FRONTIERS = ('init-function', 'transitive-init')
+assert {row['name'] for row in CORPUS['frontiers']} >= set(GRADUATED_INIT_FRONTIERS)
+FRONTIERS = [row for row in CORPUS['frontiers'] if row['name'] not in GRADUATED_INIT_FRONTIERS]
+INIT_GRAPHS = tuple(graph(row) for row in CORPUS['frontiers'] if row['name'] in GRADUATED_INIT_FRONTIERS)
+
+
 def positive_graphs():
-    return (DIAGNOSTIC_ORIGINAL, PACKAGE_ORIGINAL) + tuple(graph(row) for row in CORPUS['programs'])
+    return ((DIAGNOSTIC_ORIGINAL, PACKAGE_ORIGINAL) + tuple(graph(row) for row in CORPUS['programs'])
+            + INIT_GRAPHS)
 
 
 def record_diagnostic(path, packages, error):
@@ -151,7 +160,16 @@ def test_blank_unsafe_import_needs_no_supplied_or_fabricated_source(row, monkeyp
     compile_go_packages(packages)
 
 
-@pytest.mark.parametrize('row', CORPUS['frontiers'], ids=lambda row: row['name'])
+@pytest.mark.parametrize('packages', INIT_GRAPHS, ids=GRADUATED_INIT_FRONTIERS)
+def test_blank_imported_packages_run_their_init_functions_before_main(packages, monkeypatch):
+    from pcc.frontends.go import GO_MAIN_SYMBOL, function_symbol
+    forbid_external_compiler(monkeypatch)
+    entry = compile_go_packages(packages).globals[GO_MAIN_SYMBOL].render()
+    calls = [line.split('@')[1] for line in entry.splitlines() if ' call ' in ' ' + line]
+    assert calls == [function_symbol('init', 'dep') + '_init_0()', GO_MAIN_SYMBOL + '_body()']
+
+
+@pytest.mark.parametrize('row', FRONTIERS, ids=lambda row: row['name'])
 def test_dynamic_and_transitive_initialization_remain_explicit_frontiers(row, monkeypatch):
     from pcc.frontends.go.lowering import Lowerer
     monkeypatch.setattr(Lowerer, 'lower', lambda *args: pytest.fail('runtime initialization reached IR'))
@@ -315,7 +333,7 @@ def test_identical_invalid_blank_dependencies_have_attributed_official_rejection
 @pytest.mark.pcc_gate(env='PCC_GO_REFERENCE')
 @pytest.mark.xdist_group(name='go-reference')
 def test_actual_initialization_and_linkname_frontiers_remain_reference_only(tmp_path):
-    initialization = tuple(graph(row) for row in CORPUS['frontiers'])
+    initialization = tuple(graph(row) for row in FRONTIERS)
     linknames = (LINKNAME,) + tuple(row['source'] for row in PLACEMENT['standalone'])
     cases = initialization + tuple({'main': (('main.go', original),)} for original in linknames)
     for index, packages in enumerate(cases):

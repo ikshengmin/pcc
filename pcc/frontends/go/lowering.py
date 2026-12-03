@@ -71,8 +71,15 @@ def scalar_constant(dtype, value):
 
 
 class Lowerer:
-    def __init__(self, program, target_triple, module_name):
+    def __init__(self, program, target_triple, module_name, *, init_functions=(), main_function=None):
         self.program = program
+        # Go specification, Program initialization: package-level variables
+        # are static initializers; init functions, in program initialization
+        # order, then run before main.main from the program entry.
+        if init_functions and main_function is None:
+            raise ValueError("Go init functions require the main function they precede")
+        self.init_functions = tuple(init_functions)
+        self.main_function = main_function
         self.module = ir.Module(name="go_" + module_name.encode("utf-8", "surrogatepass").hex())
         self.module.triple = target_triple
         self.functions = {}
@@ -150,8 +157,10 @@ class Lowerer:
         for source in self.program.functions:
             ftype = ir.FunctionType(ir_type(source.result), [ir_type(dtype) for _, dtype in source.params])
             self.functions[source.abi_symbol] = ir.Function(self.module, ftype, source.abi_symbol)
-            if source.token.text == "_":
+            if source.token.text == "_" or (source.receiver is None and source.token.text == "init"):
                 self.functions[source.abi_symbol].linkage = "internal"
+        if self.init_functions:
+            self.program_entry()
         for source in self.program.functions:
             self.function = self.functions[source.abi_symbol]
             entry = self.function.append_basic_block("entry")
@@ -183,6 +192,19 @@ class Lowerer:
                     # only a CFG merge without incoming edges can remain here.
                     self.builder.unreachable()
         return self.module
+
+    def program_entry(self):
+        """The startup's GO_MAIN_SYMBOL: every init function, then main.main."""
+        body = self.functions[self.main_function.abi_symbol]
+        if body.name == GO_MAIN_SYMBOL or GO_MAIN_SYMBOL in self.functions:
+            raise ValueError("Go program entry symbol is already defined")
+        body.linkage = "internal"
+        entry = ir.Function(self.module, ir.FunctionType(ir.VoidType(), []), GO_MAIN_SYMBOL)
+        builder = ir.IRBuilder(entry.append_basic_block("entry"))
+        for function in self.init_functions:
+            builder.call(self.functions[function.abi_symbol], [])
+        builder.call(body, [])
+        builder.ret_void()
 
     def statements(self, statements):
         for statement in statements:

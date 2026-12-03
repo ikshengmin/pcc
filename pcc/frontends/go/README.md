@@ -45,7 +45,16 @@ external compiler fallback, independent collector, or scheduler.
 - Package variables with zero initialization or statically evaluable scalar/array
   initializers. Variables are storage, not constants. Initializers that read
   variables or invoke runtime functions are rejected until the shared package
-  initialization protocol is available; `init` is still unsupported.
+  initialization protocol is available.
+- Package `init` functions (Go specification, Package initialization). A package
+  may declare any number, in any file; `init` declares no identifier, so a
+  reference is undefined. Declaration errors use gc's wording and positions.
+  After the static variable initialization, the program entry runs every init
+  function in program initialization order (packages sorted by import path,
+  each run once all its imports, blank ones included, are initialized; source
+  order within a package, files as presented), then main.main. A recursive
+  call to main does not initialize again. The scalar-slice component entries
+  have no initialization owner and reject init functions.
 - Array indexing checks constant indices and admits dynamic indices only with a
   conservative generic bound from an unsigned type, a nonnegative constant mask,
   or an unsigned right shift by a constant. Unproved bounds fail with the missing
@@ -786,7 +795,8 @@ renew that historical qualification.
 | `go.capability.method-values` | Explicitly unimplemented boundary: method values | No positive acceptance; CAP-U checks this diagnostic boundary | `explicitly_unimplemented` |
 | `go.capability.negative-shift-panic` | Explicitly unimplemented boundary: negative shift panic | No positive acceptance; CAP-U checks this diagnostic boundary | `explicitly_unimplemented` |
 | `go.string-range.utf8` | Source implementation: byte-offset/rune UTF-8 iteration on existing immutable strings | All new unit/native/same-source reference obligations UNRUN in CI | Implementation `supported`; acceptance `unrun` |
-| `go.capability.package-initialization` | Explicitly unimplemented boundary: package initialization | No positive acceptance; CAP-U checks this diagnostic boundary | `explicitly_unimplemented` |
+| `go.package-init-functions` | Init functions: gc declaration diagnostics, undeclared `init`, program initialization order before main.main | `test_package_init.py`: native arm64 Darwin execution and official go1.26.2 reference (local Mac evidence); Linux CI unrun | `supported` |
+| `go.capability.package-initialization` | Explicitly unimplemented boundary: dynamic package-variable initializers (init functions are `go.package-init-functions`) | No positive acceptance; CAP-U checks this diagnostic boundary | `explicitly_unimplemented` |
 | `go.capability.pointer-receivers` | Implemented: bounded direct non-retaining pointer-receiver methods | Qualified in L for PM-U / -P / -D and 23 full-width observations | `supported` |
 | `go.capability.predeclared-shadowing` | Partial source implementation: local values may shadow builtin-function names; package/type-parameter bindings and predeclared types/constants remain explicit gaps | Historical CAP-U rejection evidence unchanged; new native/reference obligations in `test_local_builtin_shadows.py` UNRUN | Historical `explicitly_unimplemented`; no renewed whole-feature qualification |
 | `go.capability.slice-storage` | Explicitly unimplemented boundary: slice storage | No positive acceptance; CAP-U checks this diagnostic boundary | `explicitly_unimplemented` |
@@ -1288,9 +1298,10 @@ An explicitly supplied package graph may use blank imports when every visited
 package has only the already-admitted static initialization. Blank imports visit
 and check the entire dependency graph, including unused declarations, but create
 no file-scope alias or unused-import obligation. Repeated imports and diamonds
-retain one dependency owner. Missing source, cycles, invalid dependent source,
-`init` functions and dynamic initializers still fail before IR. No initialization
-is skipped, and no `unsafe` or runtime replacement is supplied.
+retain one dependency owner. Missing source, cycles, invalid dependent source
+and dynamic initializers still fail before IR. A blank-imported package's `init`
+functions run in program initialization order. No initialization is skipped,
+and no `unsafe` or runtime replacement is supplied.
 
 Recognized `//go:linkname ` and `//go:linknamestd ` directives remain explicit
 `go.unsupported.linkname-directives` failures. Recognition and argument splitting

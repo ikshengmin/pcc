@@ -28,6 +28,13 @@ def _gap(token, detail):
     raise UnsupportedGo(token, "go.unsupported.slice-storage", detail)
 
 
+def _no_init(analyzer):
+    """These entries have no program-initialization owner: never drop an init."""
+    if analyzer.init_functions:
+        _gap(analyzer.init_functions[0].token,
+             "scalar slice entries do not run package init functions")
+
+
 def _scalar(dtype):
     return dtype in ("void", "bool") or is_integer(dtype)
 
@@ -307,6 +314,7 @@ def _compile(program, function_name, *, target_triple, gc_backend, package_path=
     analyzer = Analyzer(program, require_main=False, source_only=True, package_path=package_path,
                         prove_scalar_slice_owners=True, native_functions=native)
     analyzer.analyze()
+    _no_init(analyzer)
     analyzer.generics.materialize()
     validate_value_types(program, source_only=True)
     analyzer.generics.validate_abstract([program], source_only=True)
@@ -401,6 +409,7 @@ def _compile_ordinary_consumer(producer, consumer_units, function_name, *, targe
     owner = Analyzer(producer, require_main=False, package_path=producer_path,
                      managed_scalar_execution=True, native_functions=native, generics=generics)
     owner.analyze()
+    _no_init(owner)
     alias = imported.alias or producer.token.text
     if alias in PREDECLARED:
         _gap(imported.token, "managed ordinary import shadows a predeclared name")
@@ -409,6 +418,7 @@ def _compile_ordinary_consumer(producer, consumer_units, function_name, *, targe
                            alias: ImportBinding(imported.token, alias, owner),
                        }})
     checker.analyze()
+    _no_init(checker)
     if set(owner.bound_native_functions) != set(native):
         _gap(producer.token, "unbound managed producer native declaration")
     generics.materialize()
@@ -511,6 +521,7 @@ def compile_ordinary_managed_go_program(units, *, target_triple, gc_backend=0):
         _gap(observed_fn.token, "managed Go program requires a direct same-package acquisition")
     checker = Analyzer(program, require_main=True, managed_scalar_execution=True)
     checker.analyze()
+    _no_init(checker)
     checker.generics.materialize()
     validate_value_types(program, managed_scalar_execution=True)
     checker.generics.validate_abstract([program])

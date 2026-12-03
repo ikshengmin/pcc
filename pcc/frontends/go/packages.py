@@ -2,8 +2,9 @@
 
 The caller supplies selected, unmodified source files for each import path.
 Imports are file-scoped, checked for export visibility, and lowered together
-through the same public IR. Module download/build-tag selection and package
-initializers remain separate, unsupported driver/runtime boundaries.
+through the same public IR. Init functions run in program initialization
+order before main.main. Module download/build-tag selection and dynamic
+package-variable initializers remain separate, unsupported boundaries.
 
 Runtime-coupled packages need owned implementations, never the host's
 (docs/multilanguage-roadmap.md). When the caller supplies no source for one,
@@ -15,7 +16,7 @@ from dataclasses import dataclass, field
 
 from pcc.frontends.go.diagnostics import UnsupportedGo
 from pcc.frontends.go.generics import GenericSession
-from pcc.frontends.go.lowering import Lowerer
+from pcc.frontends.go.lowering import GO_MAIN_SYMBOL, Lowerer
 from pcc.frontends.go.records import NativeFunctionBinding
 from pcc.frontends.go.sema import Analyzer, PREDECLARED, validate_value_types
 from pcc.frontends.go.syntax import GoDiagnostic, GoParser, Program
@@ -145,6 +146,9 @@ def _analyze_packages(packages, *, main_package, target_triple, standard_library
             raise GoDiagnostic(program.token, "cannot import a main package")
         active.add(path)
         imports = {}
+        # Every source import, blank ones included, orders initialization.
+        # Compiler-owned unsafe has no package to initialize.
+        dependency_paths = []
         for imported in program.imports:
             destination = imported.path
             if instances is not None:
@@ -178,11 +182,12 @@ def _analyze_packages(packages, *, main_package, target_triple, standard_library
                     unowned_unsafe=not offsetof_only_import(units, imported.token.filename, alias))
                 continue
             dependency = visit(destination, imported.token)
+            dependency_paths.append(destination)
             if imported.alias == "_":
                 # Blank imports still visit/check the entire dependency graph,
                 # but introduce no file-scope name or unused-import obligation.
-                # Every visited package keeps the existing init-function and
-                # dynamic-initializer frontiers; no initialization is skipped.
+                # The package is still initialized (its init functions run)
+                # and its dynamic-initializer frontier stays; nothing is skipped.
                 continue
             alias = imported.alias or dependency.program.token.text
             if alias in PREDECLARED:
@@ -206,6 +211,7 @@ def _analyze_packages(packages, *, main_package, target_triple, standard_library
             analyzer.owned_surface = frozenset(
                 [dtype.token.text for dtype in program.types] + [function.token.text for function in program.functions]
                 + [item.token.text for item in program.constants + program.variables])
+        analyzer.dependency_paths = tuple(dependency_paths)
         analyzer.analyze()
         active.remove(path)
         analyzed[path] = analyzer
@@ -225,6 +231,23 @@ def _analyze_packages(packages, *, main_package, target_triple, standard_library
     return main, analyzed, order, standard_used
 
 
+def initialization_order(analyzed):
+    """Go specification, Program initialization.
+
+    Given the packages sorted by import path, each step initializes the first
+    uninitialized package all of whose imports are already initialized. Every
+    package is a transitive import of main, so main is initialized last.
+    """
+    pending, done, order = sorted(analyzed), set(), []
+    while pending:
+        ready = next(index for index, path in enumerate(pending)
+                     if all(dependency in done for dependency in analyzed[path].dependency_paths))
+        path = pending.pop(ready)
+        done.add(path)
+        order.append(path)
+    return order
+
+
 def analyze_source_instances(instances, *, main_instance, target_triple, prove_scalar_slice_owners=False):
     """Owned semantic probe for an exact graph. Never emit IR or a binary."""
     if (not instances or type(prove_scalar_slice_owners) is not bool or
@@ -238,12 +261,22 @@ def analyze_source_instances(instances, *, main_instance, target_triple, prove_s
 
 
 def compile_packages(packages, *, main_package, target_triple, standard_library=None):
-    main, _, order, standard_used = _analyze_packages(packages, main_package=main_package,
-                                                     target_triple=target_triple, standard_library=standard_library)
+    main, analyzed, order, standard_used = _analyze_packages(packages, main_package=main_package,
+                                                            target_triple=target_triple,
+                                                            standard_library=standard_library)
+    init_functions = [function for path in initialization_order(analyzed)
+                      for function in analyzed[path].init_functions]
+    main_function = analyzed[main_package].functions["main"]
+    if init_functions:
+        # The startup calls GO_MAIN_SYMBOL; it becomes the program entry
+        # that runs every init function first. A recursive call to main
+        # targets main's own body and does not initialize again.
+        main_function.abi_symbol = GO_MAIN_SYMBOL + "_body"
     # Declarations and signature-only abstract selections never reach IR.
     linked = Program(main.token, [function for program in order for function in program.functions], [],
                      variables=[variable for program in order for variable in program.variables])
     linked.functions = [function for function in linked.functions if not function.type_parameters]
     if standard_library is not None:
         standard_library.check_completion(standard_used, main_package)
-    return Lowerer(linked, target_triple, main.token.filename).lower()
+    return Lowerer(linked, target_triple, main.token.filename,
+                   init_functions=init_functions, main_function=main_function).lower()

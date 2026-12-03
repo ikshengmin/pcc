@@ -540,6 +540,16 @@ def validate_containment_cycles(declarations):
         visit(declaration.resolved, declaration.token)
 
 
+def check_init_declaration(function):
+    """Go specification, Package initialization, with gc's wording and positions."""
+    if function.type_parameters:
+        raise GoDiagnostic(function.type_parameters[0][0], "func init must have no type parameters")
+    if function.params or function.result != "void":
+        raise GoDiagnostic(function.token, "func init must have no arguments and no return values")
+    if function.declaration_only:
+        raise GoDiagnostic(function.token, "func init must have a body")
+
+
 class Analyzer:
     def __init__(self, program, *, imports=None, require_main=True, package_path=None, generics=None,
                  source_only=False, native_functions=None, prove_scalar_slice_owners=False,
@@ -609,6 +619,9 @@ class Analyzer:
         self.type_bindings = {}
         self.abstract_function = False
         self.functions = {}
+        # Go specification, Package initialization: init declares no
+        # identifier. Declaration (source) order, across files as presented.
+        self.init_functions = []
         self.static_procedures = []
         self.types = {}
         self.declarations_by_identity = {}
@@ -656,10 +669,15 @@ class Analyzer:
                 # IR; the suffix cannot collide with a hex-encoded Go name.
                 function.abi_symbol += "_blank_" + str(index)
                 continue
+            if name == "init":
+                # Any number of init functions, never bound to a name. The
+                # suffix cannot collide with a hex-encoded Go name.
+                check_init_declaration(function)
+                function.abi_symbol += "_init_" + str(len(self.init_functions))
+                self.init_functions.append(function)
+                continue
             if name in self.functions or name in self.types:
                 raise GoDiagnostic(function.token, "duplicate package declaration " + name)
-            if name == "init":
-                raise UnsupportedGo(function.token, 'go.unsupported.package-initialization', "init functions require shared-runtime initialization support")
             self.functions[name] = function
         for declaration in self.program.constants + self.program.variables:
             if declaration.exprs and len(declaration.names) != len(declaration.exprs):

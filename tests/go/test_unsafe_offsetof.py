@@ -101,16 +101,16 @@ def test_unsupported_unsafe_import_never_becomes_an_empty_package():
 
 
 def test_unowned_unsafe_member_does_not_mask_an_earlier_blocker(monkeypatch):
-    # Go spec, Package initialization / Declarations and scope: the package's
-    # declarations are checked before the unsafe.Pointer use in f's signature,
-    # so the init function is the first unsupported construct.
+    # Go spec, Declarations and scope: the package's declarations are checked
+    # before the unsafe.Pointer use in f's signature, so the blank package
+    # variable is the first unsupported construct.
     from pcc.frontends.go.lowering import Lowerer
     monkeypatch.setattr(Lowerer, "lower", lambda *_: pytest.fail("unsafe frontier reached IR"))
-    source = 'package main\nimport "unsafe"\nfunc init(){}\nfunc f(p unsafe.Pointer){}\nfunc main(){}\n'
+    source = 'package main\nimport "unsafe"\nvar _ = 1\nfunc f(p unsafe.Pointer){}\nfunc main(){}\n'
     with pytest.raises(UnsupportedGo) as failure:
-        compile_go(source, "init.go")
-    assert failure.value.code == "go.unsupported.package-initialization"
-    assert (failure.value.filename, failure.value.line, failure.value.column) == ("init.go", 3, 6)
+        compile_go(source, "blank.go")
+    assert failure.value.code == "go.unsupported.blank-package-variables"
+    assert (failure.value.filename, failure.value.line, failure.value.column) == ("blank.go", 3, 5)
 
 
 @pytest.mark.parametrize("declaration", (
@@ -189,13 +189,15 @@ def test_original_bytealg_component_constants_before_next_frontier(monkeypatch):
 
     # The complete original selected bytealg source package still fails
     # closed. equal_native.go's unowned unsafe.Pointer import no longer masks
-    # the package's earlier blocker, the init function in index_amd64.go.
+    # the package's earlier blockers; index_amd64.go's init function is now
+    # admitted (test_package_init), so the first is compare_native.go's
+    # //go:linkname directive.
     instances["internal/bytealg"] = SourceInstance(
         "internal/bytealg", plan.units("internal/bytealg"),
         {"internal/cpu": "internal/cpu", "unsafe": "unsafe"},
     )
     with pytest.raises(UnsupportedGo) as whole:
         analyze_source_instances(instances, main_instance="main", target_triple=plan.target)
-    assert whole.value.code == "go.unsupported.package-initialization", str(whole.value)
+    assert whole.value.code == "go.unsupported.linkname-directives", str(whole.value)
     assert (whole.value.filename, whole.value.line, whole.value.column) == (
-        "src/internal/bytealg/index_amd64.go", 11, 6)
+        "src/internal/bytealg/compare_native.go", 22, 1)
