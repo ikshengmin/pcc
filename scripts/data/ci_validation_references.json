@@ -2892,43 +2892,43 @@
       "test_identical_complete_blank_import_graphs_match_official_processes": {
         "activity": "external-reference",
         "reason": [
-          "Identical complete authored source graphs, exact former blank-import inputs, ordinary invalid source, initial/noninitial BOM and inert/malformed/misplaced directive originals retain source/compiler/binary identities and raw process streams/status. Existing runtime initialization and valid linkname programs remain reference-only. No external compiler is a production fallback. All execution is UNRUN."
+          "Identical complete authored source graphs, exact former blank-import inputs, ordinary invalid source, initial/noninitial BOM and inert/malformed/misplaced directive originals retain source/compiler/binary identities and raw process streams/status. Graduated static initialization and valid one-name linkname programs compare owned and official executions; remaining dynamic initialization stays reference-only. No external compiler is a production fallback. All execution is UNRUN."
         ]
       },
       "test_identical_invalid_blank_dependencies_have_attributed_official_rejections": {
         "activity": "external-reference",
         "reason": [
-          "Identical complete authored source graphs, exact former blank-import inputs, ordinary invalid source, initial/noninitial BOM and inert/malformed/misplaced directive originals retain source/compiler/binary identities and raw process streams/status. Existing runtime initialization and valid linkname programs remain reference-only. No external compiler is a production fallback. All execution is UNRUN."
+          "Identical complete authored source graphs, exact former blank-import inputs, ordinary invalid source, initial/noninitial BOM and inert/malformed/misplaced directive originals retain source/compiler/binary identities and raw process streams/status. Graduated static initialization and valid one-name linkname programs compare owned and official executions; remaining dynamic initialization stays reference-only. No external compiler is a production fallback. All execution is UNRUN."
         ]
       },
-      "test_actual_initialization_and_linkname_frontiers_remain_reference_only": {
+      "test_actual_initialization_frontiers_remain_reference_only": {
         "activity": "external-reference",
         "reason": [
-          "Identical complete authored source graphs, exact former blank-import inputs, ordinary invalid source, initial/noninitial BOM and inert/malformed/misplaced directive originals retain source/compiler/binary identities and raw process streams/status. Existing runtime initialization and valid linkname programs remain reference-only. No external compiler is a production fallback. All execution is UNRUN."
+          "Identical complete authored source graphs, exact former blank-import inputs, ordinary invalid source, initial/noninitial BOM and inert/malformed/misplaced directive originals retain source/compiler/binary identities and raw process streams/status. Graduated static initialization and valid one-name linkname programs compare owned and official executions; remaining dynamic initialization stays reference-only. No external compiler is a production fallback. All execution is UNRUN."
         ]
       },
-      "test_identical_inert_directive_spellings_match_official_processes": {
+      "test_identical_inert_and_one_name_directives_match_official_processes": {
         "activity": "external-reference",
         "reason": [
-          "Identical complete authored source graphs, exact former blank-import inputs, ordinary invalid source, initial/noninitial BOM and inert/malformed/misplaced directive originals retain source/compiler/binary identities and raw process streams/status. Existing runtime initialization and valid linkname programs remain reference-only. No external compiler is a production fallback. All execution is UNRUN."
+          "Identical complete authored source graphs, exact former blank-import inputs, ordinary invalid source, initial/noninitial BOM and inert/malformed/misplaced directive originals retain source/compiler/binary identities and raw process streams/status. Graduated static initialization and valid one-name linkname programs compare owned and official executions; remaining dynamic initialization stays reference-only. No external compiler is a production fallback. All execution is UNRUN."
         ]
       },
       "test_identical_malformed_linkname_arity_has_official_source_rejection": {
         "activity": "external-reference",
         "reason": [
-          "Identical complete authored source graphs, exact former blank-import inputs, ordinary invalid source, initial/noninitial BOM and inert/malformed/misplaced directive originals retain source/compiler/binary identities and raw process streams/status. Existing runtime initialization and valid linkname programs remain reference-only. No external compiler is a production fallback. All execution is UNRUN."
+          "Identical complete authored source graphs, exact former blank-import inputs, ordinary invalid source, initial/noninitial BOM and inert/malformed/misplaced directive originals retain source/compiler/binary identities and raw process streams/status. Graduated static initialization and valid one-name linkname programs compare owned and official executions; remaining dynamic initialization stays reference-only. No external compiler is a production fallback. All execution is UNRUN."
         ]
       },
       "test_identical_misplaced_directives_have_official_source_rejections": {
         "activity": "external-reference",
         "reason": [
-          "Identical complete authored source graphs, exact former blank-import inputs, ordinary invalid source, initial/noninitial BOM and inert/malformed/misplaced directive originals retain source/compiler/binary identities and raw process streams/status. Existing runtime initialization and valid linkname programs remain reference-only. No external compiler is a production fallback. All execution is UNRUN."
+          "Identical complete authored source graphs, exact former blank-import inputs, ordinary invalid source, initial/noninitial BOM and inert/malformed/misplaced directive originals retain source/compiler/binary identities and raw process streams/status. Graduated static initialization and valid one-name linkname programs compare owned and official executions; remaining dynamic initialization stays reference-only. No external compiler is a production fallback. All execution is UNRUN."
         ]
       },
       "test_identical_noninitial_bom_originals_have_official_source_rejections": {
         "activity": "external-reference",
         "reason": [
-          "Identical complete authored source graphs, exact former blank-import inputs, ordinary invalid source, initial/noninitial BOM and inert/malformed/misplaced directive originals retain source/compiler/binary identities and raw process streams/status. Existing runtime initialization and valid linkname programs remain reference-only. No external compiler is a production fallback. All execution is UNRUN."
+          "Identical complete authored source graphs, exact former blank-import inputs, ordinary invalid source, initial/noninitial BOM and inert/malformed/misplaced directive originals retain source/compiler/binary identities and raw process streams/status. Graduated static initialization and valid one-name linkname programs compare owned and official executions; remaining dynamic initialization stays reference-only. No external compiler is a production fallback. All execution is UNRUN."
         ]
       }
     },
