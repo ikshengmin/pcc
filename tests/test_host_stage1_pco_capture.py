@@ -310,3 +310,28 @@ def test_actual_tiny_export_uses_existing_map_transport_and_no_duplicate_image(t
     assert result["map_binding_sha256"]==capture.file_sha(root/fm.OUTPUT_DIR/"receipt.json")
     with pytest.raises(ValueError,match="already exists"):
         exporter.export_existing(root,lease)
+
+
+def test_private_relink_hardlinks_survive_original_cleanup(tmp_path):
+    directory=tmp_path/'capture';directory.mkdir()
+    rows=[actual_input(tmp_path/'a.pco'),dict(actual_input(tmp_path/'b.pco'),module='other')]
+    setup_sha='a'*64;capture_sha='b'*64
+    capture.write_json(directory/'relink-request.json',{'schema':'pcc.stage1-relink-request.v1','setup_sha256':setup_sha})
+    capture.retain_relink_inputs(directory,rows,setup_sha,capture_sha)
+    private=directory/'relink-private';received,_=capture.read_json(private/'receipt.json')
+    assert received['capture_sha256']==capture_sha
+    for row in received['inputs']:
+        original=Path(row['path']);link=Path(row['retained_path'])
+        assert original.stat().st_ino==link.stat().st_ino
+        original.unlink();assert capture.file_sha(link)==row['sha256']
+    assert received['manifest_sha256']==capture.file_sha(private/'ordered-inputs.txt')
+
+
+def test_private_relink_declines_symlink_and_no_copy_fallback(tmp_path,monkeypatch):
+    directory=tmp_path/'capture';directory.mkdir();row=actual_input(tmp_path/'a.pco')
+    capture.write_json(directory/'relink-request.json',{'schema':'pcc.stage1-relink-request.v1','setup_sha256':'a'*64})
+    def fail(*a,**kw):raise OSError('cross-device')
+    monkeypatch.setattr(capture.os,'link',fail)
+    with pytest.raises(OSError):capture.retain_relink_inputs(directory,[row],'a'*64,'b'*64)
+    assert not (directory/'relink-private/receipt.json').exists()
+    assert Path(row['path']).is_file()

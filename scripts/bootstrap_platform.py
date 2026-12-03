@@ -425,6 +425,7 @@ def _stage_compiler_environment(environment, out_dir, stage, gc_backend, *, stag
     stage_env.pop("PCC_OWNED_ELF_FUNCTION_MAP_FOR", None)
     stage_env.pop("PCC_BOOTSTRAP_STAGE1_FUNCTION_MAP", None)
     stage_env.pop("PCC_BOOTSTRAP_STAGE1_PCO_INPUTS", None)
+    stage_env.pop("PCC_BOOTSTRAP_STAGE1_ALLOC_CENSUS", None)
     stage_env.pop("PCC_HOST_STAGE1_PCO_CAPTURE_CONFIG", None)
     stage_env.pop("PCC_BOOTSTRAP_STAGE1_ADMISSION_LOG", None)
     stage_env.pop("PCC_WORKER_ADMISSION_LOG", None)
@@ -497,6 +498,8 @@ def run_chain(gc_backend, out_dir, *, stage_limit=3, timeout=2400, stage1_timeou
                            and target == "x86_64-unknown-linux-gnu" and shared is None)
     stage1_pco_inputs = (environment.pop("PCC_BOOTSTRAP_STAGE1_PCO_INPUTS", "") == "1"
                          and stage1_function_map)
+    stage1_alloc_census = (environment.pop("PCC_BOOTSTRAP_STAGE1_ALLOC_CENSUS", "") == "1"
+                           and stage1_pco_inputs)
     environment.pop("PCC_HOST_STAGE1_PCO_CAPTURE_CONFIG", None)
     environment.pop("PCC_OWNED_ELF_FUNCTION_MAP_FOR", None)
     suffix = ".exe" if os.name == "nt" else ""
@@ -607,6 +610,7 @@ def run_chain(gc_backend, out_dir, *, stage_limit=3, timeout=2400, stage1_timeou
                             stage_env = prepare_pco_capture(
                                 ROOT, out_dir / "stage1-pco-input-capture", stage_env,
                                 source, runtime_identity, compiler_digest, target, command=command,
+                                retain_relink_inputs=stage1_alloc_census,
                             )
                         except Exception:
                             pass

@@ -249,8 +249,8 @@ def test_workflow_marker_and_independent_exact_artifact_boundary():
     text = (Path(__file__).resolve().parents[1] / ".github/workflows/pcc1-package-parity.yml").read_text()
     marker = "[stage1-x64-function-map]"
     # Two existing map references, plus two conjunctive selected-PCO
-    # diagnostic references. The map's own activation/transport is unchanged.
-    assert text.count(marker) == 4
+    # diagnostic references, plus two allocation-census references.
+    assert text.count(marker) == 6
     assert 'PCC_OWNED_ELF_FUNCTION_MAP_FOR: ""' in text
     assert "github.event_name == 'push' && matrix.platform == 'linux-x86_64'" in text
     stage = text.split("      - name: Validate optional exact Stage1 x64 function map\n", 1)[1]

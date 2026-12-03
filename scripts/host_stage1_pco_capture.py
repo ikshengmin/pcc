@@ -204,7 +204,7 @@ def _command(command, root):
     return output
 
 
-def prepare_environment(root, directory, environment, source, runtime, compiler_sha256, target, *, command):
+def prepare_environment(root, directory, environment, source, runtime, compiler_sha256, target, *, command, retain_relink_inputs=False):
     """Advisory parent setup; never invoke a compiler or change its command."""
     try:
         root = Path(root).resolve(strict=True)
@@ -239,6 +239,9 @@ def prepare_environment(root, directory, environment, source, runtime, compiler_
             "source_files": source_files, "owners": owners,
         }
         write_json(directory / "setup.json", config)
+        need(type(retain_relink_inputs) is bool, "capture relink request type")
+        if retain_relink_inputs:
+            write_json(directory / "relink-request.json", {"schema": "pcc.stage1-relink-request.v1", "setup_sha256": file_sha(directory / "setup.json", CAP)})
         result = environment.copy()
         result[CONFIG] = str(directory / "setup.json")
         inherited = environment.get("PYTHONPATH", "")
@@ -369,6 +372,41 @@ def copy_pco(source, dest, selected):
         unchanged(source, stream, info)
 
 
+def retain_relink_inputs(directory, rows, setup_sha, capture_sha):
+    """Retain same-filesystem immutable link inputs privately, never copy bytes."""
+    directory = Path(directory)
+    request, _ = read_json(directory / "relink-request.json")
+    need(request == {"schema": "pcc.stage1-relink-request.v1", "setup_sha256": setup_sha},
+         "relink request identity")
+    check_rows(rows)
+    dest = directory / "relink-private"
+    dest.mkdir(exist_ok=False)
+    retained = []
+    for index, row in enumerate(rows):
+        source = Path(row["path"])
+        stream, info = checked_open(source, row["bytes"])
+        with stream:
+            need(info.st_size == row["bytes"], "relink source extent")
+            target = dest / (str(index).zfill(5) + (".pco" if row["kind"] == "PCO" else ".s"))
+            os.link(source, target, follow_symlinks=False)
+            # Creating a hardlink changes ctime. Device/inode/extent/mtime
+            # remain authoritative; private consumer rehashes every input.
+            left = source.lstat()
+            right = target.lstat()
+            live = os.fstat(stream.fileno())
+            identity = lambda st: (st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns)
+            need(identity(left) == identity(right) == identity(live) == identity(info),
+                 "relink hardlink identity differs")
+        retained.append(dict(row, retained_path=str(target)))
+    manifest = dest / "ordered-inputs.txt"
+    raw = manifest_bytes([dict(row, path=row["retained_path"]) for row in retained])
+    with manifest.open("xb") as stream:
+        stream.write(raw)
+    write_json(dest / "receipt.json", {"schema": "pcc.stage1-relink-private.v1", "setup_sha256": setup_sha,
+               "capture_sha256": capture_sha, "manifest_sha256": hashlib.sha256(raw).hexdigest(),
+               "inputs": retained})
+
+
 def publish(loc, cfg, staging, directory, setup_sha):
     output = cfg["out"]
     need(str(loc["out_path"]) == output and loc["tmp_out_path"] == output + ".tmp"
@@ -406,6 +444,13 @@ def publish(loc, cfg, staging, directory, setup_sha):
         "manifest_sha256": staging["manifest_sha256"], "archive_sha256": staging["archive_sha256"],
         "inputs": rows, "selected_index": index, "selected": selected, **map_identity,
     })
+    # Optional retention is independent of the normal Stage1/map/selected PCO
+    # receipt. A cross-device or incomplete hardlink set stays unavailable.
+    if (directory / "relink-request.json").is_file():
+        try:
+            retain_relink_inputs(directory, rows, setup_sha, file_sha(directory / "capture.json", CAP))
+        except Exception:
+            pass
 
 
 class Observer:

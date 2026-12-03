@@ -1,0 +1,65 @@
+"""The opt-in census must reject drift, not manufacture allocation totals."""
+import hashlib
+from pathlib import Path
+import sys
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'scripts/research'))
+import alloc_census_runtime as runtime
+import alloc_census_sources as sources
+import alloc_census_decode as decode
+
+
+def test_start_overlay_is_identity_bound_and_reversible():
+    ir = b'''declare external void @exit(i32)
+define external void @_start() {
+entry:
+  br label %call_main
+call_main:
+  %ret = call i64 () @pcc_process_call_main()
+  %status = trunc i64 %ret to i32
+  call void (i32) @exit(i32 %status)
+  br label %end
+end:
+  %final = phi i64 [%ret, %call_main]
+  unreachable
+}
+'''
+    digest = hashlib.sha256(ir).hexdigest()
+    edited = runtime.start_overlay(ir, digest)
+    assert b'icmp eq i64 %ret, 0' in edited
+    assert edited.count(b'call void () @pcc_perf_alloc_whole_finish()') == 1
+    assert b'[%ret, %pcc.perf.whole.exit]' in edited
+    with pytest.raises(ValueError, match='identity'):
+        runtime.start_overlay(ir+b'\n', digest)
+    wrong = ir.replace(b'@exit(i32 %status)', b'@exit(i32 0)')
+    with pytest.raises(ValueError, match='exact main exit tail'):
+        runtime.start_overlay(wrong, hashlib.sha256(wrong).hexdigest())
+
+
+def test_alloc_census_rejects_empty_or_truncated_export(tmp_path):
+    p = tmp_path/'allocation.raw'
+    p.write_bytes(b'\0'*128)
+    with pytest.raises(ValueError, match='truncated'):
+        decode.parse(p, tmp_path/'missing-image', tmp_path/'missing-map')
+
+
+def test_owner_drift_rejected():
+    for rel in sources.OWNERS:
+        with pytest.raises(ValueError, match='owner drift'):
+            sources.overlay_source(rel, b'changed source')
+
+
+def test_workflow_requires_three_markers_and_only_advisory_artifacts():
+    workflow = (ROOT/'.github/workflows/pcc1-package-parity.yml').read_text()
+    step = workflow.split('id: stage1_alloc_census\n', 1)[1].split('      - name:', 1)[0]
+    assert 'steps.stage1_pco_inputs.outcome' in step
+    assert "matrix.platform == 'linux-x86_64'" in step
+    for marker in ('[stage1-x64-function-map]', '[stage1-x64-pco-inputs]', '[stage1-x64-alloc-census]'):
+        assert marker in step
+    assert 'continue-on-error: true' in step
+    upload = workflow.split('name: Preserve native allocation census evidence\n', 1)[1].split('      - name:', 1)[0]
+    assert 'allocation.raw' in upload and 'receipt.json' in upload
+    assert 'relink-private' not in upload and 'alloc-census-work' not in upload
