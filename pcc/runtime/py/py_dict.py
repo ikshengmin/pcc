@@ -39,6 +39,8 @@ from pcc.runtime.py.py_abi_constants import (
     PYDICTOBJECT_INDICES_OFFSET,
     PYDICTOBJECT_ITEM_COUNT_OFFSET,
     PYDICTOBJECT_SIZE,
+    PYSTROBJECT_BYTE_LEN_OFFSET,
+    PYSTROBJECT_DATA_OFFSET,
     PYOBJECTHEADER_TYPE_TAG_OFFSET,
     PYOBJECTHEADER_FLAGS_OFFSET,
     PYLISTOBJECT_ITEMS_OFFSET,
@@ -117,6 +119,7 @@ py_obj_hash = extern("py_obj_hash", (c_ptr,), c_int64)
 py_obj_eq = extern("py_obj_eq", (c_ptr, c_ptr), c_int32)
 py_str_eq = extern("py_str_eq", (c_ptr, c_ptr), c_int32)
 py_str_hash = extern("py_str_hash", (c_ptr,), c_int64)
+_memcmp = extern("memcmp", (c_ptr, c_ptr, c_int64), c_int32)
 py_gc_track = extern("py_gc_track", (c_ptr,), c_void)
 pcc_gc_store_ptr = extern("pcc_gc_store_ptr", (c_ptr, c_ptr, c_ptr), c_void)
 pcc_gc_load_ptr = extern("pcc_gc_load_ptr", (c_ptr, c_ptr), c_ptr)
@@ -246,7 +249,7 @@ def _dict_fast0_hash(key, kind: int) -> int:
     return py_str_hash(key)
 
 
-def _dict_probe_fast0(d, key, kind: int, hash_val: int, insert_slot) -> int:
+def _dict_probe_fast0(d, key, kind: int, hash_val: int, insert_slot, raw_length: int) -> int:
     """Refcount-backend (GC0) probe for a str or tagged-int key.
 
     Nothing here allocates, runs user code or collects, so no root, lock,
@@ -288,7 +291,7 @@ def _dict_probe_fast0(d, key, kind: int, hash_val: int, insert_slot) -> int:
                 ptr_is_null(entry_key) == 0
                 and load_i64(entries, entry_off + DICTENTRY_HASH_OFFSET) == hash_val
             ):
-                if ptr_eq(entry_key, key) != 0:
+                if kind != 3 and ptr_eq(entry_key, key) != 0:
                     return ix
                 entry_tagged: int = is_tagged_int(entry_key)
                 if kind == 1:
@@ -297,7 +300,11 @@ def _dict_probe_fast0(d, key, kind: int, hash_val: int, insert_slot) -> int:
                     # Two distinct tagged ints sharing a hash (-1/-2) differ.
                 elif entry_tagged == 0:
                     if load_i32(entry_key, PYOBJECTHEADER_TYPE_TAG_OFFSET) == PY_TYPE_STR:
-                        if py_str_eq(entry_key, key) != 0:
+                        if kind == 3:
+                            if load_i64(entry_key, PYSTROBJECT_BYTE_LEN_OFFSET) == raw_length:
+                                if raw_length == 0 or _memcmp(ptr_add(entry_key, PYSTROBJECT_DATA_OFFSET), key, raw_length) == 0:
+                                    return ix
+                        elif py_str_eq(entry_key, key) != 0:
                             return ix
                     else:
                         return -3
@@ -1100,7 +1107,7 @@ def _dict_set_fast0(d, key, value, kind: int) -> int:
     """Single-threaded GC0 set for a str or tagged-int key; 0 if unhandled."""
     insert_slot = stack_alloc(8)
     hash_val: int = _dict_fast0_hash(key, kind)
-    ix: int = _dict_probe_fast0(d, key, kind, hash_val, insert_slot)
+    ix: int = _dict_probe_fast0(d, key, kind, hash_val, insert_slot, 0)
     if ix >= 0:
         # ``d[k] = v`` keeps the stored key object; replace the value.
         entries = load_ptr(d, PYDICTOBJECT_ENTRIES_OFFSET)
@@ -1153,7 +1160,7 @@ def _dict_set_gc0_locked(d, key, value, kind: int) -> int:
         pcc_py_gc_minor_graph_lock()
     _dict_table_lock(d)
     if _dict_gc0_admitted_locked() != 0:
-        ix: int = _dict_probe_fast0(d, key, kind, hash_val, insert_slot)
+        ix: int = _dict_probe_fast0(d, key, kind, hash_val, insert_slot, 0)
         entries = load_ptr(d, PYDICTOBJECT_ENTRIES_OFFSET)
         if ix >= 0:
             field = ptr_add(entries, ix * DICTENTRY_SIZE + DICTENTRY_VALUE_OFFSET)
@@ -1209,7 +1216,7 @@ def _dict_get_gc0_locked(d, key, kind: int, result_slot) -> int:
     status: int = -1
     _dict_read_lock(d)
     if _dict_gc0_admitted_locked() != 0:
-        ix: int = _dict_probe_fast0(d, key, kind, hash_val, insert_slot)
+        ix: int = _dict_probe_fast0(d, key, kind, hash_val, insert_slot, 0)
         if ix >= 0:
             field = ptr_add(
                 load_ptr(d, PYDICTOBJECT_ENTRIES_OFFSET),
@@ -1219,6 +1226,35 @@ def _dict_get_gc0_locked(d, key, kind: int, result_slot) -> int:
                 if pcc_gc_try_init_ptr_locked(result_slot, field) != 0:
                     status = 1
         elif ix == -1:
+            status = 0
+    _dict_read_unlock(d)
+    return status
+
+
+@c_abi_export("pcc_dict_get_name_bytes")
+def pcc_dict_get_name_bytes(d, text, length: int, result_slot) -> int:
+    """Exact byte lookup. Negative means caller must construct its original
+    owned key and use the full rooted path; no callback runs here."""
+    if not _ptr_is_dict(d) or ptr_is_null(text) != 0 or length < 0:
+        return -1
+    h: int = -3750763034362895579
+    i: int = 0
+    while i < length:
+        h = (h ^ (load_i8(text, i) & 255)) * 1099511628211
+        i = i + 1
+    if h == -1:
+        h = -2
+    insert_slot = stack_alloc(8)
+    status: int = -1
+    _dict_read_lock(d)
+    if _dict_gc0_admitted_locked() != 0:
+        ix: int = _dict_probe_fast0(d, text, 3, h, insert_slot, length)
+        if ix >= 0:
+            field = ptr_add(load_ptr(d, PYDICTOBJECT_ENTRIES_OFFSET), ix * DICTENTRY_SIZE + DICTENTRY_VALUE_OFFSET)
+            if ptr_is_null(load_ptr(field, 0)) == 0:
+                if pcc_gc_try_init_ptr_locked(result_slot, field) != 0:
+                    status = 1
+        elif ix == -1 and load_i64(insert_slot, 0) >= 0:
             status = 0
     _dict_read_unlock(d)
     return status
@@ -1993,7 +2029,7 @@ def py_dict_get_default_slots(dict_slot, key_slot, default_slot, result_slot) ->
             if kind != 0:
                 insert_slot = stack_alloc(8)
                 ix: int = _dict_probe_fast0(
-                    fast_dict, fast_key, kind, _dict_fast0_hash(fast_key, kind), insert_slot
+                    fast_dict, fast_key, kind, _dict_fast0_hash(fast_key, kind), insert_slot, 0
                 )
                 fast_value = null()
                 decided: int = 0

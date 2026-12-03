@@ -221,6 +221,7 @@ py_dict_new = extern("py_dict_new", (), c_ptr)
 py_dict_set = extern("py_dict_set", (c_ptr, c_ptr, c_ptr), c_void)
 py_dict_mark_class_namespace = extern("py_dict_mark_class_namespace", (c_ptr,), c_void)
 py_dict_get = extern("py_dict_get", (c_ptr, c_ptr), c_ptr)
+pcc_dict_get_name_bytes = extern("pcc_dict_get_name_bytes", (c_ptr, c_ptr, c_int64, c_ptr), c_int64)
 py_dict_len = extern("py_dict_len", (c_ptr,), c_int64)
 py_dict_keys = extern("py_dict_keys", (c_ptr,), c_ptr)
 py_dict_items = extern("py_dict_items", (c_ptr,), c_ptr)
@@ -3304,13 +3305,22 @@ def _instance_getattr_default_body(inst, cls, name, slots, owned, out_self):
     if ptr_is_null(dyn) == 0:
         method_cacheable = 0
         dyn = _instance_lookup_hold(slots, owned, 2, dyn, 1)
-        key = _instance_lookup_hold(slots, owned, 3, py_str_new(name, strlen(name)), 0)
-        if ptr_is_null(key) != 0:
-            return _class_require_result(null(), cstr("py_str_new"),
-                                         cstr("instance attribute key allocation failed"))
-        got = py_dict_get(dyn, key)
-        if field_fallback_rooted == 0:
-            py_decref(key)
+        attr_result = stack_alloc(C_POINTER_SIZE)
+        store_ptr(attr_result, 0, null())
+        name_length: int = strlen(name)
+        attr_status: int = pcc_dict_get_name_bytes(dyn, name, name_length, attr_result)
+        got = null()
+        if attr_status == 1:
+            got = load_ptr(attr_result, 0)
+        elif attr_status < 0:
+            # A custom equality callback must see the same fresh owned key.
+            key = _instance_lookup_hold(slots, owned, 3, py_str_new(name, name_length), 0)
+            if ptr_is_null(key) != 0:
+                return _class_require_result(null(), cstr("py_str_new"),
+                                             cstr("instance attribute key allocation failed"))
+            got = py_dict_get(dyn, key)
+            if field_fallback_rooted == 0:
+                py_decref(key)
         if ptr_is_null(got) == 0:
             if ptr_is_null(class_attr) != 0 and idx < 0:
                 _attr_res_store_dict_only(cls, name, outcome_epoch)
