@@ -188,6 +188,7 @@ pcc_gc_root_copy_lease_finish = extern("pcc_gc_root_copy_lease_finish", (c_ptr,)
 pcc_gc_store_root_plan_finish = extern("pcc_gc_store_root_plan_finish", (c_ptr,), c_void)
 pcc_gc_resolve_root_slot_unlocked = extern("pcc_gc_resolve_root_slot_unlocked", (c_ptr, c_int64), c_ptr)
 py_obj_getattr = extern("py_obj_getattr", (c_ptr, c_ptr), c_ptr)
+py_obj_getattr_for_call = extern("py_obj_getattr_for_call", (c_ptr, c_ptr, c_ptr), c_ptr)
 py_func_call_kwargs = extern("py_func_call_kwargs", (c_ptr, c_ptr, c_ptr), c_ptr)
 py_func_try_vector_call_method = extern(
     "py_func_try_vector_call_method", (c_ptr, c_ptr, c_ptr, c_ptr), c_ptr
@@ -2946,7 +2947,7 @@ def py_instance_getattr_default(inst, name):
 
 
 def _instance_getattr_default(inst, cls, name):
-    return _instance_getattr_default_body(inst, cls, name, null(), null())
+    return _instance_getattr_default_body(inst, cls, name, null(), null(), null())
 
 
 def _instance_lookup_hold(slots, owned, index: int, value, borrowed: int):
@@ -3006,7 +3007,7 @@ def _instance_getattr_default_rooted(inst, cls, name, custom_lookup: int):
         if custom_lookup != 0:
             result = _instance_getattr_custom_body(inst, cls, name, slots, owned)
         else:
-            result = _instance_getattr_default_body(inst, cls, name, slots, owned)
+            result = _instance_getattr_default_body(inst, cls, name, slots, owned, null())
         _instance_lookup_hold(slots, owned, 0, result, 0)
     saved_error_index: int = 7
     saved_error_offset: int = saved_error_index * C_POINTER_SIZE
@@ -3110,7 +3111,7 @@ def _instance_getattr_custom_body(inst, cls, name, slots, owned):
     if py_err_occurred() != 0:
         return null()
     if ptr_is_null(method) != 0:
-        return _instance_getattr_default_body(inst, cls, name, slots, owned)
+        return _instance_getattr_default_body(inst, cls, name, slots, owned, null())
     key = _instance_lookup_hold(slots, owned, 5, py_str_new(name, strlen(name)), 0)
     if ptr_is_null(key) != 0:
         return _class_require_result(null(), cstr("py_str_new"),
@@ -3138,7 +3139,7 @@ def _instance_getattr_custom_body(inst, cls, name, slots, owned):
     return null()
 
 
-def _instance_getattr_default_body(inst, cls, name, slots, owned):
+def _instance_getattr_default_body(inst, cls, name, slots, owned, out_self):
     """`py_instance_getattr_default` for an instance the caller validated,
     with its class `cls` and a non-NULL `name`."""
     # `__class__` and `__dict__` return below before any outcome is recorded,
@@ -3179,7 +3180,12 @@ def _instance_getattr_default_body(inst, cls, name, slots, owned):
                 return _instance_missing_field_lookup(inst, load_i64(entry, 16), 1)
         if kind == _ATTR_RES_METHOD:
             if ptr_is_null(_instance_dict_of(inst, cls)) != 0:
-                return py_instance_bind_method(load_ptr(entry, 16), inst, name)
+                func = load_ptr(entry, 16)
+                if ptr_is_null(out_self) == 0:
+                    py_incref(func)
+                    store_ptr(out_self, 0, inst)
+                    return func
+                return py_instance_bind_method(func, inst, name)
         if kind == _ATTR_RES_ABSENT:
             return _instance_dict_attr(inst, cls, name)
         if kind == _ATTR_RES_DATA_DESCRIPTOR:
@@ -3270,6 +3276,10 @@ def _instance_getattr_default_body(inst, cls, name, slots, owned):
                         cls, name, _ATTR_RES_METHOD, ptr_to_int(class_attr),
                         outcome_epoch,
                     )
+                if ptr_is_null(out_self) == 0:
+                    # The class lookup already returned an owned function.
+                    store_ptr(out_self, 0, inst)
+                    return class_attr
                 bound = py_instance_bind_method(class_attr, inst, name)
                 if field_fallback_rooted == 0:
                     py_decref(class_attr)
@@ -3301,6 +3311,12 @@ def _instance_getattr_default_body(inst, cls, name, slots, owned):
             _attr_res_store(
                 cls, name, _ATTR_RES_METHOD, ptr_to_int(method), outcome_epoch
             )
+        if ptr_is_null(out_self) == 0 and _ptr_can_have_header(method) and load_i32(
+            method, PYOBJECTHEADER_TYPE_TAG_OFFSET
+        ) == PY_TYPE_FUNC:
+            py_incref(method)
+            store_ptr(out_self, 0, inst)
+            return method
         return py_instance_bind_method(method, inst, name)
     # dict-subclass inherited method fallback (get / keys / values / items /
     # pop / setdefault / clear). User methods/attrs above win; this only fires
@@ -3402,17 +3418,35 @@ def py_instance_getattr(inst, name):
         return null()
     if _no_getattribute_known(cls) != 0:
         return _instance_getattr_default(inst, cls, name)
+    return _instance_getattr_uncached(inst, cls, name, null())
+
+
+@c_abi_export("py_instance_getattr_for_call")
+def py_instance_getattr_for_call(inst, name, out_self):
+    if not _ptr_is_instance(inst):
+        return null()
+    if ptr_is_null(name) != 0:
+        return null()
+    cls = pcc_gc_load_ptr(inst, ptr_add(inst, PYINSTANCEOBJECT_CLS_OFFSET))
+    if ptr_is_null(cls) != 0:
+        return null()
+    if _no_getattribute_known(cls) != 0:
+        return _instance_getattr_default_body(inst, cls, name, null(), null(), out_self)
+    return _instance_getattr_uncached(inst, cls, name, out_self)
+
+
+def _instance_getattr_uncached(inst, cls, name, out_self):
+    # Keep the hot ordinary getter's original entry shape. The two entry
+    # points share the uncached hook check and all attribute precedence.
     getattribute_name = cstr("__getattribute__")
     probe_epoch: int = _class_attr_cache_epoch()
     getattribute_method = _class_lookup_in_mro(cls, getattribute_name)
     if ptr_is_null(getattribute_method) != 0:
         _no_getattribute_store(cls, probe_epoch)
     if ptr_is_null(getattribute_method) == 0:
-        # Method-table entries can be native code pointers or PY_TYPE_FUNC
-        # objects. The shared callback path distinguishes their ABIs and
-        # protects the receiver, callback, key, result and exception owners.
+        # Custom lookup can return any object, not necessarily a descriptor.
         return _instance_lookup_rooted(inst, -1, name, 2)
-    return _instance_getattr_default(inst, cls, name)
+    return _instance_getattr_default_body(inst, cls, name, null(), null(), out_self)
 
 
 @c_abi_export("py_instance_setattr")
@@ -7103,7 +7137,7 @@ def py_obj_load_method(obj, name, out_self):
                     py_incref(func)
                     store_ptr(out_self, 0, obj)
                     return func
-    return py_obj_getattr(obj, name)
+    return py_obj_getattr_for_call(obj, name, out_self)
 
 
 @c_abi_export("py_obj_call_method")

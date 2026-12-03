@@ -273,6 +273,7 @@ py_class_is_str_subclass = extern("py_class_is_str_subclass", (c_ptr,), c_int64)
 py_str_subclass_new = extern("py_str_subclass_new", (c_ptr, c_ptr, c_ptr), c_ptr)
 py_str_check = extern("py_str_check", (c_ptr,), c_int64)
 py_instance_getattr = extern("py_instance_getattr", (c_ptr, c_ptr), c_ptr)
+py_instance_getattr_for_call = extern("py_instance_getattr_for_call", (c_ptr, c_ptr, c_ptr), c_ptr)
 py_instance_getattr_default = extern(
     "py_instance_getattr_default", (c_ptr, c_ptr), c_ptr
 )
@@ -4664,6 +4665,25 @@ def _property_accessor_get(descriptor, field_offset: int):
     pcc_gc_frame_leave(slots)
     pcc_gc_frame_leave(borrowed)
     return pcc_gc_take_slot(result)
+
+
+@c_abi_export("py_obj_getattr_for_call")
+def py_obj_getattr_for_call(o, name, out_self):
+    # Preserve the ordinary dispatch for non-instance, special and extension
+    # objects. Only native instances can use the shared unbound resolution.
+    if ptr_is_null(o) != 0 or ptr_is_null(name) != 0 or is_tagged_int(o) != 0:
+        return py_obj_getattr(o, name)
+    if _cstr_is_dunder_class(name) != 0:
+        return py_obj_getattr(o, name)
+    tag: int = load_i32(o, 8)
+    if tag == PY_TYPE_INSTANCE or (tag >= PY_TYPE_USER_CLASS_START and tag < PY_TYPE_CEXT_TAG_BASE):
+        if atomic_load_i32(global_addr("pcc_diagnostics_runtime_log_fast_state"), 0, "relaxed") != 0:
+            pcc_diagnostics_runtime_log_event_code(7, 5, tag, 0, o)
+        result = py_instance_getattr_for_call(o, name, out_self)
+        if ptr_is_null(result) == 0 or py_err_occurred() != 0:
+            return result
+        return _raise_attribute_error(o, name)
+    return py_obj_getattr(o, name)
 
 
 @c_abi_export("py_obj_getattr")
