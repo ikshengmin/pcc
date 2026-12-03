@@ -13,7 +13,7 @@ import re
 
 from .crate_context import ItemDeclaration, ItemId, _logical_path
 from .editions import require_edition
-from .syntax import Function, Module, RustError, _KEYWORDS
+from .syntax import Enumeration, Function, Module, RustError, _KEYWORDS
 from .targets import resolve_target
 from .types import INTEGER_TYPES
 
@@ -117,6 +117,12 @@ class CompiledSourceLibrary:
         if namespace == 'type' and isinstance(declaration.syntax, Module):
             return declaration
         fn = declaration.syntax
+        if isinstance(fn, Enumeration) and fn.non_exhaustive is not None:
+            # A marked enum is open in a different crate, even when all
+            # currently known variants are listed. Do not import a closed
+            # local layout or allow a caller to skip the wildcard obligation.
+            # Foreign enum types are still outside the executable ABI.
+            raise token.error('non-exhaustive foreign enum types require owned cross-crate layout and exhaustiveness')
         if (not isinstance(fn, Function) or fn.implementation is not None or fn.body is None
                 or fn.type_parameters or fn.lifetime_parameters or fn.abi != 'Rust'
                 or fn.result not in _SCALARS or any(ty not in _SCALARS for _, ty, _ in fn.params)):

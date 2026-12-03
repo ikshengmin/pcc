@@ -442,6 +442,13 @@ class Record:
         return self.item_identity.binding_key if self.item_identity is not None else self.token.text
 
 
+@dataclass(frozen=True)
+class NonExhaustiveAttribute:
+    """A retained enum-level marker with its original source extent."""
+    token: Token
+    source_span: tuple[int, int]
+
+
 @dataclass
 class Enumeration:
     token: Token
@@ -462,6 +469,10 @@ class Enumeration:
     helper_attributes: tuple = ()
     # `T: 'a + 'static`: (type parameter token, lifetime tokens), in order.
     outlives_bounds: tuple = ()
+    # Rust permits exhaustive matches and construction within the defining
+    # crate. Foreign enum layout/import is not implemented; retain the marker
+    # on canonical declaration so no future foreign consumer can erase it.
+    non_exhaustive: NonExhaustiveAttribute | None = None
 
     @property
     def declaration_name(self):
@@ -1422,6 +1433,7 @@ class Parser:
                 module_path = None
                 enum_repr = None
                 language_item = None
+                non_exhaustive = None
                 docs = []
                 inline_attributes = []
                 derives = []
@@ -1436,6 +1448,16 @@ class Parser:
                     if attribute.text == 'inline':
                         from .inline_attributes import inline_attribute
                         inline_attributes.append(inline_attribute(self, attribute, attribute_start))
+                        continue
+                    if attribute.text == 'non_exhaustive':
+                        if non_exhaustive is not None:
+                            raise attribute.error("repeated non_exhaustive attributes are not implemented")
+                        if self.token.text != ']':
+                            raise attribute.error("non_exhaustive requires the bare attribute form in this implementation")
+                        from .attribute_metadata import offset
+                        end = self.expect(']')
+                        non_exhaustive = NonExhaustiveAttribute(
+                            attribute, (offset(self, attribute_start), offset(self, end) + 1))
                         continue
                     if attribute.text == 'cfg':
                         from .configuration import item_cfg_attribute, ConfiguredItemAttribute
@@ -1488,6 +1510,9 @@ class Parser:
                 public = parse_visibility(self)
                 from .inline_attributes import require_function_target
                 require_function_target(self, inline_attributes)
+                if non_exhaustive is not None and self.token.text != "enum":
+                    raise non_exhaustive.token.error(
+                        "non_exhaustive is implemented only for enum declarations; other targets remain unsupported")
                 if derives and self.token.text not in {"struct", "enum", "union"}:
                     raise derives[0].token.error("`derive` may only be applied to `struct`s, `enum`s and `union`s (rustc E0774)")
                 if cfg_attributes and not (self.token.text == 'extern' and self.tokens[self.pos + 1].text == 'crate'):
@@ -1677,6 +1702,7 @@ class Parser:
                     self.enumeration(enum_repr, tuple(docs), public=public, helpers=has_procedural_derive(derives))
                     self.enums[-1].derives = tuple(derives)
                     self.enums[-1].helper_attributes = tuple(helpers) + self.enums[-1].helper_attributes
+                    self.enums[-1].non_exhaustive = non_exhaustive
                     continue
                 if enum_repr is not None:
                     raise self.token.error("integer repr applies only to an enum")
