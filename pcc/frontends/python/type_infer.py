@@ -1084,8 +1084,12 @@ class _InferCtx:
         # ``alias.NAME`` -> type of a provider's str global, as
         # ``from module import NAME`` already binds it.
         self.module_attr_types: dict[str, Type] = {}
-        from pcc.frontends.python.pipeline_exports import annotation_module_bindings
+        from pcc.frontends.python.pipeline_exports import (
+            annotation_module_bindings,
+            protocol_class_names,
+        )
         self.annotation_module_bindings = annotation_module_bindings(module)
+        self.protocol_class_names = protocol_class_names(module, self.annotation_module_bindings)
         self._l1_codegen_host_type: Optional[ClassType] = None
         self._preload_dependency_modules = []
         self._record_preload_dependencies = False
@@ -1187,13 +1191,61 @@ class _InferCtx:
             # dynamic rather than a hard annotation failure.
             if isinstance(resolved, Type) and not resolved.name:
                 return TYPE_DYN
-            return _validate_value_array_type(resolved, None)
+            return self.structural_annotation(_validate_value_array_type(resolved, None))
         if isinstance(ann, Expr):
-            return _validate_value_array_type(
+            return self.structural_annotation(_validate_value_array_type(
                 self.resolve_type_refs(parse_annotation(ann)), ann.span
-            )
+            ))
         # Unknown annotation payload — be defensive, don't crash.
         return TYPE_DYN
+
+    def is_protocol_class_type(self, ty: ClassType) -> bool:
+        """``ty`` names a class that lists typing.Protocol among its bases."""
+        module = _class_type_module(ty)
+        if (not module or module == _ctx_module_name(self)) and ty.name in self.protocol_class_names:
+            return True
+        if not module or not self.external_exports:
+            return False
+        exported = self.external_exports.get(module)
+        if not isinstance(exported, dict):
+            return False
+        info = exported.get(ty.name)
+        return isinstance(info, dict) and info.get("protocol", False) is True
+
+    def structural_annotation(self, ty: Type) -> Type:
+        """Erase protocol classes from a resolved annotation.
+
+        PEP 544: any object with a protocol's members satisfies an annotation
+        naming it, so such a value has no nominal class for assignability
+        checks or for static method dispatch; it is ``dyn``.
+        """
+        if isinstance(ty, ClassType):
+            if self.is_protocol_class_type(ty):
+                return TYPE_DYN
+            return ty
+        if isinstance(ty, ListType):
+            elem = self.structural_annotation(ty.elem)
+            if elem == ty.elem:
+                return ty
+            return _make_list_type(elem)
+        if isinstance(ty, DictType):
+            key = self.structural_annotation(ty.key)
+            value = self.structural_annotation(ty.value)
+            if key == ty.key and value == ty.value:
+                return ty
+            return _make_dict_type(key, value)
+        if isinstance(ty, TupleType):
+            elems = tuple(self.structural_annotation(e) for e in ty.elems)
+            if elems == ty.elems:
+                return ty
+            return _make_tuple_type(ty.name, elems)
+        if isinstance(ty, FuncType):
+            params = tuple(self.structural_annotation(p) for p in ty.params)
+            ret = self.structural_annotation(ty.ret)
+            if params == ty.params and ret == ty.ret:
+                return ty
+            return _make_func_type(params, ret)
+        return ty
 
     def resolve_type_refs(self, ty: Type) -> Type:
         """Resolve ``ClassType`` refs inside annotations.

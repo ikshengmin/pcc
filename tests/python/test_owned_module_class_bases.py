@@ -11,11 +11,17 @@ python.classes.owned-module-bases). The names class lowering itself owns stay
 accepted: Enum and IntEnum, typing's Generic and Protocol markers, and
 abc.ABC.
 """
+import os
+import subprocess
+import sys
+import textwrap
+
 import pytest
 
 from pcc.frontends.python import type_infer
 from pcc.frontends.python.codegen.class_gen import ClassLoweringError
 from pcc.frontends.python.codegen.layer1 import L1CodeGen
+from pcc.frontends.python.pipeline import compile_python
 from pcc.frontends.python.py_lift import parse_and_lift
 
 
@@ -59,3 +65,64 @@ def test_owned_module_name_without_a_native_class_is_rejected(header, base, qual
 def test_class_lowering_owned_names_and_user_classes_still_lower(source):
     for strict in (False, True):
         _generate(source, strict)
+
+
+# The qualified forms of the owned markers in a closed-world build. typing and
+# abc are compile-time-only imports whose provider classes are never created
+# at run time; binding ``typing.Protocol`` to the provider class made the
+# class statement read a null base and crash.
+MARKER_PROGRAM = textwrap.dedent(
+    """
+    import abc
+    import typing
+
+
+    class Sized(typing.Protocol):
+        def size(self) -> int: ...
+
+
+    class Shape(abc.ABC):
+        def area(self) -> int:
+            return 2
+
+
+    class Box:
+        def size(self) -> int:
+            return 21
+
+
+    def double(s: Sized) -> int:
+        return s.size() * 2
+
+
+    print(double(Box()), Shape().area())
+    """
+).lstrip()
+MARKER_OUTPUT = "42 2\n"
+
+
+def test_marker_program_reference_output():
+    result = subprocess.run([sys.executable, "-c", MARKER_PROGRAM], capture_output=True, text=True, timeout=60)
+    assert (result.returncode, result.stdout, result.stderr) == (0, MARKER_OUTPUT, "")
+
+
+@pytest.mark.integration
+def test_qualified_owned_markers_run_natively(tmp_path, pcc_runtime_archive):
+    source = tmp_path / "markers.py"
+    source.write_text(MARKER_PROGRAM)
+    binary = tmp_path / "markers"
+    compile_python(str(source), str(binary), backend="self", ir_scaffold_mode="on",
+                   runtime_archive=str(pcc_runtime_archive))
+    environment = dict(os.environ, PATH="", PCC_HOST_PYTHON="/usr/bin/false", PCC_HOST_PCC="/usr/bin/false")
+    environment.pop("LC_ALL", None)
+    result = subprocess.run([str(binary)], env=environment, capture_output=True, text=True, timeout=20)
+    assert (result.returncode, result.stdout, result.stderr) == (0, MARKER_OUTPUT, "")
+
+
+@pytest.mark.integration
+def test_compile_time_only_provider_class_base_is_rejected(tmp_path, pcc_runtime_archive):
+    source = tmp_path / "meta.py"
+    source.write_text("import abc\n\n\nclass Meta(abc.ABCMeta):\n    pass\n\n\nprint(Meta)\n")
+    with pytest.raises(Exception, match="PCC-PY-OWNED-MODULE-BASE-UNIMPLEMENTED: class 'Meta' subclasses abc.ABCMeta"):
+        compile_python(str(source), str(tmp_path / "meta"), backend="self", ir_scaffold_mode="on",
+                       runtime_archive=str(pcc_runtime_archive))

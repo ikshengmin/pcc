@@ -953,6 +953,45 @@ def annotation_module_bindings(module):
     return bindings
 
 
+def _protocol_base_path(base, bindings) -> str:
+    """The import path a class base expression names, or ""."""
+    from pcc.frontends.python.py_ast import Attr, Name, Subscript
+
+    # ``Protocol[T]`` is the generic form of the same marker.
+    if _closed_world_is_node(base, Subscript):
+        base = base.obj
+    if _closed_world_is_node(base, Name):
+        return bindings.get(base.ident, "")
+    if _closed_world_is_node(base, Attr) and _closed_world_is_node(base.obj, Name):
+        owner = bindings.get(base.obj.ident, "")
+        if owner:
+            return owner + "." + base.name
+    return ""
+
+
+def protocol_class_names(module, bindings=None) -> set:
+    """Top-level classes that list typing.Protocol among their bases.
+
+    PEP 544 (https://peps.python.org/pep-0544/): such a class is a protocol;
+    any object with its members satisfies an annotation naming it, without
+    deriving from it. A class that derives from a protocol without listing
+    Protocol again is an ordinary nominal class.
+    """
+    from pcc.frontends.python.py_ast import ClassDef
+
+    if bindings is None:
+        bindings = annotation_module_bindings(module)
+    names = set()
+    for statement in module.body:
+        if not _closed_world_is_node(statement, ClassDef):
+            continue
+        for base in statement.bases:
+            path = _protocol_base_path(base, bindings)
+            if path == "typing.Protocol" or path == "typing_extensions.Protocol":
+                names.add(statement.name)
+    return names
+
+
 def _codegen_annotation_module_bindings(module, cache: list):
     """Reuse source-verified bindings inside one compiler-owned AST owner.
 

@@ -56,6 +56,11 @@
       "id": "library.dataclasses",
       "title": "dataclasses: Data Classes",
       "url": "https://docs.python.org/3.15/library/dataclasses.html#dataclasses.dataclass"
+    },
+    {
+      "id": "library.typing-protocols",
+      "title": "typing.Protocol: structural subtyping",
+      "url": "https://docs.python.org/3.15/library/typing.html#typing.Protocol"
     }
   ],
   "features": [
@@ -198,7 +203,7 @@
         "sources": [
           {
             "path": "pcc/frontends/python/codegen/class_gen.py",
-            "sha256": "b812abd2450c13bdd9fd471f80c86d22743d02ee0629376b27b4e397a16a1eca"
+            "sha256": "2421f3a43fe896d5946617144c858a8fcdc8640a12a035b394aa36de085650fa"
           },
           {
             "path": "pcc/runtime/py/py_class.py",
@@ -259,7 +264,7 @@
         "sources": [
           {
             "path": "pcc/frontends/python/codegen/class_gen.py",
-            "sha256": "b812abd2450c13bdd9fd471f80c86d22743d02ee0629376b27b4e397a16a1eca"
+            "sha256": "2421f3a43fe896d5946617144c858a8fcdc8640a12a035b394aa36de085650fa"
           },
           {
             "path": "pcc/frontends/python/codegen/class_model_lowering.py",
@@ -271,11 +276,11 @@
           },
           {
             "path": "pcc/frontends/python/pipeline_context.py",
-            "sha256": "886a2c4aa4f00f0f62e75067c31edd3670c09697afb84adbab582dd9468dd89f"
+            "sha256": "27e093db625899bb27911c772ed8be3201e16adafd0754ba5306356fe5850670"
           },
           {
             "path": "pcc/frontends/python/pipeline_exports.py",
-            "sha256": "6b079caff4d9a618b52c76c674d3fc8c47d969797083fc471068cf3b8ad474f7"
+            "sha256": "c616998462b17c222a87ede0f0a557e98f13986e6bda46113771f963bfaa1270"
           }
         ]
       },
@@ -304,6 +309,43 @@
       "evidence": []
     },
     {
+      "id": "python.typing.protocol-annotations",
+      "title": "Values annotated with a typing.Protocol class",
+      "chapter_ids": [
+        "library.typing-protocols"
+      ],
+      "scope": "A class that lists typing.Protocol (by name, module alias or Protocol[T]) among its bases is a protocol (PEP 544). A parameter, return, variable or container element annotated with it accepts any object with the members, also across modules through the class export's protocol flag, and its receivers dispatch on the object instead of calling the protocol's own body. A class deriving from a protocol without listing Protocol stays nominal and inherits the protocol's default methods. The qualified markers typing.Protocol, typing.Generic and abc.ABC are dropped from the native class like their bare-name forms; another class of a compile-time-only provider as a base is PCC-PY-OWNED-MODULE-BASE-UNIMPLEMENTED. isinstance against a runtime_checkable protocol is still nominal. Host-pcc0 IR obligations and native programs (one module and two modules) matched with CPython are present; native-pcc1 acceptance is unrecorded.",
+      "implementation": {
+        "status": "supported",
+        "source_revision": "sha256:9d29f58213712cc1481d070864d33f62865600a68bd25454850dbbcc75fde8de",
+        "sources": [
+          {
+            "path": "pcc/frontends/python/codegen/class_gen.py",
+            "sha256": "2421f3a43fe896d5946617144c858a8fcdc8640a12a035b394aa36de085650fa"
+          },
+          {
+            "path": "pcc/frontends/python/pipeline_context.py",
+            "sha256": "27e093db625899bb27911c772ed8be3201e16adafd0754ba5306356fe5850670"
+          },
+          {
+            "path": "pcc/frontends/python/pipeline_exports.py",
+            "sha256": "c616998462b17c222a87ede0f0a557e98f13986e6bda46113771f963bfaa1270"
+          },
+          {
+            "path": "pcc/frontends/python/type_infer.py",
+            "sha256": "864d7bdd27e310cec2ae99449197ae10830839a06071bd9f39c3dec1adcbd13b"
+          }
+        ]
+      },
+      "acceptance": [],
+      "tests": [
+        "tests/python/test_typing_protocol_receivers.py",
+        "tests/python/test_owned_module_class_bases.py"
+      ],
+      "diagnostics": [],
+      "evidence": []
+    },
+    {
       "id": "python.dataclasses.eq-repr-hash-options",
       "title": "dataclass eq, repr and unsafe_hash options",
       "chapter_ids": [
@@ -316,7 +358,7 @@
         "sources": [
           {
             "path": "pcc/frontends/python/codegen/class_gen.py",
-            "sha256": "b812abd2450c13bdd9fd471f80c86d22743d02ee0629376b27b4e397a16a1eca"
+            "sha256": "2421f3a43fe896d5946617144c858a8fcdc8640a12a035b394aa36de085650fa"
           }
         ]
       },
@@ -391,7 +433,7 @@
         "feature_id": "python.classes.builtin-container-bases",
         "source": {
           "path": "pcc/frontends/python/codegen/class_gen.py",
-          "sha256": "b812abd2450c13bdd9fd471f80c86d22743d02ee0629376b27b4e397a16a1eca"
+          "sha256": "2421f3a43fe896d5946617144c858a8fcdc8640a12a035b394aa36de085650fa"
         }
       },
       {
@@ -399,7 +441,7 @@
         "feature_id": "python.classes.owned-module-bases",
         "source": {
           "path": "pcc/frontends/python/codegen/class_gen.py",
-          "sha256": "b812abd2450c13bdd9fd471f80c86d22743d02ee0629376b27b4e397a16a1eca"
+          "sha256": "2421f3a43fe896d5946617144c858a8fcdc8640a12a035b394aa36de085650fa"
         }
       }
     ],

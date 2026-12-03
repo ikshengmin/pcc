@@ -1978,6 +1978,14 @@ _CONTAINER_SUBCLASS_RUNTIME_MEMBERS = {
 }
 
 
+def _classgen_owned_module_base_error(class_name: str, qualified: str) -> ClassLoweringError:
+    return ClassLoweringError(
+        "PCC-PY-OWNED-MODULE-BASE-UNIMPLEMENTED: class " + repr(class_name)
+        + " subclasses " + qualified
+        + ", which compiler-owned lowering provides without a native class"
+    )
+
+
 def _classgen_module_import_origins(body) -> dict:
     """Local name -> (module, attribute) for the imports a module body binds.
 
@@ -2304,11 +2312,7 @@ class ClassLowering:
             separator = qualified.rfind(".")
             if not owned_base_module(qualified[:separator]):
                 continue
-            raise ClassLoweringError(
-                "PCC-PY-OWNED-MODULE-BASE-UNIMPLEMENTED: class " + repr(cd.name)
-                + " subclasses " + qualified
-                + ", which compiler-owned lowering provides without a native class"
-            )
+            raise _classgen_owned_module_base_error(cd.name, qualified)
 
     def _normalize_native_class_bases(self, cd: ClassDef) -> ClassDef:
         """Bind qualified owned bases to their collision-safe class identities.
@@ -2317,6 +2321,11 @@ class ClassLowering:
         the same Name-based class registry. Resolve admitted module exports
         before those consumers run instead of silently discarding Attr bases.
         """
+        from pcc.frontends.python.pipeline_import_policy import (
+            CLASS_LOWERING_OWNED_BASES,
+            COMPILE_TIME_ONLY_IMPORT_MODULES,
+        )
+
         bases = []
         changed = False
         for base in cd.bases:
@@ -2327,6 +2336,17 @@ class ClassLowering:
                     export = self.parent._native_builtin_compiled_export_info(base.obj.ident, base.name)
             if export is not None:
                 module_name, exported = export
+                if module_name in COMPILE_TIME_ONLY_IMPORT_MODULES:
+                    # A compile-time-only module (typing, abc) is never
+                    # initialized at run time, so its provider classes have
+                    # no class object. A marker class lowering owns is
+                    # dropped as in its bare-name form; any other name is an
+                    # owned base without a native class.
+                    qualified = module_name + "." + base.name
+                    if qualified in CLASS_LOWERING_OWNED_BASES:
+                        changed = True
+                        continue
+                    raise _classgen_owned_module_base_error(cd.name, qualified)
                 if exported.get("kind") == "class":
                     owner = exported.get("owning_module", module_name)
                     class_name = exported.get("class_name", base.name)

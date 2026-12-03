@@ -32,6 +32,7 @@ from pcc.frontends.python.pipeline_exports import instance_field_assignment_stat
 from pcc.frontends.python.pipeline_exports import (
     export_dataclass_factory_default,
     module_value_binding_names,
+    protocol_class_names,
     runtime_base_flags,
 )
 from pcc.frontends.python.pipeline_exports import _export_func_has_python_int_signature, _export_void_managed_parameter_abi
@@ -287,6 +288,7 @@ def build_closed_world_context(
                 top_level_class_names.add(_py_ast_field_value(stmt, "name", ""))
         module_def_counts = _closed_world_module_def_counts(ast_body)
         module_value_names = module_value_binding_names(ast_body)
+        module_protocol_names = protocol_class_names(ast_mod)
 
         def decorator_root_name(expr):
             if _closed_world_is_node(expr, _Call):
@@ -1132,6 +1134,8 @@ def build_closed_world_context(
                 "field_types": tuple(field_types_table),
                 "dynamic_field_layout": dynamic_field_layout,
                 "runtime_layout": runtime_layout,
+                # Annotations naming a protocol are structural (PEP 544).
+                "protocol": stmt_name in module_protocol_names,
                 "methods": tuple(methods),
                 "valueclass": class_is_valueclass,
                 "box_int_abi": module_box_int_abi,
