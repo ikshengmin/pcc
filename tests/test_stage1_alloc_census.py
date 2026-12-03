@@ -80,3 +80,20 @@ def test_native_c_helper_environment_does_not_inherit_python_worker_route(tmp_pa
     assert 'PCC_PY_FRONTEND_WORKER_TIMING' not in helper
     assert helper['PCC_HOST_PYTHON']==helper['PCC_HOST_PCC']=='/usr/bin/false'
     assert helper['PCC_RUNTIME_ARCHIVE']==worker['PCC_RUNTIME_ARCHIVE']
+
+
+def test_empty_tuple_singleton_is_not_counted_as_an_allocation():
+    import ast
+    raw = (ROOT / 'pcc/runtime/py/py_tuple.py').read_text()
+    edited = ast.parse(sources.edit_tuple(raw))
+    fn = next(node for node in edited.body if isinstance(node, ast.FunctionDef) and node.name == 'py_tuple_new')
+    singleton = next(i for i, node in enumerate(fn.body)
+                     if isinstance(node, ast.If) and ast.unparse(node.test) == 'n == 0')
+    assert ast.unparse(fn.body[singleton].body[0]) == 'return global_addr("pcc_empty_tuple_storage")'.replace('"', "'")
+    allocation = next(i for i, node in enumerate(fn.body) if isinstance(node, ast.Assign)
+                      and ast.unparse(node.value).startswith('pcc_gc_alloc('))
+    capture = next(i for i, node in enumerate(fn.body) if isinstance(node, ast.AnnAssign)
+                   and ast.unparse(node.target) == 'caller_pc')
+    assert singleton < capture < allocation
+    assert sum(isinstance(node, ast.Call) and ast.unparse(node.func) == 'pcc_perf_tuple_note'
+               for node in ast.walk(fn)) == 2

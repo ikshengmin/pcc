@@ -1,7 +1,7 @@
 """Exact owner-bound source overlays for opt-in allocation diagnostic only."""
 import ast,hashlib
 from pathlib import Path
-OWNERS={'pcc/runtime/py/py_obj.py':'d5c0ab35de2644ffec8fac1885b1248a41224dff','pcc/runtime/py/py_class.py':'b60972e730dcd145e8133e8ba58a6dd283535e42','pcc/runtime/py/py_tuple.py':'365f7b1186afdd974acd772a295fa170dc02e3ad','pcc/runtime/py/freestanding_c_linux_start.py':'057afe2b220e08c1c8d770c0d42eb8b8f9c3a3d0'}
+OWNERS={'pcc/runtime/py/py_obj.py':'d5c0ab35de2644ffec8fac1885b1248a41224dff','pcc/runtime/py/py_class.py':'b21a8398c3f4864f6da4568196c045bde0c7bf37','pcc/runtime/py/py_tuple.py':'027fbd04ee28b7771825c54494bec2b25fbe544a','pcc/runtime/py/freestanding_c_linux_start.py':'057afe2b220e08c1c8d770c0d42eb8b8f9c3a3d0'}
 def blob(raw:bytes)->str:return hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest()
 def exact(s,a,b,n=1):
     if s.count(a)!=n:raise ValueError(f'anchor {a!r} expected {n}, got {s.count(a)}')
