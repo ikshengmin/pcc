@@ -31,3 +31,17 @@ Evidence from the admitted diagnostic is `receipt.json`, `report.json`, and
 `allocation.raw`; the private full input set and diagnostic executable are not
 published. A HOLD receipt is a blocker, not a successful result. Ordinary Stage2
 and Stage3 qualification remains unchanged.
+
+## First real diagnostic and the retry boundary
+
+[Run 694](https://github.com/ikshengmin/pcc/actions/runs/47099824414) retained
+an exact Stage1 image and input receipts and completed the original byte-identical
+control relink. The diagnostic then stopped at native compilation of its C
+helper, before the class_gen worker executed. Its 359-byte HOLD receipt is not an
+allocation census. The Python worker environment had leaked into the independent
+C helper: the compiler rejected a valid comparison-result extension in that
+context. Commit `7bd785576` isolates the helper's normal owned C environment;
+both full helper translation units passed with the original native Stage1
+compiler and unchanged guards. The next ordinary cumulative run must still
+prove the diagnostic sibling, the identical frozen worker output, and complete
+allocation totals. No Stage2 performance improvement is claimed from this fix.
