@@ -3518,6 +3518,180 @@ _X86_FUNCTION_EMIT_DETAIL_NAMES = (
 )
 
 
+# This observation counts submitted canonical rows, not inner-loop work.
+# A pass can return early, visit a row more than once, or reach a CFG fixed
+# point; these counters never identify those visits with its input size.
+_X86_LINE_CENSUS_NAMES = (
+    "forward_frame", "fuse_compare", "frame_register", "jump_thread_first",
+    "jump_thread_second", "copy_retarget", "pointer_retire",
+)
+_X86_LINE_CENSUS_MAX_ROWS = 262144
+_X86_LINE_CENSUS_MAX_CHARS = 16777216
+
+
+class _X86FunctionLineCensus:
+    """Optional, bounded observation of the unchanged canonical pass chain.
+
+    Exact ordered equality classifies unchanged pass calls. Multiset deltas
+    count retired/introduced row spellings with multiplicity, NOT aligned
+    rewrites or instructions removed (labels and blank rows count too).
+    A private snapshot before each pass protects the observation from an
+    in-place change. No snapshot is handed to the production pass or builder.
+    """
+
+    def __init__(self) -> None:
+        self.failed: bool = False
+        self.calls: list[int] = [0] * 7
+        self.input_rows: list[int] = [0] * 7
+        self.output_rows: list[int] = [0] * 7
+        self.changed_calls: list[int] = [0] * 7
+        self.retired_rows: list[int] = [0] * 7
+        self.introduced_rows: list[int] = [0] * 7
+        self.input_instruction_rows: list[int] = [0] * 7
+        self.input_frame_rows: list[int] = [0] * 7
+        self.builder_calls: int = 0
+        self.builder_rows: int = 0
+        self.builder_instruction_rows: int = 0
+        self.builder_label_rows: int = 0
+        self.builder_directive_rows: int = 0
+        self.builder_blank_rows: int = 0
+        # Real owner counters, separate from the submitted row inventory.
+        self.frame_owner: list[int] = [0] * 9
+        self.copy_owner: list[int] = [0] * 8
+
+    def bounded(self, rows: list[str]) -> bool:
+        if type(rows) is not list or len(rows) > _X86_LINE_CENSUS_MAX_ROWS:
+            return False
+        chars = 0
+        for row in rows:
+            if type(row) is not str:
+                return False
+            chars += len(row)
+            if chars > _X86_LINE_CENSUS_MAX_CHARS:
+                return False
+        return True
+
+    def snapshot(self, rows: list[str]) -> list[str] | None:
+        if self.failed:
+            return None
+        try:
+            if not self.bounded(rows):
+                self.failed = True
+                return None
+            return list(rows)
+        except BaseException:
+            self.failed = True
+            return None
+
+    def record(self, phase: int, before: list[str] | None, after: list[str]) -> None:
+        if self.failed:
+            return
+        try:
+            if before is None or not self.bounded(after):
+                self.failed = True
+                return
+            instruction_rows = 0
+            frame_rows = 0
+            for row in before:
+                if row.startswith("  ") and not row.startswith("  ."):
+                    instruction_rows += 1
+                    if "[rbp - " in row:
+                        frame_rows += 1
+            changed = len(before) != len(after)
+            if not changed:
+                for index in range(len(before)):
+                    if before[index] != after[index]:
+                        changed = True
+                        break
+            retired = 0
+            introduced = 0
+            if changed:
+                delta: dict[str, int] = {}
+                for row in before:
+                    delta[row] = delta[row] + 1 if row in delta else 1
+                for row in after:
+                    delta[row] = delta[row] - 1 if row in delta else -1
+                for count in delta.values():
+                    if count > 0:
+                        retired += count
+                    elif count < 0:
+                        introduced -= count
+            self.calls[phase] += 1
+            self.input_rows[phase] += len(before)
+            self.output_rows[phase] += len(after)
+            self.changed_calls[phase] += int(changed)
+            self.retired_rows[phase] += retired
+            self.introduced_rows[phase] += introduced
+            self.input_instruction_rows[phase] += instruction_rows
+            self.input_frame_rows[phase] += frame_rows
+        except BaseException:
+            self.failed = True
+
+    def builder_input(self, rows: list[str]) -> None:
+        if self.failed:
+            return
+        try:
+            if not self.bounded(rows):
+                self.failed = True
+                return
+            for raw_line in rows:
+                line = raw_line.strip()
+                if not line:
+                    self.builder_blank_rows += 1
+                elif line.endswith(":"):
+                    self.builder_label_rows += 1
+                elif line.startswith("."):
+                    self.builder_directive_rows += 1
+                else:
+                    self.builder_instruction_rows += 1
+            self.builder_calls += 1
+            self.builder_rows += len(rows)
+        except BaseException:
+            self.failed = True
+
+    def report(self, module_name: str) -> None:
+        try:
+            from .indexed_phase_timing import _bounded_module_name
+            fields = ["pcc x86 function line census",
+                      "module=" + _bounded_module_name(module_name),
+                      "complete=" + str(int(not self.failed)),
+                      "timing_perturbed=1"]
+            if not self.failed:
+                for index, name in enumerate(_X86_LINE_CENSUS_NAMES):
+                    fields.append(name + "_calls=" + str(self.calls[index]))
+                    fields.append(name + "_input_rows=" + str(self.input_rows[index]))
+                    fields.append(name + "_output_rows=" + str(self.output_rows[index]))
+                    fields.append(name + "_changed_calls=" + str(self.changed_calls[index]))
+                    fields.append(name + "_retired_rows=" + str(self.retired_rows[index]))
+                    fields.append(name + "_introduced_rows=" + str(self.introduced_rows[index]))
+                    fields.append(name + "_input_instruction_rows=" + str(self.input_instruction_rows[index]))
+                    fields.append(name + "_input_frame_rows=" + str(self.input_frame_rows[index]))
+                frame_names = (
+                    "scan_calls", "scan_rows", "cfg_builds", "cfg_blocks",
+                    "solve_calls", "solve_initial_blocks", "solve_requeues",
+                    "register_discovery_calls", "register_discovery_input_rows",
+                )
+                for index, name in enumerate(frame_names):
+                    fields.append("frame_owner_" + name + "=" + str(self.frame_owner[index]))
+                copy_names = (
+                    "scratch_lookahead_calls", "scratch_lookahead_rows",
+                    "cfg_builds", "cfg_blocks", "solve_block_visits",
+                    "solve_row_visits", "final_selection_rows", "scratch_retargeted",
+                )
+                for index, name in enumerate(copy_names):
+                    fields.append("copy_owner_" + name + "=" + str(self.copy_owner[index]))
+                fields.append("builder_calls=" + str(self.builder_calls))
+                fields.append("builder_rows=" + str(self.builder_rows))
+                fields.append("builder_instruction_rows=" + str(self.builder_instruction_rows))
+                fields.append("builder_label_rows=" + str(self.builder_label_rows))
+                fields.append("builder_directive_rows=" + str(self.builder_directive_rows))
+                fields.append("builder_blank_rows=" + str(self.builder_blank_rows))
+            sys.stderr.write(" ".join(fields) + "\n")
+            sys.stderr.flush()
+        except BaseException:
+            pass
+
+
 class _X86FunctionEmitDetail:
     def __init__(self) -> None:
         self.totals_ns: list[int] = [0] * 15
@@ -3525,6 +3699,7 @@ class _X86FunctionEmitDetail:
         self.failed: bool = False
         self.direct_success: int = 0
         self.compact_success: int = 0
+        self.line_census: _X86FunctionLineCensus | None = None
 
     def start(self) -> int:
         if self.failed:
@@ -3680,27 +3855,67 @@ def _emit_function(
             _detail.finish(5, detail_started)
     if _detail is not None:
         detail_started = _detail.start()
-    lines = _fuse_x86_compare_branches(_forward_adjacent_frame_store_load(lines))
+    line_census = _detail.line_census if _detail is not None else None
+    before = None
+    if line_census is None:
+        lines = _fuse_x86_compare_branches(_forward_adjacent_frame_store_load(lines))
+    else:
+        before = line_census.snapshot(lines)
+        lines = _forward_adjacent_frame_store_load(lines)
+        line_census.record(0, before, lines)
+        before = line_census.snapshot(lines)
+        lines = _fuse_x86_compare_branches(lines)
+        line_census.record(1, before, lines)
+        before = None
     if _detail is not None:
         _detail.finish(6, detail_started)
     if _POST_SELECTION_PASSES:
         if _detail is not None:
             detail_started = _detail.start()
-        lines = keep_frame_slots_in_registers(lines, func, stack_map_plan, windows=_WINDOWS_ABI)
+        if line_census is None:
+            lines = keep_frame_slots_in_registers(lines, func, stack_map_plan, windows=_WINDOWS_ABI)
+        else:
+            before = line_census.snapshot(lines)
+            lines = keep_frame_slots_in_registers(
+                lines, func, stack_map_plan, windows=_WINDOWS_ABI,
+                _observed=line_census.frame_owner,
+            )
+            line_census.record(2, before, lines)
+            before = None
         if _detail is not None:
             _detail.finish(7, detail_started)
             detail_started = _detail.start()
         # A second round drops the jumps the first one left falling into
         # their own target.
-        lines = _thread_x86_jumps(_thread_x86_jumps(lines))
+        if line_census is None:
+            lines = _thread_x86_jumps(_thread_x86_jumps(lines))
+        else:
+            before = line_census.snapshot(lines)
+            lines = _thread_x86_jumps(lines)
+            line_census.record(3, before, lines)
+            before = line_census.snapshot(lines)
+            lines = _thread_x86_jumps(lines)
+            line_census.record(4, before, lines)
+            before = None
         if _detail is not None:
             _detail.finish(8, detail_started)
             detail_started = _detail.start()
-        lines = retarget_and_forward_register_copies(lines)
+        if line_census is None:
+            lines = retarget_and_forward_register_copies(lines)
+        else:
+            before = line_census.snapshot(lines)
+            lines = retarget_and_forward_register_copies(lines, line_census.copy_owner)
+            line_census.record(5, before, lines)
+            before = None
         if _detail is not None:
             _detail.finish(9, detail_started)
             detail_started = _detail.start()
+        if line_census is not None:
+            before = line_census.snapshot(lines)
         lines = expand_pointer_retirements(lines)
+        if line_census is not None:
+            line_census.record(6, before, lines)
+            before = None
         if _detail is not None:
             _detail.finish(10, detail_started)
     if _detail is not None:
@@ -3876,6 +4091,9 @@ def _emit_prepared_x86_64_module(
                          and getattr(type(phase_timing), "add", None) is _ORIGINAL_MODULE_PHASE_ADD
                          and "add" not in phase_timing.__dict__)):
                 emit_detail = _X86FunctionEmitDetail()
+                if (str(os.environ.get("PCC_X86_FUNCTION_LINE_CENSUS", "") or "").strip().lower()
+                        in ("1", "true", "yes", "on") and not _X86_TYPED_MIR):
+                    emit_detail.line_census = _X86FunctionLineCensus()
         except Exception:
             # Optional diagnostic configuration/allocation cannot block ordinary emission.
             emit_detail = None
@@ -3919,6 +4137,8 @@ def _emit_prepared_x86_64_module(
             if builder is None:
                 _append_assembly_chunk(chunks, label_lines, emitted_lines)
             else:
+                if emit_detail is not None and emit_detail.line_census is not None:
+                    emit_detail.line_census.builder_input(emitted_lines)
                 builder.append_lines(emitted_lines)
             if emit_detail is not None:
                 emit_detail.finish(13, detail_started)
@@ -3952,6 +4172,8 @@ def _emit_prepared_x86_64_module(
         complete_x86_backend_progress(phase_timing, "function_loop", progress_start)
         if emit_detail is not None:
             emit_detail.report(phase_timing.module_name)
+            if emit_detail.line_census is not None:
+                emit_detail.line_census.report(phase_timing.module_name)
         progress_start = begin_x86_backend_progress(phase_timing, "finalize")
         phase_start = phase_timing.start()
     if functions and precise_stackmap_tables_enabled("x86_64-unknown-linux-gnu"):

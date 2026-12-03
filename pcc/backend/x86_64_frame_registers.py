@@ -336,6 +336,7 @@ def _rewrite_slot_move(text: str, register: str) -> str:
 def _solve_frame_liveness(
     successors: list[list[int]], uses: list[int], kills: list[int],
     live_in: list[int], live_out: list[int],
+    _observed: list[int] | None = None,
 ) -> None:
     """Least fixed point of the frame use/kill equations, starting at zero.
 
@@ -346,6 +347,9 @@ def _solve_frame_liveness(
     visit even when this block kills every newly live successor bit.
     """
     block_count = len(successors)
+    if _observed is not None:
+        _observed[4] += 1
+        _observed[5] += block_count
     predecessors: list[list[int]] = []
     pending: list[int] = []
     queued = [True] * block_count
@@ -373,10 +377,13 @@ def _solve_frame_liveness(
                 if not queued[predecessor]:
                     pending.append(predecessor)
                     queued[predecessor] = True
+                    if _observed is not None:
+                        _observed[6] += 1
 
 
 def keep_frame_slots_in_registers(
     lines: list[str], func, plan, *, windows: bool,
+    _observed: list[int] | None = None,
 ) -> list[str]:
     """Rewrite one emitted function so candidate slots live in registers."""
     slot_widths = _scalar_value_slot_widths(func)
@@ -418,6 +425,8 @@ def keep_frame_slots_in_registers(
     returns = 0
     first_instruction = -1
     index = 0
+    if _observed is not None:
+        _observed[0] += 1
     while index < count:
         line = lines[index]
         if not line:
@@ -442,6 +451,8 @@ def keep_frame_slots_in_registers(
                 access = 0
                 while access < len(accesses):
                     if accesses[access] < 0:
+                        if _observed is not None:
+                            _observed[1] += index + 1
                         return lines
                     if accesses[access + 1] > rejected.get(accesses[access], 0):
                         rejected[accesses[access]] = accesses[access + 1]
@@ -461,6 +472,8 @@ def keep_frame_slots_in_registers(
             target = text[space + 1:] if space >= 0 else ""
             if not target.startswith(".L"):
                 # Indirect or out-of-function jumps leave the text's flow.
+                if _observed is not None:
+                    _observed[1] += index + 1
                 return lines
             ends.append(index)
             end_targets.append(target)
@@ -472,6 +485,8 @@ def keep_frame_slots_in_registers(
             end_targets.append("")
             end_falls.append(False)
         index += 1
+    if _observed is not None:
+        _observed[1] += count
     if first_instruction < 0 or not access_lines:
         return lines
 
@@ -509,6 +524,9 @@ def keep_frame_slots_in_registers(
         if not block_first or block_first[len(block_first) - 1] != start:
             block_first.append(start)
     block_count = len(block_first)
+    if _observed is not None:
+        _observed[2] += 1
+        _observed[3] += block_count
     # Every terminator's next line (except EOF) and every later label is
     # an exact block start. Prefix labels belong to the first block.
     block_by_start = {start: block for block, start in enumerate(block_first)}
@@ -623,7 +641,10 @@ def keep_frame_slots_in_registers(
     block_first.clear()
     live_in = [0] * block_count
     live_out = [0] * block_count
-    _solve_frame_liveness(successors, uses, kills, live_in, live_out)
+    if _observed is None:
+        _solve_frame_liveness(successors, uses, kills, live_in, live_out)
+    else:
+        _solve_frame_liveness(successors, uses, kills, live_in, live_out, _observed)
 
     entry_live = live_in[0]
     live_in.clear()
@@ -667,6 +688,9 @@ def keep_frame_slots_in_registers(
     access_stores.clear()
 
     referenced = _referenced_pool_registers(lines, frame_lines, windows)
+    if _observed is not None:
+        _observed[7] += 1
+        _observed[8] += len(lines)
     pool: list[str] = []
     for register in (_WIN64_POOL if windows else _SYSV_POOL):
         if register not in referenced:

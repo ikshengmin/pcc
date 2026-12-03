@@ -298,15 +298,20 @@ def _parse_two_operands(line: str):
     return line[2:space], line[space + 1:comma], line[comma + 2:]
 
 
-def _scratch_dead_from(lines: list[str], start: int, scratch_mask: int) -> bool:
+def _scratch_dead_from(lines: list[str], start: int, scratch_mask: int,
+                       _observed: list[int] | None = None) -> bool:
     """Whether the scratch register is written before any read from
     ``start`` to the end of its block. A label, a jump or an unmodeled
     instruction ends the scan as live; a return ends it as dead (r10 and
     r11 are dead at a return under SysV and Win64)."""
     index = start
+    if _observed is not None:
+        _observed[0] += 1
     while index < len(lines):
         line = lines[index]
         if not line.startswith("  "):
+            if _observed is not None:
+                _observed[1] += index - start + 1
             return False
         if line.startswith("  ."):
             index += 1
@@ -330,21 +335,34 @@ def _scratch_dead_from(lines: list[str], start: int, scratch_mask: int) -> bool:
                 second_text = line[comma + 2:] if after < 0 else line[comma + 2:after]
                 operands = 2 if after < 0 else 3
         if mnemonic == "ret":
+            if _observed is not None:
+                _observed[1] += index - start + 1
             return True
         if mnemonic == "jmp" or mnemonic in _CONDITIONAL_JUMPS:
+            if _observed is not None:
+                _observed[1] += index - start + 1
             return False
         packed = _effects(mnemonic, first_text, second_text, operands)
         if packed < 0:
+            if _observed is not None:
+                _observed[1] += index - start + 1
             return False
         if packed & _EFFECT_MASK & scratch_mask:
+            if _observed is not None:
+                _observed[1] += index - start + 1
             return False
         if (packed >> _WRITES_SHIFT) & _EFFECT_MASK & scratch_mask:
+            if _observed is not None:
+                _observed[1] += index - start + 1
             return True
         index += 1
+    if _observed is not None:
+        _observed[1] += index - start
     return False
 
 
-def _retarget_destination(lines: list[str], index: int, scratch: str) -> str:
+def _retarget_destination(lines: list[str], index: int, scratch: str,
+                          _observed: list[int] | None = None) -> str:
     """Destination of a full-width copy following a scratch definition."""
     if index + 1 < len(lines):
         copy = _parse_two_operands(lines[index + 1])
@@ -354,7 +372,7 @@ def _retarget_destination(lines: list[str], index: int, scratch: str) -> str:
             and copy[2] == scratch
             and _REG_WIDTH.get(copy[1], 0) == 8
             and copy[1] not in ("rsp", "rbp")
-            and _scratch_dead_from(lines, index + 2, 1 << _REG_BASE[scratch])
+            and _scratch_dead_from(lines, index + 2, 1 << _REG_BASE[scratch], _observed)
         ):
             return copy[1]
     return ""
@@ -397,7 +415,9 @@ def forward_register_copies(lines: list[str]) -> list[str]:
     return _forward_register_copies(lines, False)
 
 
-def retarget_and_forward_register_copies(lines: list[str]) -> list[str]:
+def retarget_and_forward_register_copies(
+    lines: list[str], _observed: list[int] | None = None,
+) -> list[str]:
     """Run the retarget and forward passes without parsing the input twice.
 
     Retargeting still proves scratch death from the original, unmodified
@@ -405,10 +425,11 @@ def retarget_and_forward_register_copies(lines: list[str]) -> list[str]:
     adjacent copy has no effects or control-flow boundary; keep its index
     until dead-move selection rather than constructing another line list.
     """
-    return _forward_register_copies(lines, True)
+    return _forward_register_copies(lines, True, _observed)
 
 
-def _forward_register_copies(lines: list[str], retarget_scratch: bool) -> list[str]:
+def _forward_register_copies(lines: list[str], retarget_scratch: bool,
+                             _observed: list[int] | None = None) -> list[str]:
     """Forward register copies inside blocks, then drop dead register moves.
 
     Each line is parsed once: its mnemonic and first two operands, the
@@ -482,8 +503,10 @@ def _forward_register_copies(lines: list[str], retarget_scratch: bool) -> list[s
         if (retarget_scratch and operands == 2
                 and (first_text == "r10" or first_text == "r11")
                 and mnemonic in _SCRATCH_DEFINITIONS):
-            destination = _retarget_destination(lines, index, first_text)
+            destination = _retarget_destination(lines, index, first_text, _observed)
             if destination:
+                if _observed is not None:
+                    _observed[7] += 1
                 first_text = destination
                 retargeted = True
                 retargeted_copy = index + 1
@@ -606,7 +629,10 @@ def _forward_register_copies(lines: list[str], retarget_scratch: bool) -> list[s
             end_falls.append(0)
         index += 1
     if followable:
-        dead = _dead_moves(count, reads_of, writes_of, droppable, labels, ends, end_targets, end_falls)
+        if _observed is None:
+            dead = _dead_moves(count, reads_of, writes_of, droppable, labels, ends, end_targets, end_falls)
+        else:
+            dead = _dead_moves(count, reads_of, writes_of, droppable, labels, ends, end_targets, end_falls, _observed)
     else:
         dead = None
     if dead is None:
@@ -647,6 +673,7 @@ def _dead_moves(
     ends: list[int],
     end_targets: list[str],
     end_falls: list[int],
+    _observed: list[int] | None = None,
 ):
     """Per-line 1 for each move nothing reads (self-moves included), or None
     when a jump target is not a label of this text."""
@@ -662,6 +689,9 @@ def _dead_moves(
         if start < count and (not block_first or block_first[len(block_first) - 1] != start):
             block_first.append(start)
     block_count = len(block_first)
+    if _observed is not None:
+        _observed[2] += 1
+        _observed[3] += block_count
     if not block_count:
         return None
     block_last: list[int] = []
@@ -737,6 +767,9 @@ def _dead_moves(
                 if not (kind == 1 and not writes & live):
                     live = (live & ~writes) | reads_of[line_index]
             line_index -= 1
+        if _observed is not None:
+            _observed[4] += 1
+            _observed[5] += block_last[block_id] - first + 1
         # Retain the latest out even when this block kills the incoming
         # change: final dead-move selection consumes live_out, whereas only
         # live_in changes can affect predecessors.
@@ -766,4 +799,6 @@ def _dead_moves(
                     live = (live & ~writes) | reads_of[line_index]
             line_index -= 1
         block_id += 1
+    if _observed is not None:
+        _observed[6] += count
     return dead
