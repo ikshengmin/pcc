@@ -53,6 +53,10 @@ def _possible(mode, seq, i):
                 (a[0], a[2]) in (("stur", "ldur"), ("sturb", "ldurb")))
     if mode == 3:
         return len(a) >= 2 and a[0] == "movz" and a[1] in ("stur", "str", "sturb", "strb")
+    if mode == 4:
+        return len(a) >= 2 and a[0] == "mov" and a[1] in ("stur", "str", "sturb", "strb")
+    if mode == 5:
+        return a[:2] == ("movz", "cmp")
     return len(a) >= 4 and a[:3] == ("cset", "sturb", "and") and a[3] in ("cbz", "cbnz")
 
 
@@ -60,6 +64,8 @@ def _possible(mode, seq, i):
     (1, ("event", "stur", "sturb", "ldur", "ldurb", "mov"), 3),
     (2, ("event", "stur", "sturb", "ldur", "ldurb"), 4),
     (3, ("event", "movz", "mov", "stur", "str", "sturb", "strb"), 3),
+    (4, ("event", "movz", "mov", "stur", "str", "sturb", "strb"), 3),
+    (5, ("event", "movz", "mov", "cmp", "fcmp"), 3),
     (12, ("event", "cset", "sturb", "and", "cbz", "cbnz"), 4),
 ])
 def test_native_necessary_predicate_exhaustive_live_order(monkeypatch, mode, alphabet, width):
@@ -81,6 +87,8 @@ def test_native_necessary_predicate_exhaustive_live_order(monkeypatch, mode, alp
     (1, [0, 2], ("stur", "ldur")),
     (2, [0, 1, -1], ("stur", "ldur")),
     (3, [0, 2], ("movz", "str")),
+    (4, [0, 2], ("mov", "str")),
+    (5, [0, 2], ("movz", "cmp")),
     (12, [0, 1, 2, 4], ("cset", "sturb", "and", "cbnz")),
 ])
 def test_native_scan_denies_invalid_record_before_header_load(monkeypatch, mode, ids, names):
@@ -108,10 +116,16 @@ def _stack_items(mode):
     if mode == 3:
         return [I("movz", R("x9"), N(0)), I("stur", R("x9"), A(-8)),
                 I("mov", R("x9"), R("x10"))]
+    if mode == 4:
+        return [I("mov", R("w9"), R("w19")), I("sturb", R("w9"), A()),
+                I("mov", R("w9"), R("w10"))]
+    if mode == 5:
+        return [I("movz", R("w10"), N(0)), I("cmp", R("w9"), R("w10")),
+                I("mov", R("w10"), R("w11"))]
     return cset_window()
 
 
-@pytest.mark.parametrize("mode", (1, 2, 3, 12))
+@pytest.mark.parametrize("mode", (1, 2, 3, 4, 5, 12))
 @pytest.mark.parametrize("gap", (False, True))
 def test_native_sparse_selection_preserves_actual_machine_records(monkeypatch, mode, gap):
     items = _stack_items(mode)
@@ -155,6 +169,10 @@ def test_native_sparse_selection_preserves_actual_machine_records(monkeypatch, m
             finally:
                 cursor.close()
             assert oracle._ids(f, span) == old
+            if mode in (4, 5):
+                # Both non-gap known windows must rewrite; inserting one
+                # empty event disables the original adjacency predicate.
+                assert len(oracle._ids(f, result)) == len(old) - (0 if gap else 2)
             expected.append((oracle._ids(f, result), list(f.records._values),
                              list(s.headers._values), list(s.tokens._values), list(f.symbol_names)))
         finally:
@@ -180,6 +198,8 @@ def test_native_sparse_gate_requires_exact_private_validated_state():
                 assert not typed._native_sparse_window_ready(p, 1, 0)  # not ready
                 mask.finish_initial()
                 assert typed._native_sparse_window_ready(p, 1, 0)
+                assert typed._native_sparse_window_ready(p, 4, 0)
+                assert typed._native_sparse_window_ready(p, 5, 0)
                 assert not typed._native_sparse_window_ready(p, 1, -1)
                 assert not typed._native_sparse_window_ready(p, 9, 0)
                 p.window_mask = None
@@ -281,6 +301,8 @@ def main() -> int:
         sturb = add_header(headers, _NATIVE_STURB)
         and_op = add_header(headers, _NATIVE_AND)
         cbnz = add_header(headers, _NATIVE_CBNZ)
+        mov = add_header(headers, _NATIVE_MOV)
+        cmp = add_header(headers, _NATIVE_CMP)
         ids.append(event)
         ids.append(stur)
         ids.append(ldur)
@@ -306,6 +328,16 @@ def main() -> int:
         if _native_next_peephole_candidate(ids, headers, 0, 12) != 9:
             print(15)
             return 15
+        ids.append(mov)
+        ids.append(storeb)
+        ids.append(movz)
+        ids.append(cmp)
+        if _native_next_peephole_candidate(ids, headers, 0, 4) != 13:
+            print(21)
+            return 21
+        if _native_next_peephole_candidate(ids, headers, 0, 5) != 15:
+            print(22)
+            return 22
         # Grow both actual raw owners. Scanner must reacquire addresses.
         i: int = 0
         while i < 1024:
@@ -316,7 +348,7 @@ def main() -> int:
         ids.append(sturb)
         ids.append(and_op)
         ids.append(cbnz)
-        if _native_next_peephole_candidate(ids, headers, 13, 12) != 1037:
+        if _native_next_peephole_candidate(ids, headers, 17, 12) != 1041:
             print(16)
             return 16
         if _native_next_peephole_candidate(ids, headers, 0, 99) != -1:
