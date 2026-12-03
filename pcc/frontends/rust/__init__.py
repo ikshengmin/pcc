@@ -47,6 +47,8 @@ class RustCompilation:
     # and object; emit_object() always emits this crate, not a concatenation.
     source_crate_id: object = None
     source_dependencies: tuple = ()
+    # Trait implementation method tool lints; not a lint execution receipt.
+    function_tool_lint_attributes: tuple = ()
 
     @property
     def ir_text(self) -> str:
@@ -190,6 +192,8 @@ def _check_and_lower(parsed, *, rustc_check, source, target, overflow_checks, mo
     implementations, traits = parsed.implementations, parsed.traits
     from .inline_attributes import collect_inline_hints
     inline_hints = collect_inline_hints(functions, traits)
+    tool_lints = tuple((fn.declaration_name, fn.tool_lint_attributes) for fn in functions
+                       if fn.tool_lint_attributes)
     if rustc_check is None:
         # References are owned (stages 4-5): sema rejects explicit lifetimes
         # and receiver types, reference returns and references in aggregates,
@@ -231,7 +235,8 @@ def _check_and_lower(parsed, *, rustc_check, source, target, overflow_checks, mo
                                rustc_check.provenance) if rustc_check is not None else None),
                            crate_cfg_attributes=parsed.crate_cfg_attributes,
                            conditional_items=parsed.conditional_items,
-                           function_inline_hints=inline_hints, module_lint_attributes=scoped_lints)
+                           function_inline_hints=inline_hints, module_lint_attributes=scoped_lints,
+                           function_tool_lint_attributes=tool_lints)
 
 
 def compile_rust_crate(crate_root: str, sources, *, crate_name: str, edition: int = 2021,

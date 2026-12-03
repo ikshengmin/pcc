@@ -1053,3 +1053,58 @@ def test_owned_unit_struct_arm64_and_reference_abi():
     result = compile_source(source,target_triple='aarch64-apple-darwin')
     assert "{}" in result.ir_text.replace(" ", "")
     assert result.emit_object().startswith(b'\xcf\xfa\xed\xfe')
+
+
+
+@pytest.mark.parametrize("attributes,expected", [
+    ("#[allow(clippy::disallowed_methods)]", (("allow", ("clippy::disallowed_methods",)),)),
+    ("#[deny(clippy::foo)] #[forbid(rustdoc::bar)] #[warn(miri::foo,rustfmt::bar)]",
+     (("deny", ("clippy::foo",)), ("forbid", ("rustdoc::bar",)), ("warn", ("miri::foo","rustfmt::bar")))),
+    ("#[inline] #[allow(clippy::x)] /// doc\n #[allow(rustdoc::x)]",
+     (("allow", ("clippy::x",)), ("allow", ("rustdoc::x",)))),
+])
+def test_owned_trait_impl_tool_lints_preserve_metadata(attributes,expected):
+    template = "struct S;trait T{fn f(&self)->i64;}impl T for S{ATTR fn f(&self)->i64{42}}fn f()->i64{let s=S;s.f()}"
+    source = template.replace("ATTR",attributes)
+    result = compile_source(source)
+    baseline = compile_source(template.replace("ATTR",""))
+    assert result.ir_text == baseline.ir_text
+    assert result.emit_object() == baseline.emit_object()
+    assert len(result.function_tool_lint_attributes) == 1
+    declaration, lints = result.function_tool_lint_attributes[0]
+    assert declaration == "<S as T>::f"
+    assert tuple((lint.level,tuple(item.name for item in lint.lints)) for lint in lints) == expected
+    for lint in lints:
+        start,end = lint.source_span
+        assert source[start:end].startswith("#["+lint.level+"(")
+        assert source[end-1] == "]"
+        for item in lint.lints:
+            start,end = item.source_span
+            assert source[start:end] == item.name
+    assert not baseline.function_tool_lint_attributes
+
+
+@pytest.mark.parametrize("attributes,message", [
+    ("#[allow(dead_code)]", "only tool::lint words"),
+    ("#[allow(clippy::a,missing_docs)]", "only tool::lint words"),
+    ("#[allow(unknown::a)]", "unknown tool name"),
+    ('#[allow(clippy::x="yes")]', "only tool::lint words"),
+    ("#[allow(clippy::x::y)]", "only tool::lint words"),
+    ("#[allow()]", "requires at least one scoped lint"),
+    ("#[custom(clippy::x)]", "trait associated constants are not implemented"),
+    ('#[allow(clippy::x,reason="a")]', "only tool::lint words"),
+    ("#[allow(clippy::x(unknown))]", "only tool::lint words"),
+])
+def test_owned_trait_impl_tool_lints_do_not_admit_unowned_metadata(attributes,message):
+    source = "struct S;trait T{fn f(&self)->i64;}impl T for S{ATTR fn f(&self)->i64{42}}".replace("ATTR",attributes)
+    with pytest.raises(RustError,match=message):
+        compile_source(source)
+
+
+@pytest.mark.parametrize("source", [
+    "struct S;trait T{type Item;}impl T for S{#[allow(clippy::a)]type Item=i64;}",
+    "struct S;trait T{const N:usize;}impl T for S{#[allow(clippy::a)]const N:usize=42;}",
+])
+def test_owned_trait_impl_tool_lints_keep_associated_item_gates(source):
+    with pytest.raises(RustError,match="require a trait implementation method"):
+        compile_source(source)

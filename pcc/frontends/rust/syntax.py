@@ -374,6 +374,8 @@ class Function:
     # In a resolved module crate, a trait method's ModuleId: its signature
     # and default body resolve in the trait's module.
     scope_module: object = None
+    # Tool-specific lints are source metadata, not a PCC lint or rustc receipt.
+    tool_lint_attributes: tuple[object, ...] = ()
 
     @property
     def effective_parameter_bounds(self):
@@ -1649,16 +1651,17 @@ class Parser:
                     self.implementations.append(implementation)
                     associated_types, associated_consts = [], []
                     while not self.accept("}"):
-                        from .inline_attributes import function_attributes
                         method_start = self.pos
-                        method_cfg = ()
+                        method_cfg, method_lints = (), ()
                         if trait_name is None:
                             method_docs, method_inline, method_cfg = self.inherent_method_attributes()
                         else:
-                            method_docs, method_inline = function_attributes(self)
+                            method_docs, method_inline, method_lints = self.trait_impl_method_attributes()
                         method_snapshot = self.item_snapshot(functions) if method_cfg else None
                         visible = parse_visibility(self)
                         require_function_target(self, method_inline)
+                        if method_lints and self.token.text != 'fn':
+                            raise method_lints[0].token.error('tool lint attributes here require a trait implementation method')
                         const_method = None
                         if self.token.text == 'const' and self.tokens[self.pos + 1].text in {'fn', 'unsafe', 'extern'}:
                             const_method = self.take()
@@ -1685,6 +1688,7 @@ class Parser:
                             implementation=implementation, documentation=method_docs,
                             inline_attributes=method_inline))
                         functions[-1].const_fn = const_method is not None
+                        functions[-1].tool_lint_attributes = method_lints
                         # Parse the entire existing method grammar first. A
                         # disabled method must not reach name/sema/IR owners,
                         # but cfg does not waive unsupported or malformed syntax.
@@ -1824,6 +1828,29 @@ class Parser:
             self.item_cfg_syntax += (syntax,)
             context = self.cfg_configuration(token, 'cfg')
             cfg.append(ConfiguredItemAttribute(syntax, context, context.predicate(syntax.predicate)))
+
+    def trait_impl_method_attributes(self):
+        """Retain finite tool-scoped lint words alongside docs and inline hints.
+
+        The registered tools' lints are not run by rustc during ordinary
+        compilation. No builtin lint, cfg, arbitrary attribute or tool execution
+        is authorized by this metadata.
+        """
+        from .inline_attributes import function_attributes
+        from .attribute_metadata import scoped_tool_lint_attribute
+        docs, hints, lints = [], [], []
+        while True:
+            method_docs, method_hints = function_attributes(self)
+            docs.extend(method_docs)
+            hints.extend(method_hints)
+            position = self.pos
+            if not (self.token.text == '#' and self.tokens[position + 1].text == '['
+                    and self.tokens[position + 2].text in {'allow', 'warn', 'deny', 'forbid'}):
+                return tuple(docs), tuple(hints), tuple(lints)
+            start = self.take()
+            self.expect('[')
+            token = self.take()
+            lints.append(scoped_tool_lint_attribute(self, token, start))
 
     def cfg_configuration(self, attribute, kind):
         """The one cfg owner of this parse: owned, or an actual checked command."""

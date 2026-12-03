@@ -67,6 +67,31 @@ def crate_lint_attribute(parser, token, start):
 
 
 @dataclass(frozen=True)
+class ToolLintAttribute:
+    """Tool-specific lint metadata; PCC does not run or emulate the tool."""
+    token: object
+    level: str
+    lints: tuple[MetaItem, ...]
+    source_span: tuple[int, int]
+
+
+def scoped_tool_lint_attribute(parser, token, start):
+    """Owned finite tool-scoped lint words: no builtin lint effects."""
+    values = meta_list(parser, paths=True)
+    if not values:
+        raise token.error('tool lint attribute requires at least one scoped lint word')
+    for item in values:
+        parts = item.name.split('::')
+        if len(parts) != 2 or item.form != 'word':
+            raise item.token.error('method lint attributes support only tool::lint words; builtin lints, groups and reasons are not implemented')
+        if parts[0] not in LINT_TOOLS:
+            raise item.token.error(f'unknown tool name {parts[0]!r} found in scoped lint: {item.name!r}')
+    end = parser.expect(']')
+    return ToolLintAttribute(token, token.text, values,
+                             (offset(parser, start), offset(parser, end) + 1))
+
+
+@dataclass(frozen=True)
 class LetLintAttribute:
     """A lexical suppression on one let, not a crate-wide lint setting."""
     token: object
