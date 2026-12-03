@@ -25,7 +25,7 @@ from pcc.frontends.go.interface_values import (
 from pcc.frontends.go.managed_objects import (
     FixedByteExtent, bounded_stack_string_result, byte_backing_plan, value_plan,
 )
-from pcc.frontends.go.generics import GenericSession, TypeParameter, comparable, contains_parameter
+from pcc.frontends.go.generics import GenericSession, TypeParameter, comparable, contains_parameter, is_byte_sequence_parameter
 from pcc.frontends.go.syntax import (
     ArraySyntax, ChannelSyntax, Expr, Function, FunctionTypeSyntax, GoDiagnostic, InterfaceMethodSyntax,
     InterfaceSyntax, MapSyntax, PointerSyntax, SliceSyntax, Stmt, StructSyntax, TypeDeclaration,
@@ -247,7 +247,7 @@ def has_evaluated_call(expr):
         return False
     if expr.kind == "indirect_call" or expr.kind == "call" and expr.symbol is not None:
         return True
-    if expr.kind in ("minmax", "variadic_len", "variadic_cap"):
+    if expr.kind in ("minmax", "variadic_len", "variadic_cap", "generic_sequence_len"):
         # A nonconstant builtin invocation counts for the array len/cap
         # unevaluated-operand rule, even when its inputs are only variables.
         return True
@@ -2143,6 +2143,18 @@ class Analyzer:
                 if operand.constant is not None and not 0 <= operand.constant <= (1 << 63) - 1:
                     raise GoDiagnostic(operand.token, "slice index must be nonnegative and representable as int")
                 coerce(operand, default_type(operand.type))
+            if is_byte_sequence_parameter(base.type):
+                assert self.abstract_function, "abstract byte sequence escaped declaration checking"
+                # Only two-index slicing is valid for every member because the
+                # type set contains string. Result remains the parameter type,
+                # not a fabricated backed slice or representative string.
+                if maximum is not None:
+                    raise GoDiagnostic(maximum.token, "three-index slicing is not valid for a byte sequence constraint")
+                if (low is not None and high is not None and low.constant is not None
+                        and high.constant is not None and low.constant > high.constant):
+                    raise GoDiagnostic(expr.token, "slice indices are not in ascending order")
+                expr.kind, expr.type = "generic_sequence_slice", base.type
+                return
             if not is_string(base.type):
                 dtype = underlying(base.type)
                 if isinstance(dtype, PointerType):
@@ -2226,6 +2238,18 @@ class Analyzer:
             self.expression(base)
             self.expression(index)
             integral_constant(index)
+            if is_byte_sequence_parameter(base.type):
+                assert self.abstract_function, "abstract byte sequence escaped declaration checking"
+                if not is_integer(index.type):
+                    raise GoDiagnostic(index.token, "byte sequence index must be an integer")
+                if index.constant is not None and not 0 <= index.constant <= integer_bounds("int")[1]:
+                    raise GoDiagnostic(index.token, "constant byte sequence index must be nonnegative and representable as int")
+                coerce(index, default_type(index.type))
+                # Both members have byte elements; since one is string, this
+                # is never an addressable/assignable element in an abstract body.
+                expr.kind, expr.type = "generic_sequence_index", "uint8"
+                expr.addressable = False
+                return
             if is_string(base.type):
                 if not is_integer(index.type):
                     raise GoDiagnostic(index.token, "string index must be an integer")
@@ -2563,6 +2587,12 @@ class Analyzer:
                 if isinstance(dtype, PointerType):
                     dtype = underlying(dtype.element)
                 expr.type = "int"  # Both builtins are typed int, including constants.
+                if is_byte_sequence_parameter(arg.type):
+                    assert self.abstract_function, "abstract byte sequence escaped declaration checking"
+                    if name != "len":
+                        raise GoDiagnostic(expr.token, "cap is not permitted by the byte sequence constraint")
+                    expr.kind = "generic_sequence_len"
+                    return
                 if isinstance(dtype, SliceType):
                     if (dtype == SliceType("uintptr") and self.scalar_owner_local(arg.token.text)
                             and (name == "len" or self.managed_scalar_execution
@@ -2838,6 +2868,14 @@ class Analyzer:
                 raise GoDiagnostic(expr.token, f"invalid conversion from {arg.type} to {target}")
             expr.type = target
             expr.pointer_depth, expr.pointer_nonnull = arg.pointer_depth, arg.pointer_nonnull
+            return
+        if is_string(target) and is_byte_sequence_parameter(arg.type):
+            assert self.abstract_function, "abstract byte sequence escaped declaration checking"
+            # Conversion is legal for both exact members. This checks only
+            # source meaning; the concrete []byte path still needs its own
+            # allocation/copy and backing-storage proof. The existing generic
+            # session reanalyzes the original body before emitting an instance.
+            expr.kind, expr.type = "generic_sequence_string", target
             return
         if is_string(target) and arg.type == SliceType("uint8") and self.bounded_byte_local(arg.token.text):
             proof = self.function.bounded_byte_proof

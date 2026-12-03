@@ -140,8 +140,8 @@ def test_shadowed_import_cannot_be_used_by_intrinsic_binding():
 @pytest.mark.pcc_gate(env="PCC_GO_MATH_BITS_SOURCE_ROOT")
 def test_original_bytealg_component_constants_before_next_frontier(monkeypatch):
     """All original bytealg.go bytes, original CPU package and real owned CPU
-    source bindings. Observe sema only: the generic byte/string operations
-    and MakeNoZero still require missing semantics/ABI, not project admission.
+    source bindings. Observe sema only: admit the finite union checks, but
+    MakeNoZero still requires an owned implementation and ABI, not project admission.
     """
     from scripts import ci_go_math_bits_project as project, go_std_closure
     from pcc.frontends.go.native_cpu import cpu_bindings_from_plan
@@ -178,8 +178,9 @@ def test_original_bytealg_component_constants_before_next_frontier(monkeypatch):
     monkeypatch.setattr(Analyzer, "resolve_constant", observe)
     with pytest.raises(UnsupportedGo) as frontier:
         analyze_source_instances(instances, main_instance="main", target_triple=plan.target)
-    assert frontier.value.code == "go.unsupported.generic-boundaries", str(frontier.value)
-    assert frontier.value.filename == original_name
+    assert frontier.value.code == "go.unsupported.external-function-owner", str(frontier.value)
+    assert (frontier.value.filename, frontier.value.line, frontier.value.column) == (
+        original_name, 123, 6)
     assert observed == {name: ("uintptr", value) for name, value in {
         "offsetPPC64HasPOWER9": 67, "offsetRISCV64HasV": 65,
         "offsetLOONG64HasLSX": 64, "offsetLOONG64HasLASX": 65,
@@ -188,17 +189,34 @@ def test_original_bytealg_component_constants_before_next_frontier(monkeypatch):
     }.items()}
 
     # The complete original selected bytealg source package still fails
-    # closed. equal_native.go's unowned unsafe.Pointer import no longer masks
-    # the package's earlier blockers; index_amd64.go's init function
-    # (test_package_init) and compare_native.go's //go:linkname directive
-    # (test_linkname_link) are admitted, so the first is hashStr's union
-    # constraint T string | []byte.
+    # closed. Its exact finite union no longer masks the distinct owned
+    # implementation/ABI obligation of the bodyless MakeNoZero declaration.
+    # This does not qualify the byte slice value representation or assembly.
     instances["internal/bytealg"] = SourceInstance(
         "internal/bytealg", plan.units("internal/bytealg"),
         {"internal/cpu": "internal/cpu", "unsafe": "unsafe"},
     )
     with pytest.raises(UnsupportedGo) as whole:
         analyze_source_instances(instances, main_instance="main", target_triple=plan.target)
-    assert whole.value.code == "go.unsupported.generic-boundaries", str(whole.value)
+    assert whole.value.code == "go.unsupported.external-function-owner", str(whole.value)
     assert (whole.value.filename, whole.value.line, whole.value.column) == (
-        "src/internal/bytealg/bytealg.go", 37, 16)
+        original_name, 123, 6)
+
+    # The genuinely independent unsafe.Pointer frontier is not relaxed or
+    # hidden by the new constraint. Use the untouched upstream package that
+    # blocks the enry source closure, including its GC-live Data field.
+    unsafe_name = "src/internal/unsafeheader/unsafeheader.go"
+    unsafe_original = plan.original_files[unsafe_name]
+    assert hashlib.sha256(unsafe_original).hexdigest() == "aeb2bf9d6c18b361ef4d2830dd63675960268432a4c5dd6131a374d654094da4"
+    unsafe_instances = {
+        "main": SourceInstance("main", (("m.go", 'package main;import _ "internal/unsafeheader";func main(){}'),),
+                                {"internal/unsafeheader": "internal/unsafeheader"}),
+        "internal/unsafeheader": SourceInstance("internal/unsafeheader", ((unsafe_name, unsafe_original.decode()),),
+                                                 {"unsafe": "unsafe"}),
+        "unsafe": SourceInstance("unsafe", (), {}),
+    }
+    with pytest.raises(UnsupportedGo) as unsafe_frontier:
+        analyze_source_instances(unsafe_instances, main_instance="main", target_triple=plan.target)
+    assert unsafe_frontier.value.code == "go.unsupported.unsafe-operations"
+    assert (unsafe_frontier.value.filename, unsafe_frontier.value.line, unsafe_frontier.value.column) == (
+        unsafe_name, 13, 2)

@@ -35,14 +35,13 @@ class CallableTemplate:
     instances: dict = field(default_factory=dict)
 
     def instantiate(self, arguments, token):
-        from .generics import COMPARABLE, comparable, substitute
+        from .generics import require_constraint, substitute
 
         arguments = tuple(arguments)
         if len(arguments) != len(self.parameters):
             raise GoDiagnostic(token, 'wrong number of type arguments for '+self.name)
         for parameter, argument in zip(self.parameters, arguments):
-            if parameter.constraint is COMPARABLE and not comparable(argument):
-                raise GoDiagnostic(token, str(argument)+' does not satisfy comparable')
+            require_constraint(parameter, argument, token)
         if arguments not in self.instances:
             # The cap is graph-wide, including signatures shared by imports,
             # not 128 new objects per declaration. Reserve before substitution

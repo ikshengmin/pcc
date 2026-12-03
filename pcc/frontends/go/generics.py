@@ -27,6 +27,8 @@ class ConstraintIdentity:
 
 ANY = ConstraintIdentity('any')
 COMPARABLE = ConstraintIdentity('comparable')
+# Exact built-in types, not their underlying named-type families.
+BYTE_SEQUENCE = ConstraintIdentity('string | []byte')
 PREDECLARED_CONSTRAINTS = {'any': ANY, 'comparable': COMPARABLE}
 
 
@@ -39,6 +41,29 @@ class TypeParameter:
 
     def __str__(self):
         return self.name
+
+
+def is_byte_sequence_parameter(dtype):
+    return isinstance(dtype, TypeParameter) and dtype.constraint is BYTE_SEQUENCE
+
+
+def require_constraint(parameter, argument, token):
+    """Source identity membership shared by function and callable instances.
+
+    The finite exact union has precisely two types. A named type with the
+    same underlying representation is not a member; an alias to either is.
+    A forwarded abstract type parameter is admissible only if its complete
+    constraint proves membership independently of future instances.
+    """
+    if parameter.constraint is COMPARABLE:
+        if not comparable(argument):
+            raise GoDiagnostic(token, str(argument) + ' does not satisfy comparable')
+    elif parameter.constraint is BYTE_SEQUENCE:
+        if not (argument == 'string' or argument == SliceType('uint8')
+                or is_byte_sequence_parameter(argument)):
+            raise GoDiagnostic(token, str(argument) + ' does not satisfy string | []byte')
+    elif parameter.constraint is not ANY:
+        raise AssertionError('unowned type constraint reached generic selection')
 
 
 def contains_parameter(dtype):
@@ -233,6 +258,28 @@ class GenericSession:
 
     def resolve_constraint(self, owner, token, declared_names):
         if isinstance(token, TypeSetSyntax):
+            # This exact finite union has common operations used by the
+            # original internal/bytealg generic declarations. Do not erase
+            # arbitrary type terms, approximations or named constraints to
+            # this identity. Both built-in names must really be unshadowed.
+            terms = tuple(item.text for item in token.tokens)
+            byte_aliases = ('byte', 'uint8')
+            named = ()
+            if len(terms) == 5:
+                if terms[:4] == ('string', '|', '[', ']') and terms[4] in byte_aliases:
+                    named = (token.tokens[0], token.tokens[4])
+                elif terms[0:2] == ('[', ']') and terms[2] in byte_aliases and terms[3:] == ('|', 'string'):
+                    named = (token.tokens[2], token.tokens[4])
+            if named:
+                for name in named:
+                    if name.text in declared_names:
+                        raise GoDiagnostic(name, 'type parameter cannot be used as a constraint')
+                    if (owner.dot_imported(name, use=False) is not None or
+                            name.text in owner.types or name.text in owner.globals or
+                            name.text in owner.functions or name.text in owner.imports.get(name.filename, {})):
+                        raise UnsupportedGo(name, 'go.unsupported.generic-boundaries',
+                                            'shadowed byte sequence type requires general type-set resolution')
+                return BYTE_SEQUENCE
             raise UnsupportedGo(token.token, 'go.unsupported.generic-boundaries',
                                 'non-name constraints require general type-set resolution')
         # Type parameters are in scope throughout this signature. Do not
@@ -329,8 +376,7 @@ class GenericSession:
             if isinstance(underlying(argument), PointerType):
                 raise UnsupportedGo(function.token, 'go.unsupported.generic-boundaries',
                                     'pointer type arguments require an abstract escape/result contract')
-            if parameter.constraint is COMPARABLE and not comparable(argument):
-                raise GoDiagnostic(function.token, str(argument) + ' does not satisfy comparable')
+            require_constraint(parameter, argument, function.token)
         arguments = tuple(bindings[parameter] for parameter in parameters)
         params = [(token, substitute(dtype, bindings, token)) for token, dtype in function.params]
         result = substitute(function.result, bindings, function.token)
