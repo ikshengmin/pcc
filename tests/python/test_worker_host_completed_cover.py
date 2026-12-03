@@ -139,7 +139,8 @@ def test_retry_or_new_explicit_floor_after_calibration_cannot_lower():
     assert not cover.valid
 
 
-def _run_owned_pool_model(tmp_path, monkeypatch, *, configured=True, corrupt_index=None):
+def _run_owned_pool_model(tmp_path, monkeypatch, *, configured=True, corrupt_index=None,
+                          tasks_override=None, peaks_override=None, calibration_count=2):
     """Real pool/reader/attempt-token path with deterministic modeled exits."""
     import os
     import time
@@ -148,7 +149,7 @@ def _run_owned_pool_model(tmp_path, monkeypatch, *, configured=True, corrupt_ind
     from pcc.frontends.python import worker_process_pool as pool
     from pcc.frontends.python import worker_resource_plan as policy
 
-    tasks = _tasks()
+    tasks = _tasks() if tasks_override is None else tasks_override
     owner_path = str(tmp_path)
     for index, task in enumerate(tasks):
         task["observation_owner"] = owner_path
@@ -165,7 +166,8 @@ def _run_owned_pool_model(tmp_path, monkeypatch, *, configured=True, corrupt_ind
     outside = budget - owner - policy.RSS_HEADROOM_BYTES - AVAILABLE
     monkeypatch.setattr(workers, "_coordinator_rss_bytes", lambda: owner)
     living, polls, launch_history = {}, {}, []
-    peaks = [157753344, 124735488, 171610112, 110927872, 91156480]
+    peaks = ([157753344, 124735488, 171610112, 110927872, 91156480]
+             if peaks_override is None else peaks_override)
 
     def read_tree(path, limit, owner_pid, active, after, include_owner=False, diagnostic=None):
         assert limit == budget and include_owner
@@ -196,7 +198,7 @@ def _run_owned_pool_model(tmp_path, monkeypatch, *, configured=True, corrupt_ind
         polls[pid] += 1
         # Two largest tasks must truly retire before any lower reservation.
         # Hold later tasks for several polls, so a real peer fit is visible.
-        if index < 2 or polls[pid] >= 4:
+        if index < calibration_count or polls[pid] >= 4:
             return 0
         return pool._WORKER_RUNNING
 
@@ -237,3 +239,66 @@ def test_failed_pid_token_completed_report_cannot_authorize_lowering(tmp_path, m
     history, observations = _run_owned_pool_model(tmp_path, monkeypatch, corrupt_index=1)
     assert history == [(0, ()), (1, ())]
     assert len(observations) == 1
+
+
+def _cohort_tasks():
+    # The first shape is the exact #695 expanded source/AST fixture module.
+    # Other rows are bounded model envelopes, not current CI manifests.
+    return [_task(i, source, ast) for i, (source, ast) in enumerate((
+        (66240, 500636), (48008, 360000), (47326, 355189),
+        (28000, 245000), (17000, 145000), (13000, 110000), (5000, 30000),
+    ))]
+
+
+_COHORT_PEAKS = [183664640, 178576384, 125 * MIB, 120 * MIB,
+                 105 * MIB, 95 * MIB, 80 * MIB]
+
+
+def test_opaque_sibling_never_lowers_and_two_small_reports_recover_peers():
+    from pcc.frontends.python import worker_resource_host_cover as host_cover
+
+    tasks = _cohort_tasks()
+    assert _create(tasks) is None  # Original strict factory retained.
+    cover = CompletedSmallHostCodegenCover.create(
+        tasks, [], 9, 1024 * MIB, permit_opaque=True)
+    assert cover is not None and cover.partitioned
+    cover.record(1, tasks[1], _COHORT_PEAKS[1])
+    assert cover.choose([3, 4, 5, 6], tasks, [], 9, AVAILABLE) is None
+    cover.record(2, tasks[2], _COHORT_PEAKS[2])
+    assert cover.choose([0, 3, 4, 5, 6], tasks, [], 9, AVAILABLE) is None
+    cover.record(0, tasks[0], _COHORT_PEAKS[0])
+    demand = host_cover._cohort_forecast(cover.signatures[3])
+    assert demand < peak_reservation(_COHORT_PEAKS[0])
+    assert 2 * demand <= AVAILABLE
+    assert cover.choose([6, 3, 4, 5], tasks, [], 9, AVAILABLE) == (3, demand, False)
+    peer = host_cover._cohort_forecast(cover.signatures[4])
+    assert cover.choose([4, 5, 6], tasks, [demand], 9, AVAILABLE) == (4, peer, False)
+    assert cover.choose([5, 6], tasks, [demand, demand], 9, AVAILABLE) is None
+    # A real small member that exceeds its new forecast permanently revokes
+    # the cohort fallback, even though it still fits the older broad prior.
+    cover.record(3, tasks[3], 183664640)
+    assert cover.choose([4, 5, 6], tasks, [], 9, AVAILABLE) is None
+
+
+@pytest.mark.parametrize("key,value", (
+    ("retry_calibration", True), ("source_identity", "broken"), ("estimate_bytes", MIB),
+))
+def test_opaque_cohort_still_revokes_changed_identity_or_explicit_floor(key, value):
+    tasks = _cohort_tasks()
+    cover = CompletedSmallHostCodegenCover.create(
+        tasks, [], 9, 1024 * MIB, permit_opaque=True)
+    for index in range(3):
+        cover.record(index, tasks[index], _COHORT_PEAKS[index])
+    tasks[3][key] = value
+    assert cover.choose([3, 4, 5, 6], tasks, [], 9, AVAILABLE) is None
+    assert not cover.valid
+
+
+def test_guarded_pool_opaque_sibling_still_requires_two_verified_small_completions(tmp_path, monkeypatch):
+    history, _ = _run_owned_pool_model(
+        tmp_path, monkeypatch, tasks_override=_cohort_tasks(),
+        peaks_override=_COHORT_PEAKS, calibration_count=3,
+    )
+    assert history[:4] == [(0, ()), (1, ()), (2, ()), (3, ())]
+    assert history[4] == (4, (3,)), history
+    assert {index for index, _ in history} == set(range(7))

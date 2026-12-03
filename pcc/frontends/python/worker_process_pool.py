@@ -361,7 +361,7 @@ def run_resource_worker_processes(commands, tasks, width, tree_budget,
                     from pcc.frontends.python.worker_resource_host_cover import CompletedSmallHostCodegenCover
 
                     host_completed_cover = CompletedSmallHostCodegenCover.create(
-                        tasks, observations, width, tree_budget,
+                        tasks, observations, width, tree_budget, permit_opaque=True,
                     )
     owner_pid = os.getpid()
     pending, bands = resource_task_order(
