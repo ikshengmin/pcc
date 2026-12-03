@@ -27,7 +27,7 @@ from .self_backend_aarch64_fragments import (
 )
 from .self_backend_value_arena import CompilerInt2, CompilerInt4, CompilerIntArena, CompilerRecordSpanArena
 from .self_backend_aarch64_typed_pass_context import _exact_host_headers
-from .self_backend_aarch64_window_mask import NecessaryWindowMask, ZERO_TEST, CSET_BRANCH, SIGN_LOAD
+from .self_backend_aarch64_window_mask import NecessaryWindowMask, ZERO_TEST, CSET_BRANCH, SIGN_LOAD, TLV_CALL
 
 _RENAMEABLE = frozenset((
     "add", "adds", "sub", "subs", "adrp", "orr", "orn", "and", "ands",
@@ -182,6 +182,112 @@ _NATIVE_CSET = sem.semantic_opcode_id("cset")
 _NATIVE_AND = sem.semantic_opcode_id("and")
 _NATIVE_CBZ = sem.semantic_opcode_id("cbz")
 _NATIVE_CBNZ = sem.semantic_opcode_id("cbnz")
+_NATIVE_FCMP = sem.semantic_opcode_id("fcmp")
+_NATIVE_LDR = sem.semantic_opcode_id("ldr")
+_NATIVE_SXTW = sem.semantic_opcode_id("sxtw")
+_NATIVE_ADRP = sem.semantic_opcode_id("adrp")
+_NATIVE_BLR = sem.semantic_opcode_id("blr")
+_NATIVE_OPCODE_LIMIT = len(sem.OPCODE_NAMES)
+_NATIVE_FORM_CANONICAL = sem.FORM_CANONICAL
+
+
+def _native_initial_window_ready(fragments, semantics, ids, mask: NecessaryWindowMask,
+                                 record_count: int) -> bool:
+    # Complete producer validation happens before the first pass. Restrict
+    # scalar replay to the same exact append-only owner and an unobserved
+    # private mask. Public/debug/custom phase observers keep the dense path.
+    return (type(mask) is NecessaryWindowMask and mask.valid and not mask.ready
+            and not mask.dirty and mask.possible == 0
+            and mask.prior1 == -1 and mask.prior2 == -1 and mask.prior3 == -1
+            and type(fragments) is AArch64EmissionFragments
+            and semantics is fragments.semantics
+            and type(semantics) is sem.AArch64InstructionSemantics
+            and not semantics.closed and not semantics.verify_each
+            and semantics.complete_records == record_count
+            and semantics.complete_symbols == len(fragments.symbol_names)
+            and type(ids) is CompilerIntArena and ids._address != 0
+            and type(fragments.records) is CompilerIntArena
+            and type(semantics.headers) is CompilerIntArena
+            and type(semantics.tokens) is CompilerIntArena)
+
+
+def _native_initial_window_state(ids: CompilerIntArena, records: CompilerIntArena,
+                                  headers: CompilerIntArena, tokens: CompilerIntArena) -> CompilerInt4:
+    """Transactional scalar validation and the exact initial window summary.
+
+    No mask object is touched. A denied scan returns a negative first field;
+    the original validation loop then runs from its original position with
+    its exact errors and revocation order. The complete-owner proof still
+    covers token content/symbol validation; these are precisely the live ID
+    and require_header form/span checks repeated by the first _Pass with
+    verify_each disabled. Raw addresses never escape or outlive this scan.
+    """
+    n: int = ids._length
+    record_words: int = records._length
+    header_words: int = headers._length
+    token_words: int = tokens._length
+    if (n < 0 or n > ids._capacity or n > 0x0FFFFFFFFFFFFFFF
+            or record_words < 0 or record_words > records._capacity
+            or record_words > 0x0FFFFFFFFFFFFFFF or record_words % 4
+            or header_words != record_words or header_words > headers._capacity
+            or token_words < 0 or token_words > tokens._capacity or token_words % 4
+            or ids._closed or records._closed or headers._closed or tokens._closed
+            or ids._address == 0 or records._address == 0 or headers._address == 0):
+        return CompilerInt4(-1, -1, -1, -1)
+    count: int = record_words // 4
+    token_count: int = token_words // 4
+    id_base = int_to_ptr(ids._address)
+    record_base = int_to_ptr(records._address)
+    header_base = int_to_ptr(headers._address)
+    possible: int = 0
+    a: int = -1
+    b: int = -1
+    c: int = -1
+    index: int = 0
+    while index < n:
+        rid: int = load_i64(id_base, index * 8)
+        if rid < 0 or rid >= count:
+            return CompilerInt4(-1, -1, -1, -1)
+        offset: int = rid * 32
+        family: int = load_i64(record_base, offset + 8)
+        code: int = 0
+        if family >= 0:
+            code = load_i64(header_base, offset)
+            form: int = load_i64(header_base, offset + 8)
+            first: int = load_i64(header_base, offset + 16)
+            length: int = load_i64(header_base, offset + 24)
+            if (code <= 0 or code >= _NATIVE_OPCODE_LIMIT or form != _NATIVE_FORM_CANONICAL
+                    or first < 0 or first > token_count
+                    or length < 0 or length > token_count - first):
+                return CompilerInt4(-1, -1, -1, -1)
+        elif (family != EMISSION_RECORD_LABEL and family != EMISSION_RECORD_EMPTY
+                and family != EMISSION_RECORD_DIRECTIVE and family != EMISSION_RECORD_MEMORY_PAIR_BARRIER):
+            # The original loop owns this revocation (and any later error).
+            return CompilerInt4(-1, -1, -1, -1)
+        else:
+            # require_complete certified empty event provenance. Deny raw
+            # authority if that certificate and the columns disagree.
+            if (load_i64(header_base, offset) != 0
+                    or load_i64(header_base, offset + 8) != 0
+                    or load_i64(header_base, offset + 16) != 0
+                    or load_i64(header_base, offset + 24) != 0):
+                return CompilerInt4(-1, -1, -1, -1)
+        # Exact NecessaryWindowMask.observe semantics, but scalar locals and
+        # one aggregate publication instead of a managed call per record.
+        if code == _NATIVE_CBZ or code == _NATIVE_CBNZ:
+            if a == _NATIVE_MOVZ:
+                possible |= ZERO_TEST
+            if a == _NATIVE_STURB and b == _NATIVE_CSET and (c == _NATIVE_CMP or c == _NATIVE_FCMP):
+                possible |= CSET_BRANCH
+        elif code == _NATIVE_SXTW and (a == _NATIVE_LDR or a == _NATIVE_LDUR):
+            possible |= SIGN_LOAD
+        elif code == _NATIVE_BLR and a == _NATIVE_LDR and b == _NATIVE_ADD and c == _NATIVE_ADRP:
+            possible |= TLV_CALL
+        c = b
+        b = a
+        a = code
+        index += 1
+    return CompilerInt4(possible, a, b, c)
 
 
 def _native_sparse_window_ready(p, mode: int, retained_start: int) -> bool:
@@ -556,6 +662,17 @@ class _Pass:
                 # require_complete already validated every record's header
                 # (the typed passes start with it); only the IDs remain.
                 if min(self.ids._values) >= 0 and max(self.ids._values) < record_count:
+                    index = len(self.ids)
+            if (capture_native and window_mask is not None
+                    and _native_initial_window_ready(fragments, semantics, self.ids, window_mask, record_count)):
+                initial: CompilerInt4 = _native_initial_window_state(
+                    self.ids, records, semantics.headers, semantics.tokens,
+                )
+                if initial.first >= 0:
+                    window_mask.possible = initial.first
+                    window_mask.prior1 = initial.second
+                    window_mask.prior2 = initial.third
+                    window_mask.prior3 = initial.fourth
                     index = len(self.ids)
             while index < len(self.ids):
                 record_id = self.ids.get_unchecked(index)

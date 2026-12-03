@@ -306,7 +306,7 @@ def _native_raw_helper_source():
     lines = source.splitlines()
     body = []
     for node in ast.parse(source).body:
-        take = isinstance(node, ast.FunctionDef) and node.name in ("_native_next_peephole_candidate", "_native_next_peephole_label", "_native_next_scratch_move")
+        take = isinstance(node, ast.FunctionDef) and node.name in ("_native_next_peephole_candidate", "_native_next_peephole_label", "_native_next_scratch_move", "_native_initial_window_state")
         if isinstance(node, ast.Assign):
             take = any(isinstance(t, ast.Name) and t.id.startswith("_NATIVE_")
                        for t in node.targets)
@@ -315,9 +315,16 @@ def _native_raw_helper_source():
     return '''from __future__ import annotations
 import sys
 from pcc.backend import self_backend_aarch64_semantics as sem
-from pcc.backend.self_backend_value_arena import CompilerIntArena
+from pcc.backend.self_backend_value_arena import CompilerIntArena, CompilerInt4
 from pcc.unsafe import int_to_ptr, load_i64
 EMISSION_RECORD_LABEL = -1
+EMISSION_RECORD_MEMORY_PAIR_BARRIER = -2
+EMISSION_RECORD_EMPTY = -3
+EMISSION_RECORD_DIRECTIVE = -4
+ZERO_TEST = 1
+CSET_BRANCH = 2
+SIGN_LOAD = 4
+TLV_CALL = 8
 ''' + "\n\n".join(body) + '''
 
 
@@ -458,6 +465,32 @@ def main() -> int:
                 return 28
         finally:
             records.close()
+        initial_records = CompilerIntArena()
+        initial_tokens = CompilerIntArena()
+        try:
+            ids.clear()
+            headers.clear()
+            codes: list[int] = [_NATIVE_MOVZ, _NATIVE_CBZ,
+                _NATIVE_CMP, _NATIVE_CSET, _NATIVE_STURB, _NATIVE_CBNZ,
+                _NATIVE_LDR, _NATIVE_SXTW,
+                _NATIVE_ADRP, _NATIVE_ADD, _NATIVE_LDR, _NATIVE_BLR]
+            j: int = 0
+            while j < len(codes):
+                ids.append(j)
+                initial_records.append4(0, 1, 0, -1)
+                headers.append4(codes[j], _NATIVE_FORM_CANONICAL, 0, 0)
+                j += 1
+            state: CompilerInt4 = _native_initial_window_state(ids, initial_records, headers, initial_tokens)
+            if (state.first != 15 or state.second != _NATIVE_BLR
+                    or state.third != _NATIVE_LDR or state.fourth != _NATIVE_ADD):
+                return 30
+            headers.set_unchecked(1, 0)
+            state = _native_initial_window_state(ids, initial_records, headers, initial_tokens)
+            if state.first != -1:
+                return 31
+        finally:
+            initial_tokens.close()
+            initial_records.close()
         print(42)
         return 0
     finally:
@@ -739,5 +772,174 @@ def test_public_mode9_keeps_dense_callback_observation(monkeypatch):
         assert oracle._ids(f, span) == original
         assert len(oracle._ids(f, result)) < len(original)
         assert calls == original
+    finally:
+        f.close()
+
+
+class _RawInitialModel(_RawModel):
+    def __init__(self, names, live_ids=None):
+        words = []
+        recordings = []
+        source = list(names)
+        for name in source:
+            if name == "event":
+                recordings.extend((0, typed.EMISSION_RECORD_EMPTY, 0, -1))
+                words.extend((0, 0, 0, 0))
+            else:
+                recordings.extend((0, 1, 0, -1))
+                words.extend((_op(name), sem.FORM_CANONICAL, 0, 1))
+        super().__init__(list(range(len(source))) if live_ids is None else live_ids, words)
+        self.buffers[300] = recordings
+        self.buffers[400] = [sem.TOKEN_REGISTER, 0, 0, 0]
+        self.records = self._arena(300)
+        self.tokens = self._arena(400)
+
+    def state(self):
+        r = typed._native_initial_window_state(self.ids, self.records, self.headers, self.tokens)
+        return (r.first, r.second, r.third, r.fourth)
+
+
+@pytest.mark.parametrize("alphabet,width", [
+    (("event", "movz", "cbz", "cbnz"), 3),
+    (("event", "cmp", "cset", "sturb", "cbnz"), 4),
+    (("event", "fcmp", "cset", "sturb", "cbz"), 4),
+    (("event", "ldr", "ldur", "sxtw"), 3),
+    (("event", "adrp", "add", "ldr", "blr"), 4),
+])
+def test_native_initial_window_state_exact_order_and_mask(monkeypatch, alphabet, width):
+    for seq in product(alphabet, repeat=width):
+        # Reverse creation order, duplicate some live IDs and include
+        # event gaps. This is ordered live input, not arena append order.
+        names = tuple(reversed(seq))
+        order = list(reversed(range(width))) + [width - 1]
+        model = _RawInitialModel(names, order)
+        model.bind(monkeypatch)
+        expected = NecessaryWindowMask()
+        for i in order:
+            expected.observe_initial(_op(names[i]))
+        assert model.state() == (expected.possible, expected.prior1,
+                                 expected.prior2, expected.prior3), (seq, order)
+
+
+@pytest.mark.parametrize("kind", ("bad_id", "negative_id", "record_truncated",
+    "header_truncated", "token_truncated", "bad_opcode", "unproven_opcode", "bad_form",
+    "negative_first", "negative_length", "past_end", "overflow_length",
+    "bad_event", "event_header", "closed", "capacity", "address"))
+def test_native_initial_window_state_denies_malformed_transactionally(monkeypatch, kind):
+    model = _RawInitialModel(("movz", "cbz", "event", "nop"))
+    if kind == "bad_id":
+        model.buffers[100][-1] = 4
+    elif kind == "negative_id":
+        model.buffers[100][-1] = -1
+    elif kind == "record_truncated":
+        model.records._length -= 1
+    elif kind == "header_truncated":
+        model.headers._length -= 1
+    elif kind == "token_truncated":
+        model.tokens._length -= 1
+    elif kind == "bad_opcode":
+        model.buffers[200][12] = len(sem.OPCODE_NAMES)
+    elif kind == "unproven_opcode":
+        model.buffers[200][12] = 0
+    elif kind == "bad_form":
+        model.buffers[200][13] = 0
+    elif kind == "negative_first":
+        model.buffers[200][14] = -1
+    elif kind == "negative_length":
+        model.buffers[200][15] = -1
+    elif kind == "past_end":
+        model.buffers[200][14] = 2
+    elif kind == "overflow_length":
+        model.buffers[200][14] = 1
+        model.buffers[200][15] = 0x7FFFFFFFFFFFFFFF
+    elif kind == "bad_event":
+        model.buffers[300][9] = -99
+    elif kind == "event_header":
+        model.buffers[200][8] = _op("movz")
+    elif kind == "closed":
+        model.tokens._closed = True
+    elif kind == "capacity":
+        model.headers._capacity = 0
+    elif kind == "address":
+        model.records._address = 0
+    model.bind(monkeypatch)
+    # A denied late scan must not publish an earlier positive ZERO_TEST bit.
+    assert model.state() == (-1, -1, -1, -1)
+
+
+def test_native_initial_window_gate_requires_private_complete_owner():
+    f, s, span, _ = oracle._fixture([oracle.I("nop")], owned=True)
+    try:
+        s.require_complete(f.records, len(f.symbol_names))
+        mask = NecessaryWindowMask()
+        ids = CompilerIntArena()
+        try:
+            f.copy_record_ids(span, ids)
+            count = len(f.records) // 4
+            assert not typed._native_initial_window_ready(f, s, ids, mask, count)
+            ids._address = 1  # storage admission model only; never dereference
+            try:
+                assert typed._native_initial_window_ready(f, s, ids, mask, count)
+                assert not typed._native_initial_window_ready(f, s, ids, mask, count+1)
+                s.complete_symbols += 1
+                assert not typed._native_initial_window_ready(f, s, ids, mask, count)
+                s.complete_symbols -= 1
+                s.verify_each = True
+                assert not typed._native_initial_window_ready(f, s, ids, mask, count)
+                s.verify_each = False
+                mask.prior1 = 0
+                assert not typed._native_initial_window_ready(f, s, ids, mask, count)
+                mask.prior1 = -1
+                mask.dirty.append(0)
+                assert not typed._native_initial_window_ready(f, s, ids, mask, count)
+                mask.dirty.clear()
+                mask.finish_initial()
+                assert not typed._native_initial_window_ready(f, s, ids, mask, count)
+                mask.revoke()
+                assert not typed._native_initial_window_ready(f, s, ids, mask, count)
+            finally:
+                ids._address = 0
+        finally:
+            ids.close()
+    finally:
+        f.close()
+
+
+@pytest.mark.parametrize("malformed", ("form", "token_symbol", "event_header"))
+def test_initial_full_producer_validation_precedes_private_scalar_scan(monkeypatch, malformed):
+    f, s, span, _ = oracle._fixture(["L_here:", oracle.I("b", oracle.S("L_here"))], owned=True)
+    try:
+        # Corrupt actual producer provenance before its require_complete.
+        if malformed == "form":
+            s.headers.set_unchecked(5, 0)
+        elif malformed == "token_symbol":
+            s.tokens.set_unchecked(1, len(f.symbol_names))
+        else:
+            s.headers.set_unchecked(0, _op("movz"))
+        def denied(*args):
+            raise AssertionError("full producer validation must happen first")
+        monkeypatch.setattr(typed, "_native_initial_window_state", denied)
+        with pytest.raises(oracle.enc.EncodeError):
+            typed._run_aarch64_typed_peepholes(f, s, span, window_mask=NecessaryWindowMask())
+    finally:
+        f.close()
+
+
+def test_public_initial_validation_retains_header_observer(monkeypatch):
+    f, s, span, _ = oracle._fixture([oracle.I("nop"), oracle.I("nop")], owned=True)
+    try:
+        calls = []
+        require = sem.AArch64InstructionSemantics.require_header
+        def seen(self, rid):
+            calls.append(rid)
+            return require(self, rid)
+        def denied(*args):
+            raise AssertionError("public validation must not use private scalar scan")
+        monkeypatch.setattr(sem.AArch64InstructionSemantics, "require_header", seen)
+        monkeypatch.setattr(typed, "_native_initial_window_state", denied)
+        ids = oracle._ids(f, span)
+        result = typed.forward_adjacent_stack_store_load(f, s, span)
+        assert oracle._ids(f, result) == ids
+        assert calls[:len(ids)] == ids
     finally:
         f.close()
