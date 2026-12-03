@@ -521,7 +521,7 @@ def _binding_cstrings(section, value):
             if len(values) == 1 and re.fullmatch(pattern, values[0])}
 
 
-def _static_method_signature_descriptors(section, argument_names=('self', 'intrinsic', 'expr')):
+def _static_method_signature_descriptors(section, argument_names=('self', 'intrinsic', 'expr'), *, projected=False):
     """Exact no-default signatures of the admitted unsafe methods."""
     globals_by_name = {}
     for match in _GLOBAL.finditer(section):
@@ -532,6 +532,13 @@ def _static_method_signature_descriptors(section, argument_names=('self', 'intri
     tag = count * 2 + 1
     words = (4, 11, '__pcc_func_signature_v1__', 4, tag, *argument_names,
              4, tag, *((1,) * count), 4, tag, *((12,) * count), 4, tag, *((10,) * count))
+    legacy_words = words
+    if projected:
+        tail_count = count - 1
+        tail_tag = tail_count * 2 + 1
+        words = (4, 13, *words[2:], 4, 11, '__pcc_func_signature_v1__',
+                 4, tail_tag, *argument_names[1:], 4, tail_tag, *((1,) * tail_count),
+                 4, tail_tag, *((12,) * tail_count), 4, tail_tag, *((10,) * tail_count))
     literals = {value: _signature_string_objects(globals_by_name, value)
                 for value in words if isinstance(value, str)}
     descriptors = set()
@@ -555,6 +562,15 @@ def _static_method_signature_descriptors(section, argument_names=('self', 'intri
                 valid = bool(leaf and next(iter(_tokens(leaf[1]))) in literals[expected])
             if not valid:
                 break
+        if valid and projected:
+            # Projection must share the exact object leaves of the original,
+            # not merely equal strings. Every vector drops only its receiver.
+            start = len(legacy_words)
+            valid = cells[start + 2] == cells[2]
+            for part in range(4):
+                original = 3 + part * (count + 2)
+                tail = start + 3 + part * (count + 1)
+                valid = valid and cells[tail + 2:tail + count + 1] == cells[original + 3:original + count + 2]
         if valid:
             descriptors.add(name)
     return descriptors
@@ -572,8 +588,11 @@ def _require_method_class_binding(section, initializer_body, symbol):
     """Prove this real unsafe method's callable, signature and class owner."""
     assert symbol in (MUTATION_METHOD, DISPATCH_METHOD, _POINTER_ARGUMENT_METHOD, _PLATFORM_TEXT_METHOD)
     short_signature = symbol in (_POINTER_ARGUMENT_METHOD, _PLATFORM_TEXT_METHOD)
-    descriptor_type = ('[19 x ptr]' if symbol == _POINTER_ARGUMENT_METHOD else
-                       '[15 x ptr]' if symbol == _PLATFORM_TEXT_METHOD else '[23 x ptr]')
+    argument_names = (('self', 'expr') if symbol == _POINTER_ARGUMENT_METHOD else
+                      ('self',) if symbol == _PLATFORM_TEXT_METHOD else ('self', 'intrinsic', 'expr'))
+    count = len(argument_names)
+    descriptor_type = f'[{11 + 4 * count} x ptr]'
+    projected_type = f'[{18 + 8 * count} x ptr]'
     flow = _Flow(initializer_body, exact_addresses=True)
     assignments = {}
     for line in initializer_body.splitlines():
@@ -605,9 +624,8 @@ def _require_method_class_binding(section, initializer_body, symbol):
                          and operands[1] == 'i64 0' and flow.reaches(operands[2], magic)
                          for _value, setter, operands, _ in flow.calls)}
     signatures |= _static_method_signatures(section, flow, assignments)
-    descriptors = _static_method_signature_descriptors(
-        section, ('self', 'expr') if symbol == _POINTER_ARGUMENT_METHOD else
-        ('self',) if symbol == _PLATFORM_TEXT_METHOD else ('self', 'intrinsic', 'expr'))
+    descriptors = _static_method_signature_descriptors(section, argument_names)
+    projected = _static_method_signature_descriptors(section, argument_names, projected=True)
     modules = {value: _binding_cstrings(section, value) for value in (_UNSAFE, '__main__')}
     qualname = 'UnsafeIntrinsicMixin.' + method_name
     qualnames = _binding_cstrings(section, qualname)
@@ -629,7 +647,8 @@ def _require_method_class_binding(section, initializer_body, symbol):
                     or args[5] != 'ptr null' or args[7] != 'ptr null'
                     or args[6] != 'i64 0'
                     or not re.fullmatch(r'ptr\s+[@%](?:"[^"]+"|[\w.$]+)', args[8])
-                    or _exact_address(args[2], assignments, descriptors, descriptor_type) is None
+                    or (_exact_address(args[2], assignments, descriptors, descriptor_type) is None
+                        and _exact_address(args[2], assignments, projected, projected_type) is None)
                     or not any(_exact_address(args[3], assignments, literals,
                                               '[' + str(len(value) + 1) + ' x i8]') is not None
                                for value, literals in modules.items())

@@ -1593,7 +1593,25 @@ def _check_real_three_argument_method_bindings_use_both_signature_representation
     # statement runs; closure dependencies run it in module-top instead.
     initializer = 'main'
     body = oracle._definition(section, initializer).group('body')
-    assert bool(re.search(r'@"?\.pcc\.static\.agg\.func\.sig\.\d+"? = internal constant \[23 x ptr\]', section)) == static
+    assert bool(re.search(r'@"?\.pcc\.static\.agg\.func\.sig\.\d+"? = internal constant \[42 x ptr\]', section)) == static
+    if static:
+        # Independently reject a well-formed but incorrect receiver-elided
+        # projection, even when the original five fields remain intact.
+        descriptors = oracle._static_method_signature_descriptors(section, projected=True)
+        assert descriptors
+        for name in descriptors:
+            match = next(m for m in oracle._GLOBAL.finditer(section)
+                         if '@' + m['symbol'].strip('"') == name)
+            cells = oracle._arguments(re.fullmatch(r'internal\s+constant\s+\[42 x ptr\]\s+\[(.*)\]', match['value'])[1])
+            for index, replacement in ((24, 'ptr inttoptr (i64 9 to ptr)'),
+                                       (28, cells[5]), (34, 'ptr inttoptr (i64 3 to ptr)'),
+                                       (41, 'ptr null')):
+                damaged = cells.copy()
+                damaged[index] = replacement
+                assert damaged != cells
+                corrupt = section.replace(match[0], match[0].replace(match['value'],
+                    'internal constant [42 x ptr] [' + ', '.join(damaged) + ']'), 1)
+                assert name not in oracle._static_method_signature_descriptors(corrupt, projected=True)
     flow = oracle._Flow(body)
     constructors = [callee for _, callee, _, _ in flow.calls
                     if callee in ('py_func_new_static_def', 'py_func_new_signature_slots')]
