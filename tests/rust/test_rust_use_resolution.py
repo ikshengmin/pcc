@@ -874,7 +874,7 @@ def test_owned_standard_enum_local_names_win_separately():
     ("fn f(x:i64)->i64{match x{None=>0,_=>1}}","does not match the scrutinee"),
     ("fn f(x:Option<i64>){let None=x;}","refutable"),
     ("fn f(x:Option<i64>){let mut None=x;}","refutable"),
-    ("fn f(x:Option<&i64>){}","reference"),
+    ("fn f(x:Option<&mut i64>){}","single shared success region"),
     ("fn f<T:?Sized>(x:Option<T>){}","Sized"),
     ("struct Option<T>{x:T} fn f()->Option<i64>{Some(42)}","type mismatch"),
     ("fn f()->i32{None::<i32> as i32}","enum with payload fields"),
@@ -920,3 +920,89 @@ def test_owned_standard_enum_exact_canonical_variant_tags():
     emitted("fn f()->Option<i64>{Some(42)}",1)
     emitted("fn f()->Result<i64,u8>{Ok(42)}",0)
     emitted("fn f()->Result<i64,u8>{Err(7u8)}",1)
+
+
+
+@pytest.mark.parametrize("source", [
+    "fn get(x:&i64)->Option<&i64>{Some(x)} fn f()->i64{let x=42;match get(&x){Some(r)=>*r,None=>0}}",
+    "fn f<'a>(x:&'a i64)->Result<Option<&'a i64>,u8>{Ok(Some(x))}",
+    "fn f<'a>(x:&'a i64)->Option<&'a i64>{let y=Some(x);y}",
+    "fn pick<'a>(x:&'a i64,y:&'a i64,c:bool)->Option<&'a i64>{if c{Some(x)}else{Some(y)}}",
+    "fn f(x:&i64)->Option<&i64>{Some(x).clone()}",
+    "fn f(x:&i64)->Option<&i64>{let y=Some(x);Some(y?)}",
+    "fn f(x:&i64)->Result<Option<&i64>,u8>{let y=Ok::<Option<&i64>,u8>(Some(x));Ok(y?)}",
+    "fn g(x:&i64)->Result<Option<&i64>,u8>{Ok(Some(x))} fn f(x:&i64)->Result<i64,u8>{match g(x)?{Some(r)=>Ok(*r),None=>Ok(0)}}",
+    "fn step()->Result<(),u8>{Ok(())} fn f(x:&i64)->Result<Option<&i64>,u8>{step()?;Ok(Some(x))}",
+    "fn f(x:&i64)->Option<&i64>{None}",
+    "fn f()->Option<&'static i64>{None}",
+    "fn f<'a>(x:&'a i64)->Option<&'a i64>{Some(x)} fn g<'b>(x:&'b i64)->Option<&'b i64>{Some(x)}",
+    "fn f()->i64{let mut x=1;let r=Some(&x);let _=r;x=42;x}",
+    "fn f(x:Option<&i64>)->i64{match x{Some(r)=>*r,None=>0}}",
+    "fn f(x:Result<Option<&i64>,u8>)->i64{match x{Ok(Some(r))=>*r,_=>0}}",
+    "fn f<'a>(x:Option<&'a i64>)->Option<&'a i64>{match x{Some(r)=>Some(r),None=>None}}",
+    "fn g(x:Option<&i64>)->Option<&i64>{x} fn f(x:&i64)->Option<&i64>{g(Some(x))}",
+    "fn f(x:&str)->Option<&str>{Some(x)}",
+    "fn f()->Option<i64>{let mut x=1;let r=Some(&x)?;let y=*r;x=2;Some(y)}",
+    "fn f(x:&i64)->Option<&i64>{let mut y=None;y=Some(x);y}",
+])
+def test_owned_borrowed_sum_single_shared_success_region(source):
+    result=compile_source(source)
+    assert result.emit_object().startswith(b'\x7fELF')
+
+
+@pytest.mark.parametrize("source,message", [
+    ("fn bad()->Option<&'static i64>{let x=1;Some(&x)}","cannot return a reference"),
+    ("fn bad<'a>(x:&'a i64)->Option<&'a i64>{let y=2;Some(&y).clone()}","cannot return a reference"),
+    ("fn bad<'a,'b>(x:&'a i64,y:&'b i64)->Option<&'a i64>{Some(y)}","lifetime"),
+    ("fn bad(x:&i64,y:&i64)->Option<&i64>{Some(x)}","missing lifetime specifier"),
+    ("fn bad(){let mut x=1;let o=Some(&x);x=2;match o{Some(r)=>*r,_=>0};}","borrow"),
+    ("fn bad()->Option<&'static i64>{let x=1;let r=Some(&x)?;Some(r)}","cannot return a reference"),
+    ("fn f(x:Result<i64,&i64>){}","single shared success region"),
+    ("fn f(x:Option<&mut i64>){}","single shared success region"),
+    ("fn f(x:Result<&i64,&i64>){}","single shared success region"),
+    ("struct W<'a>{x:&'a i64} fn f(x:Option<&W>){}","single shared success region"),
+    ("struct W<'a>{x:Option<&'a i64>}","single shared success region"),
+    ("fn f(x:&i64){let a=[Some(x)];}","single shared success region"),
+    ("fn f(x:&i64){let a=(Some(x),42); }","aggregate reference storage"),
+    ("fn f(x:Option<(i64,&i64)>){}","single shared success region"),
+    ("fn f(x:&Option<&i64>){}","single shared success region"),
+    ("fn bad(x:&i64)->Option<&'missing i64>{Some(x)}","undeclared lifetime"),
+    ("fn bad(x:Option<&i64>)->Option<&i64>{let y:Option<&'static i64>=x;y}","explicit borrowed enum payload lifetimes"),
+    ("fn bad<'a>(x:&'a i64){let y=Some::<&'a i64>(x);}","explicit borrowed enum payload lifetimes"),
+    ("fn bad<'a>(x:Option<&'a i64>)->i64{match x{Option::<&'a i64>::Some(r)=>*r,_=>0}}","explicit borrowed enum payload lifetimes"),
+    ("fn bad(x:&i64)->Option<&'static i64>{Some(x)}","lifetime"),
+    ("fn get(x:&i64)->Option<&i64>{Some(x)} fn bad()->Option<&'static i64>{let x=1;get(&x)}","cannot return a reference"),
+    ("fn bad()->Option<&'static i64>{let x=1;let a=Some(&x);match a{Some(r)=>Some(r),None=>None}}","cannot return a reference"),
+    ("fn bad()->Option<i64>{let mut x=1;let r=Some(&x)?;x=2;Some(*r)}","borrow"),
+    ("fn bad(){let mut x=1;let o=Some(&x).clone();x=2;match o{Some(r)=>*r,_=>0};}","borrow"),
+])
+def test_owned_borrowed_sum_keeps_escape_and_multiple_slot_gates(source,message):
+    with pytest.raises(RustError,match=message):
+        compile_source(source)
+
+
+def test_owned_borrowed_sum_associated_projection_default():
+    source="""
+      trait It {
+        type Item: ?Sized;
+        type Error;
+        fn advance(&mut self)->Result<(),Self::Error>;
+        fn get(&self)->Option<&Self::Item>;
+        fn next(&mut self)->Result<Option<&Self::Item>,Self::Error>{
+          self.advance()?;
+          Ok((*self).get())
+        }
+      }
+      struct Counter{value:i64}
+      impl It for Counter {
+        type Item=i64;
+        type Error=u8;
+        fn advance(&mut self)->Result<(),Self::Error>{self.value+=1;Ok(())}
+        fn get(&self)->Option<&Self::Item>{Some(&self.value)}
+      }
+      fn f()->i64{let mut c=Counter{value:41};match c.next(){Ok(Some(r))=>*r,_=>0}}
+    """
+    result=compile_source(source)
+    assert result.emit_object().startswith(b'\x7fELF')
+    arm=compile_source(source,target_triple='aarch64-apple-darwin')
+    assert arm.emit_object().startswith(b'\xcf\xfa\xed\xfe')

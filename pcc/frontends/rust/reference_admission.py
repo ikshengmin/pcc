@@ -111,16 +111,19 @@ def has_regions(ty, checker) -> bool:
     if isinstance(ty, FixedArrayType):
         return has_regions(ty.element, checker)
     if isinstance(ty, TypeApplication):
-        return any(has_regions(item, checker) for item in ty.arguments)
+        declaration = checker.generics.definitions.get(ty.name)
+        return (bool(declaration is not None and declaration.lifetime_parameters)
+                or any(has_regions(item, checker) for item in ty.arguments))
     declaration = checker.generics.definitions.get(ty) if isinstance(ty, str) else None
     return declaration is not None and bool(declaration.lifetime_parameters)
 
 
 def reject_unowned_reference_shapes(checker):
     """Fail closed after sema: owned loans (stages 4-6) cover references in
-    bodies, parameters and top-level results, never in aggregate storage, even
-    if a semantic transformation synthesized one."""
-    from .regions import slot_count
+    bodies, parameters and results, including the canonical one-slot shared
+    success sum. Other aggregate storage stays fail closed, even if a
+    semantic transformation synthesized one."""
+    from .regions import slot_count, supported_borrowed_sum
     for function in checker.functions:
         # A reference, a data type with a lifetime or a reference to one is
         # owned (stage 6, regions.py); regions nested deeper are not.
@@ -130,7 +133,9 @@ def reject_unowned_reference_shapes(checker):
         for token, ty in record.fields:
             if has_reference(ty) and not record.lifetime_parameters:
                 raise token.error(REFERENCE_RETURN_GAP)
-    for enum in checker.enums.values():
+    for enum_type, enum in checker.enums.items():
+        if supported_borrowed_sum(enum_type, checker):
+            continue  # Canonical finite shared-success region contract only.
         for payload in enum.payloads.values():
             if any(has_reference(ty) for ty in payload) and not enum.lifetime_parameters:
                 raise enum.token.error(REFERENCE_RETURN_GAP)

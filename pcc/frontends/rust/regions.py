@@ -4,8 +4,9 @@ https://doc.rust-lang.org/reference/lifetime-elision.html#lifetime-elision-in-fu
 A value has up to two region slots (stage 6): an outer one for a reference or
 a data type with one lifetime parameter (`&'a T`, `W<'a>`), and an inner one
 for a reference to such a data type (`&'s W<'a>`: outer 's, inner 'a).
-Regions nested deeper, inside tuples, arrays or type arguments, are not
-modeled (slot_count is None) and keep explicit boundaries.
+A canonical Option/Result success chain may carry one shared reference slot
+(the error type is region-free). Other nested regions, tuples, arrays and
+multiple/mutable payload slots remain explicit boundaries.
 
 Each slot of a parameter has a region: its written lifetime, or a fresh
 anonymous one when elided (a data type's lifetime may be elided in a path).
@@ -31,13 +32,46 @@ def data_lifetime(ty, checker):
     return declaration is not None and bool(declaration.lifetime_parameters)
 
 
+def owned_sum_slots(ty, checker):
+    """None = unsupported; 0/1 for canonical finite success-only sum slots.
+
+    Exactly one chain of Option/Result success variants may carry a shared
+    reference to region-free data. No error borrow, mutable payload, second
+    slot, or ordinary aggregate gets this capability by matching a name.
+    """
+    from .call_inference import partial
+    from .reference_admission import has_regions
+    from .standard_enums import STANDARD_ENUM_IDS
+    from .types import SharedReference, TypeApplication
+    ty = partial(ty)
+    if not isinstance(ty, TypeApplication) or ty.name not in STANDARD_ENUM_IDS:
+        return None
+    success = ty.arguments[0]
+    if any(has_regions(argument, checker) for argument in ty.arguments[1:]):
+        return None
+    if not has_regions(success, checker):
+        return 0
+    if isinstance(success, SharedReference):
+        return 1 if not success.mutable and slot_count(success.referent, checker) == 0 else None
+    if isinstance(success, TypeApplication) and success.name in STANDARD_ENUM_IDS:
+        return owned_sum_slots(success, checker)
+    return None
+
+
+def supported_borrowed_sum(ty, checker):
+    return owned_sum_slots(ty, checker) == 1
+
+
 def slot_count(ty, checker):
     """Region slots of a normalized type: 0, 1 or 2, or None when its regions
     are nested beyond what the owned model represents."""
     from .call_inference import partial
     from .reference_admission import has_regions
-    from .types import SharedReference
+    from .types import SharedReference, TypeApplication
+    from .standard_enums import STANDARD_ENUM_IDS
     ty = partial(ty)
+    if isinstance(ty, TypeApplication) and ty.name in STANDARD_ENUM_IDS:
+        return owned_sum_slots(ty, checker)
     if isinstance(ty, SharedReference):
         inner = slot_count(ty.referent, checker)
         return None if inner is None or inner > 1 else 1 + inner
@@ -53,6 +87,11 @@ def slot_names(normalized, written_ty, owner, fresh, checker):
     normalized = partial(normalized)
     if written_ty == "Self":
         written_ty = owner
+    if supported_borrowed_sum(normalized, checker):
+        # The single slot belongs to the source-written success argument,
+        # not to a fresh enum lifetime or to the inactive error variant.
+        argument = written_ty.arguments[0] if isinstance(written_ty, TypeApplication) else None
+        return slot_names(normalized.arguments[0], argument, owner, fresh, checker)
     if isinstance(normalized, SharedReference):
         lifetime = written(written_ty.lifetime) if isinstance(written_ty, SharedReference) else None
         referent = written_ty.referent if isinstance(written_ty, SharedReference) else None

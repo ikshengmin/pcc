@@ -343,7 +343,9 @@ class MoveChecker:
             return frozenset().union(*(outer_part(self.produced.get(id(child), frozenset()))
                                        for child in expr.children))
         if kind == "clone":
-            return self.place_value(expr.children[0], state) or frozenset()
+            child = expr.children[0]
+            held = self.place_value(child, state)
+            return held if held is not None else self.produced.get(id(child), frozenset())
         raise expr.token.error(REFERENCE_GAP)
 
     def place_value(self, expr, state):
@@ -1103,7 +1105,11 @@ class MoveChecker:
             # the exact post-consumption state, not a fresh match binding.
             current = self.expression(children[0], state)
             if current is not None:
+                # The admitted borrowed slot belongs only to successful
+                # output; the None/Err edge returns no borrowed payload.
                 self.exit(current)
+                if self.regions(expr.ty):
+                    self.produced[id(expr)] = self.produced.pop(id(children[0]), frozenset())
             return current
         if kind == "return":
             if children:

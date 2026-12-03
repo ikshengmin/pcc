@@ -468,7 +468,7 @@ class GenericDeclarations:
         if (isinstance(expected, TypeApplication) and path == expected.name
                 and path in self.definitions and self.definitions[path].type_parameters):
             if allow_inferred and path not in self.checker.type_scope:
-                self.checker.valid_type(expected, token)
+                self.checker.valid_type(expected, token, semantic_regions=True)
                 return expected
             if not allow_inferred:
                 from .call_inference import pending_integer

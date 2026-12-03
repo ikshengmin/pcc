@@ -131,12 +131,17 @@ class StaticTraits:
                     # Nested aggregate/application members keep their own
                     # Sized well-formedness checks in valid_type/normalize.
                     checker.valid_type(checker.generics.normalize(ty, token), token, require_sized=False)
-                checker.valid_type(checker.generics.normalize(function.result, function.token),
-                                   function.token, allow_reference=False, require_sized=False)
+                from .regions import supported_borrowed_sum, signature_regions
+                result = checker.generics.normalize(function.result, function.token)
+                borrowed_sum = supported_borrowed_sum(result, checker)
+                checker.valid_type(result, function.token,
+                                   allow_reference=borrowed_sum, require_sized=False)
                 signature = replace(function,
                     params=[(t, checker.generics.normalize(ty, t), mutable)
                             for t, ty, mutable in function.params],
-                    result=checker.generics.normalize(function.result, function.token))
+                    result=result)
+                if borrowed_sum:
+                    signature_regions(signature, checker)
                 self.signatures[name, function.token.text] = scope['Self'], signature
                 checker.function_generics.parameters[signature.declaration_name] = tuple(method_scope.values())
                 self.defaults.remember(name, function, scope, signature)

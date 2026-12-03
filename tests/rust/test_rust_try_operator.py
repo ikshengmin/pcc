@@ -36,6 +36,7 @@ VALID = (
     ('option-none-wider-output', 'fn g()->Option<u8>{None}pub fn f()->Option<u64>{let _=g()?;Some(42)}'),
     ('result-error-propagation', 'fn g()->Result<u64,u8>{Err(7)}pub fn f()->Result<u32,u8>{let _=g()?;Ok(42)}'),
     ('result-error-conversion', 'fn g()->Result<u64,u8>{Err(7)}pub fn f()->Result<u64,u64>{Ok(g()?)}'),
+    ('borrowed-success-through-try', 'fn g(x:&u64)->Result<Option<&u64>,u8>{Ok(Some(x))}pub fn f(x:&u64)->Result<u64,u8>{match g(x)?{Some(r)=>Ok(*r),None=>Ok(0)}}'),
     ('default-method-shape',
      'pub trait It{type Item;type Error;fn advance(&mut self)->Result<(),Self::Error>;'
      'fn get(&self)->Option<&Self::Item>;'
@@ -47,6 +48,8 @@ INVALID = (
     ('local-enum-operand', 'enum R{A(u64)}fn g()->R{R::A(1)}pub fn f()->u64{g()?;1}', GAP, 'E0277'),
     ('wrong-return-kind', 'pub fn f()->u64{Some(1u64)?}', 'same canonical Option/Result', 'E0277'),
     ('option-into-result', 'pub fn f()->Result<u64,u8>{Ok(Some(1u64)?)}', 'same canonical Option/Result', 'E0277'),
+    ('borrowed-escape', "pub fn bad()->Option<&'static u64>{let x=1;let r=Some(&x)?;Some(r)}",
+     'cannot return a reference', 'E0515'),
 )
 
 
@@ -80,10 +83,7 @@ def test_question_mark_stays_an_explicit_semantic_gap(name, text, message, code,
 def test_actual_rustc_accepts_question_mark_originals_with_explicit_owned_gap(tmp_path):
     for name, text in VALID:
         checked = certify_source(text, tmp_path / name)
-        if name == "default-method-shape":
-            with pytest.raises(RustError, match="reference returns and aggregate reference storage require lifetime analysis"):
-                checked.compile_owned()
-        elif name == "result-error-conversion":
+        if name == "result-error-conversion":
             with pytest.raises(RustError, match="From conversion is unsupported"):
                 checked.compile_owned()
         else:
@@ -189,7 +189,7 @@ def test_owned_question_mark_consumes_noncopy_enum():
     ("fn f()->Result<i64,u64>{Err(7)?}","error types must be determined"),
     ("struct A{x:u64} struct B{x:u64} fn a()->Result<i64,A>{Err(A{x:1})} fn f()->Result<i64,B>{Ok(a()?)}","From conversion is unsupported"),
     ("fn f<T,E,F>(x:Result<T,E>)->Result<T,F>{Ok(x?)}","From conversion is unsupported"),
-    ("fn f(x:Option<&i64>)->Option<i64>{Some(*x?)}","reference"),
+    ("fn f(x:Option<&mut i64>)->Option<i64>{Some(*x?)}","single shared success region"),
     ("enum Result<T,E>{Ok(T),Err(E)} fn f(x:Result<i64,u8>)->Result<i64,u8>{Result::Ok(x?)}",GAP),
 ])
 def test_owned_question_mark_unsupported_conversions_and_borrows_fail_closed(source,message):

@@ -65,7 +65,7 @@ VALID = (
      'fn all<F>(&mut self,mut f:F)->Result<bool,Self::Error> where Self:Sized,F:FnMut(&Self::Item)->bool'
      '{while let Some(e)=self.next()?{if !f(e){return Ok(false);}}Ok(true)}'
      'fn any<F>(&mut self,mut f:F)->Result<bool,Self::Error> where Self:Sized,F:FnMut(&Self::Item)->bool'
-     '{self.all(|e|!f(e)).map(|r|!r)}}', "reference returns and aggregate reference storage require lifetime analysis"),
+     '{self.all(|e|!f(e)).map(|r|!r)}}', BOUND_GAP),
 )
 # Invalid Rust. rustc 1.91.1 rejects each with the given code (parenthesized
 # arguments on a non-Fn-family trait are E0658 with E0107/E0220); so does PCC.

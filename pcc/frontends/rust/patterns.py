@@ -145,9 +145,10 @@ def check_pattern(checker, pattern, ty, *, allow_inferred=False):
             if not isinstance(expected, TypeApplication) or expected.name != name:
                 raise pattern.token.error("standard enum variant pattern does not match the scrutinee type")
         if isinstance(name, TypeApplication) or name in checker.generics.definitions or name in STANDARD_ENUM_TYPES or name == "Self" or checker.module_resolution is not None:
+            explicit_owner = isinstance(name, TypeApplication)
             name = checker.generics.path_type(
                 name, pattern.token, expected=ty, allow_inferred=allow_inferred)
-            checker.valid_type(name, pattern.token)
+            checker.valid_type(name, pattern.token, semantic_regions=not explicit_owner)
         enum = checker.generics.definitions.get(
             name.name if isinstance(name, TypeApplication) else name)
         if not isinstance(enum, Enumeration) or variant not in enum.discriminants:

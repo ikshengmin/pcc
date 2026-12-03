@@ -469,13 +469,18 @@ class Checker:
         return ty
 
     def require_finite_try_value(self, ty, token):
-        """No borrowed storage or unowned destruction crosses the new exit.
+        """No residual borrowing or unowned destruction crosses the new exit.
+
+        A qualified one-slot shared-success sum may carry the success loan.
+        Its residual (None/Err) is always region-free.
 
         The admitted owned value graph has no canonical Drop implementations.
         Generic body replay still validates every concrete substitution.
         """
         from .call_inference import partial
         from .generics import children, MAX_LAYOUT_STEPS
+        from .regions import supported_borrowed_sum
+        allow_shared = supported_borrowed_sum(ty, self)
         pending, seen = [ty], set()
         while pending:
             item = partial(pending.pop())
@@ -487,6 +492,8 @@ class Checker:
             if len(seen) > MAX_LAYOUT_STEPS:
                 raise token.error("question-mark value graph exceeds implementation limit")
             if isinstance(item, SharedReference):
+                if allow_shared and not item.mutable:
+                    continue  # Qualified shared success loan, not a residual.
                 raise token.error("question-mark borrowed payloads require owned lifetime and destruction analysis")
             name = item.name if isinstance(item, TypeApplication) else item
             declaration = self.generics.definitions.get(name)
@@ -686,7 +693,10 @@ class Checker:
             return "Copy" in self.declared_derives.get(ty, ())
         return ty in INTEGERS | {"bool", "()", STATIC_STR, RUST_CHAR}
 
-    def valid_type(self, ty: object, token: Token, stack: tuple[str, ...] = (), *, allow_reference=True, require_sized=True) -> None:
+    def valid_type(self, ty: object, token: Token, stack: tuple[str, ...] = (), *, allow_reference=True, require_sized=True, semantic_regions=False) -> None:
+        # Resolved expression types can inherit a previously checked signature
+        # lifetime. Only source-written spellings are checked against lexical
+        # lifetime declarations; the move checker owns their actual origins.
         if isinstance(ty, (InferredInteger, InferredType)):
             return  # Local borrow inference resolves after all call constraints.
         if isinstance(ty, TypeParameter):
@@ -695,21 +705,38 @@ class Checker:
                     self.standard_markers.require_sized(ty, token)
                 return
             raise token.error("unbound generic type parameter")
+        borrowed_sum = False
         if isinstance(ty, TypeApplication):
             from .call_inference import partial, pending_integer
             ty = partial(ty)
+            if ty.name in STANDARD_ENUM_IDS:
+                from .reference_admission import has_regions
+                from .regions import supported_borrowed_sum
+                borrowed_sum = supported_borrowed_sum(ty, self)
+                if has_regions(ty, self):
+                    if (not borrowed_sum or not allow_reference or
+                            any(not isinstance(outer, TypeApplication) or outer.name not in STANDARD_ENUM_IDS
+                                for outer in stack)):
+                        raise token.error("borrowed enum payloads require a single shared success region; aggregate, mutable and error regions are not implemented")
             if ty.name == CORE_PHANTOM_DATA:
                 argument, = ty.arguments
                 self.generics.check_phantom_argument(argument, token)
                 self.valid_type(argument, token, stack + (ty,), allow_reference=False, require_sized=False)
                 return
             if pending_integer(ty):
-                for argument in ty.arguments:
-                    self.valid_type(argument, token, allow_reference=False)
+                for index, argument in enumerate(ty.arguments):
+                    if borrowed_sum:
+                        self.valid_type(argument, token, stack + (ty,), allow_reference=index == 0, semantic_regions=semantic_regions)
+                    else:
+                        self.valid_type(argument, token, allow_reference=False)
                 return  # Declaration layout was already checked; storage waits for body constraints.
             self.generics.instantiate(ty, token)
         if isinstance(ty, SharedReference):
-            if ty.lifetime and not self.externally_checked:
+            if ty.lifetime and not self.externally_checked and not semantic_regions:
+                if (self.signature_lifetimes is None and stack and
+                        all(isinstance(outer, TypeApplication) and outer.name in STANDARD_ENUM_IDS
+                            for outer in stack)):
+                    raise token.error("explicit borrowed enum payload lifetimes outside a signature require region inference")
                 self.require_lifetime(ty.lifetime, token)
             if not allow_reference:
                 raise token.error("reference returns and aggregate reference storage require lifetime analysis, which is not implemented")
@@ -735,6 +762,12 @@ class Checker:
             if ty in stack:
                 raise token.error("recursive aggregate has infinite size")
             enum = self.enums[ty]
+            if borrowed_sum:
+                # The region belongs to the caller's actual generic argument,
+                # not the first layout-cache instance or an enum lifetime.
+                for field_ty in self.generics.specialized_fields(ty):
+                    self.valid_type(field_ty, token, stack + (ty,), allow_reference=True, semantic_regions=semantic_regions)
+                return
             with self.declaration_lifetimes(enum):
                 for fields in enum.payloads.values():
                     for field_ty in fields:
@@ -1832,7 +1865,11 @@ class Checker:
         # `let x = 1; takes_i64(x)` must infer i64, not prematurely default i32.
         expr.ty = resolve(expr.ty)
         if isinstance(expr.ty, (TypeApplication, FixedArrayType)):
-            self.valid_type(expr.ty, expr.token)
+            self.valid_type(expr.ty, expr.token, semantic_regions=True)
+        if isinstance(expr.ty, TupleType):
+            from .reference_admission import has_regions, REFERENCE_RETURN_GAP
+            if has_regions(expr.ty, self):
+                raise expr.token.error(REFERENCE_RETURN_GAP)
         values = [self.validate(child) for child in expr.children if not (expr.kind == "call" and child is expr.children[0])]
         if isinstance(expr.binding, Binding):
             expr.binding.ty = resolve(expr.binding.ty)
@@ -1852,7 +1889,7 @@ class Checker:
                 self.standard_markers.require_sized(operand.ty, operand.token)
         if kind == "try":
             expr.binding = resolve(expr.binding)
-            self.valid_type(expr.binding, expr.token)
+            self.valid_type(expr.binding, expr.token, semantic_regions=True)
             self.require_finite_try_value(expr.children[0].ty, expr.token)
             self.require_finite_try_value(expr.binding, expr.token)
         if kind == "core_primitive_min":

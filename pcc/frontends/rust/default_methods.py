@@ -61,7 +61,9 @@ class DefaultMethods:
                     checker.valid_type(ty, token)
                 if signature.result == self_parameter and not sized_self:
                     raise signature.token.error('default trait methods returning Self require Sized body obligations, which are not implemented')
-                checker.valid_type(signature.result, signature.token, allow_reference=False)
+                from .regions import supported_borrowed_sum
+                checker.valid_type(signature.result, signature.token,
+                                   allow_reference=supported_borrowed_sum(signature.result, checker))
                 checked_body = replace(signature, body=deepcopy(body))
                 checker.check_body(checked_body, scope, abstract=True)
                 if not checker.externally_checked:
