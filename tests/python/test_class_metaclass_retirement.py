@@ -48,8 +48,10 @@ class Retirement:
         self.globals = {'pcc_gc_backend_selected': 8192,
                         'pcc_gc_config_initialized': 8200,
                         'pcc_diagnostics_runtime_log_fast_state': 8208,
-                        'pcc_gc_backend4_no_refcounts': 8216}
-        self.words.update({8192: backend, 8200: 1, 8208: 0, 8216: 0})
+                        'pcc_gc_backend4_no_refcounts': 8216,
+                        # PCC_DEBUG_RUNTIME's cache reads off: prepares skip the debug refusal.
+                        'pcc_debug_runtime_enabled_cache': 8224}
+        self.words.update({8192: backend, 8200: 1, 8208: 0, 8216: 0, 8224: 0})
         env = {name: value for name, value in vars(abi).items() if name.isupper()}
         env.update(
             i64=int, c_ptr=int, null=lambda: 0, ptr_is_null=lambda p: int(p == 0),
@@ -81,8 +83,9 @@ class Retirement:
         )
         self.env = env
         load_functions(ROOT / 'pcc/runtime/py/py_obj.py', (
-            '_py_refcount_prepared_reset', '_py_incref_prepare', '_py_incref_finish',
-            '_py_decref_prepare', '_py_decref_finish',
+            '_py_refcount_prepared_reset', '_debug_refuses_unmanaged',
+            '_py_incref_prepare', '_py_incref_finish',
+            '_py_decref_prepare', '_py_decref_finish', '_py_decref_finish_values',
             'pcc_gc_store_root_plan_init', '_pcc_gc_store_plan_commit_locked',
             'pcc_gc_store_ptr_plan_commit_locked', '_pcc_gc_store_plan_finish',
             'pcc_gc_store_ptr_plan_finish',

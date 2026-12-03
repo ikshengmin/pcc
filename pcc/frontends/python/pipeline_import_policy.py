@@ -193,6 +193,27 @@ NATIVE_BUILTIN_IMPORTS_WITH_COMPILED_PROVIDER = frozenset(
 
 
 
+# Values of compiler-owned modules that class lowering implements as bases:
+# the Enum/IntEnum emulation, typing's generic and protocol markers (typing is
+# compile-time only) and the abc.ABC marker.
+CLASS_LOWERING_OWNED_BASES = frozenset(
+    {"enum.Enum", "enum.IntEnum", "typing.Generic", "typing.Protocol", "abc.ABC"}
+)
+
+
+def owned_base_module(module_name: str) -> bool:
+    """Whether a base named through ``module_name`` can only be a value of
+    compiler-owned lowering: a builtin-dispatch module without a compiled
+    provider, or a compile-time-only module. builtins' types have their own
+    base handling; a provider's classes resolve as ordinary classes."""
+    if module_name == "builtins":
+        return False
+    if module_name in COMPILE_TIME_ONLY_IMPORT_MODULES:
+        return True
+    return (module_name in NATIVE_BUILTIN_IMPORTS
+            and module_name not in NATIVE_BUILTIN_IMPORTS_WITH_COMPILED_PROVIDER)
+
+
 _WEAKREF_DISPATCH_OWNED = frozenset(
     {"ref", "proxy", "WeakValueDictionary", "WeakKeyDictionary"}
 )

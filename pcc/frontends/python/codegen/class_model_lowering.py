@@ -670,6 +670,11 @@ class ClassModelLoweringMixin:
                             self._method_mro_cache = cache
                         cache[cache_key] = info
                         return info
+                    if info.dynamic_layout:
+                        # Its MRO beyond itself is built from run-time base
+                        # values, which may define the name ahead of any
+                        # base known here.
+                        return None
                     for base_expr in info.bases_ast:
                         if isinstance(base_expr, Name) and base_expr.ident != "object":
                             # A syntactic bare base refers to this module's
@@ -731,6 +736,8 @@ class ClassModelLoweringMixin:
                                     self._method_mro_cache = cache
                                 cache[cache_key] = info
                                 return info
+                            if c_info.get("runtime_layout", False):
+                                return None
                             for base_name in c_info.get("base_names", ()):
                                 if base_name != "object":
                                     if queue is None:

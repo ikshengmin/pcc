@@ -199,6 +199,100 @@ def _closed_world_expected_kind(expected_type) -> str:
     return text
 
 
+def _value_binding_target_names(target, out: set) -> None:
+    from pcc.frontends.python.py_ast import (
+        Call as _Call,
+        ListExpr as _ListExpr,
+        Name as _Name,
+        TupleExpr as _TupleExpr,
+    )
+    if _closed_world_is_node(target, _Name):
+        out.add(_py_ast_field_value(target, "ident", ""))
+    elif _closed_world_is_node(target, (_TupleExpr, _ListExpr)):
+        for element in _py_ast_field_value(target, "elems", ()):
+            _value_binding_target_names(element, out)
+    elif _closed_world_is_node(target, _Call):
+        func = _py_ast_field_value(target, "func", None)
+        args = _py_ast_field_value(target, "args", ())
+        if (_closed_world_is_node(func, _Name) and args
+                and _py_ast_field_value(func, "ident", "") in ("*", "__starred__")):
+            _value_binding_target_names(args[0], out)
+
+
+def _collect_value_binding_names(body, out: set) -> None:
+    from pcc.frontends.python.py_ast import (
+        Assign as _Assign,
+        AugAssign as _AugAssign,
+        For as _For,
+        If as _If,
+        Try as _Try,
+        While as _While,
+        With as _With,
+    )
+    for stmt in body:
+        if _closed_world_is_node(stmt, _Assign):
+            if _py_ast_field_value(stmt, "has_value", True):
+                for target in _py_ast_field_value(stmt, "targets", ()):
+                    _value_binding_target_names(target, out)
+        elif _closed_world_is_node(stmt, _AugAssign):
+            _value_binding_target_names(_py_ast_field_value(stmt, "target", None), out)
+        elif _closed_world_is_node(stmt, _For):
+            _value_binding_target_names(_py_ast_field_value(stmt, "target", None), out)
+            _collect_value_binding_names(_py_ast_field_value(stmt, "body", ()), out)
+            _collect_value_binding_names(_py_ast_field_value(stmt, "else_body", ()), out)
+        elif _closed_world_is_node(stmt, (_If, _While)):
+            _collect_value_binding_names(_py_ast_field_value(stmt, "body", ()), out)
+            _collect_value_binding_names(_py_ast_field_value(stmt, "else_body", ()), out)
+        elif _closed_world_is_node(stmt, _With):
+            for item in _py_ast_field_value(stmt, "items", ()):
+                if item[1] is not None:
+                    _value_binding_target_names(item[1], out)
+            _collect_value_binding_names(_py_ast_field_value(stmt, "body", ()), out)
+        elif _closed_world_is_node(stmt, _Try):
+            _collect_value_binding_names(_py_ast_field_value(stmt, "body", ()), out)
+            for handler in _py_ast_field_value(stmt, "handlers", ()):
+                handler_name = _py_ast_field_value(handler, "name", None)
+                if handler_name:
+                    out.add(handler_name)
+                _collect_value_binding_names(_py_ast_field_value(handler, "body", ()), out)
+            _collect_value_binding_names(_py_ast_field_value(stmt, "else_body", ()), out)
+            _collect_value_binding_names(_py_ast_field_value(stmt, "finally_body", ()), out)
+
+
+def module_value_binding_names(body) -> set:
+    """Module-scope names bound by statements that compute a value.
+
+    Class and function statements and imports bind names whose values the
+    compiler resolves; an assignment, loop, ``with`` or ``except`` target
+    holds whatever its statement computed when it ran.
+    """
+    out = set()
+    _collect_value_binding_names(body, out)
+    return out
+
+
+def runtime_base_flags(bases, value_names, class_names) -> tuple:
+    """Per class base: True when only the class statement's execution knows it.
+
+    CPython evaluates base expressions when the class statement runs. A call
+    (other than a ``*`` unpacking marker) and a name in ``value_names`` that
+    no class statement in ``class_names`` declares have no compile-time class.
+    """
+    from pcc.frontends.python.py_ast import Call as _Call, Name as _Name
+    flags = []
+    for base in bases:
+        runtime = False
+        if _closed_world_is_node(base, _Name):
+            ident = _py_ast_field_value(base, "ident", "")
+            runtime = ident in value_names and ident not in class_names
+        elif _closed_world_is_node(base, _Call):
+            func = _py_ast_field_value(base, "func", None)
+            runtime = not (_closed_world_is_node(func, _Name)
+                           and _py_ast_field_value(func, "ident", "") in ("*", "__starred__"))
+        flags.append(runtime)
+    return tuple(flags)
+
+
 def _closed_world_is_node(node, expected_types) -> bool:
     if node is None:
         return False

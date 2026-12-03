@@ -6,9 +6,12 @@ single-inheritance chain ends at that base, the next ``__init__`` in the MRO
 (https://docs.python.org/3/library/functions.html#super) is the base's own,
 so ``super().__init__(...)`` is ``Base.__init__(receiver, ...)``. It takes the
 same CPython call path as that explicit call; strict no-libpython compilation
-turns the method into the same fail-closed stub. Other unresolved bases
-(several bases, owned runtime classes such as threading.Thread, bases bound
-by assignment) stay explicit errors.
+turns the method into the same fail-closed stub. Several unresolved bases stay
+an explicit error. A base naming a compiler-owned value such as
+threading.Thread is rejected when the class is declared
+(test_owned_module_class_bases), and a base bound by assignment is a run-time
+base whose super() follows the MRO built when the class statement runs
+(test_module_class_runtime_bases).
 
 A standalone ``pcc --python-library --emit-llvm`` compile of a package module
 sees a sibling-module import as CPython-backed; the closed-world build binds
@@ -22,6 +25,7 @@ import sys
 import pytest
 
 from pcc.frontends.python import type_infer
+from pcc.frontends.python.codegen.class_gen import ClassLoweringError
 from pcc.frontends.python.codegen.errors import L1CodegenError
 from pcc.frontends.python.codegen.layer1 import L1CodeGen
 from pcc.frontends.python.pipeline import compile_python
@@ -115,16 +119,26 @@ def test_strict_no_libpython_stubs_the_method_like_the_explicit_call(name):
         assert _callees(body) == ["py_exc_new", "py_raise", "pcc_gc_release"]
 
 
-@pytest.mark.parametrize("header,bases", [
-    ("from .base import Base, Other\n", "Base, Other"),
-    ("from threading import Thread as Base\n", "Base"),
-    ("import mod\nBase = mod.Base\n", "Base"),
+@pytest.mark.parametrize("header,bases,error,message", [
+    ("from .base import Base, Other\n", "Base, Other", L1CodegenError,
+     "no implemented initializer for this foreign base"),
+    ("from threading import Thread as Base\n", "Base", ClassLoweringError,
+     "PCC-PY-OWNED-MODULE-BASE-UNIMPLEMENTED"),
 ])
-def test_other_unresolved_bases_stay_explicit_errors(header, bases):
+def test_other_unresolved_bases_stay_explicit_errors(header, bases, error, message):
     source = header + "class Derived(" + bases + "):\n    def __init__(self, x):\n        super().__init__(x)\n"
     for strict in (True, False):
-        with pytest.raises(L1CodegenError, match="no implemented initializer for this foreign base"):
+        with pytest.raises(error, match=message):
             _emit(source, strict=strict)
+
+
+def test_assignment_bound_base_takes_the_run_time_super():
+    source = ("import mod\nBase = mod.Base\n\n\nclass Derived(Base):\n    def __init__(self, x):\n"
+              "        super().__init__(x)\n")
+    for strict in (True, False):
+        callees = _callees(_init_body(_emit(source, strict=strict)))
+        assert "py_super_getattr" in callees
+        assert not any(callee.startswith("py_cpy_") for callee in callees)
 
 
 def _package(tmp_path):

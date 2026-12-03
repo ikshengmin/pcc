@@ -267,6 +267,7 @@ def _flatten_closed_world_class_export_fields(native_exports) -> None:
         owning_module = info.get("owning_module", "")
         visible_exports = native_exports.get(owning_module, {})
         dynamic_field_layout = bool(info.get("dynamic_field_layout", False))
+        runtime_layout = bool(info.get("runtime_layout", False))
         for base_name in info.get("base_names", ()):
             resolved_base = resolve_class_base_export(native_exports, owning_module, base_name)
             if resolved_base is None:
@@ -275,6 +276,8 @@ def _flatten_closed_world_class_export_fields(native_exports) -> None:
             resolve(base_info)
             if base_info.get("dynamic_field_layout", False):
                 dynamic_field_layout = True
+            if base_info.get("runtime_layout", False):
+                runtime_layout = True
             append_fields(base_info)
         append_fields(info)
 
@@ -285,7 +288,8 @@ def _flatten_closed_world_class_export_fields(native_exports) -> None:
             index += 1
         info["field_names"] = tuple(names)
         info["field_types"] = tuple(flattened_types)
-        info["dynamic_field_layout"] = dynamic_field_layout
+        info["dynamic_field_layout"] = dynamic_field_layout or runtime_layout
+        info["runtime_layout"] = runtime_layout
         visiting.pop()
         resolved.append(info)
 

@@ -1978,6 +1978,41 @@ _CONTAINER_SUBCLASS_RUNTIME_MEMBERS = {
 }
 
 
+def _classgen_module_import_origins(body) -> dict:
+    """Local name -> (module, attribute) for the imports a module body binds.
+
+    ``attribute`` is "" for ``import module`` bindings. Imports guarded by
+    ``if`` or ``try`` count; a later binding replaces an earlier one.
+    """
+    from pcc.frontends.python.py_ast import Import, ImportFrom
+
+    origins = {}
+    pending = list(body)
+    while pending:
+        stmt = pending.pop(0)
+        if _is_ast_node(stmt, ImportFrom):
+            if stmt.level == 0 and stmt.module:
+                for imported, alias in stmt.names:
+                    origins[alias or imported] = (stmt.module, imported)
+        elif _is_ast_node(stmt, Import):
+            for module_name, alias in stmt.names:
+                if alias:
+                    origins[alias] = (module_name, "")
+                else:
+                    first = module_name.split(".")[0]
+                    origins[first] = (first, "")
+        elif _is_ast_node(stmt, If):
+            pending.extend(stmt.body)
+            pending.extend(stmt.else_body)
+        elif _is_ast_node(stmt, Try):
+            pending.extend(stmt.body)
+            for handler in stmt.handlers:
+                pending.extend(handler.body)
+            pending.extend(stmt.else_body)
+            pending.extend(stmt.finally_body)
+    return origins
+
+
 class ClassLoweringError(Exception):
     """Raised when a ClassDef shape is malformed or unsupported."""
 
@@ -2179,12 +2214,101 @@ class ClassLowering:
         # (class identity, field) -> whether every subclass keeps the slot.
         self._field_slot_stability: dict[tuple[str, str], bool] = {}
         self._assigned_attribute_names = None
+        # Module-scope names bound by value statements; see
+        # _module_runtime_base_flags.
+        self._module_value_names = None
+        self._module_import_origins = None
 
     # ------------------------------------------------------ declaration
 
     def _fresh(self, hint: str) -> str:
         self._uniq += 1
         return identifier_symbol(hint) + "." + str(self._uniq)
+
+    def _module_runtime_base_flags(self, bases, local_flags) -> tuple:
+        """Per base: True when only the class statement's execution knows it.
+
+        CPython evaluates the base expressions when the class statement runs.
+        A call, or a name that a module-level assignment, loop, ``with`` or
+        ``except`` binds and no class statement declares, has no compile-time
+        class: the statement builds its class from the base's value, as for a
+        function-local class whose bases are locals (``local_flags``, from
+        hoisting). Leaving such a base out of the native class dropped every
+        inherited attribute.
+        """
+        from pcc.frontends.python.pipeline_exports import (
+            module_value_binding_names,
+            runtime_base_flags,
+        )
+
+        names = self._module_value_names
+        if names is None:
+            names = module_value_binding_names(self.parent.ast_module.body)
+            self._module_value_names = names
+        flags = runtime_base_flags(bases, names, self.classes)
+        any_runtime = False
+        merged = []
+        for index, runtime in enumerate(flags):
+            if index < len(local_flags) and local_flags[index]:
+                runtime = True
+            merged.append(runtime)
+            any_runtime = any_runtime or runtime
+        if not any_runtime:
+            return ()
+        return tuple(merged)
+
+    def _reject_owned_module_bases(self, cd: ClassDef, runtime_bases) -> None:
+        """Reject a base naming a compiler-owned module's value that has no class.
+
+        Imports from compiler-owned modules (threading, typing, enum, ...)
+        bind names that dedicated lowering implements, mostly without a
+        native class. Such a base was dropped from the native class, so the
+        class silently lost every inherited attribute. Class lowering itself
+        implements Enum, IntEnum, typing's Generic and Protocol markers and
+        abc.ABC; a run-time base and a declared class are ordinary bases.
+        """
+        from pcc.frontends.python.pipeline_import_policy import (
+            CLASS_LOWERING_OWNED_BASES,
+            owned_base_module,
+        )
+
+        origins = self._module_import_origins
+        if origins is None:
+            origins = _classgen_module_import_origins(self.parent.ast_module.body)
+            self._module_import_origins = origins
+        for index, base in enumerate(cd.bases):
+            if index < len(runtime_bases) and runtime_bases[index]:
+                continue
+            target = base
+            if _is_ast_node(target, Subscript):
+                target = target.obj
+            qualified = ""
+            if _is_ast_node(target, Name):
+                origin = origins.get(target.ident)
+                if target.ident not in self.classes and origin is not None and origin[1]:
+                    qualified = origin[0] + "." + origin[1]
+            elif _is_ast_node(target, Attr):
+                parts = []
+                node = target
+                while _is_ast_node(node, Attr):
+                    parts.insert(0, node.name)
+                    node = node.obj
+                if _is_ast_node(node, Name) and node.ident not in self.classes:
+                    origin = origins.get(node.ident)
+                    if origin is not None and not origin[1]:
+                        qualified = origin[0]
+                        for part in parts:
+                            qualified = qualified + "." + part
+            if not qualified or qualified in CLASS_LOWERING_OWNED_BASES:
+                continue
+            separator = qualified.rfind(".")
+            if not owned_base_module(qualified[:separator]):
+                continue
+            raise ClassLoweringError(
+                "PCC-PY-OWNED-MODULE-BASE-UNIMPLEMENTED: class " + repr(cd.name)
+                + " subclasses " + qualified
+                + ", which compiler-owned lowering provides without a native class"
+            )
 
     def _normalize_native_class_bases(self, cd: ClassDef) -> ClassDef:
         """Bind qualified owned bases to their collision-safe class identities.
@@ -2305,7 +2429,20 @@ class ClassLowering:
             cell_gv.linkage = "internal"
             cell_gv.initializer = ir.Constant(_PTR, None)
 
-        runtime_bases = self.parent._local_class_runtime_bases.get(cd.name, ())
+        runtime_bases = self._module_runtime_base_flags(
+            cd.bases, self.parent._local_class_runtime_bases.get(cd.name, ()),
+        )
+        self._reject_owned_module_bases(cd, runtime_bases)
+        if not runtime_bases:
+            for base_expr in cd.bases:
+                if not _is_ast_node(base_expr, Name):
+                    continue
+                base_info = self.classes.get(base_expr.ident)
+                if base_info is not None and base_info.dynamic_layout:
+                    # The base's instance layout is only known once its
+                    # own class statement has run; so is this one's.
+                    runtime_bases = tuple(False for _ in cd.bases)
+                    break
         # Seed field_names with the parents' declared fields.
         # Use an order-preserving set-like approach via dict.fromkeys.
         fields_ordered = {}
@@ -4068,6 +4205,7 @@ class ClassLowering:
         extern_bases_ast = ()
         has_valueclass_export = False
         extern_valueclass = False
+        extern_runtime_layout = False
         native_table = getattr(self.parent, "_native_module_exports", None)
         if isinstance(native_table, dict):
             module_exports = native_table.get(owning_module)
@@ -4077,6 +4215,7 @@ class ClassLowering:
                     isinstance(class_export, dict)
                     and class_export.get("kind") == "class"
                 ):
+                    extern_runtime_layout = bool(class_export.get("runtime_layout", False))
                     if (class_export.get("owning_module", owning_module) == owning_module
                             and class_export.get("class_name", class_name) == class_name
                             and "valueclass" in class_export):
@@ -4180,6 +4319,8 @@ class ClassLowering:
         # legacy method loop can recover their projection. The defining
         # module's class export owns this flag, including through local aliases.
         info.valueclass = extern_valueclass
+        # Built from run-time base values: no compile-time MRO or layout.
+        info.dynamic_layout = extern_runtime_layout
         info.field_names = list(effective_field_names)
         if not isinstance(field_types, tuple):
             field_types = ()

@@ -155,7 +155,7 @@
           },
           {
             "path": "pcc/frontends/python/pipeline_import_policy.py",
-            "sha256": "0b32fee9dafff5c03195dfb8a5813dde361b37f916fe0fd66bcacbd9ce4c7e18"
+            "sha256": "c61227f6c31c6a9921011129a94dff0ba102f71ffc766ccf0e60f095759dc1cb"
           }
         ]
       },
@@ -198,7 +198,7 @@
         "sources": [
           {
             "path": "pcc/frontends/python/codegen/class_gen.py",
-            "sha256": "4ad9e534285cfb3024ce489e8c61f7e559b9a87ed14335316db9a9b1d633c267"
+            "sha256": "b812abd2450c13bdd9fd471f80c86d22743d02ee0629376b27b4e397a16a1eca"
           },
           {
             "path": "pcc/runtime/py/py_class.py",
@@ -228,7 +228,7 @@
       "chapter_ids": [
         "compound.class-definitions"
       ],
-      "scope": "A class whose single-inheritance chain ends at a base bound by a CPython-backed import calls super().__init__(...) as Base.__init__(receiver, ...): native class creation leaves that base out of the native MRO, so the next __init__ is the base's own and the call takes the explicit call's CPython path. Strict no-libpython compilation turns the method into the same fail-closed stub, so a standalone pcc --python-library compile of a package module whose sibling import is unresolved now succeeds; the closed-world build binds the sibling's native class and runs its initializer. Several bases, owned runtime classes such as threading.Thread, and bases bound by assignment stay explicit errors. Host-pcc0 IR obligations, a standalone library compile and a closed-world native program matched with CPython are present; native-pcc1 acceptance is unrecorded.",
+      "scope": "A class whose single-inheritance chain ends at a base bound by a CPython-backed import calls super().__init__(...) as Base.__init__(receiver, ...): native class creation leaves that base out of the native MRO, so the next __init__ is the base's own and the call takes the explicit call's CPython path. Strict no-libpython compilation turns the method into the same fail-closed stub, so a standalone pcc --python-library compile of a package module whose sibling import is unresolved now succeeds; the closed-world build binds the sibling's native class and runs its initializer. Several bases stay an explicit error; a threading.Thread base is rejected by python.classes.owned-module-bases, and a base bound by assignment is a run-time base (python.classes.module-runtime-bases) whose super() follows the run-time MRO. Host-pcc0 IR obligations, a standalone library compile and a closed-world native program matched with CPython are present; native-pcc1 acceptance is unrecorded.",
       "implementation": {
         "status": "supported",
         "source_revision": "sha256:6ff5101f625d899c50ca8cc4071c453ffeb47b0a85bb55cb56dac19a55ffdeef",
@@ -247,6 +247,63 @@
       "evidence": []
     },
     {
+      "id": "python.classes.module-runtime-bases",
+      "title": "Module-level classes whose bases are run-time values",
+      "chapter_ids": [
+        "compound.class-definitions"
+      ],
+      "scope": "A class statement evaluates its bases when it runs. A base given by a call, or by a name that a module-level assignment, loop, with or except target binds and no class statement declares, has no compile-time class: the class is built from the base values by the run-time layout constructor, its MRO, inherited methods and super() follow those values, and a class deriving from such a class (in the same module or through a module export) also takes the run-time layout. Static method resolution stops at such a class, so a run-time base ahead of a compiled one keeps its methods. These bases were dropped from the native class. A base value that is not a class raises a run-time TypeError ('bases must be types'); collections.namedtuple still returns a non-class value. Host-pcc0 IR obligations and native programs (one module and three modules) matched with CPython are present; native-pcc1 acceptance is unrecorded.",
+      "implementation": {
+        "status": "supported",
+        "source_revision": "sha256:54d82d35b17f7e3983f5f0242dd51e6edb644fde40eaa908a6cc23bcceef222b",
+        "sources": [
+          {
+            "path": "pcc/frontends/python/codegen/class_gen.py",
+            "sha256": "b812abd2450c13bdd9fd471f80c86d22743d02ee0629376b27b4e397a16a1eca"
+          },
+          {
+            "path": "pcc/frontends/python/codegen/class_model_lowering.py",
+            "sha256": "61ba137b857d0984c2df74ca041ef4704cb73a71fb57d52c623f002d2dead246"
+          },
+          {
+            "path": "pcc/frontends/python/pipeline_closed_world.py",
+            "sha256": "c92b1eabe3feb5c17ea111954de970226dcd05a86ba1d32a2a67708169130e7d"
+          },
+          {
+            "path": "pcc/frontends/python/pipeline_context.py",
+            "sha256": "886a2c4aa4f00f0f62e75067c31edd3670c09697afb84adbab582dd9468dd89f"
+          },
+          {
+            "path": "pcc/frontends/python/pipeline_exports.py",
+            "sha256": "6b079caff4d9a618b52c76c674d3fc8c47d969797083fc471068cf3b8ad474f7"
+          }
+        ]
+      },
+      "acceptance": [],
+      "tests": [
+        "tests/python/test_module_class_runtime_bases.py"
+      ],
+      "diagnostics": [],
+      "evidence": []
+    },
+    {
+      "id": "python.classes.owned-module-bases",
+      "title": "Classes deriving from values of compiler-owned modules",
+      "chapter_ids": [
+        "compound.class-definitions"
+      ],
+      "scope": "A class whose base names a value of a compiler-owned module (a builtin-dispatch module without a compiled provider, such as threading or re, or a compile-time-only module such as typing or abc), for example threading.Thread, threading.local, typing.NamedTuple, typing.TypedDict or enum.Flag. Dedicated lowering implements those names without a native class, so lowering rejects the class definition explicitly instead of dropping the base. Enum and IntEnum, typing's Generic and Protocol markers and abc.ABC remain accepted by class lowering. No runtime support is claimed.",
+      "status": "explicitly_unimplemented",
+      "tests": [
+        "tests/python/test_owned_module_class_bases.py::test_owned_module_name_without_a_native_class_is_rejected",
+        "tests/python/test_owned_module_class_bases.py::test_class_lowering_owned_names_and_user_classes_still_lower"
+      ],
+      "diagnostics": [
+        "PCC-PY-OWNED-MODULE-BASE-UNIMPLEMENTED"
+      ],
+      "evidence": []
+    },
+    {
       "id": "python.dataclasses.eq-repr-hash-options",
       "title": "dataclass eq, repr and unsafe_hash options",
       "chapter_ids": [
@@ -259,7 +316,7 @@
         "sources": [
           {
             "path": "pcc/frontends/python/codegen/class_gen.py",
-            "sha256": "4ad9e534285cfb3024ce489e8c61f7e559b9a87ed14335316db9a9b1d633c267"
+            "sha256": "b812abd2450c13bdd9fd471f80c86d22743d02ee0629376b27b4e397a16a1eca"
           }
         ]
       },
@@ -334,7 +391,15 @@
         "feature_id": "python.classes.builtin-container-bases",
         "source": {
           "path": "pcc/frontends/python/codegen/class_gen.py",
-          "sha256": "4ad9e534285cfb3024ce489e8c61f7e559b9a87ed14335316db9a9b1d633c267"
+          "sha256": "b812abd2450c13bdd9fd471f80c86d22743d02ee0629376b27b4e397a16a1eca"
+        }
+      },
+      {
+        "code": "PCC-PY-OWNED-MODULE-BASE-UNIMPLEMENTED",
+        "feature_id": "python.classes.owned-module-bases",
+        "source": {
+          "path": "pcc/frontends/python/codegen/class_gen.py",
+          "sha256": "b812abd2450c13bdd9fd471f80c86d22743d02ee0629376b27b4e397a16a1eca"
         }
       }
     ],

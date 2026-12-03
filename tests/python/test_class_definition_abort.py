@@ -347,6 +347,10 @@ def test_original_failure_program_preserves_reference_and_ir_root_contract():
     body = re.search(r'^define [^\n]*@user_class_namespace_construct\([^\n]*\).*?^}', text, re.M | re.S).group(0)
     blocks = dict(re.findall(r'^([\w.$]+):\n(.*?)(?=^[\w.$]+:|^})', body, re.M | re.S))
     aliases = pointer_bitcast_aliases(body)
+    # A function-scope root is element k of a pooled `alloca [n x ptr]`; its
+    # frame entry registers the whole array.
+    pooled = dict(re.findall(
+        r'^\s*(%[\w.$]+) = getelementptr \[\d+ x ptr\], ptr (%[\w.$]+), i32 0, i32 \d+', body, re.M))
     pending, visited, returns, aborts = [('entry', (), frozenset())], set(), 0, 0
     while pending:
         state = pending.pop()
@@ -358,11 +362,12 @@ def test_original_failure_program_preserves_reference_and_ir_root_contract():
         for line in blocks[name].splitlines():
             # LIFO frames enter and leave through the plain or the mapped entry
             # and nest; function-scoped frames (pcc_gc_frame_enter_mapped) are
-            # a set, entered at function entry and left at its exits.
-            entered = re.search(r'@pcc_gc_frame_enter_lifo(?:_mapped)?\(ptr [^,]+, ptr (%[\w.$]+)\)', line)
-            left = re.search(r'@pcc_gc_frame_leave_lifo(?:_mapped)?\(ptr (%[\w.$]+)\)', line)
-            opened = re.search(r'@pcc_gc_frame_enter_mapped\(ptr [^,]+, ptr (%[\w.$]+)\)', line)
-            closed = re.search(r'@pcc_gc_frame_leave_mapped\(ptr (%[\w.$]+)\)', line)
+            # a set, entered at function entry and left at its exits. Either
+            # form may be the thread-local (_local) entry.
+            entered = re.search(r'@pcc_gc_frame_enter_lifo(?:_local)?(?:_mapped)?\(ptr [^,]+, ptr (%[\w.$]+)\)', line)
+            left = re.search(r'@pcc_gc_frame_leave_lifo(?:_local)?(?:_mapped)?\(ptr (%[\w.$]+)\)', line)
+            opened = re.search(r'@pcc_gc_frame_enter(?:_local)?_mapped\(ptr [^,]+, ptr (%[\w.$]+)\)', line)
+            closed = re.search(r'@pcc_gc_frame_leave(?:_local)?_mapped\(ptr (%[\w.$]+)\)', line)
             if entered:
                 root = canonical_pointer(entered[1], aliases)
                 assert root not in stack
@@ -378,7 +383,8 @@ def test_original_failure_program_preserves_reference_and_ir_root_contract():
             if abort:
                 # The class remains rooted while namespace finalizers run.
                 root = canonical_pointer(abort[1], aliases)
-                assert 'class.body' in root and (root in stack or root in live)
+                frame = canonical_pointer(pooled.get(root, root), aliases)
+                assert 'class.body' in root and (frame in stack or frame in live)
                 aborts += 1
             if line.strip().startswith('br '):
                 pending.extend((target, tuple(stack), frozenset(live))

@@ -29,7 +29,11 @@ from pcc.frontends.python.pipeline_freestanding import (
 from pcc.frontends.python.pipeline_ast_wire import _PY_AST_BASE_NAME_OVERRIDES, _PY_AST_FIELD_NAME_OVERRIDES, _py_ast_field_type_override
 from pcc.frontends.python.pipeline_closed_world import _closed_world_dyn_module_global_export, _closed_world_function_object_exports, _closed_world_is_identity_decorator, _flatten_closed_world_class_export_fields, _closed_world_module_block_assign_targets, _closed_world_module_def_counts, _closed_world_shallow_lift_module, _mark_closed_world_function_object_exports, _merge_closed_world_reexports, _repair_closed_world_default_global_owners
 from pcc.frontends.python.pipeline_exports import instance_field_assignment_statements, _class_is_dataclass, _class_is_valueclass, _closed_world_is_node, _export_annotation_or_none, export_default_factory_name as _export_default_factory_name, _export_call_sig, _export_module_defines_str_default_cells, _expand_local_valueclass_export_refs, _export_func_uses_unboxed_typed_int_abi, _export_literal_value_or_none, _export_method_symbol, _export_param_types, _export_return_ty_or_none, _export_return_type, _export_returns_none, _export_static_all_names, _export_static_literal_type, _normalise_export_annotation_text
-from pcc.frontends.python.pipeline_exports import export_dataclass_factory_default
+from pcc.frontends.python.pipeline_exports import (
+    export_dataclass_factory_default,
+    module_value_binding_names,
+    runtime_base_flags,
+)
 from pcc.frontends.python.pipeline_exports import _export_func_has_python_int_signature, _export_void_managed_parameter_abi
 from pcc.frontends.python.pipeline_import_policy import dataclasses_field_binding_names
 from pcc.frontends.python.pipeline_closed_world import (
@@ -282,6 +286,7 @@ def build_closed_world_context(
             elif _closed_world_is_node(stmt, _ClassDef):
                 top_level_class_names.add(_py_ast_field_value(stmt, "name", ""))
         module_def_counts = _closed_world_module_def_counts(ast_body)
+        module_value_names = module_value_binding_names(ast_body)
 
         def decorator_root_name(expr):
             if _closed_world_is_node(expr, _Call):
@@ -1102,6 +1107,20 @@ def build_closed_world_context(
             for key, value in _py_ast_field_value(stmt, "keywords", ()):
                 if key == "metaclass":
                     dynamic_field_layout = True
+            # A run-time base value, or a base built from one, gives the
+            # class an instance layout known only when its statement runs.
+            runtime_layout = False
+            for runtime_base in runtime_base_flags(stmt_bases, module_value_names, top_level_class_names):
+                if runtime_base:
+                    runtime_layout = True
+            for base in stmt_bases:
+                if not _closed_world_is_node(base, _Name):
+                    continue
+                base_export = exports.get(_py_ast_field_value(base, "ident", ""))
+                if isinstance(base_export, dict) and base_export.get("runtime_layout", False):
+                    runtime_layout = True
+            if runtime_layout:
+                dynamic_field_layout = True
             exports[stmt_name] = {
                 "kind": "class",
                 "owning_module": mod_name,
@@ -1112,6 +1131,7 @@ def build_closed_world_context(
                 "field_names": tuple(field_names),
                 "field_types": tuple(field_types_table),
                 "dynamic_field_layout": dynamic_field_layout,
+                "runtime_layout": runtime_layout,
                 "methods": tuple(methods),
                 "valueclass": class_is_valueclass,
                 "box_int_abi": module_box_int_abi,
