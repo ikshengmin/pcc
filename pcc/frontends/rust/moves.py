@@ -392,14 +392,47 @@ class MoveChecker:
     def regions(self, ty):
         return has_regions(ty, self.checker)
 
-    def call_result(self, expr, operands):
+    def require_static_arguments(self, expr, operands, regions):
+        """A signature's 'static slot is a real caller-side obligation.
+
+        Inferred/existing reference type identity erases written lifetimes.
+        A local loan cannot be silently rebound to 'static; nor can a tracked
+        reborrow be considered everlasting while the caller's NLL state is
+        released at call return. Permanently live origins (including promoted
+        unit literals) are admissible.
+        """
+        for operand, slots in zip(operands, regions):
+            self.require_static_slots(self.produced.get(id(operand), frozenset()),
+                                      slots, operand.token, "call argument")
+
+    def require_static_slots(self, held, slots, token, context):
+        from .regions import STATIC
+        for index, region in enumerate(slots):
+            if region != STATIC:
+                continue
+            part = outer_part(held) if index == 0 else inner_part(held)
+            for loan, _ in part:
+                if type(loan) is int:
+                    raise token.error(f"a 'static {context} cannot hold a local loan or a tracked reborrow (E0597)")
+                self.require_region(loan[1], STATIC, token)
+
+    def written_static_slots(self, ty, written):
+        """Only source-written static local annotations constrain later writes."""
+        if written is None or not self.regions(ty):
+            return ()
+        from .regions import STATIC, slot_names
+        slots = tuple(slot_names(ty, written, None, lambda: None, self.checker))
+        return slots if STATIC in slots else ()
+
+    def call_result(self, expr, operands, regions, out):
         """Each region slot of a call's result holds the argument slots that
-        have the callee's region for it (none for 'static)."""
-        from .regions import STATIC, signature_regions
-        regions, out = signature_regions(expr.binding, self.checker)
+        have the callee's region for it, or a proved static origin."""
+        from .regions import STATIC
         held = frozenset()
         for index, region in enumerate(out):
             if region == STATIC:
+                origin = { (("origin", STATIC), None) }
+                held |= origin if index == 0 else wrap(origin)
                 continue
             for operand, slots in zip(operands, regions):
                 value = self.produced.get(id(operand), frozenset())
@@ -470,6 +503,7 @@ class MoveChecker:
         state = {}
         parameters = self.checker.parameters[function.identity]
         self.parameter_regions = {}
+        self.local_static_regions = {}
         self.anonymous = {}  # anonymous region -> the parameter that has it (E0621)
         # Implied bounds: a well-formed `&'s W<'a>` parameter means 'a: 's.
         self.outlives = {(slots[1], slots[0]) for slots in regions if len(slots) == 2}
@@ -520,6 +554,7 @@ class MoveChecker:
                 # Caller memory: its data has the reference's inner region.
                 for inner, _ in inner_part(reference):
                     region = inner[1] if type(inner) is not int else None
+                    self.require_static_slots(written, (region,), token, "reference slot assignment")
                     for item, _ in written:
                         if type(item) is int:
                             place, borrow, name, _, _ = self.loan_info[item]
@@ -537,13 +572,13 @@ class MoveChecker:
                 # Behind another reference: follow what that reference holds.
                 self.write_into(state, frozenset(state.get((LOANS, place.root), ())), written, token, seen)
             elif (LOANS, place.root) in state:
+                slots = self.local_static_regions.get(place.root, ()) or self.parameter_regions.get(place.root, ())
+                self.require_static_slots(written, slots[:1], token, "local slot assignment")
                 state[(LOANS, place.root)] |= written
 
-    def call_writes(self, state, expr, operands):
+    def call_writes(self, state, expr, operands, regions):
         """A `&mut` argument to data with a region may be written by the
         callee with the arguments that share that region."""
-        from .regions import signature_regions
-        regions, _ = signature_regions(expr.binding, self.checker)
         for (_, ty, _), operand, slots in zip(expr.binding.params, operands, regions):
             ty = partial_type(ty)
             if not (isinstance(ty, SharedReference) and ty.mutable and len(slots) == 2):
@@ -841,15 +876,29 @@ class MoveChecker:
                     self.produced[id(expr)] = value
             return current
         if kind == "wildcard_let":
-            # No final place read or move, but place evaluation and value-
-            # producing expressions retain their ordinary operand effects.
-            if self.checker.place(children[0]) is not None:
-                return self.wildcard_place(children[0], state)
-            return self.expression(children[0], state)
+            # No final place read or move, but a written static annotation
+            # still imposes its lifetime obligation on the initializer.
+            child = children[0]
+            slots = self.written_static_slots(child.ty, expr.value[0])
+            if self.checker.place(child) is not None:
+                result = self.wildcard_place(child, state)
+                if result is not None and slots:
+                    self.require_static_slots(self.scrutinee_loans(child, self.checker.place(child), result),
+                                              slots, child.token, "local annotation")
+                return result
+            result = self.expression(child, state)
+            if result is not None and slots:
+                self.require_static_slots(self.produced.get(id(child), frozenset()),
+                                          slots, child.token, "local annotation")
+            return result
         if kind == "let":
             result = self.expression(children[0], state)
             if result is not None:
                 held = self.produced.get(id(children[0]), ()) if self.regions(expr.binding.ty) else ()
+                slots = self.written_static_slots(expr.binding.ty, expr.value[0])
+                if slots:
+                    self.require_static_slots(held, slots, children[0].token, "local annotation")
+                    self.local_static_regions[expr.binding.serial] = slots
                 self.declare(result, expr.binding, held)
             return result
         if kind == "pattern_let":
@@ -861,6 +910,8 @@ class MoveChecker:
                 # take (move or copy) their parts, the rest stays usable.
                 target = self.loan_target(init)
                 held = self.scrutinee_loans(init, place, state)
+                self.require_static_slots(held, self.written_static_slots(init.ty, expr.value[1]),
+                                          init.token, "local annotation")
                 self.pattern_access(pattern, state, place, target=target)
                 self.pattern_access(pattern, state, place, bind=True, target=target)
                 self.hold_pattern(state, pattern, held)
@@ -868,9 +919,12 @@ class MoveChecker:
             # A value initializer is moved into the pattern's bindings.
             result = self.expression(children[0], state)
             if result is not None:
+                held = self.produced.get(id(children[0]), ())
+                self.require_static_slots(held, self.written_static_slots(init.ty, expr.value[1]),
+                                          init.token, "local annotation")
                 for binding in pattern_bindings(expr.value[0]):
                     self.declare(result, binding)
-                self.hold_pattern(result, expr.value[0], self.produced.get(id(children[0]), ()))
+                self.hold_pattern(result, expr.value[0], held)
             return result
         if kind in {"discard", "statement", "cast", "unary", "unsafe"}:
             return self.expression(children[0], state)
@@ -912,17 +966,22 @@ class MoveChecker:
                         result[(LOANS, through.binding.serial)] |= wrap(outer_part(value))
                 return result  # the referent is written; the local is not reinitialized
             slots = self.parameter_regions.get(binding.serial)
+            static_slots = self.local_static_regions.get(binding.serial, ())
             if path and self.regions(lhs.ty):
                 # A field with regions shares its data type's single slot.
+                self.require_static_slots(outer_part(value), static_slots[:1], expr.token, "local assignment")
                 result[(LOANS, binding.serial)] |= outer_part(value)
                 if slots:
+                    self.require_static_slots(outer_part(value), slots[:1], expr.token, "parameter assignment")
                     self.require_slots(outer_part(value), slots[:1], expr.token)
             if not path and self.regions(binding.ty):
                 # Overwriting a local with regions replaces what it holds, and
                 # loans of its old referent (`*r`) no longer concern the local
                 # (rustc kills them); an already invalidated one stays.
+                self.require_static_slots(value, static_slots, expr.token, "local assignment")
                 result[(LOANS, binding.serial)] = set(value)
                 if slots:
+                    self.require_static_slots(value, slots, expr.token, "parameter assignment")
                     self.require_slots(value, slots, expr.token)
                 for key in [key for key in result if isinstance(key, tuple)]:
                     result[key] = {(loan, event) for loan, event in result[key]
@@ -1144,9 +1203,12 @@ class MoveChecker:
                         self.loans.append((place, mutable, two_phase and loan == id(child), token, name))
             if kind == "call" and current is not None:
                 self.activate(current, active_loans, expr.token)
-                self.call_writes(current, expr, operands)
+                from .regions import signature_regions
+                regions, out = signature_regions(expr.binding, self.checker)
+                self.require_static_arguments(expr, operands, regions)
+                self.call_writes(current, expr, operands, regions)
                 if self.regions(expr.ty):
-                    self.produced[id(expr)] = self.call_result(expr, operands)
+                    self.produced[id(expr)] = self.call_result(expr, operands, regions, out)
             return current
         finally:
             del self.loans[active_loans:]

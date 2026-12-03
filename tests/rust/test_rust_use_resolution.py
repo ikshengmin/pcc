@@ -1229,3 +1229,60 @@ def test_owned_unit_promotion_real_envgetter_dyn_input_link():
 def test_owned_unit_promotion_does_not_extend_local_or_mutable_temporaries(source,message):
     with pytest.raises(RustError,match=message):
         compile_source(source)
+
+
+@pytest.mark.parametrize("source", [
+    "struct S;fn id(x:&'static S)->&'static S{x}fn f()->&'static S{id(&S)}",
+    "fn id(x:&'static i64)->&'static i64{x}fn f(x:&'static i64)->&'static i64{id(x)}",
+    "struct S;fn id(x:&'static S)->&'static S{x}fn get()->&'static S{&S}fn f()->&'static S{id(get())}",
+    "struct S;fn id(x:Option<&'static S>)->Option<&'static S>{x}fn f()->Option<&'static S>{id(Some(&S))}",
+    "fn id(x:Option<&'static i64>)->Option<&'static i64>{x}fn f()->Option<&'static i64>{id(None)}",
+    "struct S;trait T{fn get(&self)->i64;}impl T for S{fn get(&self)->i64{42}}fn id(x:&'static dyn T)->&'static dyn T{x}fn f()->&'static dyn T{id(&S)}",
+])
+def test_owned_static_argument_accepts_proven_static_origins(source):
+    assert compile_source(source).emit_object().startswith(b'\x7fELF')
+
+
+@pytest.mark.parametrize("source,message", [
+    ("fn id(x:&'static i64)->&'static i64{x}fn bad()->&'static i64{let x=42;id(&x)}", "static call argument"),
+    ("fn id(x:&'static i64)->&'static i64{x}fn bad()->i64{let x=42;*id(&x)}", "static call argument"),
+    ("fn id(x:&'static i64)->&'static i64{x}fn bad<'a>(x:&'a i64)->&'static i64{id(x)}", "lifetime may not live long enough"),
+    ("fn id(x:&'static i64)->&'static i64{x}fn bad()->&'static i64{let x=42;let p=&x;id(p)}", "static call argument"),
+    ("fn id(x:Option<&'static i64>)->Option<&'static i64>{x}fn bad()->Option<&'static i64>{let x=42;id(Some(&x))}", "static call argument"),
+    ("fn id(x:&'static i64)->&'static i64{x}fn bad(x:&'static mut i64){let p=id(&*x);*x=42;*p;}", "static call argument"),
+    ("fn take(x:&'static mut i64){}fn bad(x:&'static mut i64){take(x);*x=42;}", "static call argument"),
+])
+def test_owned_static_argument_rejects_temporary_or_tracked_loans(source,message):
+    with pytest.raises(RustError,match=message):
+        compile_source(source)
+
+
+@pytest.mark.parametrize("source", [
+    "fn f(x:&'static i64)->i64{let y:&'static i64=x;*y}",
+    "struct S;fn f()->&'static S{let r:&'static S=&S;r}",
+    "struct S;fn f()->&'static S{let mut r:&'static S=&S;r=&S;r}",
+    "struct S;fn f(x:&'static S){let _:&'static S=x;}",
+    "struct S;fn f(){let _:&'static S=&S;}",
+    "struct S;fn f(mut x:&'static S){x=&S;}",
+    "struct S;fn f(){let x=S;let mut r=&S;r=&x;}",
+    "struct S;struct W<'a>{r:&'a S}fn f()->W<'static>{let w:W<'static>=W{r:&S};w}",
+])
+def test_owned_static_annotation_accepts_proven_or_inferred_origins(source):
+    assert compile_source(source).emit_object().startswith(b'\x7fELF')
+
+
+@pytest.mark.parametrize("source,message", [
+    ("fn bad<'a>(x:&'a mut i64){let y:&'static mut i64=x;*y=42;}", "static local annotation|lifetime may not live long enough"),
+    ("fn bad(){let x=1;let r:&'static i64=&x;}", "static local annotation"),
+    ("fn bad(){let x=1;let _:&'static i64=&x;}", "static local annotation"),
+    ("fn bad(){let x=1;let p=&x;let _:&'static i64=p;}", "static local annotation"),
+    ("fn bad(){let x=1;let &y:&'static i64=&x;}", "static local annotation"),
+    ("struct S;fn bad(){let x=S;let mut r:&'static S=&S;r=&x;}", "static local assignment"),
+    ("struct S;fn bad(mut r:&'static S){let x=S;r=&x;}", "static parameter assignment"),
+    ("fn bad<'a>(x:&'a i64){let y:&'static i64=x;}", "lifetime may not live long enough"),
+    ("struct S;struct W<'a>{r:&'a S}fn bad(){let x=S;let mut w:W<'static>=W{r:&S};w.r=&x;}", "static local assignment"),
+    ("struct S;struct W<'a>{r:&'a S}fn bad(w:&mut W<'static>){let s=S;w.r=&s;}", "static reference slot assignment"),
+])
+def test_owned_static_annotation_rejects_shorter_or_reassigned_loans(source,message):
+    with pytest.raises(RustError,match=message):
+        compile_source(source)
