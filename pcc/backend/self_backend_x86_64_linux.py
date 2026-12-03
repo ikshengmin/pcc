@@ -21,11 +21,14 @@ guessing.
 """
 
 import os
+import sys
+import time
 
 from . import BackendUnavailable
 from .indexed_phase_timing import (
     begin_x86_backend_progress, complete_x86_backend_progress,
-    worker_owned_phase_timing_is_stable,
+    worker_owned_phase_timing_is_stable, worker_owned_finalize_timing_is_stable,
+    _ORIGINAL_MODULE_PHASE_ADD,
 )
 from .code_profile import apply_function_order_profile
 from .precise_stackmap import precise_stackmap_tables_enabled
@@ -3491,13 +3494,97 @@ def _emit_exact_indexed_instruction_parts(
     )
 
 
+# Separate bounded receipt: never change the existing sixteen phase totals or
+# their inclusive relationships. All children below count completed boundary
+# visits (including no-op checks) and non-overlapping timed intervals within
+# function_emit_inclusive. The dedicated opt-in is separate from regular
+# worker telemetry: detailed clock calls perturb that measured interval.
+_X86_FUNCTION_EMIT_DETAIL_NAMES = (
+    "initial_setup",           # 0
+    "typed_mir_direct",        # 1: optional attempt
+    "prologue",                # 2
+    "control_flow_materialize",# 3
+    "instruction_select_emit", # 4
+    "control_flow_release",    # 5
+    "post_forward_fuse",       # 6
+    "post_frame_register",     # 7: optional
+    "post_jump_thread",        # 8: optional two original rounds
+    "post_copy_retarget",       # 9: optional
+    "post_pointer_retire",      # 10: optional
+    "function_tail",           # 11
+    "typed_mir_compact",       # 12: optional attempt
+    "builder_append",          # 13
+    "kernel_mapping_retire",   # 14
+)
+
+
+class _X86FunctionEmitDetail:
+    def __init__(self) -> None:
+        self.totals_ns: list[int] = [0] * 15
+        self.counts: list[int] = [0] * 15
+        self.failed: bool = False
+        self.direct_success: int = 0
+        self.compact_success: int = 0
+
+    def start(self) -> int:
+        if self.failed:
+            return 0
+        try:
+            started: int = time.perf_counter_ns()
+            if started <= 0:
+                self.failed = True
+                return 0
+            return started
+        except BaseException:
+            self.failed = True
+            return 0
+
+    def finish(self, phase: int, started: int) -> None:
+        # A clock failure must not mutate the original ModulePhaseTiming.
+        # Count successful operation boundaries even if timing is unavailable.
+        try:
+            self.counts[phase] += 1
+            if self.failed or started <= 0:
+                self.failed = True
+                return
+            elapsed: int = time.perf_counter_ns() - started
+            if elapsed < 0:
+                self.failed = True
+                return
+            self.totals_ns[phase] += elapsed
+        except BaseException:
+            self.failed = True
+
+    def report(self, module_name: str) -> None:
+        try:
+            from .indexed_phase_timing import _bounded_module_name
+            fields = ["pcc x86 function emit subphases",
+                      "module=" + _bounded_module_name(module_name),
+                      "clock_ok=" + str(int(not self.failed)),
+                      "functions=" + str(self.counts[14]),
+                      "typed_mir_direct_success=" + str(self.direct_success),
+                      "typed_mir_compact_success=" + str(self.compact_success)]
+            for index, name in enumerate(_X86_FUNCTION_EMIT_DETAIL_NAMES):
+                fields.append(name + "_count=" + str(self.counts[index]))
+                if not self.failed:
+                    fields.append(name + "_ns=" + str(self.totals_ns[index]))
+            sys.stderr.write(" ".join(fields) + "\n")
+            sys.stderr.flush()
+        except BaseException:
+            # This optional receipt cannot replace an emission outcome.
+            pass
+
+
 def _emit_function(
     func: ParsedFunction,
     stack_map_plan: FunctionStackMapPlan,
     *,
     phase_timing=None,
+    _detail: _X86FunctionEmitDetail | None = None,
 ) -> list[str]:
     global _WINDOWS_SCRATCH_BASE
+    if _detail is not None:
+        detail_started = _detail.start()
     if phase_timing is not None:
         phase_start = phase_timing.start()
     if _WINDOWS_ABI:
@@ -3505,11 +3592,21 @@ def _emit_function(
         _WINDOWS_SCRATCH_BASE = outgoing_size(func)
     kernel = get_indexed_function_kernel(func)
     func.x86_dynamic_stack = not _WINDOWS_ABI and has_checked_dynamic_stack(func, kernel)
+    if _detail is not None:
+        _detail.finish(0, detail_started)
     if _X86_TYPED_MIR and not _X86_TYPED_MIR_COMPACT and not _WINDOWS_ABI:
+        if _detail is not None:
+            detail_started = _detail.start()
         from .self_backend_x86_mir_emit import emit_x86_mir_function
         typed_lines = emit_x86_mir_function(func, stack_map_plan)
+        if _detail is not None:
+            _detail.finish(1, detail_started)
         if typed_lines is not None:
+            if _detail is not None:
+                _detail.direct_success += 1
             return typed_lines
+    if _detail is not None:
+        detail_started = _detail.start()
     symbol = _asm_symbol(func.name)
     from .self_backend_x86_frame import fixed_frame_padding
     lines = _emit_prologue(
@@ -3517,6 +3614,9 @@ def _emit_function(
     )
     if phase_timing is not None:
         phase_timing.add(12, phase_start)
+    if _detail is not None:
+        _detail.finish(2, detail_started)
+        detail_started = _detail.start()
     # Indexed input owns no legacy block graph. Keep the compatibility view
     # alive only while this function emits; retaining it on every function
     # duplicates the whole module's instructions alongside the indexed arenas.
@@ -3550,6 +3650,9 @@ def _emit_function(
                     projected.append(kernel.diagnostic_phi(block_id, phi_index))
                     phi_index += 1
                 block.phis = tuple(projected)
+        if _detail is not None:
+            _detail.finish(3, detail_started)
+            detail_started = _detail.start()
         lines.extend(
             emit_function_blocks(
                 func,
@@ -3565,23 +3668,53 @@ def _emit_function(
                 ),
             )
         )
+        if _detail is not None:
+            _detail.finish(4, detail_started)
     finally:
+        if _detail is not None:
+            detail_started = _detail.start()
         if not original_blocks:
             func.blocks = original_blocks
             func.block_map = original_block_map
+        if _detail is not None:
+            _detail.finish(5, detail_started)
+    if _detail is not None:
+        detail_started = _detail.start()
     lines = _fuse_x86_compare_branches(_forward_adjacent_frame_store_load(lines))
+    if _detail is not None:
+        _detail.finish(6, detail_started)
     if _POST_SELECTION_PASSES:
+        if _detail is not None:
+            detail_started = _detail.start()
         lines = keep_frame_slots_in_registers(lines, func, stack_map_plan, windows=_WINDOWS_ABI)
+        if _detail is not None:
+            _detail.finish(7, detail_started)
+            detail_started = _detail.start()
         # A second round drops the jumps the first one left falling into
         # their own target.
         lines = _thread_x86_jumps(_thread_x86_jumps(lines))
+        if _detail is not None:
+            _detail.finish(8, detail_started)
+            detail_started = _detail.start()
         lines = retarget_and_forward_register_copies(lines)
+        if _detail is not None:
+            _detail.finish(9, detail_started)
+            detail_started = _detail.start()
         lines = expand_pointer_retirements(lines)
+        if _detail is not None:
+            _detail.finish(10, detail_started)
+    if _detail is not None:
+        detail_started = _detail.start()
     lines.append(stack_map_plan.end_label + ":")
     lines.append(f".size {symbol}, .-{symbol}")
     if _WINDOWS_ABI:
         lines.append(".seh_endproc")
+    if _detail is not None:
+        _detail.finish(11, detail_started)
     return lines
+
+
+_ORIGINAL_X86_DETAIL_EMITTER = _emit_function
 
 
 def _emit_x86_64_module(
@@ -3733,6 +3866,19 @@ def _emit_prepared_x86_64_module(
             phase_timing is None or worker_owned_phase_timing_is_stable(phase_timing)
         ) else None
     )
+    emit_detail = None
+    if phase_timing is not None and _emit_function is _ORIGINAL_X86_DETAIL_EMITTER:
+        try:
+            if (str(os.environ.get("PCC_X86_FUNCTION_EMIT_DETAIL", "") or "").strip().lower()
+                    in ("1", "true", "yes", "on")
+                    and (worker_owned_phase_timing_is_stable(phase_timing)
+                         or worker_owned_finalize_timing_is_stable(phase_timing)
+                         and getattr(type(phase_timing), "add", None) is _ORIGINAL_MODULE_PHASE_ADD
+                         and "add" not in phase_timing.__dict__)):
+                emit_detail = _X86FunctionEmitDetail()
+        except Exception:
+            # Optional diagnostic configuration/allocation cannot block ordinary emission.
+            emit_detail = None
     try:
         for func in functions:
             if phase_timing is not None:
@@ -3751,17 +3897,32 @@ def _emit_prepared_x86_64_module(
                 phase_start = phase_timing.start()
             emitted_lines = None
             if _X86_TYPED_MIR_COMPACT:
+                if emit_detail is not None:
+                    detail_started = emit_detail.start()
                 from .self_backend_x86_mir_emit import emit_x86_mir_compacted
                 compacted = emit_x86_mir_compacted(func, plan, prepared.globals_, globals_index)
+                if emit_detail is not None:
+                    emit_detail.finish(12, detail_started)
                 if compacted is not None:
                     emitted_lines, plan = compacted
                     stack_map_plans[func.name] = plan
+                    if emit_detail is not None:
+                        emit_detail.compact_success += 1
             if emitted_lines is None:
-                emitted_lines = _emit_function(func, plan, phase_timing=phase_timing)
+                if emit_detail is None:
+                    emitted_lines = _emit_function(func, plan, phase_timing=phase_timing)
+                else:
+                    emitted_lines = _emit_function(func, plan, phase_timing=phase_timing,
+                                                   _detail=emit_detail)
+            if emit_detail is not None:
+                detail_started = emit_detail.start()
             if builder is None:
                 _append_assembly_chunk(chunks, label_lines, emitted_lines)
             else:
                 builder.append_lines(emitted_lines)
+            if emit_detail is not None:
+                emit_detail.finish(13, detail_started)
+                detail_started = emit_detail.start()
             # The stack-map plan retains scalar/root metadata, never the IR.
             # Release completed functions before the next body adds assembly.
             get_indexed_function_kernel(func).close_native_tables()
@@ -3776,6 +3937,8 @@ def _emit_prepared_x86_64_module(
                 clear_text_key_mapping(func.alloca_slots)
                 func.alloca_slot_buckets.clear()
                 clear_text_key_mapping(func.value_types)
+            if emit_detail is not None:
+                emit_detail.finish(14, detail_started)
             if phase_timing is not None:
                 phase_timing.add(6, phase_start)
     finally:
@@ -3787,6 +3950,8 @@ def _emit_prepared_x86_64_module(
             globals_index.clear()
     if phase_timing is not None:
         complete_x86_backend_progress(phase_timing, "function_loop", progress_start)
+        if emit_detail is not None:
+            emit_detail.report(phase_timing.module_name)
         progress_start = begin_x86_backend_progress(phase_timing, "finalize")
         phase_start = phase_timing.start()
     if functions and precise_stackmap_tables_enabled("x86_64-unknown-linux-gnu"):
