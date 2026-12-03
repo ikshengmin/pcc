@@ -44,6 +44,11 @@ _SCHEMA = "pcc.self-backend.indexed-module.v1"
 _DEBUG_SCHEMA = "pcc.self-backend.indexed-module.v2"
 _ODR_SCHEMA = "pcc.self-backend.indexed-module.v3"
 _COMPACT_SCHEMA = "pcc.self-backend.indexed-module.v4"
+_PROJECTED_COMPACT_SCHEMA = "pcc.self-backend.indexed-module.v5"
+# v5 keeps the original full scalar extent in its inventory, but encodes
+# only five columns of the pre-stackprep value_scalars rows. The three
+# omitted columns are proved -1 by _function_to_wire and reconstructed.
+_VALUE_SCALARS_WIRE_INDEX = 19
 _COMPACT_DECODED_LIMIT = 16 * 1024 * 1024
 _MAGIC = b"PCCIDXMOD1\n"
 _MAX_HEADER_BYTES = 512 * 1024 * 1024
@@ -578,7 +583,7 @@ def _check_capture_budget(module, max_bytes, diagnostic):
 
 
 def _check_compact_capture_budget(module, max_bytes, diagnostic):
-    # Even the empty v4 header plus magic and length requires over 128 bytes.
+    # Even the empty compact header plus magic and length requires over 128 bytes.
     if max_bytes < 128:
         if diagnostic is not None:
             diagnostic["observed_bytes"] = 128
@@ -586,6 +591,34 @@ def _check_compact_capture_budget(module, max_bytes, diagnostic):
     # Bound decoded work by the original complete wire, independently of
     # the smaller on-disk receipt budget.
     _check_capture_budget(module, _COMPACT_DECODED_LIMIT, diagnostic)
+
+
+def _write_projected_value_scalars(stream, arena: CompilerIntArena) -> None:
+    count = len(arena)
+    if count % 8:
+        raise BackendUnavailable("indexed module projected value row is incomplete")
+    projected = CompilerIntArena(count // 8 * 5)
+    try:
+        row = 0
+        while row < count:
+            # Recheck at the actual wire boundary; the full source arena is
+            # immutable, but never silently omit a prepared/noncanonical row.
+            if (arena.get_unchecked(row + 2) != -1
+                    or arena.get_unchecked(row + 3) != -1
+                    or arena.get_unchecked(row + 5) != -1):
+                raise BackendUnavailable("indexed module sidecar contains prepared value state")
+            projected.append4(arena.get_unchecked(row), arena.get_unchecked(row + 1),
+                              arena.get_unchecked(row + 4), arena.get_unchecked(row + 6))
+            projected.append(arena.get_unchecked(row + 7))
+            row += 8
+        stream.write(projected.pack_sleb_bytes())
+    except BaseException:
+        try:
+            projected.close()
+        except BaseException:
+            pass
+        raise
+    projected.close()
 
 
 def encode_indexed_module_file(
@@ -657,7 +690,7 @@ def encode_indexed_module_file(
         header["schema"] = _ODR_SCHEMA
     payload_bytes = total_scalars * 8
     if compact:
-        header["schema"] = _COMPACT_SCHEMA
+        header["schema"] = _PROJECTED_COMPACT_SCHEMA
         payload_bytes = 0
         arena_index = 0
         for row in functions:
@@ -665,11 +698,16 @@ def encode_indexed_module_file(
             for arena_row in row["arenas"]:
                 arena = raw_arenas[arena_index]
                 size = arena.sleb_size()
+                if arena_row[0] == "value_scalars":
+                    # _function_to_wire checked row alignment and every
+                    # omitted field. SLEB(-1) is exactly one byte.
+                    size -= 3 * (arena_row[1] // 8)
                 lengths.append([arena_row[1], size])
                 payload_bytes += size
                 arena_index += 1
-            # v4 has the same fixed inventory order as v1-v3, but omits the
-            # repeated names and records encoded byte lengths explicitly.
+            # v4/v5 keep v1-v3's fixed inventory order and full scalar
+            # counts. v5 additionally omits the three proved constant
+            # value-state columns from its encoded payload only.
             row["arenas"] = lengths
     if diagnostic is not None:
         diagnostic["stage"] = "codec-header"
@@ -698,8 +736,13 @@ def encode_indexed_module_file(
         if not raw_arenas:
             return
         if compact:
+            arena_index = 0
             for arena in raw_arenas:
-                stream.write(arena.pack_sleb_bytes())
+                if arena_index % len(_ARENA_FIELDS) == _VALUE_SCALARS_WIRE_INDEX:
+                    _write_projected_value_scalars(stream, arena)
+                else:
+                    stream.write(arena.pack_sleb_bytes())
+                arena_index += 1
             return
         native = raw_arenas[0].uses_native_storage
         if native:
@@ -754,6 +797,47 @@ def _read_compact_arena(stream, count: int, size: int) -> CompilerIntArena:
     arena = CompilerIntArena(count)
     try:
         arena.read_sleb_bytes(raw, count)
+    except BaseException:
+        try:
+            arena.close()
+        except BaseException:
+            pass
+        raise
+    return arena
+
+
+def _read_projected_value_scalars(stream, count: int, size: int) -> CompilerIntArena:
+    if count < 0 or count % 8:
+        raise BackendUnavailable("invalid projected value scalar extent")
+    projected = _read_compact_arena(stream, count // 8 * 5, size)
+    try:
+        arena = CompilerIntArena(count)
+    except BaseException:
+        try:
+            projected.close()
+        except BaseException:
+            pass
+        raise
+    try:
+        row = 0
+        while row < len(projected):
+            arena.append4(projected.get_unchecked(row), projected.get_unchecked(row + 1), -1, -1)
+            arena.append4(projected.get_unchecked(row + 2), -1,
+                          projected.get_unchecked(row + 3), projected.get_unchecked(row + 4))
+            row += 5
+    except BaseException:
+        try:
+            arena.close()
+        except BaseException:
+            pass
+        try:
+            projected.close()
+        except BaseException:
+            pass
+        raise
+    # No private owner is published until the compact scratch owner retires.
+    try:
+        projected.close()
     except BaseException:
         try:
             arena.close()
@@ -1176,7 +1260,7 @@ def decode_indexed_module_file(path: str, *, max_bytes: int = 0) -> ParsedModule
             raise BackendUnavailable("indexed module header is invalid") from exc
         if (
             not isinstance(header, dict)
-            or header.get("schema") not in (_SCHEMA, _DEBUG_SCHEMA, _ODR_SCHEMA, _COMPACT_SCHEMA)
+            or header.get("schema") not in (_SCHEMA, _DEBUG_SCHEMA, _ODR_SCHEMA, _COMPACT_SCHEMA, _PROJECTED_COMPACT_SCHEMA)
             or header.get("scalar_width") != 8
             or header.get("byte_order") != "little"
         ):
@@ -1191,7 +1275,8 @@ def decode_indexed_module_file(path: str, *, max_bytes: int = 0) -> ParsedModule
         functions = []
         inventories = []
         total_scalars = 0
-        compact = header["schema"] == _COMPACT_SCHEMA
+        projected_compact = header["schema"] == _PROJECTED_COMPACT_SCHEMA
+        compact = projected_compact or header["schema"] == _COMPACT_SCHEMA
         compact_sizes: list[int] = []
         compact_payload = 0
         if compact:
@@ -1212,9 +1297,18 @@ def decode_indexed_module_file(path: str, *, max_bytes: int = 0) -> ParsedModule
                         raise BackendUnavailable("invalid compact arena record")
                     count = _wire_int(lengths_row[0], "compact scalar count")
                     size = _wire_int(lengths_row[1], "compact arena bytes")
-                    if (count < 0 or size < count
-                            or count > (_COMPACT_DECODED_LIMIT - header_size) // 8 - total_scalars
-                            or size > count * 10
+                    # Bound the reconstructed full extent before multiplying
+                    # the projected scalar count, including native i64.
+                    if (count < 0
+                            or count > (_COMPACT_DECODED_LIMIT - header_size) // 8 - total_scalars):
+                        raise BackendUnavailable("invalid compact arena extent")
+                    wire_count = count
+                    if projected_compact and arena_index == _VALUE_SCALARS_WIRE_INDEX:
+                        if count % 8:
+                            raise BackendUnavailable("invalid projected value scalar extent")
+                        wire_count = count // 8 * 5
+                    if (size < wire_count
+                            or size > wire_count * 10
                             or size > initial_size - compact_payload):
                         raise BackendUnavailable("invalid compact arena extent")
                     total_scalars += count
@@ -1268,7 +1362,10 @@ def decode_indexed_module_file(path: str, *, max_bytes: int = 0) -> ParsedModule
                     count = inventory[arena_index][1]
                     if compact:
                         size = compact_sizes[function_index * len(_ARENA_FIELDS) + arena_index]
-                        arena = _read_compact_arena(stream, count, size)
+                        if projected_compact and arena_index == _VALUE_SCALARS_WIRE_INDEX:
+                            arena = _read_projected_value_scalars(stream, count, size)
+                        else:
+                            arena = _read_compact_arena(stream, count, size)
                     else:
                         arena = (
                             _read_native_arena(fd, count)

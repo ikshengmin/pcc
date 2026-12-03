@@ -108,3 +108,197 @@ def test_compact_inventory_and_payload_must_match(tmp_path):
     check(header, payload + b"\0")
     header["functions"][0]["arenas"][0] = [0, 1]
     check(header, payload)
+
+
+def _wire_parts(path):
+    import json
+    with path.open("rb") as stream:
+        magic = stream.readline()
+        size = int(stream.readline())
+        return magic, json.loads(stream.read(size)), stream.read()
+
+
+def _wire_bytes(magic, header, payload):
+    import json
+    raw = json.dumps(header, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return magic + str(len(raw)).encode("utf-8") + b"\n" + raw + payload
+
+
+def _legacy_v4_from_complete_wire(path):
+    """Independent fixture for the unchanged v4 contract, not v5 projection."""
+    import struct
+    magic, header, payload = _wire_parts(path)
+    assert header["schema"] == "pcc.self-backend.indexed-module.v1"
+    header["schema"] = "pcc.self-backend.indexed-module.v4"
+    output = bytearray()
+    offset = 0
+    for function in header["functions"]:
+        rows = []
+        for _name, count in function["arenas"]:
+            begin = len(output)
+            for _ in range(count):
+                value = struct.unpack_from("<q", payload, offset)[0]
+                offset += 8
+                while True:
+                    byte = value & 127
+                    value >>= 7
+                    done = (value == 0 and byte & 64 == 0) or (value == -1 and byte & 64 != 0)
+                    output.append(byte if done else byte | 128)
+                    if done:
+                        break
+            rows.append([count, len(output) - begin])
+        function["arenas"] = rows
+    assert offset == len(payload)
+    return _wire_bytes(magic, header, bytes(output))
+
+
+def _projection_fixture():
+    source = 'target triple = "aarch64-unknown-linux-gnu"\n'
+    source += 'define i64 @many(i64 %arg) {\nentry:\n'
+    value = "%arg"
+    for i in range(80):
+        dest = "%v" + str(i)
+        source += " " + dest + " = add i64 " + value + ", " + str(i) + "\n"
+        value = dest
+    source += " ret i64 " + value + "\n}\n"
+    module = parse_self_backend_module(source)
+    for function in module.functions:
+        codec.get_indexed_function_kernel(function)
+    return module
+
+
+def test_projected_compact_v5_exact_full_extent_and_legacy_v4(tmp_path):
+    module = _projection_fixture()
+    complete = tmp_path / "complete.pidx"
+    old = tmp_path / "old-v4.pidx"
+    projected = tmp_path / "projected-v5.pidx"
+    codec.encode_indexed_module_file(str(complete), module)
+    old.write_bytes(_legacy_v4_from_complete_wire(complete))
+    index = next(i for i, field in enumerate(codec._ARENA_FIELDS) if field[0] == "value_scalars")
+    old_size = old.stat().st_size
+    # Old wire does not fit this exact cap; v5 keeps the same decoded data.
+    with pytest.raises(ValueError, match="size limit"):
+        codec.decode_indexed_module_file(str(old), max_bytes=old_size - 1)
+    codec.encode_indexed_module_file(str(projected), module, max_bytes=old_size - 1, compact=True)
+    _, legacy, legacy_payload = _wire_parts(old)
+    _, current, current_payload = _wire_parts(projected)
+    assert current["schema"] == "pcc.self-backend.indexed-module.v5"
+    assert current["total_scalars"] == legacy["total_scalars"]
+    omitted = 0
+    assert codec._VALUE_SCALARS_WIRE_INDEX == index
+    for old_function, new_function in zip(legacy["functions"], current["functions"]):
+        old_count, old_bytes = old_function["arenas"][index]
+        new_count, new_bytes = new_function["arenas"][index]
+        assert old_count == new_count and old_count % 8 == 0
+        assert old_bytes - new_bytes == 3 * (old_count // 8)
+        omitted += old_bytes - new_bytes
+    assert len(legacy_payload) - len(current_payload) == omitted > 0
+    for path in (old, projected):
+        decoded = codec.decode_indexed_module_file(str(path), max_bytes=path.stat().st_size)
+        rebuilt = tmp_path / (path.stem + "-rebuilt.pidx")
+        codec.encode_indexed_module_file(str(rebuilt), decoded)
+        assert rebuilt.read_bytes() == complete.read_bytes()
+    # The independent receipt reader recognizes v5 without widening its cap.
+    from tests.python.indexed_receipt_support import codec_header
+    assert codec_header(projected.read_bytes())["schema"] == current["schema"]
+
+
+@pytest.mark.parametrize("lane", (2, 3, 5))
+def test_projected_compact_does_not_omit_prepared_state(tmp_path, lane):
+    module = _projection_fixture()
+    kernel = codec.get_indexed_function_kernel(module.functions[0])
+    assert kernel.value_scalars.get_unchecked(lane) == -1
+    kernel.value_scalars.set_unchecked(lane, 0)
+    path = tmp_path / "reject.pidx"
+    with pytest.raises(ValueError, match="prepared value state"):
+        codec.encode_indexed_module_file(str(path), module, max_bytes=2097152, compact=True)
+    assert not path.exists()
+
+
+def test_projected_compact_decoded_cap_and_extent_fail_closed(tmp_path):
+    import copy
+    module = _projection_fixture()
+    path = tmp_path / "valid.pidx"
+    codec.encode_indexed_module_file(str(path), module, max_bytes=2097152, compact=True)
+    magic, header, payload = _wire_parts(path)
+    index = codec._VALUE_SCALARS_WIRE_INDEX
+    assert codec._COMPACT_DECODED_LIMIT == 16 * 1024 * 1024
+    count, size = header["functions"][0]["arenas"][index]
+    corruptions = [(count + 1, size), (count, count // 8 * 5 - 1),
+                   (count, count // 8 * 5 * 10 + 1),
+                   (codec._COMPACT_DECODED_LIMIT, size)]
+    for bad_count, bad_size in corruptions:
+        invalid = copy.deepcopy(header)
+        invalid["functions"][0]["arenas"][index] = [bad_count, bad_size]
+        invalid["total_scalars"] += bad_count - count
+        dest = tmp_path / "invalid.pidx"
+        dest.write_bytes(_wire_bytes(magic, invalid, payload))
+        with pytest.raises(ValueError):
+            codec.decode_indexed_module_file(str(dest), max_bytes=2097152)
+
+
+def test_projected_writer_preserves_primary_and_closes_scratch_once(monkeypatch):
+    from pcc.backend.self_backend_value_arena import CompilerIntArena
+    arena = CompilerIntArena()
+    arena.append4(1, 2, -1, -1)
+    arena.append4(3, -1, 4, 1)
+    attempts = []
+    original = CompilerIntArena.close
+    primary = ValueError("write failed")
+    class Writer:
+        def write(self, _):
+            raise primary
+    def failing_close(self):
+        if self is arena:
+            return original(self)
+        attempts.append(self)
+        raise RuntimeError("scratch retirement failed")
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(CompilerIntArena, "close", failing_close)
+            with pytest.raises(ValueError) as caught:
+                codec._write_projected_value_scalars(Writer(), arena)
+            assert caught.value is primary
+        assert len(attempts)==1
+        assert not arena._closed
+    finally:
+        for scratch in attempts:original(scratch)
+        original(arena)
+
+
+@pytest.mark.parametrize("fail_append", (True, False))
+def test_projected_reader_retires_each_private_owner_once(monkeypatch, fail_append):
+    import io
+    from pcc.backend.self_backend_value_arena import CompilerIntArena
+    projected = CompilerIntArena()
+    for scalar in (1,2,3,4,1):projected.append(scalar)
+    raw=projected.pack_sleb_bytes()
+    projected.close()
+    owners=[];attempts=[]
+    real_init=CompilerIntArena.__init__
+    real_append=CompilerIntArena.append4
+    real_close=CompilerIntArena.close
+    primary=ValueError("reconstruction failed")
+    close_failure=RuntimeError("scratch retirement failed")
+    def init(self,*args,**kwargs):
+        real_init(self,*args,**kwargs);owners.append(self)
+    def append(self,*args):
+        if fail_append and len(owners)>1 and self is owners[-1]:raise primary
+        return real_append(self,*args)
+    def close(self):
+        attempts.append(self)
+        if self is owners[0]:raise close_failure
+        if fail_append:raise RuntimeError("full retirement failed")
+        real_close(self)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(CompilerIntArena,"__init__",init)
+            patch.setattr(CompilerIntArena,"append4",append)
+            patch.setattr(CompilerIntArena,"close",close)
+            with pytest.raises((ValueError,RuntimeError)) as caught:
+                codec._read_projected_value_scalars(io.BytesIO(raw),8,len(raw))
+            assert caught.value is (primary if fail_append else close_failure)
+        assert len(owners)==2
+        assert all(sum(a is owner for a in attempts)==1 for owner in owners)
+    finally:
+        for owner in owners:real_close(owner)

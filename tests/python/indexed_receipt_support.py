@@ -19,7 +19,7 @@ import zlib
 
 
 LIMIT = 2 * 1024 * 1024
-CODEC_SCHEMAS = tuple("pcc.self-backend.indexed-module.v" + str(v) for v in (1, 2, 3, 4))
+CODEC_SCHEMAS = tuple("pcc.self-backend.indexed-module.v" + str(v) for v in (1, 2, 3, 4, 5))
 
 
 def unique_json(raw):

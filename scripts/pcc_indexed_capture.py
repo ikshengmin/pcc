@@ -440,14 +440,15 @@ def _pidx_header(path, expected_target):
         header = json.loads(raw, object_pairs_hook=_unique)
         _require(type(header) is dict and header.get("schema") in (
             "pcc.self-backend.indexed-module.v1", "pcc.self-backend.indexed-module.v3",
-            "pcc.self-backend.indexed-module.v4")
+            "pcc.self-backend.indexed-module.v4", "pcc.self-backend.indexed-module.v5")
             and header.get("scalar_width") == 8 and header.get("byte_order") == "little"
             and header.get("triple") == expected_target and "source_debug" not in header,
             "PIDX target/debug/framing contract mismatch")
         total = header.get("total_scalars")
         _require(type(total) is int and total >= 0, "PIDX scalar count mismatch")
         payload = total * 8
-        if header["schema"] == "pcc.self-backend.indexed-module.v4":
+        projected = header["schema"] == "pcc.self-backend.indexed-module.v5"
+        if projected or header["schema"] == "pcc.self-backend.indexed-module.v4":
             rows = header.get("functions")
             _require(type(rows) is list, "PIDX compact inventory mismatch")
             counts = []
@@ -455,10 +456,17 @@ def _pidx_header(path, expected_target):
             for function in rows:
                 _require(type(function) is dict and type(function.get("arenas")) is list,
                          "PIDX compact inventory mismatch")
-                for row in function["arenas"]:
+                if projected:
+                    _require(len(function["arenas"]) == 22, "PIDX compact inventory mismatch")
+                for arena_index, row in enumerate(function["arenas"]):
                     _require(type(row) is list and len(row) == 2
-                             and all(type(v) is int for v in row)
-                             and 0 <= row[0] <= row[1] <= row[0] * 10,
+                             and all(type(v) is int for v in row) and row[0] >= 0,
+                             "PIDX compact inventory mismatch")
+                    wire_count = row[0]
+                    if projected and arena_index == 19:
+                        _require(row[0] % 8 == 0, "PIDX projected value scalar extent")
+                        wire_count = row[0] // 8 * 5
+                    _require(wire_count <= row[1] <= wire_count * 10,
                              "PIDX compact inventory mismatch")
                     counts.append(row[0])
                     sizes.append(row[1])
