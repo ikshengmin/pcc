@@ -818,6 +818,9 @@ class Analyzer:
             raise GoDiagnostic(token, "undefined imported package " + qualifier)
         if not token.text or unicodedata.category(token.text[0]) != "Lu":
             raise GoDiagnostic(token, "cannot access unexported package member " + token.text)
+        if binding.offsetof_only:
+            raise UnsupportedGo(binding.token, 'go.unsupported.unsafe-operations',
+                                "package unsafe operations require pointer and layout semantics, which are not implemented")
         surface = getattr(binding.analyzer, "owned_surface", None)
         if surface is not None and token.text not in surface:
             raise UnsupportedGo(token, 'go.unsupported.owned-runtime-surface',
@@ -2382,6 +2385,10 @@ class Analyzer:
                 if binding is not None and not shadowed:
                     if base.parenthesized:
                         raise GoDiagnostic(base.token, "selector requires an unparenthesized imported package name")
+                    if binding.offsetof_only:
+                        from pcc.frontends.go.unsafe_layout import resolve_offsetof
+                        resolve_offsetof(self, expr, binding)
+                        return
                     owner = self.imported(base.value, expr.token)
                     if name in owner.types:
                         self.conversion(expr, owner.resolve_type_declaration(owner.types[name]))

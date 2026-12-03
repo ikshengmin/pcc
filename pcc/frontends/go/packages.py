@@ -20,6 +20,7 @@ from pcc.frontends.go.records import NativeFunctionBinding
 from pcc.frontends.go.sema import Analyzer, PREDECLARED, validate_value_types
 from pcc.frontends.go.syntax import GoDiagnostic, GoParser, Program
 from pcc.frontends.go.types import supported_target
+from pcc.frontends.go.unsafe_layout import offsetof_only_import
 
 
 # Package runtime's Error interface (the contract of Go's runtime/error.go):
@@ -44,6 +45,7 @@ class ImportBinding:
     alias: str
     analyzer: object
     used: bool = False
+    offsetof_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -152,9 +154,20 @@ def _analyze_packages(packages, *, main_package, target_triple, standard_library
                 if standard_library is not None and "unsafe" in standard_library.packages:
                     standard_used.add("unsafe")
                 # A compiler-owned pseudo-package, never supplied source.
-                if imported.alias != "_":
+                if imported.alias == "_":
+                    continue
+                alias = imported.alias or "unsafe"
+                if (alias == "." or alias in PREDECLARED
+                        or not supported_target(target_triple)
+                        or not offsetof_only_import(units, imported.token.filename, alias)):
                     raise UnsupportedGo(imported.token, "go.unsupported.unsafe-operations",
                                         "package unsafe operations require pointer and layout semantics, which are not implemented")
+                file_imports = imports.setdefault(imported.token.filename, {})
+                if alias in file_imports:
+                    raise GoDiagnostic(imported.token, "duplicate import name " + alias)
+                # This is an intrinsic binding, not a synthetic source package.
+                # No value, type, address, assembly or runtime ABI is supplied.
+                file_imports[alias] = ImportBinding(imported.token, alias, None, offsetof_only=True)
                 continue
             dependency = visit(destination, imported.token)
             if imported.alias == "_":
