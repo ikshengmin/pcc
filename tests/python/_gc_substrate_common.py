@@ -177,7 +177,6 @@ __all__ = [
     "RUNTIME_SIGNATURES",
     "cached_pcc_python_runtime",
     "cached_threaded_pcc_python_runtime",
-    "cached_threaded_pcc_python_runtime",
     "REPO_ROOT",
     "RUNTIME_HEADER",
     "RUNTIME_DIR",
@@ -201,6 +200,4 @@ __all__ = [
     "_runtime_variant",
     "_compile_runtime_probe",
     "THREADING_SURFACE",
-    "ALL_GC_KINDS",
-    "TRACER_RACE_GC_KINDS",
 ]
