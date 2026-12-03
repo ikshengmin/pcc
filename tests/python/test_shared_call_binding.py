@@ -213,7 +213,7 @@ def test_static_definition_metadata_uses_defining_namespace():
 
 
 def test_shared_call_method_registry_matches_live_signatures():
-    from inspect import signature
+    from inspect import Parameter, signature
     from pcc.frontends.python.codegen.host_contract import L1_CODEGEN_HOST_METHODS
     from pcc.frontends.python.codegen._l1_codegen_static_methods import L1_CODEGEN_STATIC_METHODS
     from pcc.frontends.python.codegen.layer1_support import _default_native_module_exports
@@ -229,7 +229,19 @@ def test_shared_call_method_registry_matches_live_signatures():
                  "_emit_slot_call_kwargs_object", "_emit_slot_call_conditional"):
         assert name in L1_CODEGEN_HOST_METHODS
         assert static[name] == native[name]
-        assert tuple(item["name"] for item in static[name]["call_sig"]) == tuple(signature(getattr(L1CodeGen, name)).parameters)
+        expected = []
+        keyword_marker = False
+        for parameter in signature(getattr(L1CodeGen, name)).parameters.values():
+            # inspect.signature has no synthetic bare-star parameter; the
+            # native call schema encodes that boundary explicitly.
+            if parameter.kind is Parameter.KEYWORD_ONLY and not keyword_marker:
+                expected.append(("", "kw_only", False))
+                keyword_marker = True
+            kind = ("*args" if parameter.kind is Parameter.VAR_POSITIONAL else
+                    "**kwargs" if parameter.kind is Parameter.VAR_KEYWORD else "pos")
+            expected.append((parameter.name, kind, parameter.default is not Parameter.empty))
+        actual = [(item["name"], item["kind"], item["has_default"]) for item in static[name]["call_sig"]]
+        assert actual == expected, name
 
 
 # The tuple default keeps target() with the signature binder, whose slot-call
