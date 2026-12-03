@@ -17,6 +17,22 @@ WINDOWS = "x86_64-pc-windows-msvc"
 
 
 class ArithmeticTypeTests(unittest.TestCase):
+    def test_equal_rank_conversion_tie_break_without_map_builtin(self):
+        # Bootstrap compiler code executes as native PCC Python, where the
+        # generic map iterator is not yet owned. The comparison itself only
+        # requires three direct, ordered normalizations.
+        from unittest.mock import patch
+        from pcc.frontends.cpp import types as model
+        types = model.ArithmeticTypes(LINUX)
+        pointer = model.PointerType("int")
+        void_pointer = model.PointerType("void")
+        const_void_pointer = model.PointerType(model.ConstType("void"))
+        with patch.object(model, "map", create=True, side_effect=NameError("map")):
+            self.assertEqual(types.compare_conversions(pointer, void_pointer, "bool"), -1)
+            self.assertEqual(types.compare_conversions(pointer, "bool", void_pointer), 1)
+            self.assertEqual(types.compare_conversions(pointer, void_pointer, const_void_pointer), -1)
+            self.assertEqual(types.compare_conversions("int", "int", "int"), 0)
+
     def test_canonical_identity_is_not_storage_width(self):
         types = ArithmeticTypes(LINUX)
         self.assertEqual(types.width("long"), types.width("long long"))

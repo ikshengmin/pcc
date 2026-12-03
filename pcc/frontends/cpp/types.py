@@ -484,7 +484,11 @@ class ArithmeticTypes:
         b = self.conversion_rank(source, second, null_pointer)
         if a != b:
             return -1 if a < b else 1
-        source, first, second = map(unqualified, (source, first, second))
+        # Normalize the three fixed owners directly. This requires neither
+        # a temporary tuple nor the generic map iterator in the native frontend.
+        source = unqualified(source)
+        first = unqualified(first)
+        second = unqualified(second)
         if is_enum_type(source) and source.fixed and not source.scoped:
             promotions = source.promotion_types(self)
             if first in promotions and second in promotions:
