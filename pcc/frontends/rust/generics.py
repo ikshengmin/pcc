@@ -11,7 +11,7 @@ from pcc.support.instantiation import InstanceRegistry
 
 from .syntax import CrateSelfAlias, Enumeration, Module
 from .types import (
-    INTEGER_TYPES, RUST_CHAR, RUST_U8, SLICE_GAP, STATIC_STR, STR_POINTEE, FixedArrayType, SharedReference, SliceType, TupleType, TypeApplication,
+    CORE_PHANTOM_DATA, INTEGER_TYPES, RUST_CHAR, RUST_U8, SLICE_GAP, STATIC_STR, STR_POINTEE, FixedArrayType, SharedReference, SliceType, TupleType, TypeApplication,
     TypeParameter, is_borrowed_str, is_static_str,
 )
 
@@ -93,7 +93,7 @@ class GenericDeclarations:
 
     def canonical_name(self, name, token, scope=None):
         scope = self.checker.type_scope if scope is None else scope
-        if name in scope or name in PRIMITIVES or name in self.definitions:
+        if name in scope or name in PRIMITIVES or name in self.definitions or name == CORE_PHANTOM_DATA:
             return name
         if isinstance(name, str) and '::' in name and name.split('::', 1)[0] in scope:
             raise token.error('associated types on generic parameters are not implemented')
@@ -151,6 +151,13 @@ class GenericDeclarations:
         if isinstance(ty, TypeApplication):
             lifetimes = ty.lifetimes
             ty = TypeApplication(self.canonical_name(ty.name, token, scope), ty.arguments)
+            if ty.name == CORE_PHANTOM_DATA:
+                if len(ty.arguments) != 1 or lifetimes:
+                    raise token.error("PhantomData expects exactly one type argument and no lifetime arguments")
+                argument = self.normalize(ty.arguments[0], token, scope,
+                                          placeholder_context=placeholder_context)
+                self.check_phantom_argument(argument, token)
+                return TypeApplication(CORE_PHANTOM_DATA, (argument,))
             if ty.name in scope or ty.name in PRIMITIVES:
                 raise token.error("generic arguments require a named generic data declaration")
             declaration = self.definitions.get(ty.name)
@@ -195,12 +202,31 @@ class GenericDeclarations:
                                                         token, _optional_final=True) is None:
                 return RUST_CHAR
         ty = self.canonical_name(ty, token, scope)
+        if ty == CORE_PHANTOM_DATA:
+            raise token.error("PhantomData requires one type argument")
         declaration = self.definitions.get(ty)
         if declaration is None:
             raise token.error(f"unsupported Rust type {ty!r}")
         if declaration.type_parameters:
             raise token.error(f"generic type {ty} requires explicit type arguments; constructor inference is not implemented")
         return ty
+
+    def check_phantom_argument(self, argument, token):
+        # PhantomData is a lifetime/ownership marker in Rust, not merely an
+        # unused field. Until dropck/variance/auto-trait rules are owned, the
+        # admitted payloads must be region-free. Type parameters are checked
+        # again at concrete substitution, not assumed to be Copy.
+        from .call_inference import partial
+        pending = [argument]
+        while pending:
+            item = partial(pending.pop())
+            if isinstance(item, SharedReference) or item == STATIC_STR:
+                raise token.error("PhantomData reference/lifetime payloads require owned drop-check and variance analysis")
+            name = item.name if isinstance(item, TypeApplication) else item
+            declared = self.definitions.get(name)
+            if declared is not None and declared.lifetime_parameters:
+                raise token.error("PhantomData reference/lifetime payloads require owned drop-check and variance analysis")
+            pending.extend(children(item))
 
     def elided_field_lifetimes(self, declaration, raw):
         """A data type's lifetime cannot be elided in a field (rustc E0106)."""
@@ -356,6 +382,12 @@ class GenericDeclarations:
                     for element in ty.elements:
                         visit(element, stack, True)
                     return
+                if isinstance(ty, TypeApplication) and ty.name == CORE_PHANTOM_DATA:
+                    # Check the logical argument for well-formedness including
+                    # recursion/variance boundaries, never as physical fields.
+                    self.check_phantom_argument(ty.arguments[0], declaration.token)
+                    visit(ty.arguments[0], stack, True)
+                    return
                 if ty in stack:
                     raise declaration.token.error("recursive aggregate has infinite size")
                 nested = self.definitions.get(ty.name if isinstance(ty, TypeApplication) else ty)
@@ -370,6 +402,8 @@ class GenericDeclarations:
         if not isinstance(ty, TypeApplication):
             return ty
         bounded_type(ty, token)
+        if ty.name == CORE_PHANTOM_DATA:
+            return ty
         declaration = self.definitions[ty.name]
         # Declaration identity, not equal physical layout, owns each instance.
         key = (id(declaration), ty.arguments)
@@ -412,7 +446,7 @@ class GenericDeclarations:
         # its unresolved slots. Payload/arm constraints can still solve them;
         # do not normalize fresh holes or register an unfinished instance.
         if (isinstance(expected, TypeApplication) and path == expected.name
-                and self.definitions[path].type_parameters):
+                and path in self.definitions and self.definitions[path].type_parameters):
             if allow_inferred and path not in self.checker.type_scope:
                 self.checker.valid_type(expected, token)
                 return expected

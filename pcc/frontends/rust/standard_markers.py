@@ -16,7 +16,7 @@ unsupported.
 from dataclasses import dataclass
 
 from .crate_policy import CratePolicy
-from .types import FixedArrayType, TupleType, TypeApplication, TypeParameter
+from .types import CORE_PHANTOM_DATA, FixedArrayType, TupleType, TypeApplication, TypeParameter
 
 CONTRACT_VERSION = 'pcc.core-markers.finite-values.v1'
 
@@ -124,6 +124,8 @@ class StandardMarkers:
         if isinstance(ty, TypeParameter):
             if ty in self.constraints and SIZED not in self.constraints[ty]:
                 raise token.error('type parameter requires canonical Sized at this by-value/storage position; ?Sized does not provide DST layout support (rustc E0277)')
+        elif isinstance(ty, TypeApplication) and ty.name == CORE_PHANTOM_DATA:
+            return  # The marker is Sized independently of its payload.
         elif isinstance(ty, (FixedArrayType, TupleType, TypeApplication)):
             from .generics import children
             for item in children(ty):
@@ -135,6 +137,8 @@ class StandardMarkers:
         if isinstance(ty, TypeParameter):
             # Only function parameters may relax the default in this slice.
             return SIZED in self.constraints.get(ty, {SIZED})
+        if isinstance(ty, TypeApplication) and ty.name == CORE_PHANTOM_DATA:
+            return True
         if isinstance(ty, (FixedArrayType, TupleType, TypeApplication)):
             from .generics import children
             return all(self.proves_sized(item) for item in children(ty))

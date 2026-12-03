@@ -332,7 +332,7 @@ GAPS = (
     ('trailing-self', 'mod a{} use a::self as alias;', 'nonleading self/crate/super'),
     ('duplicate-spelling', 'mod a{pub fn value(){}} use a::value as first; use a::value as first;', 'namespace-merge resolution'),
     ('no-owned-core', '#![no_std] use core::collections;', 'implicit library/prelude source dependency is unavailable'),
-    ('no-owned-phantom', '#![no_std] use core::marker::PhantomData;', 'implicit library/prelude source dependency is unavailable'),
+    ('no-owned-marker', '#![no_std] use core::marker::Unpin;', 'implicit library/prelude source dependency is unavailable'),
     ('block-use', 'fn value(){} fn answer(){use self::value;}', 'block-scoped use'),
 )
 
@@ -639,7 +639,7 @@ def test_owned_core_min_preserves_local_shadowing():
 @pytest.mark.parametrize("source,diagnostic", [
     ("use core::cmp::max;", "supports only the primitive min"),
     ("use core::cmp::*;", "glob target using a possibly shadowed core path"),
-    ("use core::marker::PhantomData;", "implicit library/prelude source dependency is unavailable"),
+    ("use core::marker::Unpin;", "implicit library/prelude source dependency is unavailable"),
     ("pub fn f()->i64{core::cmp::min(1i64,2u64)}", "type mismatch"),
     ("pub fn f()->i64{core::cmp::min(1i64)}", "expects two arguments"),
     ("pub fn f(a:(i32,i32),b:(i32,i32))->(i32,i32){core::cmp::min(a,b)}", "requires a supported primitive integer or bool"),
@@ -678,3 +678,125 @@ def test_owned_core_min_glob_import_does_not_guess():
           use core::cmp;
           pub fn f(a:i32,b:i32)->i32{cmp::min(a,b)}
         """)
+
+
+
+def test_owned_phantom_data_canonical_type_and_value_identity():
+    from pcc.frontends.rust.types import CORE_PHANTOM_DATA
+    resolver = ModuleNamespaces(graph("use core::marker::PhantomData as Marker;"))
+    item = resolver.crate.root.body.uses[0]
+    for space in ("type", "value"):
+        direct = resolver.resolve("core::marker::PhantomData", space, resolver.root, item.token)
+        alias = resolver.resolve("Marker", space, resolver.root, item.token)
+        assert direct is alias
+        assert alias.identity.module.crate.root_path == CORE_PHANTOM_DATA
+    assert resolver.source_calls == {}
+
+
+@pytest.mark.parametrize("source", [
+    "use core::marker::PhantomData; pub fn f()->PhantomData<i32>{PhantomData}",
+    "use core::marker::PhantomData as P; pub fn f()->P<i64>{P::<i64>}",
+    "pub fn f()->core::marker::PhantomData<i32>{core::marker::PhantomData}",
+    "use core::marker as m; pub fn f()->m::PhantomData<u64>{m::PhantomData}",
+    "#![no_std] use core::marker::PhantomData; pub fn f()->PhantomData<(i32,usize)>{PhantomData}",
+    "use core::marker::PhantomData; struct Empty<T,E>(PhantomData<(T,E)>); fn empty<T,E>()->Empty<T,E>{Empty(PhantomData)} pub fn f()->i32{let x=empty::<i32,u64>();42}",
+])
+def test_owned_phantom_data_zero_sized_ir(source):
+    result = compile_source(source)
+    assert "{}" in result.ir_text.replace(" ", "")
+    assert result.emit_object().startswith(b'\x7fELF')
+
+
+def test_owned_phantom_data_copy_independent_of_payload():
+    result = compile_source("""
+      use core::marker::PhantomData;
+      struct NonCopy {x:i64}
+      fn duplicate<T>(p:PhantomData<T>)->(PhantomData<T>,PhantomData<T>){(p,p)}
+      pub fn f()->i32{let p=PhantomData::<NonCopy>; let a=p; let b=p; let c=duplicate::<NonCopy>(p);42}
+    """)
+    assert result.emit_object().startswith(b'\x7fELF')
+
+
+def test_owned_phantom_data_relaxed_sized_header():
+    result = compile_source("use core::marker::PhantomData; fn marker<T:?Sized>()->PhantomData<T>{PhantomData} pub fn f()->i32{42}")
+    assert result.emit_object().startswith(b'\x7fELF')
+
+
+def test_owned_phantom_data_local_shadowing():
+    result = compile_source("""
+      mod core {pub mod marker {pub struct PhantomData<T>{pub value:T}}}
+      use core::marker::PhantomData;
+      pub fn f()->i32{let p=PhantomData::<i32>{value:42};p.value}
+    """)
+    assert "ret i32" in result.ir_text
+
+
+@pytest.mark.parametrize("source,diagnostic", [
+    ("use core::marker::PhantomData; fn f(){let x=PhantomData;}", "cannot infer PhantomData"),
+    ("use core::marker::PhantomData; fn f()->PhantomData<i32>{PhantomData::<u64>}", "type mismatch"),
+    ("use core::marker::PhantomData; fn f()->PhantomData<i32,u64>{PhantomData}", "exactly one"),
+    ("use core::marker::PhantomData; fn f()->PhantomData<i32>{PhantomData()}", "not a callable constructor"),
+    ("use core::marker::PhantomData; fn f()->PhantomData<&'static i32>{PhantomData}", "drop-check and variance"),
+    ("use core::marker::PhantomData; struct R<'a>{r:&'a i32} fn f<T>(){let p:PhantomData<R<'static>>=PhantomData;}", "drop-check and variance"),
+    ("use core::marker::PhantomData; struct R<T>{r:PhantomData<R<T>>}", "recursive aggregate"),
+    ("use core::marker::PhantomData; fn f(){let PhantomData=42;}", "patterns and shadowing"),
+    ("use core::marker::Unpin;", "implicit library/prelude source dependency is unavailable"),
+])
+def test_owned_phantom_data_keeps_unowned_boundaries(source, diagnostic):
+    with pytest.raises(RustError, match=diagnostic):
+        compile_source(source)
+
+
+
+def test_owned_phantom_data_copy_and_clone_derive():
+    result = compile_source("""
+      use core::marker::PhantomData;
+      struct NonCopy { value: i64 }
+      #[derive(Copy,Clone)] struct Wrapper { marker:PhantomData<NonCopy> }
+      pub fn f()->i32{let original=Wrapper{marker:PhantomData};let a=original;let b=original.clone();42}
+    """)
+    assert result.emit_object().startswith(b'\x7fELF')
+
+
+def test_owned_phantom_data_is_not_a_payload():
+    with pytest.raises(RustError, match="PhantomData has no fields"):
+        compile_source("use core::marker::PhantomData; fn f()->i32{let p=PhantomData::<i32>;p.0}")
+    with pytest.raises(RustError):
+        compile_source("use core::marker::PhantomData; impl PhantomData<i32>{fn fake(){}}")
+    with pytest.raises(RustError):
+        compile_source("use core::marker::PhantomData; pub extern \"C\" fn f()->PhantomData<i32>{PhantomData}")
+
+
+
+def test_owned_phantom_data_edition_2015_and_arm64_object():
+    source = "#![no_std] use core::marker::PhantomData; pub fn f()->PhantomData<(i32,u64)>{PhantomData}"
+    assert compile_source(source, edition=2015).emit_object().startswith(b'\x7fELF')
+    arm = compile_source(source, edition=2015, target_triple='aarch64-apple-darwin')
+    assert arm.emit_object().startswith(b'\xcf\xfa\xed\xfe')
+
+
+def test_owned_phantom_data_array_and_borrow_of_marker_value():
+    result = compile_source("""
+      use core::marker::PhantomData;
+      pub fn f()->i32{let a=[PhantomData::<i32>;3];let p=a[0];let r=&p;let copied=*r;let c=copied.clone();42}
+    """)
+    assert result.emit_object().startswith(b'\x7fELF')
+
+
+
+def test_owned_phantom_data_exact_size_alignment_and_distinct_identity():
+    from pcc.backend.self_backend_parse import parse_ir_type
+    result = compile_source("""
+      use core::marker::PhantomData;
+      struct NonCopy{x:u64}
+      struct Tagged {marker:PhantomData<NonCopy>, tag:u8}
+      fn one()->PhantomData<NonCopy>{PhantomData}
+      fn two()->PhantomData<(u32,u64)>{PhantomData}
+      fn tagged()->Tagged{Tagged{marker:PhantomData,tag:7u8}}
+    """)
+    for name, expected in [('one',(0,1)),('two',(0,1)),('tagged',(1,1))]:
+        return_type = result.module.globals[result.symbols[name]].function_type.return_type
+        layout = parse_ir_type(str(return_type))
+        assert (layout.slot_size,layout.align) == expected
+    with pytest.raises(RustError,match="type mismatch"):
+        compile_source("use core::marker::PhantomData; fn f(p:PhantomData<u32>)->PhantomData<u64>{p}")

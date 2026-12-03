@@ -383,6 +383,8 @@ class Lowerer:
             return ir.Constant(ir.IntType(1) if expr.ty == "bool" else self.type(expr.ty), int(value))
         if kind == "unit":
             return None
+        if kind == "phantom_data":
+            return ir.Constant(self.type(expr.ty), None)
         if kind == "name":
             if expr.ty == "()":
                 return None

@@ -89,6 +89,9 @@ class TypeParameter:
 # char can shadow the primitive spelling, but never a literal’s intrinsic type.
 RUST_CHAR = "<primitive char>"
 
+# Canonical non-source identity for the finite region-free PhantomData contract.
+CORE_PHANTOM_DATA = '<pcc.core-marker.phantom-data.v1>'
+
 # A literal/suffix can refer to this identity even inside a `struct u8` scope.
 RUST_U8 = "<primitive u8>"
 INTEGER_SUFFIXES = ('i32', 'i64', 'u8', 'u32', 'u64', 'isize', 'usize')

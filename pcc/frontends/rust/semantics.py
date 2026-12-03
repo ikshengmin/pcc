@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 from .syntax import ConstItem, Enumeration, Expr, Function, Record, RustError, StaticItem, Token
 from .types import (
-    INTEGER_TYPES, RUST_CHAR, RUST_U8, STATIC_STR, STR_POINTEE, FixedArrayType, SharedReference, TupleType, TypeApplication, TypeParameter, integer_bits,
+    CORE_PHANTOM_DATA, INTEGER_TYPES, RUST_CHAR, RUST_U8, STATIC_STR, STR_POINTEE, FixedArrayType, SharedReference, TupleType, TypeApplication, TypeParameter, integer_bits,
     is_borrowed_str, is_static_str,
 )
 
@@ -298,6 +298,9 @@ class Checker:
     def bind(self, token: Token, ty: object, mutable: bool, *, parameter=False) -> Binding:
         # An identifier pattern naming a const is a constant pattern in Rust,
         # never a fresh binding; keep that form an explicit gap.
+        if (self.module_resolution is not None and token.text != 'self'
+                and self.module_resolution.phantom_value(token.text, self.current_module, token)):
+            raise token.error("PhantomData unit-struct patterns and shadowing bindings are not implemented")
         item = self.constant_named(token.text, token)
         if isinstance(item, StaticItem):
             raise token.error(f'let bindings cannot shadow statics: {token.text!r} (rustc E0530)')
@@ -417,12 +420,33 @@ class Checker:
         from .call_inference import partial
         from .derives import implements
         ty = partial(ty)
-        if isinstance(ty, TypeApplication) or isinstance(ty, (InferredInteger, InferredType)):
+        if (isinstance(ty, TypeApplication) and ty.name != CORE_PHANTOM_DATA
+                or isinstance(ty, (InferredInteger, InferredType))):
             return False
         base = ty
         if (base, "clone") in self.methods.declarations or self.traits.candidates(ty, "clone"):
             return False
         return implements(self, ty, "Clone")
+
+    def phantom_constructor(self, path, token, arguments=None):
+        if self.module_resolution is None:
+            return None
+        if not self.module_resolution.phantom_value(path, self.current_module, token):
+            return None
+        if arguments is None:
+            parameter = InferredType(token, description="PhantomData type argument")
+        elif len(arguments) != 1:
+            raise token.error("PhantomData expects one type argument")
+        else:
+            parameter = self.generics.normalize(arguments[0], token, placeholder_context="call")
+        self.generics.check_phantom_argument(parameter, token)
+        return TypeApplication(CORE_PHANTOM_DATA, (parameter,))
+
+    def qualified_phantom_constructor(self, owner, name, token, arguments):
+        if (self.module_resolution is None or not isinstance(owner, str)
+                or not self.module_resolution.module_path(owner, self.current_module, token)):
+            return None
+        return self.phantom_constructor(owner + '::' + name, token, arguments)
 
     def constant_named(self, name, token):
         """The const item a bare value name denotes in the current module."""
@@ -545,7 +569,8 @@ class Checker:
         return ()
 
     def aggregate(self, ty: object) -> bool:
-        return isinstance(ty, (TupleType, FixedArrayType)) or ty in self.records
+        return (isinstance(ty, (TupleType, FixedArrayType)) or ty in self.records
+                or isinstance(ty, TypeApplication) and ty.name == CORE_PHANTOM_DATA)
 
     def copy_type(self, ty: object) -> bool:
         from .call_inference import partial
@@ -555,7 +580,7 @@ class Checker:
         if isinstance(ty, TypeParameter):
             return self.standard_markers.copy_parameter(ty)
         if isinstance(ty, TypeApplication):
-            return False
+            return ty.name == CORE_PHANTOM_DATA
         if isinstance(ty, SharedReference):
             return not ty.mutable
         if isinstance(ty, FixedArrayType):
@@ -580,6 +605,11 @@ class Checker:
         if isinstance(ty, TypeApplication):
             from .call_inference import partial, pending_integer
             ty = partial(ty)
+            if ty.name == CORE_PHANTOM_DATA:
+                argument, = ty.arguments
+                self.generics.check_phantom_argument(argument, token)
+                self.valid_type(argument, token, stack + (ty,), allow_reference=False, require_sized=False)
+                return
             if pending_integer(ty):
                 for argument in ty.arguments:
                     self.valid_type(argument, token, allow_reference=False)
@@ -965,6 +995,10 @@ class Checker:
             ty = RUST_CHAR
         elif kind == "bool":
             ty = "bool"
+        elif kind == "variant" and (phantom_ty := self.qualified_phantom_constructor(
+                expr.value[0], expr.value[1], expr.token, expr.type_arguments)) is not None:
+            expr.kind, expr.value = "phantom_data", None
+            ty = phantom_ty
         elif kind == "variant" and self.constant_path(expr.value[0], expr.value[1], expr.token) is not None:
             const = self.evaluate_const(self.constant_path(expr.value[0], expr.value[1], expr.token), expr.token)
             expr.kind, expr.binding, expr.value = self.item_value_kind(const, expr.token), const, None
@@ -1114,6 +1148,8 @@ class Checker:
                 ty = base_ty.elements[index]
             elif isinstance(base_ty, TypeApplication) or isinstance(base_ty, str) and base_ty in self.records:
                 if isinstance(base_ty, TypeApplication):
+                    if base_ty.name == CORE_PHANTOM_DATA:
+                        raise expr.token.error('PhantomData has no fields')
                     declaration = self.generics.definitions[base_ty.name]
                     if not isinstance(declaration, Record):
                         raise expr.token.error("field access requires a struct or tuple")
@@ -1137,9 +1173,16 @@ class Checker:
             if self.through_reference(expr) and not place_context and not self.copy_type(ty):
                 raise expr.token.error("cannot move a non-Copy field out of a shared reference")
         elif kind == "name":
-            binding = self.local(str(expr.value), expr.token)
-            const = self.constant_named(str(expr.value), expr.token) if binding is None else None
-            if const is not None:
+            path = expr.value
+            name = path.name if isinstance(path, TypeApplication) else str(path)
+            binding = self.local(str(path), expr.token)
+            phantom_ty = (self.phantom_constructor(name, expr.token, path.arguments if isinstance(path, TypeApplication) else None)
+                          if binding is None else None)
+            const = self.constant_named(str(path), expr.token) if binding is None and phantom_ty is None else None
+            if phantom_ty is not None:
+                expr.kind, expr.value = "phantom_data", None
+                ty = phantom_ty
+            elif const is not None:
                 self.evaluate_const(const, expr.token)
                 expr.kind, expr.binding, expr.value = self.item_value_kind(const, expr.token), const, None
                 ty = const.ty
@@ -1273,7 +1316,9 @@ class Checker:
                 if fn is None:
                     raise callee.token.error(f"unknown function {callee.value!r}")
                 explicit_arguments = path.arguments if isinstance(path, TypeApplication) else None
-            from .module_resolution import OwnedCorePrimitiveMin
+            from .module_resolution import OwnedCorePhantomData, OwnedCorePrimitiveMin
+            if isinstance(fn, OwnedCorePhantomData):
+                raise callee.token.error("PhantomData is a unit struct, not a callable constructor")
             if isinstance(fn, OwnedCorePrimitiveMin):
                 if len(children) != 3:
                     raise callee.token.error('core::cmp::min expects two arguments')

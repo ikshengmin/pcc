@@ -51,7 +51,9 @@ def derive_attribute(parser, attribute, start):
 
 def implements(checker, ty, trait):
     """Whether a field type implements a derivable trait in PCC's type universe."""
-    from .types import STATIC_STR, FixedArrayType, SharedReference, TupleType
+    from .types import CORE_PHANTOM_DATA, STATIC_STR, FixedArrayType, SharedReference, TupleType, TypeApplication
+    if isinstance(ty, TypeApplication) and ty.name == CORE_PHANTOM_DATA:
+        return trait in ('Copy', 'Clone')
     if isinstance(ty, SharedReference):
         # `&T` is Copy and Clone; `&mut T` is neither (stage 6 reference fields).
         return trait in ('Copy', 'Clone') and not ty.mutable
