@@ -8,7 +8,7 @@ from dataclasses import replace
 
 from .generics import PRIMITIVES, children, substitute
 from .standard_markers import SIZED
-from .types import SharedReference, TypeApplication, TypeParameter
+from .types import DynTrait, SharedReference, TypeApplication, TypeParameter, is_static_str
 
 
 class StaticTraits:
@@ -34,13 +34,33 @@ class StaticTraits:
         from .default_methods import DefaultMethods
         self.defaults = DefaultMethods(self)
 
+    def literal_static_str(self, function, ty):
+        if not is_static_str(ty) or any(item.text == 'str' for item in function.type_parameters):
+            return False
+        checker = self.checker
+        previous = checker.current_module
+        # The finite static-str exception must be primitive both in the
+        # written method scope and the signature normalization scope. Never
+        # widen the old lifetime gate for a user-defined type named str.
+        if not checker.generics.primitive_str(function.token, {}):
+            return False
+        try:
+            module = checker.function_module(function)
+            if module is not None:
+                checker.current_module = module
+            return checker.generics.primitive_str(function.token, {})
+        finally:
+            checker.current_module = previous
+
     def restricted_signature(self, function):
         if function.lifetime_parameters:
             raise function.token.error('trait method lifetime parameters are not implemented')
         pending = [function.result] + [ty for _, ty, _ in function.params]
         while pending:
             ty = pending.pop()
-            if isinstance(ty, SharedReference) and ty.lifetime:
+            if isinstance(ty, DynTrait):
+                raise function.token.error('trait objects in trait method signatures are not implemented')
+            if isinstance(ty, SharedReference) and ty.lifetime and not self.literal_static_str(function, ty):
                 raise function.token.error('explicit trait method reference lifetimes are not implemented')
             pending.extend(children(ty))
 

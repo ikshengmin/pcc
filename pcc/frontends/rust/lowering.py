@@ -10,7 +10,7 @@ from .semantics import Binding, Checker, NEVER
 from .syntax import Expr, Function
 from .targets import RustTarget
 from .types import RUST_CHAR, RUST_U8
-from .types import STATIC_STR, is_borrowed_str, FixedArrayType, SharedReference, TupleType, integer_bits
+from .types import STATIC_STR, DynTrait, is_borrowed_str, FixedArrayType, SharedReference, TupleType, integer_bits
 
 
 def ir_type(ty: str, pointer_bits=None):
@@ -67,6 +67,9 @@ class Lowerer:
             element = ir.LiteralStructType([]) if ty.element == "()" else self.type(ty.element)
             return ir.ArrayType(element, ty.length)
         if isinstance(ty, SharedReference):
+            if isinstance(ty.referent, DynTrait):
+                from .trait_objects import fat_type
+                return fat_type(self, ty.referent)
             return self.type(ty.referent).as_pointer()
         if self.checker.aggregate(ty):
             # An implementation-private Rust storage choice, not rustc layout
@@ -229,6 +232,9 @@ class Lowerer:
         if (expr.kind in {"tuple", "construct", "enum_construct", "array", "array_repeat"}
                 or expr.kind == "variant" and self.checker.enums[expr.ty].payloads):
             self.temps[id(expr)] = self.builder.alloca(self.type(expr.ty), name="aggregate")
+        if (expr.kind == "reference_coerce" and isinstance(expr.ty, SharedReference)
+                and isinstance(expr.ty.referent, DynTrait) and expr.children[0].ty != expr.ty):
+            self.temps[id(expr)] = self.builder.alloca(self.type(expr.ty), name="dyn.reference")
         if expr.kind == "try":
             self.temps[("try_return", id(expr))] = self.builder.alloca(self.type(expr.binding), name="try.residual")
         if expr.kind == "index" and not isinstance(expr.children[0].ty, SharedReference) and self.checker.place(expr.children[0]) is None:
@@ -340,7 +346,13 @@ class Lowerer:
             return None
         kind, children = expr.kind, expr.children
         if kind in {"group", "unsafe", "reference_coerce"}:
-            return self.expression(children[0])
+            value = self.expression(children[0])
+            if (kind == "reference_coerce" and isinstance(expr.ty, SharedReference)
+                    and isinstance(expr.ty.referent, DynTrait)
+                    and children[0].ty != expr.ty and not self.builder.block.is_terminated):
+                from .trait_objects import lower_coercion
+                return lower_coercion(self, expr, value)
+            return value
         if kind in {"array", "array_repeat"}:
             values = [self.expression(child) for child in children]
             if self.builder.block.is_terminated:
@@ -489,6 +501,9 @@ class Lowerer:
             if self.builder.block.is_terminated:
                 return None
             fn = expr.binding
+            if isinstance(expr.value, tuple) and expr.value[0] == 'dyn_method':
+                from .trait_objects import lower_dynamic_call
+                return lower_dynamic_call(self, expr, args)
             if fn.identity not in self.declarations:
                 resolution = self.checker.module_resolution
                 imported = resolution.source_calls.get(fn.identity) if resolution is not None else None

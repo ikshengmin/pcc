@@ -1108,3 +1108,64 @@ def test_owned_trait_impl_tool_lints_do_not_admit_unowned_metadata(attributes,me
 def test_owned_trait_impl_tool_lints_keep_associated_item_gates(source):
     with pytest.raises(RustError,match="require a trait implementation method"):
         compile_source(source)
+
+
+DYN_PREFIX = "struct A{v:i64} trait T{fn get(&self)->i64;} impl T for A{fn get(&self)->i64{self.v}} "
+
+
+def test_owned_dyn_trait_two_distinct_vtables_and_indirect_call():
+    source = (
+        "struct A{v:i64} struct B; trait T{fn step(&self,x:i64)->i64;} "
+        "impl T for A{fn step(&self,x:i64)->i64{self.v+x}} "
+        "impl T for B{fn step(&self,x:i64)->i64{x+2}} "
+        "fn apply(t:&dyn T,x:i64)->i64{t.step(x)} "
+        "fn entry()->i64{let a=A{v:40};let b=B;apply(&a,1)+apply(&b,0)}")
+    for target, magic in [('x86_64-unknown-linux-gnu',b'\x7fELF'),
+                          ('aarch64-apple-darwin',b'\xcf\xfa\xed\xfe')]:
+        result = compile_source(source,target_triple=target)
+        ir = result.ir_text
+        assert '@__pcc_rust_dyn_table_0 = private constant { ptr } { ptr @__pcc_rust_dyn_thunk_0_0 }' in ir
+        assert '@__pcc_rust_dyn_table_1 = private constant { ptr } { ptr @__pcc_rust_dyn_thunk_1_0 }' in ir
+        assert 'call i64 (ptr, i64) %' in ir  # real indirect dispatch, no tag switch
+        assert 'call i64 ({ ptr, ptr }, i64) @__pcc_rust_apply' in ir
+        assert result.emit_object().startswith(magic)
+
+
+@pytest.mark.parametrize("source", [
+    DYN_PREFIX+"fn f()->i64{let a=A{v:42};let t:&dyn T=&a;let u=t;u.get()+t.get()}",
+    DYN_PREFIX+"fn pass<'a>(x:&'a dyn T)->&'a dyn T{x}fn f()->i64{let a=A{v:42};pass(&a).get()}",
+    DYN_PREFIX+"fn f()->i64{let mut a=A{v:1};let t:&dyn T=&a;let x=t.get();a.v=41;x+a.v}",
+    "struct A;trait T{fn get(&self,name:&'static str)->Option<i64>;}impl T for A{fn get(&self,name:&'static str)->Option<i64>{Some(42)}}fn f()->Option<i64>{let a=A;let x:&dyn T=&a;x.get(\"v\")}",
+    "struct A;trait T{fn first(&self)->i64;fn second(&self,x:i64)->bool;}impl T for A{fn first(&self)->i64{42}fn second(&self,x:i64)->bool{x==42}}fn f()->bool{let a=A;let d:&dyn T=&a;d.second(d.first())}",
+    "struct A;trait T{fn get(&self)->i64;fn step(&self)->i64{self.get()+1}}impl T for A{fn get(&self)->i64{41}}fn f()->i64{let a=A;let t:&dyn T=&a;t.step()}",
+    "struct A;trait T{fn run(&self,x:());}impl T for A{fn run(&self,x:()) {}}fn f(){let a=A;let x:&dyn T=&a;x.run(())}",
+    "mod m{pub struct A;pub trait T{fn get(&self)->i64;}impl T for A{fn get(&self)->i64{42}}}use m::T as X;fn f()->i64{let a=m::A;let d:&dyn X=&a;d.get()}",
+])
+def test_owned_dyn_trait_shared_reference_and_method_abi(source):
+    assert compile_source(source).emit_object().startswith(b'\x7fELF')
+
+
+@pytest.mark.parametrize("source,message", [
+    (DYN_PREFIX+"fn f(x:dyn T){}", "by-value unsized storage"),
+    (DYN_PREFIX+"fn f(x:&mut dyn T){}", "only standalone shared"),
+    (DYN_PREFIX+"fn f(x:&dyn Unknown){}", "declared local principal"),
+    (DYN_PREFIX+"fn f(x:&dyn T+'static){}", "additional bounds"),
+    (DYN_PREFIX+"fn f()->&'static dyn T{let a=A{v:1};let t:&dyn T=&a;t}", "cannot return a reference"),
+    (DYN_PREFIX+"fn f()->i64{let mut a=A{v:1};let t:&dyn T=&a;a.v=2;t.get()}", "because it is borrowed"),
+    (DYN_PREFIX+"fn f()->i64{let a=A{v:1};let t:&dyn T=&a;let b=a;t.get()}", "because it is borrowed"),
+    (DYN_PREFIX+"fn f(x:&dyn T){let v=*x;}", "explicit dereference"),
+    (DYN_PREFIX+"struct B;fn f(){let b=B;let t:&dyn T=&b;}", "unsatisfied local trait bound"),
+    (DYN_PREFIX+"struct W<'a>{p:&'a dyn T}", "only standalone shared"),
+    (DYN_PREFIX+'extern "C" {fn f(x:&dyn T);}', "foreign shared references"),
+    ("trait T{fn f(&self)->Self;}fn f(x:&dyn T){}", "cannot contain Self"),
+    ("trait T{fn f(self)->i64;}fn f(x:&dyn T){}", "nongeneric shared self"),
+    ("trait T{fn f<X>(&self,x:X)->X;}fn f(x:&dyn T){}", "nongeneric shared self"),
+    ("trait A{fn f(&self)->i64;}trait T:A{fn g(&self)->i64;}fn f(x:&dyn T){}", "no associated items or supertraits"),
+    ("trait T{type A;fn f(&self)->i64;}fn f(x:&dyn T){}", "no associated items or supertraits"),
+    ("trait T{const N:usize;fn f(&self)->i64;}fn f(x:&dyn T){}", "no associated items or supertraits"),
+    ("struct str{x:i64}trait T{fn f(&self,x:&'static str)->i64;}", "explicit trait method reference lifetimes"),
+    ("trait T{fn f(&self)->i64;}trait U{fn f(&self,t:&dyn T)->i64;}", "trait objects in trait method signatures"),
+])
+def test_owned_dyn_trait_keeps_object_safety_and_loan_gates(source,message):
+    with pytest.raises(RustError,match=message):
+        compile_source(source)

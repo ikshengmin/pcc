@@ -11,7 +11,7 @@ from pcc.support.instantiation import InstanceRegistry
 
 from .syntax import CrateSelfAlias, Enumeration, Module
 from .types import (
-    CORE_PHANTOM_DATA, INTEGER_TYPES, RUST_CHAR, RUST_U8, SLICE_GAP, STATIC_STR, STR_POINTEE, FixedArrayType, SharedReference, SliceType, TupleType, TypeApplication,
+    CORE_PHANTOM_DATA, INTEGER_TYPES, RUST_CHAR, RUST_U8, SLICE_GAP, STATIC_STR, STR_POINTEE, DynTrait, FixedArrayType, SharedReference, SliceType, TupleType, TypeApplication,
     TypeParameter, is_borrowed_str, is_static_str,
 )
 
@@ -161,6 +161,17 @@ class GenericDeclarations:
             if is_static_str(ty):
                 return STATIC_STR
             return SharedReference(STR_POINTEE, False, ty.lifetime)
+        if isinstance(ty, DynTrait):
+            if ty.resolved:
+                return ty
+            if ty.trait.split("::", 1)[0] in scope:
+                raise token.error("generic parameters cannot name a trait object principal")
+            resolution = self.checker.module_resolution
+            trait = (resolution.trait_name(ty.trait, self.checker.current_module, token)
+                     if resolution is not None else ty.trait)
+            if not any(item.token.text == trait for item in self.checker.traits.declarations):
+                raise token.error("trait objects require a declared local principal trait")
+            return DynTrait(trait, True)
         if isinstance(ty, SliceType):
             raise (ty.token or token).error(SLICE_GAP)
         if isinstance(ty, SharedReference):

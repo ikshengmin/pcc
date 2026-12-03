@@ -24,6 +24,16 @@ class SharedReference:
 
 
 @dataclass(frozen=True)
+class DynTrait:
+    """Principal trait identity of an unsized local trait object, never a value."""
+    trait: str
+    resolved: bool = field(default=False, compare=False)
+
+    def __str__(self):
+        return "dyn " + self.trait
+
+
+@dataclass(frozen=True)
 class SliceType:
     """`[T]`, parsed so a source can be read past it; slices (unsized
     referents, fat pointers, unsizing) are not implemented, and every use is

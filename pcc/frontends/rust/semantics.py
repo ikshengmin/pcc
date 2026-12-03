@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from .syntax import ConstItem, Enumeration, Expr, Function, Record, RustError, StaticItem, Token
 from .standard_enums import RESULT, STANDARD_ENUM_IDS, STANDARD_ENUM_TYPES
 from .types import (
-    CORE_PHANTOM_DATA, INTEGER_TYPES, RUST_CHAR, RUST_U8, STATIC_STR, STR_POINTEE, FixedArrayType, SharedReference, TupleType, TypeApplication, TypeParameter, integer_bits,
+    CORE_PHANTOM_DATA, INTEGER_TYPES, RUST_CHAR, RUST_U8, STATIC_STR, STR_POINTEE, DynTrait, FixedArrayType, SharedReference, TupleType, TypeApplication, TypeParameter, integer_bits,
     is_borrowed_str, is_static_str,
 )
 
@@ -54,7 +54,7 @@ def resolve(ty: object) -> object:
         return SharedReference(resolve(ty.referent), ty.mutable, ty.lifetime)
     if isinstance(ty, TypeApplication):
         return TypeApplication(ty.name, tuple(resolve(item) for item in ty.arguments))
-    if isinstance(ty, TypeParameter):
+    if isinstance(ty, (TypeParameter, DynTrait)):
         return ty
     if isinstance(ty, TupleType):
         return TupleType(tuple(resolve(item) for item in ty.elements))
@@ -774,12 +774,20 @@ class Checker:
                 self.require_lifetime(ty.lifetime, token)
             if not allow_reference:
                 raise token.error("reference returns and aggregate reference storage require lifetime analysis, which is not implemented")
+            if isinstance(ty.referent, DynTrait):
+                if ty.mutable or stack:
+                    raise token.error('only standalone shared trait-object references are implemented')
+                from .trait_objects import object_methods
+                object_methods(self, ty.referent, token)
+                return
             if is_borrowed_str(ty):
                 return  # Sized descriptor; the pointee never has standalone storage.
             if ty.referent == "()" or isinstance(ty.referent, SharedReference):
                 raise token.error("unit and nested references require additional reference layout/lifetime support")
             self.valid_type(ty.referent, token, stack, allow_reference=False, require_sized=False)
             return
+        if isinstance(ty, DynTrait):
+            raise token.error('trait objects require a shared reference; by-value unsized storage is not implemented')
         if isinstance(ty, FixedArrayType):
             from .arrays import length_value, storage_units
             length_value(self, ty.length, token)
@@ -1145,6 +1153,8 @@ class Checker:
             if not isinstance(pointer, SharedReference):
                 raise expr.token.error("dereference requires an admitted shared reference; raw pointers are not implemented")
             ty = pointer.referent
+            if isinstance(ty, DynTrait):
+                raise expr.token.error('explicit dereference of a trait object is not implemented')
             if ty == STR_POINTEE:
                 raise expr.token.error("dereferencing an unsized str place is not implemented")
             if not place_context and not self.copy_type(ty):
@@ -1208,7 +1218,13 @@ class Checker:
                     annotation = self.generics.normalize(
                         annotation, expr.token, placeholder_context="local")
                     self.valid_type(annotation, expr.token)
-                    if init_ty == STATIC_STR and is_borrowed_str(annotation):
+                    object_coercion = None
+                    if isinstance(annotation, SharedReference) and isinstance(annotation.referent, DynTrait):
+                        from .trait_objects import coerce_object
+                        object_coercion = coerce_object(self, children[0], annotation)
+                    if object_coercion is not None:
+                        children[0] = object_coercion
+                    elif init_ty == STATIC_STR and is_borrowed_str(annotation):
                         children[0] = Expr("reference_coerce", children[0].token, children=[children[0]], ty=annotation)
                     else:
                         unify(annotation, init_ty, expr.token)
@@ -1396,6 +1412,9 @@ class Checker:
                 receiver = callee.children[0]
                 from .call_inference import partial
                 receiver_type = partial(self.expression(receiver, place_context=True))
+                if isinstance(receiver_type, SharedReference) and isinstance(receiver_type.referent, DynTrait):
+                    from .trait_objects import check_dynamic_call
+                    return check_dynamic_call(self, expr, receiver, receiver_type, callee, children[1:], explicit_arguments)
                 array_type = receiver_type.referent if isinstance(receiver_type, SharedReference) else receiver_type
                 if (callee.value == "clone" and len(children) == 1 and not explicit_arguments
                         and not isinstance(receiver_type, SharedReference) and self.builtin_clone(receiver_type)):
@@ -1564,7 +1583,13 @@ class Checker:
             expr.binding = fn
             for index, (arg, (_, param_ty, _)) in enumerate(zip(children[1:], fn.params)):
                 arg_ty = arg.ty if arguments_checked or receiver_checked and index == 0 else self.expression(arg, allow_borrow=isinstance(param_ty, SharedReference))
-                if arg_ty == STATIC_STR and is_borrowed_str(param_ty):
+                object_coercion = None
+                if isinstance(param_ty, SharedReference) and isinstance(param_ty.referent, DynTrait):
+                    from .trait_objects import coerce_object
+                    object_coercion = coerce_object(self, arg, param_ty)
+                if object_coercion is not None:
+                    children[index + 1] = object_coercion
+                elif arg_ty == STATIC_STR and is_borrowed_str(param_ty):
                     children[index + 1] = Expr("reference_coerce", arg.token, children=[arg], ty=param_ty)
                 elif (isinstance(param_ty, SharedReference) and isinstance(arg_ty, SharedReference)
                         and not param_ty.mutable and arg_ty.mutable):

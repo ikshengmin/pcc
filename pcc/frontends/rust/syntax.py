@@ -5,7 +5,7 @@ from dataclasses import dataclass, field, replace
 
 from .crate_policy import CratePolicy
 from .visibility import parse_visibility, restriction_components
-from .types import ArrayLength, FixedArrayType, SharedReference, SliceType, TupleType, TypeApplication
+from .types import ArrayLength, DynTrait, FixedArrayType, SharedReference, SliceType, TupleType, TypeApplication
 
 
 class RustError(ValueError):
@@ -753,6 +753,13 @@ class Parser:
             length = self.expression()
             self.expect("]")
             return FixedArrayType(element, ArrayLength(length))
+        if text == "dyn":
+            if self.crate_policy.edition < 2018:
+                raise token.error("owned dyn Trait syntax currently requires edition 2018 or later")
+            principal = self.type()
+            if not isinstance(principal, str) or principal in {"()", "_", "Self"} or self.token.text == "+":
+                raise token.error("trait objects require one local nongeneric principal trait; additional bounds are not implemented")
+            return DynTrait(principal)
         if text == "&&":
             raise token.error("unit and nested references require additional reference layout/lifetime support")
         if text == "&":
