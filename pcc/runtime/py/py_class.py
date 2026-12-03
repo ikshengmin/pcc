@@ -741,6 +741,73 @@ def _bound_signature_original_captures(slots, tokens) -> int:
         ptr_add(slots, _BOUND_SIGNATURE_CAPTURES * C_POINTER_SIZE), 0)
 
 
+def _bound_signature_finish(slots, tokens) -> int:
+    if _special_tuple_new(slots, tokens, _BOUND_SIGNATURE_RESULT, 2) != 0:
+        return -1
+    py_tuple_set_item(load_ptr(slots, _BOUND_SIGNATURE_RESULT * C_POINTER_SIZE),
+        0, load_ptr(slots, _BOUND_SIGNATURE_CAPTURES * C_POINTER_SIZE))
+    py_tuple_set_item(load_ptr(slots, _BOUND_SIGNATURE_RESULT * C_POINTER_SIZE),
+        1, load_ptr(slots, _BOUND_SIGNATURE_OUTPUT * C_POINTER_SIZE))
+    return 0
+
+
+def _bound_signature_prepared_projection(slots, tokens, count: int) -> int:
+    """Use only a projection identical to the validated source vector tails.
+
+    Return 1 with OUTPUT owned, 0 with OUTPUT empty on mismatch, or -1 on
+    owner/pending-error failure. Old five-field signatures use the copy path.
+    The pointer comparison never calls Python equality or a user descriptor.
+    """
+    if _special_tuple_item(slots, tokens, _BOUND_SIGNATURE_OUTPUT,
+            _BOUND_SIGNATURE_SOURCE, 5) != 0:
+        return -1
+    projected = load_ptr(slots, _BOUND_SIGNATURE_OUTPUT * C_POINTER_SIZE)
+    if not _ptr_can_have_header(projected) or (
+            load_i32(projected, PYOBJECTHEADER_TYPE_TAG_OFFSET) != PY_TYPE_TUPLE
+            or py_tuple_len(projected) != 5):
+        _special_drop(slots, tokens, _BOUND_SIGNATURE_OUTPUT)
+        return 0
+    if _special_tuple_item(slots, tokens, _BOUND_SIGNATURE_ITEM,
+            _BOUND_SIGNATURE_OUTPUT, 0) != 0:
+        return -1
+    valid: int = _special_name_equal(
+        load_ptr(slots, _BOUND_SIGNATURE_ITEM * C_POINTER_SIZE),
+        cstr("__pcc_func_signature_v1__"), 25)
+    _special_drop(slots, tokens, _BOUND_SIGNATURE_ITEM)
+    if valid == 0:
+        _special_drop(slots, tokens, _BOUND_SIGNATURE_OUTPUT)
+        return 0
+    part: int = 1
+    while part <= 4:
+        if _special_tuple_item(slots, tokens, _BOUND_SIGNATURE_VECTOR,
+                _BOUND_SIGNATURE_SOURCE, part) != 0:
+            return -1
+        if _special_tuple_item(slots, tokens, _BOUND_SIGNATURE_OUTPUT_VECTOR,
+                _BOUND_SIGNATURE_OUTPUT, part) != 0:
+            return -1
+        source = load_ptr(slots, _BOUND_SIGNATURE_VECTOR * C_POINTER_SIZE)
+        target = load_ptr(slots, _BOUND_SIGNATURE_OUTPUT_VECTOR * C_POINTER_SIZE)
+        valid = 0
+        if _ptr_can_have_header(target) and (
+                load_i32(target, PYOBJECTHEADER_TYPE_TAG_OFFSET) == PY_TYPE_TUPLE
+                and py_tuple_len(target) == count - 1):
+            valid = 1
+            index: int = 1
+            while index < count and valid != 0:
+                original = pcc_gc_load_ptr(source, ptr_add(source, PYTUPLEOBJECT_ITEMS_OFFSET + index * C_POINTER_SIZE))
+                item = pcc_gc_load_ptr(target, ptr_add(target, PYTUPLEOBJECT_ITEMS_OFFSET + (index - 1) * C_POINTER_SIZE))
+                if ptr_eq(original, item) == 0:
+                    valid = 0
+                index = index + 1
+        _special_drop(slots, tokens, _BOUND_SIGNATURE_OUTPUT_VECTOR)
+        _special_drop(slots, tokens, _BOUND_SIGNATURE_VECTOR)
+        if valid == 0:
+            _special_drop(slots, tokens, _BOUND_SIGNATURE_OUTPUT)
+            return 0
+        part = part + 1
+    return 1
+
+
 def _bound_signature_wrap_body(slots, tokens) -> int:
     method = load_ptr(slots, _BOUND_SIGNATURE_METHOD * C_POINTER_SIZE)
     if not _ptr_can_have_header(method):
@@ -795,6 +862,16 @@ def _bound_signature_wrap_body(slots, tokens) -> int:
         _special_drop(slots, tokens, _BOUND_SIGNATURE_VECTOR)
         part = part + 1
 
+    # A compiler-owned static descriptor may already contain the exact
+    # receiver-elided signature. Validate it against the live signature;
+    # malformed or legacy signatures keep the original checked copy.
+    if py_tuple_len(load_ptr(slots, _BOUND_SIGNATURE_SOURCE * C_POINTER_SIZE)) == 6:
+        prepared: int = _bound_signature_prepared_projection(slots, tokens, count)
+        if prepared < 0:
+            return -1
+        if prepared != 0:
+            return _bound_signature_finish(slots, tokens)
+
     if _special_tuple_new(slots, tokens, _BOUND_SIGNATURE_OUTPUT, 5) != 0:
         return -1
     if _special_tuple_item(slots, tokens, _BOUND_SIGNATURE_ITEM,
@@ -828,13 +905,7 @@ def _bound_signature_wrap_body(slots, tokens) -> int:
         if py_err_occurred() != 0:
             return -1
         part = part + 1
-    if _special_tuple_new(slots, tokens, _BOUND_SIGNATURE_RESULT, 2) != 0:
-        return -1
-    py_tuple_set_item(load_ptr(slots, _BOUND_SIGNATURE_RESULT * C_POINTER_SIZE),
-        0, load_ptr(slots, _BOUND_SIGNATURE_CAPTURES * C_POINTER_SIZE))
-    py_tuple_set_item(load_ptr(slots, _BOUND_SIGNATURE_RESULT * C_POINTER_SIZE),
-        1, load_ptr(slots, _BOUND_SIGNATURE_OUTPUT * C_POINTER_SIZE))
-    return 0
+    return _bound_signature_finish(slots, tokens)
 
 
 def _wrap_bound_captures(method_slot, captures_slot, result_slot) -> int:

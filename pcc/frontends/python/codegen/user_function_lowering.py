@@ -3210,6 +3210,23 @@ class UserFunctionLoweringMixin:
         static_words = None
         if not capture_exprs:
             static_words = self._static_native_func_signature_words(original_args)
+            if static_words is not None and label == "method" and len(original_args) > 0:
+                # Static method descriptors own immutable signature vectors.
+                # Embed the receiver-elided projection once, with the same
+                # already-evaluated values, rather than copying at every bind.
+                n = len(original_args)
+                bound_words = [
+                    ir.Constant(_I64, 4).inttoptr(_CSTR),
+                    ir.Constant(_I64, 11).inttoptr(_CSTR),
+                    static_words[2],
+                ]
+                for part in range(4):
+                    start = 3 + part * (n + 2)
+                    bound_words.append(static_words[start])
+                    bound_words.append(ir.Constant(_I64, ((n - 1) << 1) | 1).inttoptr(_CSTR))
+                    bound_words.extend(static_words[start + 3:start + 2 + n])
+                static_words[1] = ir.Constant(_I64, 13).inttoptr(_CSTR)
+                static_words.extend(bound_words)
         doc = None
         if (static_words is not None and fd.body and isinstance(fd.body[0], ExprStmt)
                 and isinstance(fd.body[0].expr, StrLit)):
