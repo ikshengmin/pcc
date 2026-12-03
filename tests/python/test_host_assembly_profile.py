@@ -2058,7 +2058,17 @@ def test_arm_backend_source_bindings_use_real_worker_call_and_existing_report_bo
     backend = ast.parse((root / "pcc/backend/self_backend_aarch64_darwin.py").read_text())
     function = next(node for node in backend.body if isinstance(node, ast.FunctionDef) and node.name == adapter.ARM_CAPTURE)
     assert [arg.arg for arg in function.args.args] == ["module", "optimize", "structured_instructions"]
-    assert [arg.arg for arg in function.args.kwonlyargs] == ["phase_timing"]
+    # The explicit differential witness is test-only. Ordinary worker
+    # profiling still passes only the original phase timer and never requests
+    # the canonical reference path (the exact call-keyword check above).
+    assert [arg.arg for arg in function.args.kwonlyargs] == ["phase_timing", "_canonical_differential"]
+    assert [ast.literal_eval(value) for value in function.args.kw_defaults] == [None, False]
+    private_guard = next(node for node in function.body if isinstance(node, ast.If))
+    expected_guard = ast.parse(
+        'if _canonical_differential and (not optimize or not structured_instructions):\n'
+        '    raise BackendUnavailable("canonical differential requires optimized indexed object emission")'
+    ).body[0]
+    assert ast.dump(private_guard) == ast.dump(expected_guard)
     source = (root / "scripts/bootstrap_platform.py").read_text()
     assert 'elif stage == 1 and arm_profile:' in source and '"arm-backend-function-profile"' in source
     assert '"arm_backend_function_profile"' in source and source.count("prepare_environment(") == 1
