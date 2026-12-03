@@ -1061,9 +1061,17 @@ def emit_aarch64_darwin_indexed_transport(
     structured_instructions: bool = True,
     *,
     phase_timing=None,
+    _canonical_differential: bool = False,
 ) -> StructuredAArch64Module:
-    """Emit indexed code plus final structured section payloads."""
+    """Emit indexed code plus final structured section payloads.
 
+    The private test-only canonical differential switch withholds the
+    fresh owner capability, never disables optimization or semantic checks.
+    The ordinary default remains the real production dispatch.
+    """
+
+    if _canonical_differential and (not optimize or not structured_instructions):
+        raise BackendUnavailable("canonical differential requires optimized indexed object emission")
     prepared = prepare_parsed_module_for_target(
         module,
         aggregate_returned_indirect=_aggregate_returned_indirect,
@@ -1075,6 +1083,10 @@ def emit_aarch64_darwin_indexed_transport(
         phase_timing=phase_timing,
     )
     if has_source_debug(prepared.functions):
+        if _canonical_differential:
+            for func in prepared.functions:
+                get_indexed_function_kernel(func).close_native_tables()
+            raise BackendUnavailable("canonical differential requires optimized indexed object emission")
         optimize = False
     structured_sections = []
     native_text = structured_instructions
@@ -1100,6 +1112,7 @@ def emit_aarch64_darwin_indexed_transport(
         native_undefined=native_undefined if native_text else None,
         native_fallback_lines=native_fallback_lines if native_text else None,
         phase_timing=phase_timing,
+        _canonical_differential=_canonical_differential,
     )
     if not structured_instructions:
         structured_counts = [0, 0, 0, 0, 0, 0, 0]
@@ -1151,6 +1164,7 @@ def _emit_prepared_aarch64_darwin_lines(
     native_undefined: list[str] | None = None,
     native_fallback_lines: list[str] | None = None,
     phase_timing=None,
+    _canonical_differential: bool = False,
 ) -> list[str]:
     global _AARCH64_EMISSION_ACTIVE
     # A malformed module reaches the nesting and target checks below, which
@@ -1186,6 +1200,7 @@ def _emit_prepared_aarch64_darwin_lines(
                 # Public sink construction and native scalar storage never grant
                 # permission to consume the old span-owner after mode1.
                 if (optimize and native_sink._owned_stack_windows
+                        and not _canonical_differential
                         and native_sink.fragments.spans.nodes._address == 0
                         and native_sink.fragments.spans.spans._address == 0):
                     native_sink._span_owner_transfer = _SpanOwnerTransfer(native_sink.fragments.spans)

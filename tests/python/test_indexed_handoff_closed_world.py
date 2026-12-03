@@ -148,6 +148,7 @@ def test_handoff_owned_import_census_source_policy():
 
 
 @pytest.mark.pcc_gate(platforms=("darwin",), machines=("arm64",))
+@pytest.mark.usefixtures("precise_stackmap_tables")
 def test_handoff_provider_closed_world_aarch64(tmp_path, monkeypatch):
     assert sys.platform == "darwin" and platform.machine() == "arm64", (
         "this independent gate requires the Darwin arm64 CI runner")
@@ -257,6 +258,23 @@ def test_handoff_provider_closed_world_aarch64(tmp_path, monkeypatch):
         (tmp_path / "indexed-handoff-closure.s").write_text(assembly, encoding="utf-8")
         receipt["assembly_sha256"] = _sha256(assembly.encode("utf-8"))
         receipt["provider_ir_sha256"] = _sha256(provider_text.encode("utf-8"))
+        # Reuse this exact existing real provider producer. No second frontend
+        # or bootstrap; freeze the same verified module for independent arms.
+        from pcc.backend.self_backend_indexed_codec import encode_indexed_module_file
+        from tests.python.test_aarch64_indexed_production_differential import (
+            assert_indexed_production_differential,
+        )
+        pidx = tmp_path / "indexed-handoff-provider.pidx"
+        # The ASM path may retire/mutate native tables: obtain a fresh decode
+        # from the exact same checked source, rather than reusing its owner.
+        differential_module = verify_ir_text(provider_text)
+        encode_indexed_module_file(str(pidx), differential_module)
+        function_count = len(differential_module.functions)
+        del differential_module
+        receipt["production_differential"] = assert_indexed_production_differential(
+            pidx, function_count,
+        )
+        assert receipt["production_differential"]["functions"] == function_count
         assert source_hashes == {name: _sha256(path.read_bytes()) for name, path in sources.items()}
         assert receipt["verified_functions"] == declared
         receipt.update(status="PASS", phase="complete")
