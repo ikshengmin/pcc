@@ -155,9 +155,12 @@ def compile_rust(source: str, *, experimental_rustc_checked: bool = False,
 
 def _module_relative_paths(tokens):
     """Whether the (expanded) source writes a `crate::`, `self::` or `super::`
-    path, which only module resolution can resolve, even with no `mod`."""
-    return any(token.text in {'crate', 'self', 'super'} and following.text == '::'
-               for token, following in zip(tokens, tokens[1:]))
+    path, or a path starting at a supported implicit standard-library name,
+    which only module resolution can resolve, even with no `mod`."""
+    return (any(token.text in {'crate', 'self', 'super'} and following.text == '::'
+                for token, following in zip(tokens, tokens[1:])) or
+            any(first.text == 'core' and separator.text == '::' and member.text == 'cmp'
+                for first, separator, member in zip(tokens, tokens[1:], tokens[2:])))
 
 
 @dataclass(frozen=True)

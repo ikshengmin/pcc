@@ -465,6 +465,17 @@ class Lowerer:
             if self.builder.block.is_terminated:
                 return None
             return self.builder.neg(value) if expr.value == "-" else self.builder.not_(value)
+        if kind == "core_primitive_min":
+            # Rust call operands are evaluated once, left to right. The
+            # primitive Ord comparison is signed exactly for signed integers.
+            left = self.expression(children[0])
+            if self.builder.block.is_terminated:
+                return None
+            right = self.expression(children[1])
+            if self.builder.block.is_terminated:
+                return None
+            take_left = self.binary("<=", left, right, expr.ty)
+            return self.builder.select(take_left, left, right)
         if kind == "binary":
             if expr.value in {"&&", "||"}:
                 return self.lazy_boolean(expr)

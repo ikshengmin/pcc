@@ -5,7 +5,8 @@ checks. They are never searched as a flattened source namespace. Private and
 `pub use` (re-export) imports resolve within the supplied module closure.
 Explicit closed source dependencies may supply scoped modules and compiled
 public scalar functions.
-No import synthesizes source or supplies missing system library definitions.
+No import synthesizes source. A finite owned core primitive contract is resolved
+separately from unavailable standard-library source dependencies.
 """
 from dataclasses import replace
 from hashlib import sha256
@@ -13,7 +14,7 @@ from pathlib import PurePosixPath
 from types import MappingProxyType
 
 from .crate_context import (
-    CrateId, CrateSyntax, ModuleId, SourceFile, _Loader,
+    CrateId, CrateSyntax, ItemDeclaration, ItemId, ModuleId, SourceFile, _Loader,
 )
 from .generics import PRIMITIVES
 from .source_dependencies import CompiledSourceLibrary
@@ -35,6 +36,34 @@ _LANGUAGE_PRIMITIVE_USE_TARGETS = PRIMITIVES | {
 
 
 _NOT_REEXPORTED = object()
+
+# The identity belongs to PCC's bounded semantic contract, not a compiled
+# source library (and never a fabricated Rust source module).
+CORE_CMP_CONTRACT = 'pcc.core-cmp.primitive-min.v1'
+_CORE_CMP_CRATE = CrateId('core', CORE_CMP_CONTRACT, 2021, CORE_CMP_CONTRACT)
+
+
+class OwnedCoreCmpModule:
+    pass
+
+
+class OwnedCorePrimitiveMin:
+    pass
+
+
+_CORE_CMP = ItemDeclaration(ItemId(ModuleId(_CORE_CMP_CRATE, ()), 'type', 'cmp'),
+                            True, OwnedCoreCmpModule())
+_CORE_MIN = ItemDeclaration(ItemId(ModuleId(_CORE_CMP_CRATE, ('cmp',)), 'value', 'min'),
+                            True, OwnedCorePrimitiveMin())
+
+
+def _core_cmp_member(parts, namespace, token, optional):
+    if parts == ['min']:
+        if namespace == 'value':
+            return _CORE_MIN
+        if optional:
+            return None
+    raise token.error('owned core::cmp supports only the primitive min callable; other core definitions are unavailable')
 
 
 class ModuleNamespaces:
@@ -279,6 +308,19 @@ class ModuleNamespaces:
             space = namespace if index == len(parts) - 1 else 'type'
             implicit = index == 0 and space == 'type' and unqualified
             outer = self.extern_prelude.get(name) if implicit else None
+            owned_cmp_path = (implicit and name == 'core' and name in self.policy.implicit_extern_prelude
+                              and (self.policy.edition >= 2018 or
+                                   self.policy.implicit_library_import == 'core' and current == self.root)
+                              and parts[index + 1:index + 2] == ['cmp'])
+            if (owned_cmp_path and _use_path and outer is None
+                    and self._strong_binding(current, space, name) is None
+                    and self.globs.weak(current, space, name)):
+                raise token.error("'core' is ambiguous between a glob import and an extern-prelude crate (rustc E0659)")
+            if owned_cmp_path and self.globs.binding_targets and self.globs.entries.get(current):
+                # The builtin is not a complete extern crate. A provisional
+                # glob closure cannot establish absence of a local shadow.
+                if self._strong_binding(current, space, name) is None:
+                    raise token.error("a glob target using a possibly shadowed core path is not implemented")
             declaration, scope = self._binding(current, space, name, requester, token,
                                                import_outer=outer if _use_path else None)
             if (declaration is None and implicit and self.globs.binding_targets
@@ -291,6 +333,14 @@ class ModuleNamespaces:
             if declaration is None:
                 if implicit and self.policy.edition == 2015 and name in self._source_libraries:
                     raise token.error('a supplied Rust 2015 extern crate requires an explicit declaration in scope')
+                if owned_cmp_path:
+                    if index + 2 == len(parts):
+                        if namespace == 'type':
+                            return _CORE_CMP
+                        if _optional_final:
+                            return None
+                        raise token.error('owned core::cmp module is not a value')
+                    return _core_cmp_member(parts[index + 2:], namespace, token, _optional_final)
                 if implicit and name in self.policy.implicit_extern_prelude:
                     raise token.error('implicit library/prelude source dependency is unavailable; external crate loading is not implemented')
                 if _optional_final and index == len(parts) - 1:
@@ -308,6 +358,8 @@ class ModuleNamespaces:
                 return declaration
             if isinstance(declaration.syntax, CrateSelfAlias):
                 current = self.root
+            elif isinstance(declaration.syntax, OwnedCoreCmpModule):
+                return _core_cmp_member(parts[index + 1:], namespace, token, _optional_final)
             elif isinstance(declaration.syntax, CompiledSourceLibrary):
                 return self._source_member(declaration.syntax, parts[index + 1:], namespace,
                                            requester, token, optional=_optional_final)
@@ -482,7 +534,7 @@ class ModuleResolution(ModuleNamespaces):
         if path in {'crate', 'self'} or all(part == 'super' for part in path.split('::')):
             return True
         declaration = self.resolve(path, 'type', requester, token, _optional_final=True)
-        return declaration is not None and isinstance(declaration.syntax, (Module, CrateSelfAlias, CompiledSourceLibrary))
+        return declaration is not None and isinstance(declaration.syntax, (Module, CrateSelfAlias, CompiledSourceLibrary, OwnedCoreCmpModule))
 
     def associated_function(self, owner, name, requester, token):
         if isinstance(owner, TypeApplication):
@@ -503,7 +555,7 @@ class ModuleResolution(ModuleNamespaces):
         if owner in {'crate', 'self'} or all(p == 'super' for p in owner.split('::')):
             return self.function(owner + '::' + name, requester, token)
         declaration = self.resolve(owner, 'type', requester, token)
-        if not isinstance(declaration.syntax, (Module, CrateSelfAlias, CompiledSourceLibrary)):
+        if not isinstance(declaration.syntax, (Module, CrateSelfAlias, CompiledSourceLibrary, OwnedCoreCmpModule)):
             return None
         return self.function(owner + '::' + name, requester, token)
 

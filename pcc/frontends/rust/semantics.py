@@ -1273,6 +1273,23 @@ class Checker:
                 if fn is None:
                     raise callee.token.error(f"unknown function {callee.value!r}")
                 explicit_arguments = path.arguments if isinstance(path, TypeApplication) else None
+            from .module_resolution import OwnedCorePrimitiveMin
+            if isinstance(fn, OwnedCorePrimitiveMin):
+                if len(children) != 3:
+                    raise callee.token.error('core::cmp::min expects two arguments')
+                if explicit_arguments is not None and len(explicit_arguments) not in {0, 1}:
+                    raise callee.token.error('core::cmp::min expects one type argument')
+                left = self.expression(children[1])
+                right = self.expression(children[2])
+                common = unify(left, right, callee.token)
+                if explicit_arguments:
+                    requested = self.generics.normalize(explicit_arguments[0], callee.token,
+                                                        placeholder_context="call")
+                    common = unify(requested, common, callee.token)
+                # Resolve final inference only after surrounding context (e.g.
+                # usize result from unsuffixed literals) contributes constraints.
+                expr.kind, expr.value, expr.children, expr.ty = "core_primitive_min", None, children[1:], common
+                return common
             # An empty call turbofish supplies no fixed method/function slots.
             # Resolve the callable first so it cannot authorize empty nominal
             # owner arguments or enum constructor-segment arguments. The same
@@ -1687,6 +1704,11 @@ class Checker:
             self.standard_markers.require_sized(expr.ty, expr.token)
             for operand in expr.children[1:]:
                 self.standard_markers.require_sized(operand.ty, operand.token)
+        if kind == "core_primitive_min":
+            if expr.ty not in INTEGERS | {"bool"}:
+                raise expr.token.error("owned core::cmp::min requires a supported primitive integer or bool Ord type")
+            if self.evaluating_consts:
+                raise expr.token.error("core::cmp::min is not a const function")
         if kind == "for":
             from .iteration import validate_iteration
             validate_iteration(self, expr)

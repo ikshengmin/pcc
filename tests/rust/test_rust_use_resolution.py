@@ -331,7 +331,7 @@ GAPS = (
     ('absolute', 'mod a{pub fn value(){}} use ::a::value;', 'absolute use paths'),
     ('trailing-self', 'mod a{} use a::self as alias;', 'nonleading self/crate/super'),
     ('duplicate-spelling', 'mod a{pub fn value(){}} use a::value as first; use a::value as first;', 'namespace-merge resolution'),
-    ('no-owned-core', '#![no_std] use core::cmp;', 'implicit library/prelude source dependency is unavailable'),
+    ('no-owned-core', '#![no_std] use core::collections;', 'implicit library/prelude source dependency is unavailable'),
     ('no-owned-phantom', '#![no_std] use core::marker::PhantomData;', 'implicit library/prelude source dependency is unavailable'),
     ('block-use', 'fn value(){} fn answer(){use self::value;}', 'block-scoped use'),
 )
@@ -585,3 +585,96 @@ def test_actual_primitive_module_privacy_and_conflicts_reject_originals(text, co
     with pytest.raises(RustExternalCheckError, match=code):
         compile_rust_checked(text, toolchain=toolchain(), evidence_directory=directory)
     assert (directory / 'original.rs').read_bytes() == text.encode('utf-8')
+
+
+
+def test_owned_core_min_canonical_identity_and_aliases():
+    from pcc.frontends.rust.module_resolution import CORE_CMP_CONTRACT
+    resolver = ModuleNamespaces(graph("use core::cmp as c; use c::min as smaller;"))
+    item = resolver.crate.root.body.uses[-1]
+    resolved = resolver.resolve('smaller', 'value', resolver.root, item.token)
+    direct = resolver.resolve('core::cmp::min', 'value', resolver.root, item.token)
+    assert resolved is direct
+    assert direct.identity.module.crate.root_path == CORE_CMP_CONTRACT
+    assert resolver.source_calls == {}
+
+
+@pytest.mark.parametrize("source,predicate", [
+    ("#![no_std] use core::cmp; pub fn f(a: usize,b: usize)->usize{cmp::min(a,b)}", "icmp ule"),
+    ("use core::cmp::min as smaller; pub fn f(a: i64,b: i64)->i64{smaller(a,b)}", "icmp sle"),
+    ("pub fn f(a: u64,b: u64)->u64{core::cmp::min(a,b)}", "icmp ule"),
+    ("pub fn f(a: bool,b: bool)->bool{core::cmp::min(a,b)}", "icmp ule"),
+    ("pub fn f()->usize{core::cmp::min(7,9)}", "icmp ule"),
+    ("use core::cmp::min; pub fn f()->i64{min::<i64>(7,9)}", "icmp sle"),
+])
+def test_owned_core_min_primitive_ir(source, predicate):
+    # No checked-external gate or source library substitution.
+    result = compile_source(source)
+    assert predicate in result.ir_text
+    assert "select" in result.ir_text
+    assert result.emit_object().startswith(b'\x7fELF')
+
+
+def test_owned_core_min_operands_once_in_source_order():
+    result = compile_source("""
+      fn left()->i64{7}
+      fn right()->i64{3}
+      pub fn f()->i64{core::cmp::min(left(), right())}
+    """)
+    calls = [line for line in result.ir_text.splitlines() if " call " in line]
+    assert len(calls) == 2
+    assert ("@" + result.symbols["left"]) in calls[0]
+    assert ("@" + result.symbols["right"]) in calls[1]
+
+
+def test_owned_core_min_preserves_local_shadowing():
+    ir = compile_source("""
+      mod core { pub mod cmp { pub fn min(a:i32,b:i32)->i32{a+b} } }
+      use core::cmp;
+      pub fn f(a:i32,b:i32)->i32{cmp::min(a,b)}
+    """).ir_text
+    assert ' add ' in ir and ' call ' in ir and 'select' not in ir
+
+
+@pytest.mark.parametrize("source,diagnostic", [
+    ("use core::cmp::max;", "supports only the primitive min"),
+    ("use core::cmp::*;", "glob target using a possibly shadowed core path"),
+    ("use core::marker::PhantomData;", "implicit library/prelude source dependency is unavailable"),
+    ("pub fn f()->i64{core::cmp::min(1i64,2u64)}", "type mismatch"),
+    ("pub fn f()->i64{core::cmp::min(1i64)}", "expects two arguments"),
+    ("pub fn f(a:(i32,i32),b:(i32,i32))->(i32,i32){core::cmp::min(a,b)}", "requires a supported primitive integer or bool"),
+    ("const A:i32=core::cmp::min(1,2);", "const initializers support literals"),
+])
+def test_owned_core_min_unsupported_boundaries(source, diagnostic):
+    with pytest.raises(RustError, match=diagnostic):
+        compile_source(source)
+
+
+
+def test_owned_core_min_edition_and_no_core_boundaries():
+    assert 'icmp ule' in compile_source(
+        '#![no_std] use core::cmp; pub fn f(a:usize,b:usize)->usize{cmp::min(a,b)}',
+        edition=2015).ir_text
+    with pytest.raises(RustError, match="implicit library/prelude source dependency is unavailable"):
+        compile_source('use core::cmp;', edition=2015)
+    with pytest.raises(RustError):
+        compile_source('#![no_core] use core::cmp;')
+
+
+def test_owned_core_min_generic_ord_not_fabricated():
+    with pytest.raises(RustError):
+        compile_source('use core::cmp::min; pub fn f<T:Copy>(a:T,b:T)->T{min(a,b)}')
+    # A monomorphized generic body can still contain a concrete primitive min.
+    ir = compile_source('use core::cmp::min; fn f<T:Copy>(a:T)->i32{min(1i32,2)} pub fn g()->i32{f(3)}').ir_text
+    assert 'icmp sle' in ir and 'select' in ir
+
+
+
+def test_owned_core_min_glob_import_does_not_guess():
+    with pytest.raises(RustError, match="ambiguous between a glob import and an extern-prelude crate"):
+        compile_source("""
+          mod shadow {pub mod core {pub mod cmp {pub fn min(a:i32,b:i32)->i32{a+b}}}}
+          use shadow::*;
+          use core::cmp;
+          pub fn f(a:i32,b:i32)->i32{cmp::min(a,b)}
+        """)
