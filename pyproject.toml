@@ -203,6 +203,10 @@ files = [
 # unchanged 1-GiB guard in #679 batch 001. These additional, source-proven
 # compiler owners use the existing width only in C++ integration, leaving
 # their ordinary nodes and every other default campaign unchanged.
+# #695 batch 000 also started five constexpr-variable oracle pairs in six
+# workers, reaching 1,212,174,336 bytes before any test completed. Keep that
+# owner, the adjacent member-state pair and the next seven utility-swap
+# original-source compiler pairs under the same existing width.
 [tool.pcc-ci.cpp_integration_worker_batches]
 files = [
     "tests/cpp/test_cpp_algorithm_copy.py",
@@ -220,6 +224,7 @@ files = [
     "tests/cpp/test_cpp_composite_placement_execution.py",
     "tests/cpp/test_cpp_conditional_expression_execution.py",
     "tests/cpp/test_cpp_const_casts_execution.py",
+    "tests/cpp/test_cpp_constexpr_variable_templates.py",
     "tests/cpp/test_cpp_constructor_class_reference_execution.py",
     "tests/cpp/test_cpp_constructor_default_execution.py",
     "tests/cpp/test_cpp_constructor_direct_list_execution.py",
@@ -258,6 +263,7 @@ files = [
     "tests/cpp/test_cpp_member_destruction_execution.py",
     "tests/cpp/test_cpp_member_function_templates.py",
     "tests/cpp/test_cpp_member_pointer_deduction.py",
+    "tests/cpp/test_cpp_member_state_proof.py",
     "tests/cpp/test_cpp_member_template_body_parameters.py",
     "tests/cpp/test_cpp_member_template_explicit_binding.py",
     "tests/cpp/test_cpp_member_template_named_template_id.py",
@@ -284,6 +290,7 @@ files = [
     "tests/cpp/test_cpp_string_literals.py",
     "tests/cpp/test_cpp_template_id_deduction.py",
     "tests/cpp/test_cpp_union_execution.py",
+    "tests/cpp/test_cpp_utility_swap.py",
     "tests/cpp/test_cpp_variadic_member_execution.py",
     "tests/cpp/test_cpp_variadic_virtual_execution.py",
     "tests/cpp/test_cpp_virtual_explicit_destruction_effects.py",
