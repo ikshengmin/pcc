@@ -63,3 +63,16 @@ def test_workflow_requires_three_markers_and_only_advisory_artifacts():
     upload = workflow.split('name: Preserve native allocation census evidence\n', 1)[1].split('      - name:', 1)[0]
     assert 'allocation.raw' in upload and 'receipt.json' in upload
     assert 'relink-private' not in upload and 'alloc-census-work' not in upload
+
+
+def test_native_c_helper_environment_does_not_inherit_python_worker_route(tmp_path):
+    import stage1_alloc_census as census
+    worker=census.env_for(tmp_path,tmp_path/'runtime.a')
+    helper=census.c_helper_env(tmp_path,tmp_path/'runtime.a')
+    assert worker['PCC_DIRECT_INDEXED_KERNEL_CAPTURE']=='1'
+    assert worker['PCC_DIRECT_INDEXED_NATIVE_OBJECT']=='0'
+    assert not any(k.startswith('PCC_DIRECT_') for k in helper)
+    assert 'PCC_PYTHON_IR_PASSES' not in helper
+    assert 'PCC_PY_FRONTEND_WORKER_TIMING' not in helper
+    assert helper['PCC_HOST_PYTHON']==helper['PCC_HOST_PCC']=='/usr/bin/false'
+    assert helper['PCC_RUNTIME_ARCHIVE']==worker['PCC_RUNTIME_ARCHIVE']

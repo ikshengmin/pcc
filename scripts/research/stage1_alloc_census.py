@@ -22,6 +22,16 @@ def admit(root,lease):
 
 def env_for(root,archive):
     return {'PATH':'/usr/bin:/bin','LANG':'C.UTF-8','PYTHONHASHSEED':'0','PYTHONDONTWRITEBYTECODE':'1','PYTHONPATH':str(root),'PCC_SOURCE_ROOT':str(root),'PCC_REPO_ROOT':str(root),'PCC_PACKAGE_SITE':str(root),'PCC_RUNTIME_DIR':str(root/'pcc/runtime'),'PCC_RUNTIME_ARCHIVE':str(archive),'PCC_BUILD_BACKEND':'self','PCC_RUNTIME_BUILD':'owned','PCC_RUNTIME_HIGH':'py','PCC_RUNTIME_CC':'pcc','PCC_REFCOUNT_KIND':'atomic','PCC_WITH_THREADS':'1','PCC_THREADS':'1','PCC_NO_AUTO_PCC1':'1','PCC_TEST_NO_NATIVE_PROVISIONING':'1','PCC_HOST_PCC':'/usr/bin/false','PCC_HOST_PYTHON':'/usr/bin/false','PCC_SELF_LINK':'pcc','PCC_SELF_OBJ':'pcc','PCC_IR_TO_OBJ_EMITTER':'pcc','PCC_PYTHON_IR_PASSES':'off','PCC_PY_FRONTEND_IR_CACHE':'0','PCC_SELF_BACKEND_OBJECT_CACHE':'0','PCC_PY_FRONTEND_JOBS':'1','PCC_SELF_BACKEND_JOBS':'1','PCC_PY_FRONTEND_IN_PROCESS_CODEGEN':'0','PCC_DIRECT_INDEXED_KERNEL_CAPTURE':'1','PCC_DIRECT_INDEXED_KERNEL_EMIT':'1','PCC_DIRECT_INDEXED_KERNEL_FUSE_USES':'1','PCC_DIRECT_INDEXED_KERNEL_RELEASE_FRONTEND':'1','PCC_DIRECT_INDEXED_KERNEL_REQUIRE_ZERO_FALLBACK':'1','PCC_DIRECT_INDEXED_NATIVE_OBJECT':'0','PCC_DIRECT_INDEXED_SIDECAR':'1','PCC_DIRECT_INLINE_ERROR_EDGE_CAPTURE':'0','PCC_PY_FRONTEND_WORKER_TIMING':'1','PCC_PROFILE_WORKER_GC':'0','PCC_PROFILE_WORKER_GC_DETAIL':'0'}
+def c_helper_env(root,archive):
+    """C helper goes through ordinary native C, not the Python PIDX worker mode."""
+    worker=env_for(root,archive)
+    keys=("PATH LANG PCC_SOURCE_ROOT PCC_REPO_ROOT PCC_PACKAGE_SITE PCC_RUNTIME_DIR "
+          "PCC_RUNTIME_ARCHIVE PCC_BUILD_BACKEND PCC_RUNTIME_BUILD PCC_RUNTIME_HIGH "
+          "PCC_RUNTIME_CC PCC_REFCOUNT_KIND PCC_WITH_THREADS PCC_THREADS PCC_NO_AUTO_PCC1 "
+          "PCC_TEST_NO_NATIVE_PROVISIONING PCC_HOST_PCC PCC_HOST_PYTHON PCC_SELF_LINK "
+          "PCC_SELF_OBJ PCC_IR_TO_OBJ_EMITTER PCC_PY_FRONTEND_IR_CACHE PCC_SELF_BACKEND_OBJECT_CACHE").split()
+    return {key:worker[key] for key in keys}
+
 def guard(root,work,name,args,env,seconds,rss):
     d=work/name;d.mkdir(exist_ok=False);e=dict(env);e.update(HOME=str(d/'home'),TMPDIR=str(d/'tmp'),XDG_CACHE_HOME=str(d/'cache'))
     for k in ('home','tmp','cache'):(d/k).mkdir()
@@ -56,7 +66,7 @@ def run(root):
     for rel,digest in files.items():
         src=root/rel;raw=src.read_bytes();need(hashlib.sha256(raw).hexdigest()==digest,'source changed');dest=overlay/rel;dest.parent.mkdir(parents=True,exist_ok=True);dest.write_bytes(overlay_source(rel,raw)if rel in OWNERS else raw)
     helper=work/'whole-helper.o';exporter=work/'whole-export.o'
-    for name,out in [('alloc_census_whole',helper),('alloc_census_whole_export',exporter)]:steps.append(guard(root,work,name,[image,'--backend','self','--emit-obj',out,script.parent/(name+'.c')],env,90,1536*1024**2))
+    for name,out in [('alloc_census_whole',helper),('alloc_census_whole_export',exporter)]:steps.append(guard(root,work,name,[image,'--backend','self','--emit-obj',out,script.parent/(name+'.c')],c_helper_env(root,archive),90,1536*1024**2))
     runtime_out=work/'runtime';oe=env_for(overlay,archive);steps.append(guard(root,work,'runtime-build',[sys.executable,'-B',script.parent/'alloc_census_runtime.py',root,overlay,archive,runtime_out,helper,exporter],oe,180,1536*1024**2));dr=runtime_out/'diagnostic-runtime.a';dr_receipt=json.loads((runtime_out/'receipt.json').read_text());need(sha(dr)==dr_receipt['diagnostic_archive_sha256'],'diagnostic archive output')
     diag=work/'pcc1-diagnostic';mapping=work/'pcc1-diagnostic.functions.jsonl';steps.append(guard(root,work,'diagnostic-link',[sys.executable,'-B',script,'--link',manifest,dr,diag,mapping,sha(dr)],env,180,4*GIB))
     context=work/'context';steps.append(guard(root,work,'context-capture',[sys.executable,'-B','-P',root/'scripts/replay_pcc_codegen_worker.py','--capture-context','--host-source-root',root,'--entry',root/'pcc/__main__.py','--module',MODULE,'--output-dir',context,'--jobs','2'],env,180,1536*1024**2));c=json.loads((context/'capture.json').read_text());need(c['codegen_workers_executed']==0 and c['host_source_root']==str(root)and c['source_sha256']==bootstrap_source_sha256(root),'capture context identity');item,=[x for x in c['manifests']if x['module']==MODULE];index=item['index'];old=Path(item['manifest']);oldbytes=old.read_bytes();need(sha(old)==item['sha256'],'context manifest identity');names=worker_report._manifest(oldbytes,index,MODULE);need(sha(names['ast'])==item['ast_sha256'] and sha(names['exports'])==c['exports_sha256'],'frozen context identity')
