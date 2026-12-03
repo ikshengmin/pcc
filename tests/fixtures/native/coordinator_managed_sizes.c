@@ -89,8 +89,17 @@ int main(void) {
     if (!snapshot(guarded+1) || guarded[0]!=123456789
             || guarded[WORDS+1]!=987654321 || !all_words_equal(before,guarded+1))
         return 14;
+    /* Canonical empty tuples are image-owned, not allocator LIVE cells.
+     * Preserve the 24-byte bin coverage with an explicit managed tuple
+     * cell, and independently require real empty tuples to allocate zero. */
+    int64_t allocations_before=pcc_gc_telemetry(PCC_GC_COUNTER_ALLOCATIONS);
+    PyObject *empty=py_tuple_new(0),*other_empty=py_tuple_new(0);
+    if (!empty || empty!=other_empty || py_tuple_len(empty)!=0
+            || pcc_gc_telemetry(PCC_GC_COUNTER_ALLOCATIONS)!=allocations_before
+            || !snapshot(final) || !all_words_equal(before,final)) return 17;
+    py_decref(empty);py_decref(other_empty);
     for (int i=0;i<N;i++) {
-        roots[i]=py_tuple_new(arity[i]);
+        roots[i]=arity[i]==0?pcc_gc_alloc(24,PY_TYPE_TUPLE,0):py_tuple_new(arity[i]);
         if (!roots[i]) return 3;
         int64_t requested=24+8*(int64_t)arity[i];
         int lane=lane_for(requested);

@@ -386,6 +386,9 @@ def py_gc_track(obj: c_ptr) -> None:
         return
     if is_tagged_int(obj):
         return
+    # An immutable image singleton has no edges or tracked heap cell.
+    if ptr_eq(obj, global_addr("pcc_empty_tuple_storage")) != 0:
+        return
     # The old shard entry admitted raw newcomers before touching the header.
     # Flag-only tracking needs that boundary too. An admitted caller's ID
     # lookup is TLS-only; a newcomer may wait for STW, so select the current
@@ -752,6 +755,9 @@ def py_gc_untrack(obj: c_ptr) -> None:
     if ptr_is_null(obj):
         return
     if is_tagged_int(obj):
+        return
+    # An immutable image singleton has no edges or tracked heap cell.
+    if ptr_eq(obj, global_addr("pcc_empty_tuple_storage")) != 0:
         return
     # Admission can wait across materialization/dematerialization. Never
     # retain a representation decision made before that wait.

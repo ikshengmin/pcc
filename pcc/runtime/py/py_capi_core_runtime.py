@@ -19,6 +19,7 @@ from pcc.unsafe import (
     load_ptr,
     null,
     ptr_is_null,
+    ptr_eq,
     ptr_to_int,
 )
 
@@ -82,6 +83,10 @@ def pcc_capi_refcnt(obj) -> int:
 @c_abi_typed_export("pcc_capi_set_refcnt", "void", ("ptr", "i64"))
 def pcc_capi_set_refcnt(obj, refcnt: int) -> None:
     if ptr_is_null(obj) or is_tagged_int(obj):
+        return
+    # The image-owned empty tuple is shared and immortal. Py_SET_REFCNT
+    # must not change its ownership or make the uniqueness query succeed.
+    if ptr_eq(obj, global_addr("pcc_empty_tuple_storage")) != 0:
         return
     pcc_refcount_forget(obj)
     atomic_store_i64(obj, 0, refcnt, "release")

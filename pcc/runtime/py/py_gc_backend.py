@@ -622,6 +622,8 @@ def _pointer_is_managed_no_lock(o) -> int:
         return 1
     if ptr_eq(o, global_load_ptr("py_Ellipsis")) != 0:
         return 1
+    if ptr_eq(o, global_addr("pcc_empty_tuple_storage")) != 0:
+        return 1
     if ptr_eq(o, global_load_ptr("py_True")) != 0:
         return 1
     if ptr_eq(o, global_load_ptr("py_False")) != 0:
@@ -701,6 +703,7 @@ def pcc_gc_pointer_is_managed(o) -> int:
         or ptr_eq(o, global_load_ptr("py_False")) != 0
         or ptr_eq(o, global_load_ptr("py_NotImplemented")) != 0
         or ptr_eq(o, global_load_ptr("py_Ellipsis")) != 0
+        or ptr_eq(o, global_addr("pcc_empty_tuple_storage")) != 0
     ):
         return 1
     _object_graph_lock()

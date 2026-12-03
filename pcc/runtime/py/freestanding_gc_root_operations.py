@@ -530,7 +530,8 @@ def _foreign_lease_acquire(slot, borrowed: i64) -> i64:
             or ptr_eq(immediate, global_addr("py_true_storage")) != 0
             or ptr_eq(immediate, global_addr("py_false_storage")) != 0
             or ptr_eq(immediate, global_addr("py_notimplemented_storage")) != 0
-            or ptr_eq(immediate, global_addr("py_ellipsis_storage")) != 0):
+            or ptr_eq(immediate, global_addr("py_ellipsis_storage")) != 0
+            or ptr_eq(immediate, global_addr("pcc_empty_tuple_storage")) != 0):
         return 0
     if pcc_gc_static_literal_contains(immediate) != 0:
         return 0
@@ -951,7 +952,8 @@ def pcc_gc_pin(o) -> None:
             or ptr_eq(o, global_addr("py_false_storage")) != 0
             or ptr_eq(o, global_addr("py_none_storage")) != 0
             or ptr_eq(o, global_addr("py_notimplemented_storage")) != 0
-            or ptr_eq(o, global_addr("py_ellipsis_storage")) != 0):
+            or ptr_eq(o, global_addr("py_ellipsis_storage")) != 0
+            or ptr_eq(o, global_addr("pcc_empty_tuple_storage")) != 0):
         return
     # Other threads and collector workers update the same flags word: the
     # pin bit is one atomic or, never a lost read-modify-write.
@@ -979,7 +981,8 @@ def pcc_gc_unpin(o) -> None:
             or ptr_eq(o, global_addr("py_false_storage")) != 0
             or ptr_eq(o, global_addr("py_none_storage")) != 0
             or ptr_eq(o, global_addr("py_notimplemented_storage")) != 0
-            or ptr_eq(o, global_addr("py_ellipsis_storage")) != 0):
+            or ptr_eq(o, global_addr("py_ellipsis_storage")) != 0
+            or ptr_eq(o, global_addr("pcc_empty_tuple_storage")) != 0):
         return
     atomic_rmw_i32("and", o, PYOBJECTHEADER_FLAGS_OFFSET, ~PY_FLAG_GC_PINNED, "relaxed")
     # pcc_gc_note_pin(-1), inline, with the same inline shard selection.

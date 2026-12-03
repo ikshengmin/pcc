@@ -33,6 +33,7 @@ from pcc.runtime.py.py_abi_constants import (
     PYTUPLEOBJECT_LEN_OFFSET,
     PYTUPLEOBJECT_SIZE,
     PY_FLAG_GC_TRACKED,
+    PY_FLAG_IMMORTAL,
     PY_TYPE_CLASS,
     PY_TYPE_COROUTINE,
     PY_TYPE_DICT,
@@ -51,6 +52,7 @@ from pcc.runtime.py.py_abi_constants import (
 from pcc.unsafe import (
     cstr,
     define_global_i32,
+    define_global_i64_array,
     global_addr,
     is_tagged_int,
     load_i32,
@@ -216,10 +218,18 @@ def pcc_tuple_item_can_participate_in_cycle(item) -> int:
     return _tuple_item_can_participate_in_cycle(item)
 
 
+# Stable image storage for the canonical zero-length immutable tuple.
+# Header: refcount, packed little-endian type/flags, then signed length.
+# It is never uniquely referenced, even through the C API.
+define_global_i64_array("pcc_empty_tuple_storage", 1 << 60, (PY_FLAG_IMMORTAL << 32) | PY_TYPE_TUPLE, 0)
+
+
 @c_abi_export("py_tuple_new")
 def py_tuple_new(n: int):
     if n < 0:
         n = 0
+    if n == 0:
+        return global_addr("pcc_empty_tuple_storage")
     if n > 134217728:
         _debug_bad_container(null(), -130)
         return null()
