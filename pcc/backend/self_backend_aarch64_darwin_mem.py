@@ -65,6 +65,13 @@ _DIRECT_MODULE_SEMANTICS: semantics.AArch64InstructionSemantics | None = None
 _DIRECT_MODULE_SYMBOL_NAMES: list[str] = []
 _DIRECT_MODULE_SYMBOL_IDS: dict[str, int] = {}
 
+# A physical selected instruction is immutable once the private module owns
+# its exact word, family, fixup and operand provenance. Many event occurrences
+# can name that identity; event order and label PCs still belong to the span.
+# Only the source-owned optimized route borrows this bounded cache.
+_DIRECT_MODULE_SELECTED_CACHE: dict[tuple, int] | None = None
+_DIRECT_MODULE_SELECTED_CACHE_LIMIT = 32768
+
 
 def bind_direct_module_capture(
     records: CompilerIntArena, owner: semantics.AArch64InstructionSemantics,
@@ -77,6 +84,7 @@ def bind_direct_module_capture(
     """
     global _DIRECT_MODULE_RECORDS, _DIRECT_MODULE_SEMANTICS
     global _DIRECT_MODULE_SYMBOL_NAMES, _DIRECT_MODULE_SYMBOL_IDS
+    global _DIRECT_MODULE_SELECTED_CACHE
     pending = _DIRECT_INSTRUCTION_RECORDS
     direct = _DIRECT_INSTRUCTION_SEMANTICS
     if (pending is None or direct is None or _DIRECT_MODULE_RECORDS is not None
@@ -91,6 +99,7 @@ def bind_direct_module_capture(
     _DIRECT_MODULE_SEMANTICS = owner
     _DIRECT_MODULE_SYMBOL_NAMES = names
     _DIRECT_MODULE_SYMBOL_IDS = ids
+    _DIRECT_MODULE_SELECTED_CACHE = {}
 
 
 def begin_direct_instruction_capture(*, capture_semantics: bool = False) -> None:
@@ -134,10 +143,12 @@ def borrow_direct_instruction_symbol_names() -> list[str]:
 def end_direct_instruction_capture() -> None:
     global _DIRECT_MODULE_RECORDS, _DIRECT_MODULE_SEMANTICS
     global _DIRECT_MODULE_SYMBOL_NAMES, _DIRECT_MODULE_SYMBOL_IDS
+    global _DIRECT_MODULE_SELECTED_CACHE
     _DIRECT_MODULE_RECORDS = None
     _DIRECT_MODULE_SEMANTICS = None
     _DIRECT_MODULE_SYMBOL_NAMES = []
     _DIRECT_MODULE_SYMBOL_IDS = {}
+    _DIRECT_MODULE_SELECTED_CACHE = None
     global _DIRECT_INSTRUCTION_RECORDS
     global _DIRECT_INSTRUCTION_SEMANTICS
     global _DIRECT_INSTRUCTION_SYMBOL_NAMES
@@ -161,6 +172,51 @@ def direct_instruction_capture_active() -> bool:
     return _DIRECT_INSTRUCTION_RECORDS is not None
 
 
+def _reuse_selected_instruction(key: tuple) -> bool:
+    cache = _DIRECT_MODULE_SELECTED_CACHE
+    if cache is None:
+        return False
+    record_id = cache.get(key, -1)
+    if record_id < 0:
+        return False
+    records = _DIRECT_MODULE_RECORDS
+    owner = _DIRECT_MODULE_SEMANTICS
+    pending = _DIRECT_INSTRUCTION_RECORDS
+    if (records is None or owner is None or pending is None
+            or owner.closed or records._closed or pending._closed
+            or record_id >= records._length // 4
+            or records._length != owner.headers._length):
+        raise BackendUnavailable("cached selected instruction owner is invalid")
+    # This is a new event occurrence. Only provenance is interned; never
+    # coalesce event positions or omit the pending ID.
+    old_length = pending._length
+    try:
+        pending.append(record_id)
+    except Exception:
+        pending.truncate(old_length)
+        raise
+    return True
+
+
+def _remember_selected_instruction(key: tuple) -> None:
+    cache = _DIRECT_MODULE_SELECTED_CACHE
+    if cache is None or len(cache) >= _DIRECT_MODULE_SELECTED_CACHE_LIMIT:
+        return
+    records = _DIRECT_MODULE_RECORDS
+    pending = _DIRECT_INSTRUCTION_RECORDS
+    if records is None or pending is None or pending._length <= 0:
+        raise BackendUnavailable("selected instruction cache has no committed record")
+    record_id = pending.get_unchecked(pending._length - 1)
+    if record_id != records._length // 4 - 1:
+        raise BackendUnavailable("selected instruction cache record is not newly committed")
+    # The instruction itself has already committed. Cache pressure must not
+    # turn a completed capture into a partially published failure.
+    try:
+        cache[key] = record_id
+    except MemoryError:
+        return
+
+
 def emitted_memory_instruction_line(
     mnemonic: str,
     register: str,
@@ -172,6 +228,11 @@ def emitted_memory_instruction_line(
 
     records = _DIRECT_INSTRUCTION_RECORDS
     if records is not None:
+        cache_key = None
+        if _DIRECT_MODULE_SELECTED_CACHE is not None:
+            cache_key = (1, mnemonic, register, base, offset, explicit_offset,)
+            if _reuse_selected_instruction(cache_key):
+                return DIRECT_INSTRUCTION_PLACEHOLDER
         if mnemonic in ("ldar", "stlr", "ldarb", "ldarh", "stlrb", "stlrh",
                         "ldapr", "ldaprb", "ldaprh"):
             if offset != 0 or not register.startswith(("w", "x")):
@@ -216,6 +277,8 @@ def emitted_memory_instruction_line(
                 _semantic_register(base),
             ] + ([] if offset == 0 and not explicit_offset else [_semantic_immediate(offset)]),
         )
+        if cache_key is not None:
+            _remember_selected_instruction(cache_key)
         return DIRECT_INSTRUCTION_PLACEHOLDER
     suffix = "" if offset == 0 and not explicit_offset else ", #" + str(offset)
     return "  " + mnemonic + " " + register + ", [" + base + suffix + "]"
@@ -232,6 +295,11 @@ def emitted_register_offset_memory_line(
 
     records = _DIRECT_INSTRUCTION_RECORDS
     if records is not None:
+        cache_key = None
+        if _DIRECT_MODULE_SELECTED_CACHE is not None:
+            cache_key = (2, mnemonic, register, base, index, shift,)
+            if _reuse_selected_instruction(cache_key):
+                return DIRECT_INSTRUCTION_PLACEHOLDER
         word = encode_emitted_load_store_register_parts(mnemonic, register, base, index, shift)
         operands = [
             _semantic_register(register),
@@ -242,6 +310,8 @@ def emitted_register_offset_memory_line(
         if shift:
             operands.append(CompilerInt4(semantics.TOKEN_SHIFT, 0, shift, 1))
         _capture_direct_instruction(word, EMITTED_INSTRUCTION_SCALAR, 0, -1, mnemonic, operands)
+        if cache_key is not None:
+            _remember_selected_instruction(cache_key)
         return DIRECT_INSTRUCTION_PLACEHOLDER
     suffix = ", lsl #" + str(shift) if shift else ""
     return "  " + mnemonic + " " + register + ", [" + base + ", " + index + suffix + "]"
@@ -250,6 +320,11 @@ def emitted_register_offset_memory_line(
 def emitted_move_register_line(destination: str, source: str) -> str:
     records = _DIRECT_INSTRUCTION_RECORDS
     if records is not None:
+        cache_key = None
+        if _DIRECT_MODULE_SELECTED_CACHE is not None:
+            cache_key = (3, destination, source,)
+            if _reuse_selected_instruction(cache_key):
+                return DIRECT_INSTRUCTION_PLACEHOLDER
         word = encode_emitted_move_register_parts(destination, source)
         _capture_direct_instruction(
             word,
@@ -259,6 +334,8 @@ def emitted_move_register_line(destination: str, source: str) -> str:
             "mov",
             [_semantic_register(destination), _semantic_register(source)],
         )
+        if cache_key is not None:
+            _remember_selected_instruction(cache_key)
         return DIRECT_INSTRUCTION_PLACEHOLDER
     return "  mov " + destination + ", " + source
 
@@ -272,6 +349,11 @@ def emitted_movewide_instruction_line(
 ) -> str:
     records = _DIRECT_INSTRUCTION_RECORDS
     if records is not None:
+        cache_key = None
+        if _DIRECT_MODULE_SELECTED_CACHE is not None:
+            cache_key = (4, mnemonic, destination, immediate, shift, explicit_shift,)
+            if _reuse_selected_instruction(cache_key):
+                return DIRECT_INSTRUCTION_PLACEHOLDER
         word = encode_emitted_movewide_parts(
             mnemonic,
             destination,
@@ -286,6 +368,8 @@ def emitted_movewide_instruction_line(
             mnemonic,
             [_semantic_register(destination), _semantic_immediate(immediate)] + ([CompilerInt4(semantics.TOKEN_SHIFT, 0, shift, 1)] if shift != 0 or explicit_shift else []),
         )
+        if cache_key is not None:
+            _remember_selected_instruction(cache_key)
         return DIRECT_INSTRUCTION_PLACEHOLDER
     suffix = "" if shift == 0 and not explicit_shift else ", lsl #" + str(shift)
     return (
@@ -307,6 +391,11 @@ def emitted_addsub_register_line(
 ) -> str:
     records = _DIRECT_INSTRUCTION_RECORDS
     if records is not None:
+        cache_key = None
+        if _DIRECT_MODULE_SELECTED_CACHE is not None:
+            cache_key = (5, mnemonic, destination, left, right,)
+            if _reuse_selected_instruction(cache_key):
+                return DIRECT_INSTRUCTION_PLACEHOLDER
         word = encode_emitted_addsub_register_parts(
             mnemonic,
             destination,
@@ -321,6 +410,8 @@ def emitted_addsub_register_line(
             mnemonic,
             [_semantic_register(destination), _semantic_register(left), _semantic_register(right)],
         )
+        if cache_key is not None:
+            _remember_selected_instruction(cache_key)
         return DIRECT_INSTRUCTION_PLACEHOLDER
     return (
         "  "
@@ -342,6 +433,11 @@ def emitted_addsub_immediate_line(
 ) -> str:
     records = _DIRECT_INSTRUCTION_RECORDS
     if records is not None:
+        cache_key = None
+        if _DIRECT_MODULE_SELECTED_CACHE is not None:
+            cache_key = (6, mnemonic, destination, left, immediate,)
+            if _reuse_selected_instruction(cache_key):
+                return DIRECT_INSTRUCTION_PLACEHOLDER
         word = encode_emitted_addsub_immediate_parts(
             mnemonic,
             destination,
@@ -356,6 +452,8 @@ def emitted_addsub_immediate_line(
             mnemonic,
             [_semantic_register(destination), _semantic_register(left), _semantic_immediate(immediate)],
         )
+        if cache_key is not None:
+            _remember_selected_instruction(cache_key)
         return DIRECT_INSTRUCTION_PLACEHOLDER
     return (
         "  "
@@ -372,6 +470,11 @@ def emitted_addsub_immediate_line(
 def emitted_compare_register_line(left: str, right: str) -> str:
     records = _DIRECT_INSTRUCTION_RECORDS
     if records is not None:
+        cache_key = None
+        if _DIRECT_MODULE_SELECTED_CACHE is not None:
+            cache_key = (7, left, right,)
+            if _reuse_selected_instruction(cache_key):
+                return DIRECT_INSTRUCTION_PLACEHOLDER
         _capture_direct_instruction(
             encode_emitted_compare_register_parts(left, right),
             EMITTED_INSTRUCTION_SCALAR,
@@ -380,6 +483,8 @@ def emitted_compare_register_line(left: str, right: str) -> str:
             "cmp",
             [_semantic_register(left), _semantic_register(right)],
         )
+        if cache_key is not None:
+            _remember_selected_instruction(cache_key)
         return DIRECT_INSTRUCTION_PLACEHOLDER
     return "  cmp " + left + ", " + right
 
@@ -387,6 +492,11 @@ def emitted_compare_register_line(left: str, right: str) -> str:
 def emitted_compare_immediate_line(left: str, immediate: int) -> str:
     records = _DIRECT_INSTRUCTION_RECORDS
     if records is not None:
+        cache_key = None
+        if _DIRECT_MODULE_SELECTED_CACHE is not None:
+            cache_key = (8, left, immediate,)
+            if _reuse_selected_instruction(cache_key):
+                return DIRECT_INSTRUCTION_PLACEHOLDER
         _capture_direct_instruction(
             encode_emitted_compare_immediate_parts(left, immediate),
             EMITTED_INSTRUCTION_SCALAR,
@@ -395,6 +505,8 @@ def emitted_compare_immediate_line(left: str, immediate: int) -> str:
             "cmp",
             [_semantic_register(left), _semantic_immediate(immediate)],
         )
+        if cache_key is not None:
+            _remember_selected_instruction(cache_key)
         return DIRECT_INSTRUCTION_PLACEHOLDER
     return "  cmp " + left + ", #" + str(immediate)
 
@@ -402,6 +514,11 @@ def emitted_compare_immediate_line(left: str, immediate: int) -> str:
 def emitted_cset_line(destination: str, condition: str) -> str:
     records = _DIRECT_INSTRUCTION_RECORDS
     if records is not None:
+        cache_key = None
+        if _DIRECT_MODULE_SELECTED_CACHE is not None:
+            cache_key = (9, destination, condition,)
+            if _reuse_selected_instruction(cache_key):
+                return DIRECT_INSTRUCTION_PLACEHOLDER
         _capture_direct_instruction(
             encode_emitted_cset_parts(destination, condition),
             EMITTED_INSTRUCTION_SCALAR,
@@ -410,6 +527,8 @@ def emitted_cset_line(destination: str, condition: str) -> str:
             "cset",
             [_semantic_register(destination), _semantic_condition(condition)],
         )
+        if cache_key is not None:
+            _remember_selected_instruction(cache_key)
         return DIRECT_INSTRUCTION_PLACEHOLDER
     return "  cset " + destination + ", " + condition
 
@@ -417,6 +536,11 @@ def emitted_cset_line(destination: str, condition: str) -> str:
 def emitted_direct_call_line(target: str) -> str:
     records = _DIRECT_INSTRUCTION_RECORDS
     if records is not None:
+        cache_key = None
+        if _DIRECT_MODULE_SELECTED_CACHE is not None:
+            cache_key = (10, target,)
+            if _reuse_selected_instruction(cache_key):
+                return DIRECT_CALL_INSTRUCTION_PLACEHOLDER
         symbol_id = _capture_direct_symbol(target)
         _capture_direct_instruction(
             0,
@@ -426,6 +550,8 @@ def emitted_direct_call_line(target: str) -> str:
             "bl",
             [CompilerInt4(semantics.TOKEN_SYMBOL, symbol_id, semantics.SYMBOL_PLAIN, 0)],
         )
+        if cache_key is not None:
+            _remember_selected_instruction(cache_key)
         return DIRECT_CALL_INSTRUCTION_PLACEHOLDER
     return "  bl " + target
 
@@ -475,6 +601,11 @@ def emitted_test_branch_line(mnemonic: str, target: str, register: str, bit: int
 def emitted_fixed_instruction_line(mnemonic: str) -> str:
     records = _DIRECT_INSTRUCTION_RECORDS
     if records is not None:
+        cache_key = None
+        if _DIRECT_MODULE_SELECTED_CACHE is not None:
+            cache_key = (11, mnemonic,)
+            if _reuse_selected_instruction(cache_key):
+                return DIRECT_INDIRECT_CALL_INSTRUCTION_PLACEHOLDER if mnemonic == 'blr x16' else DIRECT_INSTRUCTION_PLACEHOLDER
         opcode = mnemonic
         operands: list[CompilerInt4] = []
         if mnemonic == "brk #0":
@@ -525,6 +656,8 @@ def emitted_fixed_instruction_line(mnemonic: str) -> str:
             opcode,
             operands,
         )
+        if cache_key is not None:
+            _remember_selected_instruction(cache_key)
         return (DIRECT_INDIRECT_CALL_INSTRUCTION_PLACEHOLDER
                 if mnemonic == "blr x16" else DIRECT_INSTRUCTION_PLACEHOLDER)
     return "  " + mnemonic
@@ -535,6 +668,11 @@ def emitted_frame_pair_line(
 ) -> str:
     records = _DIRECT_INSTRUCTION_RECORDS
     if records is not None:
+        cache_key = None
+        if _DIRECT_MODULE_SELECTED_CACHE is not None:
+            cache_key = (12, load, first, second, frame_bytes,)
+            if _reuse_selected_instruction(cache_key):
+                return DIRECT_INSTRUCTION_PLACEHOLDER
         _capture_direct_instruction(
             encode_emitted_frame_pair_parts(load, first, second, frame_bytes),
             EMITTED_INSTRUCTION_SCALAR,
@@ -543,6 +681,8 @@ def emitted_frame_pair_line(
             "ldp" if load else "stp",
             [_semantic_register("xzr" if first == 31 else "x" + str(first)), _semantic_register("xzr" if second == 31 else "x" + str(second)), CompilerInt4(semantics.TOKEN_ADDRESS, semantics.ADDRESS_POSTINDEX if load else semantics.ADDRESS_PREINDEX, 2, 0), _semantic_register("sp"), _semantic_immediate(frame_bytes if load else -frame_bytes)],
         )
+        if cache_key is not None:
+            _remember_selected_instruction(cache_key)
         return DIRECT_INSTRUCTION_PLACEHOLDER
     first_register = "xzr" if first == 31 else "x" + str(first)
     second_register = "xzr" if second == 31 else "x" + str(second)
@@ -566,6 +706,11 @@ def _capture_direct_symbol(symbol: str) -> int:
 def emitted_page_line(register: str, symbol: str) -> str:
     """``adrp register, symbol@PAGE`` alone (a PAGEOFF access follows)."""
     if _DIRECT_INSTRUCTION_RECORDS is not None:
+        cache_key = None
+        if _DIRECT_MODULE_SELECTED_CACHE is not None:
+            cache_key = (13, register, symbol,)
+            if _reuse_selected_instruction(cache_key):
+                return DIRECT_INSTRUCTION_PLACEHOLDER
         symbol_id = _capture_direct_symbol(symbol)
         _capture_direct_instruction(
             encode_emitted_adrp_parts(register),
@@ -575,6 +720,8 @@ def emitted_page_line(register: str, symbol: str) -> str:
             "adrp",
             [_semantic_register(register), CompilerInt4(semantics.TOKEN_SYMBOL, symbol_id, semantics.SYMBOL_PAGE, 0)],
         )
+        if cache_key is not None:
+            _remember_selected_instruction(cache_key)
         return DIRECT_INSTRUCTION_PLACEHOLDER
     return "  adrp " + register + ", " + symbol + "@PAGE"
 
@@ -582,6 +729,11 @@ def emitted_page_line(register: str, symbol: str) -> str:
 def emitted_pageoff_memory_line(mnemonic: str, register: str, base: str, symbol: str) -> str:
     """``ldr/str{b,h} register, [base, symbol@PAGEOFF]`` (ARM64_RELOC_PAGEOFF12)."""
     if _DIRECT_INSTRUCTION_RECORDS is not None:
+        cache_key = None
+        if _DIRECT_MODULE_SELECTED_CACHE is not None:
+            cache_key = (14, mnemonic, register, base, symbol,)
+            if _reuse_selected_instruction(cache_key):
+                return DIRECT_INSTRUCTION_PLACEHOLDER
         symbol_id = _capture_direct_symbol(symbol)
         _capture_direct_instruction(
             encode_emitted_load_store_parts(mnemonic, register, base, 0),
@@ -596,6 +748,8 @@ def emitted_pageoff_memory_line(mnemonic: str, register: str, base: str, symbol:
                 CompilerInt4(semantics.TOKEN_SYMBOL, symbol_id, semantics.SYMBOL_PAGEOFF, 0),
             ],
         )
+        if cache_key is not None:
+            _remember_selected_instruction(cache_key)
         return DIRECT_INSTRUCTION_PLACEHOLDER
     return "  " + mnemonic + " " + register + ", [" + base + ", " + symbol + "@PAGEOFF]"
 
@@ -830,6 +984,11 @@ def emitted_scalar_register_line(
 ) -> str:
     """``shift_kind`` 0/1/2 names lsl/lsr/asr for the shifted second source."""
     if _DIRECT_INSTRUCTION_RECORDS is not None:
+        cache_key = None
+        if _DIRECT_MODULE_SELECTED_CACHE is not None:
+            cache_key = (15, mnemonic, destination, left, right, fourth, shift, explicit_shift, shift_kind,)
+            if _reuse_selected_instruction(cache_key):
+                return DIRECT_INSTRUCTION_PLACEHOLDER
         word = encode_producer_registers(mnemonic, destination, left, right, fourth, shift, shift_kind)
         operands = [_semantic_register(destination), _semantic_register(left)]
         if right:
@@ -844,6 +1003,8 @@ def emitted_scalar_register_line(
         if shift or explicit_shift:
             operands.append(CompilerInt4(semantics.TOKEN_SHIFT, shift_kind, shift, 1))
         _capture_direct_instruction(word, EMITTED_INSTRUCTION_SCALAR, 0, -1, mnemonic, operands)
+        if cache_key is not None:
+            _remember_selected_instruction(cache_key)
         return DIRECT_INSTRUCTION_PLACEHOLDER
     line = "  " + mnemonic + " " + destination + ", " + left
     if right:
@@ -860,6 +1021,11 @@ def emitted_scalar_immediate_line(
     *, radix: int = 10,
 ) -> str:
     if _DIRECT_INSTRUCTION_RECORDS is not None:
+        cache_key = None
+        if _DIRECT_MODULE_SELECTED_CACHE is not None and type(immediate) is int:
+            cache_key = (16, mnemonic, destination, left, immediate, radix,)
+            if _reuse_selected_instruction(cache_key):
+                return DIRECT_INSTRUCTION_PLACEHOLDER
         word = encode_producer_immediate(mnemonic, destination, left, immediate)
         operands = [_semantic_register(destination)]
         if left:
@@ -870,6 +1036,8 @@ def emitted_scalar_immediate_line(
             EMITTED_INSTRUCTION_MOVE if mnemonic == "mov" else EMITTED_INSTRUCTION_SCALAR,
             0, -1, mnemonic, operands,
         )
+        if cache_key is not None:
+            _remember_selected_instruction(cache_key)
         return DIRECT_INSTRUCTION_PLACEHOLDER
     line = "  " + mnemonic + " " + destination
     if left:
@@ -885,6 +1053,11 @@ def emitted_atomic_instruction_line(
     mnemonic: str, first: str, base: str, second: str = "",
 ) -> str:
     if _DIRECT_INSTRUCTION_RECORDS is not None:
+        cache_key = None
+        if _DIRECT_MODULE_SELECTED_CACHE is not None:
+            cache_key = (17, mnemonic, first, base, second,)
+            if _reuse_selected_instruction(cache_key):
+                return DIRECT_INSTRUCTION_PLACEHOLDER
         word = encode_producer_atomic(mnemonic, first, base, second)
         operands = [_semantic_register(first)]
         if second:
@@ -894,6 +1067,8 @@ def emitted_atomic_instruction_line(
             _semantic_register(base),
         ])
         _capture_direct_instruction(word, EMITTED_INSTRUCTION_SCALAR, 0, -1, mnemonic, operands)
+        if cache_key is not None:
+            _remember_selected_instruction(cache_key)
         return DIRECT_INSTRUCTION_PLACEHOLDER
     line = "  " + mnemonic + " " + first
     if second:
@@ -903,6 +1078,11 @@ def emitted_atomic_instruction_line(
 
 def emitted_system_register_line(mnemonic: str, register: str, system: str) -> str:
     if _DIRECT_INSTRUCTION_RECORDS is not None:
+        cache_key = None
+        if _DIRECT_MODULE_SELECTED_CACHE is not None:
+            cache_key = (18, mnemonic, register, system,)
+            if _reuse_selected_instruction(cache_key):
+                return DIRECT_INSTRUCTION_PLACEHOLDER
         word = encode_producer_system(mnemonic, register, system)
         register_token = _semantic_register(register)
         system_token = CompilerInt4(
@@ -911,6 +1091,8 @@ def emitted_system_register_line(mnemonic: str, register: str, system: str) -> s
         operands = ([register_token, system_token] if mnemonic == "mrs"
                     else [system_token, register_token])
         _capture_direct_instruction(word, EMITTED_INSTRUCTION_SCALAR, 0, -1, mnemonic, operands)
+        if cache_key is not None:
+            _remember_selected_instruction(cache_key)
         return DIRECT_INSTRUCTION_PLACEHOLDER
     if mnemonic == "mrs":
         return "  mrs " + register + ", " + system
@@ -921,11 +1103,18 @@ def emitted_system_register_line(mnemonic: str, register: str, system: str) -> s
 
 def emitted_indirect_branch_line(mnemonic: str, register: str) -> str:
     if _DIRECT_INSTRUCTION_RECORDS is not None:
+        cache_key = None
+        if _DIRECT_MODULE_SELECTED_CACHE is not None:
+            cache_key = (19, mnemonic, register,)
+            if _reuse_selected_instruction(cache_key):
+                return DIRECT_INDIRECT_CALL_INSTRUCTION_PLACEHOLDER if mnemonic == 'blr' else DIRECT_INSTRUCTION_PLACEHOLDER
         word = encode_producer_indirect_branch(mnemonic, register)
         _capture_direct_instruction(
             word, EMITTED_INSTRUCTION_SCALAR, 0, -1,
             mnemonic, [_semantic_register(register)],
         )
+        if cache_key is not None:
+            _remember_selected_instruction(cache_key)
         return (DIRECT_INDIRECT_CALL_INSTRUCTION_PLACEHOLDER
                 if mnemonic == "blr" else DIRECT_INSTRUCTION_PLACEHOLDER)
     return "  " + mnemonic + " " + register
@@ -936,6 +1125,11 @@ def emitted_pair_instruction_line(
     *, explicit_offset: bool = False,
 ) -> str:
     if _DIRECT_INSTRUCTION_RECORDS is not None:
+        cache_key = None
+        if _DIRECT_MODULE_SELECTED_CACHE is not None:
+            cache_key = (20, mnemonic, first, second, base, offset, explicit_offset,)
+            if _reuse_selected_instruction(cache_key):
+                return DIRECT_INSTRUCTION_PLACEHOLDER
         word = encode_producer_pair(mnemonic, first, second, base, offset)
         has_offset = offset != 0 or explicit_offset
         operands = [
@@ -950,6 +1144,8 @@ def emitted_pair_instruction_line(
         if has_offset:
             operands.append(_semantic_immediate(offset))
         _capture_direct_instruction(word, EMITTED_INSTRUCTION_SCALAR, 0, -1, mnemonic, operands)
+        if cache_key is not None:
+            _remember_selected_instruction(cache_key)
         return DIRECT_INSTRUCTION_PLACEHOLDER
     suffix = ", #" + str(offset) if offset != 0 or explicit_offset else ""
     return "  " + mnemonic + " " + first + ", " + second + ", [" + base + suffix + "]"
@@ -977,6 +1173,11 @@ def emitted_vector_instruction_line(
     mnemonic: str, destination_index: int, source_index: int = 0,
 ) -> str:
     if _DIRECT_INSTRUCTION_RECORDS is not None:
+        cache_key = None
+        if _DIRECT_MODULE_SELECTED_CACHE is not None:
+            cache_key = (21, mnemonic, destination_index, source_index,)
+            if _reuse_selected_instruction(cache_key):
+                return DIRECT_INSTRUCTION_PLACEHOLDER
         word = encode_producer_vector(mnemonic, destination_index, source_index)
         if mnemonic == "movi":
             operands = [
@@ -1001,6 +1202,8 @@ def emitted_vector_instruction_line(
         else:
             raise EncodeError("unsupported producer vector instruction")
         _capture_direct_instruction(word, EMITTED_INSTRUCTION_SCALAR, 0, -1, mnemonic, operands)
+        if cache_key is not None:
+            _remember_selected_instruction(cache_key)
         return DIRECT_INSTRUCTION_PLACEHOLDER
     if mnemonic == "movi":
         return "  movi v" + str(destination_index) + ".16b, #0"
@@ -1021,4 +1224,5 @@ if sys.implementation.name == "cpython":
         "borrow_direct_instruction_records", "borrow_direct_instruction_semantics",
         "borrow_direct_instruction_symbol_names", "bind_direct_module_capture",
         "_capture_direct_symbol", "_capture_direct_instruction", "_capture_module_instruction",
+        "_reuse_selected_instruction", "_remember_selected_instruction",
     ) + tuple(name for name in globals() if name.startswith("emitted_")))

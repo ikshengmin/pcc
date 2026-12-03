@@ -100,8 +100,12 @@ def _capture(shared, packed):
         order, rows = _snapshot(sink)
         if shared:
             assert order != sorted(order)
-        assert len(order) == len(sink.fragments.records) // 4
-        assert len(set(order)) == len(order)
+        # Each unique immutable physical record is still represented. The
+        # selected module owner may now intern identical instruction records;
+        # canonical event occurrences are compared in the differential below.
+        assert set(order) == set(range(len(sink.fragments.records) // 4))
+        if not shared:
+            assert len(order) == len(set(order))
         sink.finish_optimized_instructions({"L_pcc_smap_1", "L_pcc_smap_2"}, [])
         sink.builder.finalize_text_layout()
         sections, undefined = sink.builder.finish()
