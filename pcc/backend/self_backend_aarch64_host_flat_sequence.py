@@ -199,6 +199,7 @@ if sys.implementation.name == "cpython":
         # keeps its original methods, including hot record appends, without a
         # runtime implementation-name test in those methods.
         original_append = fragments_class._append_record
+        original_append_id = fragments_class.append_existing_record_id
         original_reset = fragments_class.reset
         original_close = fragments_class.close
         original_complete = semantics_class.require_complete
@@ -210,6 +211,18 @@ if sys.implementation.name == "cpython":
                 append_private_module_record(self, record)
                 return
             original_append(self, fragment, record)
+
+
+        def append_existing_record_id(self, fragment, record_id):
+            if (type(self) is fragments_class and getattr(self, "_private_module_ids", None) is not None
+                    and _same_host_object(fragment, self._private_module_span)):
+                self._require_open()
+                if record_id < 0 or record_id >= self.records._length // 4:
+                    raise EncodeError("emission fragment record ID is invalid")
+                self._private_module_ids.append(record_id)
+                return
+            original_append_id(self, fragment, record_id)
+
 
         def reset(self):
             if getattr(self, "_private_module_ids", None) is not None:
@@ -255,6 +268,7 @@ if sys.implementation.name == "cpython":
         # installation. Observers replacing any checked callback revoke the
         # fast route, just as with the other flat-owner paths.
         fragments_class._append_record = append_record
+        fragments_class.append_existing_record_id = append_existing_record_id
         fragments_class.reset = reset
         fragments_class.close = close
         semantics_class.require_complete = require_complete

@@ -132,6 +132,14 @@ class AArch64EmissionFragments:
         self._require_open()
         self.spans.extend(destination, source)
 
+
+    def append_existing_record_id(self, fragment: CompilerInt2, record_id: int) -> None:
+        """Publish one already validated, module-owned record identity."""
+        self._require_open()
+        if record_id < 0 or record_id >= self.records._length // 4:
+            raise EncodeError("emission fragment record ID is invalid")
+        self.spans.append(fragment, record_id)
+
     def _append_record(self, fragment: CompilerInt2, record: CompilerInt4) -> None:
         self._require_open()
         self.spans.length(fragment)
@@ -500,7 +508,7 @@ if sys.implementation.name == "cpython":
     install_private_fragment_bulk(AArch64EmissionFragments, AArch64InstructionSemantics)
     register_flat_methods(AArch64EmissionFragments, (
         "copy_record_ids", "new_fragment", "extend_fragment", "drop_fallthrough_branches",
-        "_append_record", "_require_open", "close",
+        "_append_record", "append_existing_record_id", "_require_open", "close",
     ))
     register_flat_methods(CompilerIntArena, (
         "__init__", "__len__", "append", "append4", "extend_list", "get_unchecked",

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 """AArch64 Darwin memory/opcode helpers for the self backend."""
 
+import sys
+
 from . import BackendUnavailable
 from .arm64_encode import (
     EMITTED_INSTRUCTION_CALL,
@@ -13,6 +15,7 @@ from .arm64_encode import (
     STRUCTURED_RELOCATION_GOT_LOAD_PAGEOFF12,
     STRUCTURED_RELOCATION_PAGE21,
     STRUCTURED_RELOCATION_PAGEOFF12,
+    STRUCTURED_FIXUP_CALL, _validate_text_fixup_word, intern_emitted_symbol,
     encode_emitted_addsub_immediate_parts,
     encode_emitted_addsub_register_parts,
     encode_emitted_branch_base_parts,
@@ -54,6 +57,40 @@ _DIRECT_INSTRUCTION_RECORDS: CompilerIntArena | None = None
 _DIRECT_INSTRUCTION_SEMANTICS: semantics.AArch64InstructionSemantics | None = None
 _DIRECT_INSTRUCTION_SYMBOL_NAMES: list[str] = []
 _DIRECT_INSTRUCTION_SYMBOL_IDS: dict[str, int] = {}
+# In private optimized module capture, the ordinary direct arena becomes an
+# integer pending-ID queue. Records, headers, tokens and symbols already belong
+# to the module, even when stack-map labels will interleave their live IDs.
+_DIRECT_MODULE_RECORDS: CompilerIntArena | None = None
+_DIRECT_MODULE_SEMANTICS: semantics.AArch64InstructionSemantics | None = None
+_DIRECT_MODULE_SYMBOL_NAMES: list[str] = []
+_DIRECT_MODULE_SYMBOL_IDS: dict[str, int] = {}
+
+
+def bind_direct_module_capture(
+    records: CompilerIntArena, owner: semantics.AArch64InstructionSemantics,
+    names: list[str], ids: dict[str, int],
+) -> None:
+    """Borrow one exact, private, still-empty module provenance owner.
+
+    The normal direct arena remains live and owns only pending integer IDs.
+    The module owner, not this capture scope, closes the borrowed arenas.
+    """
+    global _DIRECT_MODULE_RECORDS, _DIRECT_MODULE_SEMANTICS
+    global _DIRECT_MODULE_SYMBOL_NAMES, _DIRECT_MODULE_SYMBOL_IDS
+    pending = _DIRECT_INSTRUCTION_RECORDS
+    direct = _DIRECT_INSTRUCTION_SEMANTICS
+    if (pending is None or direct is None or _DIRECT_MODULE_RECORDS is not None
+            or pending._length != 0 or direct.headers._length != 0
+            or direct.tokens._length != 0 or len(_DIRECT_INSTRUCTION_SYMBOL_NAMES) != 0
+            or len(_DIRECT_INSTRUCTION_SYMBOL_IDS) != 0
+            or records._length != 0 or owner.headers._length != 0
+            or owner.tokens._length != 0 or direct.closed or owner.closed
+            or direct.verify_each or owner.verify_each or len(names) != 0 or len(ids) != 0):
+        raise BackendUnavailable("direct module capture owner is unavailable")
+    _DIRECT_MODULE_RECORDS = records
+    _DIRECT_MODULE_SEMANTICS = owner
+    _DIRECT_MODULE_SYMBOL_NAMES = names
+    _DIRECT_MODULE_SYMBOL_IDS = ids
 
 
 def begin_direct_instruction_capture(*, capture_semantics: bool = False) -> None:
@@ -95,6 +132,12 @@ def borrow_direct_instruction_symbol_names() -> list[str]:
 
 
 def end_direct_instruction_capture() -> None:
+    global _DIRECT_MODULE_RECORDS, _DIRECT_MODULE_SEMANTICS
+    global _DIRECT_MODULE_SYMBOL_NAMES, _DIRECT_MODULE_SYMBOL_IDS
+    _DIRECT_MODULE_RECORDS = None
+    _DIRECT_MODULE_SEMANTICS = None
+    _DIRECT_MODULE_SYMBOL_NAMES = []
+    _DIRECT_MODULE_SYMBOL_IDS = {}
     global _DIRECT_INSTRUCTION_RECORDS
     global _DIRECT_INSTRUCTION_SEMANTICS
     global _DIRECT_INSTRUCTION_SYMBOL_NAMES
@@ -510,6 +553,8 @@ def emitted_frame_pair_line(
 
 
 def _capture_direct_symbol(symbol: str) -> int:
+    if _DIRECT_MODULE_RECORDS is not None:
+        return intern_emitted_symbol(symbol, _DIRECT_MODULE_SYMBOL_IDS, _DIRECT_MODULE_SYMBOL_NAMES)
     if symbol in _DIRECT_INSTRUCTION_SYMBOL_IDS:
         return _DIRECT_INSTRUCTION_SYMBOL_IDS[symbol]
     symbol_id = len(_DIRECT_INSTRUCTION_SYMBOL_NAMES)
@@ -690,6 +735,54 @@ def _semantic_condition(condition: str) -> CompilerInt4:
     return CompilerInt4(semantics.TOKEN_CONDITION, semantics.CONDITION_NAMES.index(condition), 0, 0)
 
 
+
+def _capture_module_instruction(
+    records: CompilerIntArena, owner: semantics.AArch64InstructionSemantics,
+    pending: CompilerIntArena, word: int, family: int, fixup: int, symbol: int,
+    mnemonic: str, operands: list[CompilerInt4],
+) -> None:
+    """Append provenance exactly once, commit its pending identity last."""
+    if family == EMITTED_INSTRUCTION_CALL:
+        word = 0x94000000
+        fixup = STRUCTURED_FIXUP_CALL
+    record_length = records._length
+    header_length = owner.headers._length
+    token_length = owner.tokens._length
+    pending_length = pending._length
+    symbol_count = len(_DIRECT_MODULE_SYMBOL_NAMES)
+    if record_length % 4 or record_length != header_length:
+        raise EncodeError("direct module provenance is out of sequence")
+    if word < 0 or word > 0xFFFFFFFF or family not in (1, 2, 3, 4):
+        raise EncodeError("AArch64 semantic replacement is not an encoded instruction")
+    if fixup not in (0, -1, -14, -19, -26, 1, 2, 3, 4, 5):
+        raise EncodeError("AArch64 semantic replacement relocation is invalid")
+    if fixup < 0:
+        _validate_text_fixup_word(word, fixup)
+    if fixup != 0 and (symbol < 0 or symbol >= symbol_count):
+        raise BackendUnavailable("direct instruction relocation symbol is invalid")
+    if fixup == 0 and symbol != -1:
+        raise EncodeError("AArch64 semantic replacement has an unexpected symbol")
+    try:
+        for operand in operands:
+            if operand.first == semantics.TOKEN_SYMBOL and (
+                operand.second < 0 or operand.second >= symbol_count
+            ):
+                raise BackendUnavailable("direct semantic symbol is invalid")
+            owner.append_token(operand.first, operand.second, operand.third, operand.fourth)
+        owner.append_header(
+            semantics.semantic_opcode_id(mnemonic), semantics.FORM_CANONICAL,
+            token_length // 4, len(operands),
+        )
+        records.append4(word, family, fixup, symbol)
+        pending.append(record_length // 4)
+    except Exception:
+        pending.truncate(pending_length)
+        records.truncate(record_length)
+        owner.headers.truncate(header_length)
+        owner.tokens.truncate(token_length)
+        raise
+
+
 def _capture_direct_instruction(
     word: int, family: int, fixup: int, symbol: int,
     mnemonic: str, operands: list[CompilerInt4],
@@ -697,6 +790,15 @@ def _capture_direct_instruction(
     records = _DIRECT_INSTRUCTION_RECORDS
     if records is None:
         raise RuntimeError("direct instruction capture is not active")
+    module_records = _DIRECT_MODULE_RECORDS
+    module_owner = _DIRECT_MODULE_SEMANTICS
+    if module_records is not None:
+        if module_owner is None:
+            raise BackendUnavailable("direct module semantics owner is missing")
+        _capture_module_instruction(
+            module_records, module_owner, records, word, family, fixup, symbol, mnemonic, operands,
+        )
+        return
     owner = _DIRECT_INSTRUCTION_SEMANTICS
     if owner is None:
         records.append4(word, family, fixup, symbol)
@@ -909,3 +1011,14 @@ def emitted_vector_instruction_line(
     if mnemonic == "umov":
         return "  umov w" + str(destination_index) + ", v" + str(source_index) + ".b[0]"
     raise EncodeError("unsupported producer vector instruction")
+
+# A public observer that replaces producer calls must retain the original
+# direct capture/consumption contract rather than seeing a pending-ID queue.
+if sys.implementation.name == "cpython":
+    from .self_backend_aarch64_host_flat_sequence import register_flat_methods
+    register_flat_methods(sys.modules[__name__], (
+        "begin_direct_instruction_capture", "end_direct_instruction_capture",
+        "borrow_direct_instruction_records", "borrow_direct_instruction_semantics",
+        "borrow_direct_instruction_symbol_names", "bind_direct_module_capture",
+        "_capture_direct_symbol", "_capture_direct_instruction", "_capture_module_instruction",
+    ) + tuple(name for name in globals() if name.startswith("emitted_")))

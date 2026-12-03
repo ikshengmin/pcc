@@ -74,7 +74,7 @@ from .self_backend_aarch64_darwin_mem import (
     begin_direct_instruction_capture,
     borrow_direct_instruction_records,
     borrow_direct_instruction_symbol_names,
-    borrow_direct_instruction_semantics,
+    borrow_direct_instruction_semantics, bind_direct_module_capture,
     end_direct_instruction_capture,
     direct_instruction_capture_active,
     require_direct_instruction_capture_idle,
@@ -254,6 +254,7 @@ class _NativeAArch64Emission:
     def __init__(self, *, optimize: bool = False, owned_stack_windows: bool = False) -> None:
         self._owned_stack_windows = owned_stack_windows
         self._owns_window_mask: bool = False
+        self._shared_direct_capture: bool = False
         self._span_owner_transfer: _SpanOwnerTransfer | None = None
         self._peephole_boundary_retirement: _PeepholeBoundaryRetirement | None = None
         direct_semantics = borrow_direct_instruction_semantics() if optimize else None
@@ -404,6 +405,34 @@ class _NativeAArch64Emission:
                 self.metadata_lines.append(line)
                 self._capture_event(CompilerInt4(EMISSION_DIRECTIVE_METADATA, EMISSION_RECORD_DIRECTIVE, index, -1))
 
+
+    def _bind_shared_direct_capture(self) -> None:
+        if (not self.collecting_optimized or self.direct_semantics is None
+                or self.fragments.semantics is None or self._shared_direct_capture):
+            raise BackendUnavailable("optimized direct module capture is unavailable")
+        fragments = self.fragments
+        bind_direct_module_capture(
+            fragments.records, fragments.semantics, fragments.symbol_names, fragments.symbol_ids,
+        )
+        self._shared_direct_capture = True
+
+    def _publish_shared_direct(self, line: str) -> None:
+        if self.direct_index >= self.direct_records._length:
+            raise BackendUnavailable("direct instruction transport is truncated")
+        record_id = self.direct_records.get_unchecked(self.direct_index)
+        fragments = self.fragments
+        records = fragments.records
+        if record_id < 0 or record_id >= records._length // 4:
+            raise BackendUnavailable("emission fragment record ID is invalid")
+        family = records.get_unchecked(record_id * 4 + 1)
+        if line == DIRECT_INDIRECT_CALL_INSTRUCTION_PLACEHOLDER:
+            _require_indirect_call_record(records.get4_unchecked(record_id))
+        if (line == DIRECT_CALL_INSTRUCTION_PLACEHOLDER) != (family == EMITTED_INSTRUCTION_CALL):
+            raise BackendUnavailable("direct call marker does not match record family")
+        fragments.append_existing_record_id(self.module_span, record_id)
+        self.direct_index += 1
+
+
     def _capture_direct_host(self, line: str) -> bool:
         """Copy the next direct instruction as integers on the CPython host.
 
@@ -468,6 +497,9 @@ class _NativeAArch64Emission:
         if line in (DIRECT_INSTRUCTION_PLACEHOLDER, DIRECT_CALL_INSTRUCTION_PLACEHOLDER, DIRECT_INDIRECT_CALL_INSTRUCTION_PLACEHOLDER):
             if self.direct_semantics is None or self.fragments.semantics is None:
                 raise BackendUnavailable("optimized instruction provenance is missing")
+            if self._shared_direct_capture:
+                self._publish_shared_direct(line)
+                return
             if self._capture_direct_host(line):
                 return
             if self.direct_index * 4 >= len(self.direct_records):
@@ -780,6 +812,12 @@ class _NativeAArch64Emission:
 
     def release_captured_function(self) -> None:
         require_closed_aarch64_memory_pair_barrier(self.barrier_depth)
+        if self._shared_direct_capture:
+            if self.direct_index != self.direct_records._length:
+                raise BackendUnavailable("direct instruction transport has trailing records")
+            self.direct_records.clear()
+            self.direct_index = 0
+            return
         if self.direct_index * 4 != len(self.direct_records):
             raise BackendUnavailable("direct instruction transport has trailing records")
         self.direct_records.clear()
@@ -1211,6 +1249,18 @@ def _emit_prepared_aarch64_darwin_lines(
                             if initialize_private_packed_lanes(native_sink.fragments):
                                 begin_private_module_ids(native_sink)
                     native_sink._peephole_boundary_retirement = _PeepholeBoundaryRetirement(native_sink.fragments)
+                if (optimize and native_sink._owns_window_mask and not _canonical_differential
+                        and native_sink.fragments.semantics is not None
+                        and not native_sink.fragments.semantics.verify_each):
+                    # Same capture/commit algorithm on native and host. Only
+                    # host's monkeypatch-capable callback route can revoke the
+                    # private producer authority before binding.
+                    capture_owner_safe = True
+                    if sys.implementation.name == "cpython":
+                        from .self_backend_aarch64_host_flat_sequence import flat_methods_stable
+                        capture_owner_safe = flat_methods_stable()
+                    if capture_owner_safe:
+                        native_sink._bind_shared_direct_capture()
             return _emit_prepared_aarch64_darwin_lines_active(
                 prepared,
                 optimize,
@@ -4052,6 +4102,7 @@ if sys.implementation.name == "cpython":
     register_flat_methods(_NativeAArch64Emission, (
         "__init__", "finish_optimized_instructions", "publish_fragment", "close",
         "_capture_direct_host", "_capture_line", "_capture_event", "append",
+        "_bind_shared_direct_capture", "_publish_shared_direct", "release_captured_function",
         "append_empty", "append_label", "append_code_directive",
     ))
     register_flat_methods(sys.modules[__name__], (
