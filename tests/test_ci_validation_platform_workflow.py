@@ -200,9 +200,17 @@ def test_compact_join_allowlist_preserves_full_raw_diagnostics():
         "batch-*/selection.json", "batch-*/result.json", "batch-*/live.jsonl",
         "batch-*/outcomes.json", "batch-*/inventory/*.json",
     }
+    trace = "batch-*/packed-link-admission.jsonl"
+    traced = set()
     for name in ("source-validation", "shared-source-validation", "source-platform-validation",
                  "source-platform-native-validation"):
-        uploads = [step for step in steps(job(name)) if "actions/upload-artifact@v6" in step]
+        text = job(name)
+        # The opt-in packed-link trace joins the compact set exactly where the
+        # job can request it (scripts/ci_validation_run.py writes it per batch).
+        requested = "PCC_CI_PACKED_LINK_ADMISSION_REQUESTED:" in text
+        if requested:
+            traced.add(name)
+        uploads = [step for step in steps(text) if "actions/upload-artifact@v6" in step]
         assert len(uploads) == 2
         raw = next(step for step in uploads if "name: source-" in step)
         compact = next(step for step in uploads if "name: coverage-" in step)
@@ -210,8 +218,9 @@ def test_compact_join_allowlist_preserves_full_raw_diagnostics():
         assert "${{ runner.temp }}/reference-tools" in raw
         paths = compact.split("          path: |\n", 1)[1].splitlines()
         assert {line.strip().removeprefix("${{ runner.temp }}/source-validation/")
-                for line in paths if line.strip()} == suffixes
+                for line in paths if line.strip()} == suffixes | ({trace} if requested else set())
         assert "if: always()" in compact and "if-no-files-found: error" in compact
+    assert traced == {"shared-source-validation", "source-platform-native-validation"}
 
 
 def test_rust_keeps_linux_lanes_and_attests_same_pinned_toolchain_on_darwin():

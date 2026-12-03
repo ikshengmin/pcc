@@ -176,7 +176,7 @@ def _assert_macos_stage1_step_contracts(stage1):
         'PCC_PROFILE_COORDINATOR_MEMORY: "1"',
         'PCC_HOST_INDEXED_PROCESS_SPLIT: "1"',
         'PCC_MACHO_LINK_PHASE_EVENTS: "1"',
-        'PCC_MAC_STAGE1_PRIOR_V4_REQUESTED: "${{ github.event_name == \'push\' && github.ref == \'refs/heads/master\' && github.run_attempt == \'1\' && ((contains(github.event.head_commit.message, \'[mac-stage1-prior-v4]\') && contains(github.event.head_commit.message, \'[mac-stage1-prior-v4-backend-only]\') && \'conflict\') || (contains(github.event.head_commit.message, \'[mac-stage1-prior-v4-backend-only]\') && \'backend-only\') || (contains(github.event.head_commit.message, \'[mac-stage1-prior-v4]\') && \'1\')) || \'0\' }}"',
+        'PCC_MAC_STAGE1_PRIOR_V4_REQUESTED: "${{ github.event_name == \'push\' && github.ref == \'refs/heads/master\' && github.run_attempt == \'1\' && ((((contains(github.event.head_commit.message, \'[mac-stage1-prior-v4]\') && contains(github.event.head_commit.message, \'[mac-stage1-prior-v4-backend-only]\')) || (contains(github.event.head_commit.message, \'[mac-stage1-prior-adaptive]\') && (contains(github.event.head_commit.message, \'[mac-stage1-prior-v4]\') || contains(github.event.head_commit.message, \'[mac-stage1-prior-v4-backend-only]\')))) && \'conflict\') || (contains(github.event.head_commit.message, \'[mac-stage1-prior-adaptive]\') && \'adaptive\') || (contains(github.event.head_commit.message, \'[mac-stage1-prior-v4-backend-only]\') && \'backend-only\') || (contains(github.event.head_commit.message, \'[mac-stage1-prior-v4]\') && \'1\')) || \'0\' }}"',
     ]
     assert _workflow_step_scalar(build, "run") == (
         "uv run --frozen --no-sync python scripts/ci_worker_size_prior_gate.py "
@@ -250,6 +250,10 @@ def _assert_macos_stage1_step_contracts(stage1):
     pytest.param("build", "github.run_attempt == '1'", "github.run_attempt == '2'", id="prior-rerun-enabled"),
     pytest.param("build", "[mac-stage1-prior-v4]') && '1'", "[other-tag]') && '1'", id="wrong-prior-tag"),
     pytest.param("build", "&& '1')) || '0'", "&& '1')) || '1'", id="prior-default-on"),
+    pytest.param("build", "[mac-stage1-prior-adaptive]') && 'adaptive'", "[other-tag]') && 'adaptive'",
+                 id="wrong-adaptive-tag"),
+    pytest.param("build", "[mac-stage1-prior-adaptive]') && (contains", "[other-tag]') && (contains",
+                 id="adaptive-combination-not-conflict"),
     pytest.param("find", "        id: bound_find\n", "", id="missing-find-id"),
     pytest.param("find", "steps.mac_stage1.outcome == 'success'", "steps.mac_stage1.outcome == 'failure'",
                  id="wrong-find-admission"),

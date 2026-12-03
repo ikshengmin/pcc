@@ -1691,15 +1691,15 @@ jobs:
 
       # Advisory transport only, after the real successful Stage1 bundle/map.
       # The private capture directory never enters a generic evidence upload.
+      # Like the function map, an opted-in failure fails the job (fail closed);
+      # every later step keeps its own !cancelled() guard and still runs.
       - name: Validate optional exact Stage1 x64 selected PCO
         id: stage1_pco_inputs
         if: ${{ !cancelled() && steps.stage1_bundle.outcome == 'success' && steps.stage1_function_map.outcome == 'success' && github.event_name == 'push' && matrix.platform == 'linux-x86_64' && contains(github.event.head_commit.message, '[stage1-x64-function-map]') && contains(github.event.head_commit.message, '[stage1-x64-pco-inputs]') }}
-        continue-on-error: true
         run: uv run --frozen --no-sync python scripts/ci_stage1_pco_inputs.py
 
       - name: Preserve optional exact Stage1 x64 selected PCO
         if: ${{ !cancelled() && steps.stage1_pco_inputs.outcome == 'success' }}
-        continue-on-error: true
         uses: actions/upload-artifact@v6
         with:
           name: stage1-pco-inputs-linux-x86_64-${{ github.sha }}-${{ github.run_attempt }}
@@ -1715,13 +1715,11 @@ jobs:
       - name: Measure native class_gen allocation origins
         id: stage1_alloc_census
         if: ${{ !cancelled() && steps.stage1_pco_inputs.outcome == 'success' && github.event_name == 'push' && matrix.platform == 'linux-x86_64' && contains(github.event.head_commit.message, '[stage1-x64-function-map]') && contains(github.event.head_commit.message, '[stage1-x64-pco-inputs]') && contains(github.event.head_commit.message, '[stage1-x64-alloc-census]') }}
-        continue-on-error: true
         timeout-minutes: 30
         run: uv run --frozen --no-sync python scripts/research/stage1_alloc_census.py
 
       - name: Preserve native allocation census evidence
         if: ${{ !cancelled() && (steps.stage1_alloc_census.outcome == 'success' || steps.stage1_alloc_census.outcome == 'failure') }}
-        continue-on-error: true
         uses: actions/upload-artifact@v6
         with:
           name: stage1-alloc-census-linux-x86_64-${{ github.sha }}-${{ github.run_attempt }}

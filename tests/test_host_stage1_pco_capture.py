@@ -254,9 +254,11 @@ def test_workflow_capture_only_both_markers_and_validated_transport():
     validator,tail=section.split("      - name: Preserve optional exact Stage1 x64 selected PCO\n",1)
     assert "steps.stage1_function_map.outcome == 'success'" in validator
     assert "steps.stage1_bundle.outcome == 'success'" in validator
-    assert "continue-on-error: true" in validator
+    # Fail closed like every native wheel step; later steps keep their guards.
+    assert "continue-on-error" not in validator
     upload=tail.split("      - name:",1)[0]
     assert "steps.stage1_pco_inputs.outcome == 'success'" in upload
+    assert "continue-on-error" not in upload
     assert [x.strip() for x in upload.splitlines() if x.startswith("            build/")] == [
         "build/stage1-pco-inputs-export/class-gen.pco",
         "build/stage1-pco-inputs-export/ordered-inputs.txt",

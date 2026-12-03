@@ -59,8 +59,12 @@ def test_workflow_requires_three_markers_and_only_advisory_artifacts():
     assert "matrix.platform == 'linux-x86_64'" in step
     for marker in ('[stage1-x64-function-map]', '[stage1-x64-pco-inputs]', '[stage1-x64-alloc-census]'):
         assert marker in step
-    assert 'continue-on-error: true' in step
+    # Fail closed like every native wheel step: an opted-in census failure
+    # fails the job, and the evidence upload still runs on that failure.
+    assert 'continue-on-error' not in step
     upload = workflow.split('name: Preserve native allocation census evidence\n', 1)[1].split('      - name:', 1)[0]
+    assert "steps.stage1_alloc_census.outcome == 'failure'" in upload
+    assert 'continue-on-error' not in upload
     assert 'allocation.raw' in upload and 'receipt.json' in upload
     assert 'relink-private' not in upload and 'alloc-census-work' not in upload
 
