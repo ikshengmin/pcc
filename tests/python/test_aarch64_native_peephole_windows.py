@@ -297,7 +297,7 @@ def _native_raw_helper_source():
     lines = source.splitlines()
     body = []
     for node in ast.parse(source).body:
-        take = isinstance(node, ast.FunctionDef) and node.name == "_native_next_peephole_candidate"
+        take = isinstance(node, ast.FunctionDef) and node.name in ("_native_next_peephole_candidate", "_native_next_peephole_label")
         if isinstance(node, ast.Assign):
             take = any(isinstance(t, ast.Name) and t.id.startswith("_NATIVE_")
                        for t in node.targets)
@@ -308,6 +308,7 @@ import sys
 from pcc.backend import self_backend_aarch64_semantics as sem
 from pcc.backend.self_backend_value_arena import CompilerIntArena
 from pcc.unsafe import int_to_ptr, load_i64
+EMISSION_RECORD_LABEL = -1
 ''' + "\n\n".join(body) + '''
 
 
@@ -425,6 +426,25 @@ def main() -> int:
         if len(ids) != 4 or ids.get_unchecked(0) != cset:
             print(20)
             return 20
+        records = CompilerIntArena()
+        try:
+            records.append4(0, 0, 0, 0)
+            records.append4(1, EMISSION_RECORD_LABEL, 0, 0)
+            records.append4(0, -2, 0, 0)
+            ids.clear()
+            ids.append(2)
+            ids.append(0)
+            ids.append(1)
+            ids.append(1)
+            if (_native_next_peephole_label(ids, records, 0) != 2
+                    or _native_next_peephole_label(ids, records, 3) != 3
+                    or _native_next_peephole_label(ids, records, 4) != 4):
+                return 27
+            ids.set_unchecked(0, -1)
+            if _native_next_peephole_label(ids, records, 0) != -1:
+                return 28
+        finally:
+            records.close()
         print(42)
         return 0
     finally:
@@ -455,3 +475,176 @@ def test_owned_native_raw_window_helper(tmp_path, threaded_pcc_runtime_archive):
                          runtime_archive=str(threaded_pcc_runtime_archive))
     run = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
     assert (run.returncode, run.stdout) == (0, "42\n"), run.stderr
+
+
+def test_native_identity_label_scan_live_order_and_denial(monkeypatch):
+    model = _RawModel([3, 1, 0, 2, 1], [
+        0, 0, 0, 0, 11, -1, 0, 0, 0, -2, 0, 0, 12, -1, 0, 0,
+    ])
+    model.bind(monkeypatch)
+    for start, expected in enumerate((0, 1, 4, 4, 4, 5)):
+        assert typed._native_next_peephole_label(model.ids, model.headers, start) == expected
+    model.buffers[100][2] = -1
+    assert typed._native_next_peephole_label(model.ids, model.headers, 2) == -1
+    model.buffers[100][2] = 4
+    assert typed._native_next_peephole_label(model.ids, model.headers, 2) == -1
+    model.headers._length -= 1
+    model.loads.clear()
+    assert typed._native_next_peephole_label(model.ids, model.headers, 0) == -1
+    assert not model.loads
+
+
+@pytest.mark.parametrize("deny", (False, True))
+def test_native_identity_uses_exact_label_check_and_retains_snapshot(monkeypatch, deny):
+    I, R, A, C, S = oracle.I, oracle.R, oracle.A, oracle.C, oracle.S
+    shape = [I("cmp", R("w9"), R("w10")), I("cset", R("w9"), C("eq")),
+             I("sturb", R("w9"), A()), I("b.ne", S())]
+    items = shape + ["_one:"] + shape + ["L_local:", "", ".note",
+             "_two:", I("ldurb", R("w10"), A())] + shape
+    exact_scan = typed._native_next_peephole_label
+    outputs = []
+    scans = []
+    for private in (False, True):
+        f, s, span, _ = oracle._fixture(items, owned=True)
+        try:
+            s.require_complete(f.records, len(f.symbol_names))
+            mask = NecessaryWindowMask()
+            mask.finish_initial()
+            monkeypatch.setattr(typed, "_native_identity_label_ready", lambda p: private)
+            def scan(ids, records, start):
+                scans.append(start)
+                if deny:
+                    return -1
+                model = _RawModel(ids._values, records._values)
+                model.bind(monkeypatch)
+                return exact_scan(model.ids, model.headers, start)
+            monkeypatch.setattr(typed, "_native_next_peephole_label", scan)
+            old = oracle._ids(f, span)
+            owner = f.spans
+            result = typed._run(f, s, span, 14, window_mask=mask)
+            assert result.first != span.first and result.second == span.second
+            assert f.spans is owner and oracle._ids(f, span) == old
+            assert oracle._ids(f, result) == old
+            outputs.append((oracle._ids(f, result), list(f.records._values),
+                            list(s.headers._values), list(s.tokens._values), list(f.symbol_names)))
+        finally:
+            f.close()
+    assert (scans == [0] if deny else len(scans) > 1)
+    assert outputs[0] == outputs[1]
+
+
+@pytest.mark.parametrize("private", (False, True))
+def test_native_identity_preserves_bad_live_label_error(monkeypatch, private):
+    f, s, span, _ = oracle._fixture(["_one:", oracle.I("nop")], owned=True)
+    exact_scan = typed._native_next_peephole_label
+    try:
+        s.require_complete(f.records, len(f.symbol_names))
+        mask = NecessaryWindowMask()
+        mask.finish_initial()
+        f.records.set_unchecked(0, len(f.symbol_names))
+        monkeypatch.setattr(typed, "_native_identity_label_ready", lambda p: private)
+        def scan(ids, records, start):
+            model = _RawModel(ids._values, records._values)
+            model.bind(monkeypatch)
+            return exact_scan(model.ids, model.headers, start)
+        monkeypatch.setattr(typed, "_native_next_peephole_label", scan)
+        with pytest.raises(IndexError):
+            typed._run(f, s, span, 14, window_mask=mask)
+    finally:
+        f.close()
+
+
+def test_native_identity_rejects_root_count_or_replaced_root(monkeypatch):
+    f, s, span, _ = oracle._fixture(["_one:", oracle.I("nop")], owned=True)
+    try:
+        s.require_complete(f.records, len(f.symbol_names))
+        p = typed._Pass(f, s, span)
+        try:
+            monkeypatch.setattr(typed, "_native_next_peephole_label", lambda ids, records, start: len(ids))
+            header = f.spans._root(span)
+            f.spans.spans.set2_unchecked(span.first * 2, header.first, header.second + 1)
+            assert not typed._native_identity_labels_unchanged(p, span)
+            f.spans.spans.set2_unchecked(span.first * 2, header.first, header.second)
+            def mutate(ids, records, start):
+                f.spans.spans.set2_unchecked(span.first * 2, -1, header.second)
+                return len(ids)
+            monkeypatch.setattr(typed, "_native_next_peephole_label", mutate)
+            assert not typed._native_identity_labels_unchanged(p, span)
+            f.spans.spans.set2_unchecked(span.first * 2, header.first, header.second)
+            assert not typed._native_identity_label_ready(p)  # public/host
+        finally:
+            p.close()
+    finally:
+        f.close()
+
+
+def test_native_identity_owner_gate_and_revocation_are_fail_closed():
+    f, s, span, _ = oracle._fixture(["_one:", oracle.I("nop")], owned=True)
+    try:
+        s.require_complete(f.records, len(f.symbol_names))
+        mask = NecessaryWindowMask()
+        p = typed._Pass(f, s, span, mask)
+        try:
+            assert not typed._native_identity_label_ready(p)
+            # Storage admission model only: never dereference sentinels.
+            p.ids._address = 1
+            f.records._address = 2
+            try:
+                assert not typed._native_identity_label_ready(p)  # not ready
+                mask.finish_initial()
+                assert typed._native_identity_label_ready(p)
+                mask.dirty.append(0)
+                assert not typed._native_identity_label_ready(p)
+                mask.dirty.clear()
+                old_owner = f.spans
+                f.spans = SimpleNamespace()
+                try:
+                    assert not typed._native_identity_label_ready(p)
+                finally:
+                    f.spans = old_owner
+                p.window_mask = None
+                assert not typed._native_identity_label_ready(p)
+                p.window_mask = mask
+                s.verify_each = True
+                assert not typed._native_identity_label_ready(p)
+                s.verify_each = False
+                from pcc.backend.indexed_phase_timing import ModulePhaseTiming
+                timer = ModulePhaseTiming("public-observer")
+                assert typed._observe_window_mask(mask, timer) is None
+                assert not mask.valid and not typed._native_identity_label_ready(p)
+            finally:
+                p.ids._address = 0
+                f.records._address = 0
+        finally:
+            p.close()
+    finally:
+        f.close()
+
+
+def test_public_identity_retains_inventory_and_mutable_label_callback(monkeypatch):
+    I, R, A, C, S = oracle.I, oracle.R, oracle.A, oracle.C, oracle.S
+    items = ["_one:", I("cmp", R("w9"), R("w10")), I("cset", R("w9"), C("eq")),
+             I("sturb", R("w9"), A()), I("b.ne", S()), "_two:", I("nop")]
+    f, s, span, _ = oracle._fixture(items, owned=True)
+    try:
+        s.require_complete(f.records, len(f.symbol_names))
+        label = typed._Pass.function_label
+        calls = []
+        def observe(self, rid):
+            calls.append(rid)
+            # A public callback can mutate a later label without a root
+            # publication. Dense original name access must still raise it.
+            if len(calls) == 1:
+                for i, name in enumerate(f.symbol_names):
+                    if name == "_two":
+                        f.symbol_names[i] = 7
+            return label(self, rid)
+        def deny(*args):
+            raise AssertionError("public pass must not take private identity scan")
+        monkeypatch.setattr(typed._Pass, "function_label", observe)
+        monkeypatch.setattr(typed, "_native_identity_labels_unchanged", deny)
+        with pytest.raises(AttributeError, match="startswith"):
+            typed.drop_dead_cset_branch_stores(f, s, span)
+        assert len(calls) > 1
+    finally:
+        f.close()

@@ -287,6 +287,76 @@ def _native_next_peephole_candidate(ids: CompilerIntArena, headers: CompilerIntA
     return n
 
 
+def _native_identity_label_ready(p) -> bool:
+    # Only the private stable, already live-validated native producer may
+    # use the same suspended-identity contract as the certified host path.
+    mask = p.window_mask
+    return (mask is not None and mask.valid and mask.ready and not mask.dirty
+            and type(p.fragments) is AArch64EmissionFragments
+            and type(p.fragments.spans) is CompilerRecordSpanArena
+            and p.semantics is p.fragments.semantics
+            and type(p.semantics) is sem.AArch64InstructionSemantics
+            and not p.semantics.verify_each
+            and type(p.ids) is CompilerIntArena
+            and type(p.fragments.records) is CompilerIntArena
+            and p.ids._address != 0 and p.fragments.records._address != 0)
+
+
+def _native_next_peephole_label(ids: CompilerIntArena, records: CompilerIntArena,
+                                start: int) -> int:
+    # Validate scalar owner bounds before any pointer load; the original
+    # exact function-label name access remains in _Pass.function_label.
+    n: int = ids._length
+    record_words: int = records._length
+    if (start < 0 or start > n or n < 0 or n > ids._capacity
+            or record_words < 0 or record_words > records._capacity
+            or record_words % 4 or ids._closed or records._closed
+            or ids._address == 0 or records._address == 0):
+        return -1
+    count: int = record_words // 4
+    id_base = int_to_ptr(ids._address)
+    record_base = int_to_ptr(records._address)
+    index: int = start
+    while index < n:
+        rid: int = load_i64(id_base, index * 8)
+        if rid < 0 or rid >= count:
+            return -1
+        if load_i64(record_base, rid * 32 + 8) == EMISSION_RECORD_LABEL:
+            return index
+        index += 1
+    return n
+
+
+def _native_identity_labels_unchanged(p, span: CompilerInt2) -> bool:
+    # Every selected dense mode14 branch emits a,b,c,d unchanged and
+    # never appends provenance. Deletion is suspended because its liveness
+    # proof is incomplete. The private path may avoid computing that
+    # unused proof but must retain live provenance validation (_Pass)
+    # and the original exact name read, including malformed labels.
+    owner: CompilerRecordSpanArena = p.fragments.spans
+    ids: CompilerIntArena = p.ids
+    records: CompilerIntArena = p.fragments.records
+    root: CompilerInt2 = owner._root(span)
+    count: int = len(ids)
+    if root.second != count:
+        return False
+    index: int = 0
+    while index < count:
+        current: int = _native_next_peephole_label(ids, records, index)
+        if current < 0:
+            return False
+        if current == count:
+            break
+        p.function_label(ids.get_unchecked(current))
+        index = current + 1
+    # Do not alias a replaced root or owner. The private arena nodes
+    # named by a root are immutable; public callbacks never take this path.
+    if owner is not p.fragments.spans:
+        return False
+    after: CompilerInt2 = owner._root(span)
+    return root.first == after.first and root.second == after.second
+
+
 class _SpanOwnerTransfer:
     """One-shot authority issued only by the fresh private native-sink factory.
 
@@ -776,6 +846,10 @@ class _Pass:
 def _run(fragments, semantics, span, mode, owned_matcher_only: bool = False, window_mask: NecessaryWindowMask | None = None):
     p = _Pass(fragments, semantics, span, window_mask) if window_mask is not None else _Pass(fragments, semantics, span)
     try:
+        if (mode == 14 and not owned_matcher_only
+                and _native_identity_label_ready(p)
+                and _native_identity_labels_unchanged(p, span)):
+            return _typed_unchanged_span(fragments, span)
         changed = False
         index = 0
         retained_start: int = 0 if window_mask is not None and window_mask.valid and not owned_matcher_only and mode != 9 and mode != 14 else -1
