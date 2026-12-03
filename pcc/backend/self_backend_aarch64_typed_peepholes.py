@@ -176,6 +176,8 @@ _NATIVE_STRB = sem.semantic_opcode_id("strb")
 _NATIVE_MOVZ = sem.semantic_opcode_id("movz")
 _NATIVE_MOV = sem.semantic_opcode_id("mov")
 _NATIVE_CMP = sem.semantic_opcode_id("cmp")
+_NATIVE_ADD = sem.semantic_opcode_id("add")
+_NATIVE_SUB = sem.semantic_opcode_id("sub")
 _NATIVE_CSET = sem.semantic_opcode_id("cset")
 _NATIVE_AND = sem.semantic_opcode_id("and")
 _NATIVE_CBZ = sem.semantic_opcode_id("cbz")
@@ -189,7 +191,7 @@ def _native_sparse_window_ready(p, mode: int, retained_start: int) -> bool:
     # verification-each run, custom observer, lost proof or host projection
     # retains the ordinary matcher and all its reads.
     mask = p.window_mask
-    return (mode in (1, 2, 3, 4, 5, 12) and retained_start >= 0
+    return (mode in (1, 2, 3, 4, 5, 6, 7, 8, 10, 12) and retained_start >= 0
             and mask is not None and mask.valid and mask.ready
             and type(p.fragments) is AArch64EmissionFragments
             and p.semantics is p.fragments.semantics
@@ -214,7 +216,8 @@ def _native_next_peephole_candidate(ids: CompilerIntArena, headers: CompilerIntA
     """
     n: int = ids._length
     header_words: int = headers._length
-    if ((mode != 1 and mode != 2 and mode != 3 and mode != 4 and mode != 5 and mode != 12) or start < 0 or start > n
+    if ((mode != 1 and mode != 2 and mode != 3 and mode != 4 and mode != 5
+         and mode != 6 and mode != 7 and mode != 8 and mode != 10 and mode != 12) or start < 0 or start > n
             or n < 0 or n > ids._capacity or header_words < 0
             or header_words > headers._capacity or header_words % 4
             or ids._closed or headers._closed
@@ -236,7 +239,7 @@ def _native_next_peephole_candidate(ids: CompilerIntArena, headers: CompilerIntA
             possible = first == _NATIVE_STUR or first == _NATIVE_STURB
         elif mode == 3 or mode == 5:
             possible = first == _NATIVE_MOVZ
-        elif mode == 4:
+        elif mode == 4 or mode == 6 or mode == 7 or mode == 8 or mode == 10:
             possible = first == _NATIVE_MOV
         else:
             possible = first == _NATIVE_CSET
@@ -253,7 +256,13 @@ def _native_next_peephole_candidate(ids: CompilerIntArena, headers: CompilerIntA
                 if (second == _NATIVE_STUR or second == _NATIVE_STR
                         or second == _NATIVE_STURB or second == _NATIVE_STRB):
                     return index
-            elif mode == 5 and second == _NATIVE_CMP:
+            elif (mode == 5 or mode == 6) and second == _NATIVE_CMP:
+                return index
+            elif mode == 7 and (second == _NATIVE_CBZ or second == _NATIVE_CBNZ):
+                return index
+            elif mode == 8 and (second == _NATIVE_ADD or second == _NATIVE_SUB):
+                return index
+            elif mode == 10 and second == _NATIVE_MOV:
                 return index
             elif mode == 2 and (second == _NATIVE_LDUR or second == _NATIVE_LDURB):
                 c: int = load_i64(id_base, (index + 2) * 8)

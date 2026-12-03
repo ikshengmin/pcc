@@ -57,6 +57,14 @@ def _possible(mode, seq, i):
         return len(a) >= 2 and a[0] == "mov" and a[1] in ("stur", "str", "sturb", "strb")
     if mode == 5:
         return a[:2] == ("movz", "cmp")
+    if mode == 6:
+        return a[:2] == ("mov", "cmp")
+    if mode == 7:
+        return a[:2] in (("mov", "cbz"), ("mov", "cbnz"))
+    if mode == 8:
+        return a[:2] in (("mov", "add"), ("mov", "sub"))
+    if mode == 10:
+        return a[:2] == ("mov", "mov")
     return len(a) >= 4 and a[:3] == ("cset", "sturb", "and") and a[3] in ("cbz", "cbnz")
 
 
@@ -66,6 +74,10 @@ def _possible(mode, seq, i):
     (3, ("event", "movz", "mov", "stur", "str", "sturb", "strb"), 3),
     (4, ("event", "movz", "mov", "stur", "str", "sturb", "strb"), 3),
     (5, ("event", "movz", "mov", "cmp", "fcmp"), 3),
+    (6, ("event", "movz", "mov", "cmp", "fcmp"), 3),
+    (7, ("event", "movz", "mov", "cbz", "cbnz", "b"), 3),
+    (8, ("event", "movz", "mov", "add", "sub"), 3),
+    (10, ("event", "movz", "mov", "cmp"), 3),
     (12, ("event", "cset", "sturb", "and", "cbz", "cbnz"), 4),
 ])
 def test_native_necessary_predicate_exhaustive_live_order(monkeypatch, mode, alphabet, width):
@@ -89,6 +101,10 @@ def test_native_necessary_predicate_exhaustive_live_order(monkeypatch, mode, alp
     (3, [0, 2], ("movz", "str")),
     (4, [0, 2], ("mov", "str")),
     (5, [0, 2], ("movz", "cmp")),
+    (6, [0, 2], ("mov", "cmp")),
+    (7, [0, 2], ("mov", "cbz")),
+    (8, [0, 2], ("mov", "add")),
+    (10, [0, 2], ("mov", "mov")),
     (12, [0, 1, 2, 4], ("cset", "sturb", "and", "cbnz")),
 ])
 def test_native_scan_denies_invalid_record_before_header_load(monkeypatch, mode, ids, names):
@@ -122,10 +138,19 @@ def _stack_items(mode):
     if mode == 5:
         return [I("movz", R("w10"), N(0)), I("cmp", R("w9"), R("w10")),
                 I("mov", R("w10"), R("w11"))]
+    if mode == 6:
+        return [I("mov", R("w9"), R("w19")), I("cmp", R("w9"), R("w9")),
+                I("mov", R("w9"), R("w10"))]
+    if mode == 7:
+        return [I("mov", R("w9"), R("w19")), I("cbz", R("w9"), oracle.S()), "", I("ret")]
+    if mode == 8:
+        return [I("mov", R("x9"), R("x19")), I("add", R("x9"), R("x9"), N(1))]
+    if mode == 10:
+        return [I("mov", R("x9"), R("x19")), I("mov", R("x20"), R("x9")), I("ret")]
     return cset_window()
 
 
-@pytest.mark.parametrize("mode", (1, 2, 3, 4, 5, 12))
+@pytest.mark.parametrize("mode", (1, 2, 3, 4, 5, 6, 7, 8, 10, 12))
 @pytest.mark.parametrize("gap", (False, True))
 def test_native_sparse_selection_preserves_actual_machine_records(monkeypatch, mode, gap):
     items = _stack_items(mode)
@@ -169,10 +194,16 @@ def test_native_sparse_selection_preserves_actual_machine_records(monkeypatch, m
             finally:
                 cursor.close()
             assert oracle._ids(f, span) == old
-            if mode in (4, 5):
+            if mode in (4, 5, 6, 8, 10):
                 # Both non-gap known windows must rewrite; inserting one
                 # empty event disables the original adjacency predicate.
                 assert len(oracle._ids(f, result)) == len(old) - (0 if gap else 2)
+            if mode == 7:
+                # The taken branch still observes its original preceding mov,
+                # so successful edits keep length but change branch records.
+                actual_ids = oracle._ids(f, result)
+                assert len(actual_ids) == len(old)
+                assert (actual_ids == old) == gap
             expected.append((oracle._ids(f, result), list(f.records._values),
                              list(s.headers._values), list(s.tokens._values), list(f.symbol_names)))
         finally:
@@ -200,6 +231,10 @@ def test_native_sparse_gate_requires_exact_private_validated_state():
                 assert typed._native_sparse_window_ready(p, 1, 0)
                 assert typed._native_sparse_window_ready(p, 4, 0)
                 assert typed._native_sparse_window_ready(p, 5, 0)
+                assert typed._native_sparse_window_ready(p, 6, 0)
+                assert typed._native_sparse_window_ready(p, 7, 0)
+                assert typed._native_sparse_window_ready(p, 8, 0)
+                assert typed._native_sparse_window_ready(p, 10, 0)
                 assert not typed._native_sparse_window_ready(p, 1, -1)
                 assert not typed._native_sparse_window_ready(p, 9, 0)
                 p.window_mask = None
@@ -303,6 +338,7 @@ def main() -> int:
         cbnz = add_header(headers, _NATIVE_CBNZ)
         mov = add_header(headers, _NATIVE_MOV)
         cmp = add_header(headers, _NATIVE_CMP)
+        add = add_header(headers, _NATIVE_ADD)
         ids.append(event)
         ids.append(stur)
         ids.append(ldur)
@@ -338,6 +374,26 @@ def main() -> int:
         if _native_next_peephole_candidate(ids, headers, 0, 5) != 15:
             print(22)
             return 22
+        ids.append(mov)
+        ids.append(cmp)
+        ids.append(mov)
+        ids.append(cbnz)
+        ids.append(mov)
+        ids.append(add)
+        ids.append(mov)
+        ids.append(mov)
+        if _native_next_peephole_candidate(ids, headers, 0, 6) != 17:
+            print(23)
+            return 23
+        if _native_next_peephole_candidate(ids, headers, 0, 7) != 19:
+            print(24)
+            return 24
+        if _native_next_peephole_candidate(ids, headers, 0, 8) != 21:
+            print(25)
+            return 25
+        if _native_next_peephole_candidate(ids, headers, 0, 10) != 23:
+            print(26)
+            return 26
         # Grow both actual raw owners. Scanner must reacquire addresses.
         i: int = 0
         while i < 1024:
@@ -348,7 +404,7 @@ def main() -> int:
         ids.append(sturb)
         ids.append(and_op)
         ids.append(cbnz)
-        if _native_next_peephole_candidate(ids, headers, 17, 12) != 1041:
+        if _native_next_peephole_candidate(ids, headers, 25, 12) != 1049:
             print(16)
             return 16
         if _native_next_peephole_candidate(ids, headers, 0, 99) != -1:
