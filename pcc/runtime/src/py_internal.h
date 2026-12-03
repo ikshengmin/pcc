@@ -118,6 +118,10 @@ int64_t pcc_platform_socket_peer_text(
  * markers cannot share PY_FLAG_GC_TRACKED or PY_FLAG_FINALIZED. */
 #define PY_FLAG_CLASS_SLOTS_ONLY 0x200000
 #define PY_FLAG_CLASS_DICT_SUBCLASS 0x400000
+/* A class deriving from the builtin list or set: that type object is in its
+ * MRO and answers from its native namespace (py_class.py). Bit 25 is a
+ * generator role (PY_FLAG_GEN_SOURCE) and free on classes. */
+#define PY_FLAG_CLASS_BUILTIN_CONTAINER_SUBCLASS 0x2000000
 /* Native function entry roles. AUTO_PARK is a compiler-created ordinary callable
  * whose ABI entry creates a resumable state machine; it is not a Gen role.
  * TRANSPARENT_CALL forwards call context to one actual semantic target. */
