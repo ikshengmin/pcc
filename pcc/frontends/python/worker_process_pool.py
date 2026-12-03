@@ -339,6 +339,7 @@ def run_resource_worker_processes(commands, tasks, width, tree_budget,
     recovery_allowance = STATE_MAX_AGE_SECONDS
     guard_deadline = -1.0
     configured_recovery = False
+    host_completed_cover = None
     # Host recovery and native admission retain their separate ownership.
     # Snapshot freshness and the observation schema are shared and unchanged.
     import sys as execution_runtime
@@ -353,6 +354,12 @@ def run_resource_worker_processes(commands, tasks, width, tree_budget,
                 )
                 recovery_allowance, guard_deadline = read_tree_recovery(raw_recovery)
                 configured_recovery = True
+                if tree_budget <= 1024 ** 3 and diagnostics is None:
+                    from pcc.frontends.python.worker_resource_host_cover import CompletedSmallHostCodegenCover
+
+                    host_completed_cover = CompletedSmallHostCodegenCover.create(
+                        tasks, observations, width, tree_budget,
+                    )
     owner_pid = os.getpid()
     pending, bands = resource_task_order(
         tasks, guarded_calibration=bool(tree_path),
@@ -448,6 +455,8 @@ def run_resource_worker_processes(commands, tasks, width, tree_budget,
 
                         retire_sidecar_request(retired_sidecar)
                 observations.append(completed_task_observation(tasks[index], observed_peak))
+                if execution_runtime.implementation.name == "cpython" and host_completed_cover is not None:
+                    host_completed_cover.record(index, tasks[index], observed_peak)
                 if diagnostics is not None:
                     from pcc.frontends.python.worker_resource_plan import record_worker_resource_diagnostic
 
@@ -603,6 +612,9 @@ def run_resource_worker_processes(commands, tasks, width, tree_budget,
                 if retries[index] >= 1:
                     raise WorkerMemoryError("worker peak estimate remains unstable after one bounded retry: task=" + str(index))
                 retries[index] += 1
+                # A cancelled attempt is not a completed forecast witness.
+                # Any instability disables lowering for the whole invocation.
+                host_completed_cover = None
                 tasks[index]["retry_calibration"] = True
                 if observed_peak > 0:
                     tasks[index]["incomplete_peak_bytes"] = max(
@@ -673,10 +685,19 @@ def run_resource_worker_processes(commands, tasks, width, tree_budget,
                                    len(observations), state is not None)
                 if decision_inputs == declined_inputs:
                     break
-                index, demand, exclusive = choose_task(
-                    ready, tasks, observations, reservations, width, available,
-                    guarded_calibration=state is not None,
-                )
+                covered_choice = None
+                if (execution_runtime.implementation.name == "cpython"
+                        and state is not None and host_completed_cover is not None):
+                    covered_choice = host_completed_cover.choose(
+                        ready, tasks, reservations, width, available,
+                    )
+                if covered_choice is None:
+                    index, demand, exclusive = choose_task(
+                        ready, tasks, observations, reservations, width, available,
+                        guarded_calibration=state is not None,
+                    )
+                else:
+                    index, demand, exclusive = covered_choice
                 if index < 0:
                     if not active:
                         if not ready:
