@@ -27,6 +27,7 @@ from pcc.runtime.py.py_abi_constants import (
     PY_FLAG_IMMORTAL,
     PY_TYPE_DICT,
     PY_TYPE_DESCRIBED_LAYOUT,
+    PY_TYPE_NONE,
     PY_TYPE_USER,
     PY_TYPE_CEXT_TAG_BASE,
     PY_TYPE_LIST,
@@ -227,7 +228,7 @@ def _live48_header_add(obj, out) -> int:
         return 0
     tag: int = load_i32(obj, PYOBJECTHEADER_TYPE_TAG_OFFSET)
     row: int = 37
-    if tag >= 0 and tag <= PY_TYPE_DESCRIBED_LAYOUT:
+    if tag >= PY_TYPE_NONE and tag <= PY_TYPE_DESCRIBED_LAYOUT:
         row = tag
     elif tag >= PY_TYPE_USER and tag < PY_TYPE_CEXT_TAG_BASE:
         row = 36
