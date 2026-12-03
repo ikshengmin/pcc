@@ -187,6 +187,55 @@ void pcc_perf_string_note(int32_t kind,int64_t pc,int64_t size) {
     (void)add(&site->success,1);(void)add(&site->bytes,(uint64_t)size);
     leave();
 }
+/* Physical allocator-return census, diagnostic sibling only. Indices are
+ * requested managed-class lanes, not an inferred payload histogram. */
+#define ROUTE_COUNT 4u
+#define ROUTE_LANES 14u
+typedef struct alloc_route_row {uint64_t success,requested,usable,physical;} alloc_route_row;
+typedef struct alloc_pair {uint64_t count,requested;} alloc_pair;
+static alloc_route_row route_rows[ROUTE_COUNT*ROUTE_LANES];
+static alloc_pair route_fail[ROUTE_LANES],route_sub[3u*3u];
+static const uint64_t route_classes[13]={16,32,48,64,80,128,256,512,1024,2048,4096,8192,16384};
+void pcc_perf_alloc_route_note(int64_t size,int64_t origin,int64_t req,int64_t usable,int64_t success) {
+    if(!enter())return;
+    if(!active()){bad(E_PHASE);leave();return;}
+    if(size<16||(success!=0&&success!=1)){bad(E_RECEIPT);leave();return;}
+    uint64_t n=(uint64_t)size;unsigned lane=0;
+    while(lane<13&&n>route_classes[lane])lane++;
+    if(!success){
+        if(origin||req||usable)bad(E_RECEIPT);
+        else{(void)add(&route_fail[lane].count,1);(void)add(&route_fail[lane].requested,n);}
+        leave();return;
+    }
+    if(req!=size||usable<size){bad(E_RECEIPT);leave();return;}
+    unsigned route=0;uint64_t physical=0,u=(uint64_t)usable;
+    if(lane==13){
+        if(origin<=0||n>LIMIT-4159||u+48!=(uint64_t)origin||((n+63+4095)&~UINT64_C(4095))!=(uint64_t)origin){bad(E_RECEIPT);leave();return;}
+        route=3;physical=(uint64_t)origin;
+    }else{
+        uint64_t expected=route_classes[lane],prefix=48;
+        if(origin==-3){route=0;prefix=32;}
+        else if(origin==-1)route=1;
+        else if(origin==-2){route=2;if(expected==48)expected=64;else if(expected==80)expected=128;}
+        else{bad(E_RECEIPT);leave();return;}
+        if(u!=expected){bad(E_RECEIPT);leave();return;}
+        physical=u+prefix;
+    }
+    alloc_route_row*r=&route_rows[route*ROUTE_LANES+lane];
+    (void)add(&r->success,1);(void)add(&r->requested,n);(void)add(&r->usable,u);(void)add(&r->physical,physical);
+    if(route<3&&lane==5){
+        unsigned sub=n<=96?0u:(n<=112?1u:2u);
+        alloc_pair*p=&route_sub[route*3u+sub];(void)add(&p->count,1);(void)add(&p->requested,n);
+    }
+    leave();
+}
+/* Exact allocator-return IR overlay, after the original metadata stores.
+ * Only the verified return values enter here; null never dereferenced. */
+void pcc_perf_alloc_route_note_pointer(int64_t size,const void *ptr) {
+    if(!ptr){pcc_perf_alloc_route_note(size,0,0,0,0);return;}
+    const int64_t *words=(const int64_t *)ptr;
+    pcc_perf_alloc_route_note(size,words[-4],words[-3],words[-2],1);
+}
 int32_t pcc_perf_alloc_whole_snapshot(void) {
     uint64_t expect=0;
     if(!__atomic_compare_exchange_n(&gate,&expect,CLOSED,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)){bad(E_PHASE);return 0;}
@@ -215,3 +264,8 @@ const void*pcc_perf_tuple_arity_failure(void){return pcc_perf_alloc_whole_view()
 
 const void*pcc_perf_string_sites(void){return pcc_perf_alloc_whole_view()?string_sites:0;}
 uint64_t pcc_perf_string_sites_size(void){return sizeof(string_sites);}
+
+const void*pcc_perf_alloc_routes(void){return pcc_perf_alloc_whole_view()?route_rows:0;}
+const void*pcc_perf_alloc_route_failures(void){return pcc_perf_alloc_whole_view()?route_fail:0;}
+const void*pcc_perf_alloc_route_subbins(void){return pcc_perf_alloc_whole_view()?route_sub:0;}
+uint64_t pcc_perf_alloc_route_size(void){return sizeof(route_rows)+sizeof(route_fail)+sizeof(route_sub);}

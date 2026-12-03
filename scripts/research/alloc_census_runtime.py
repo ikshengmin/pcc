@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib,json,os,re,sys
 from pathlib import Path
 from alloc_census_sources import OWNERS,blob,overlay_source
-SELECTED=('py_obj','py_class','py_tuple','py_str','freestanding_c_linux_start')
+SELECTED=('py_obj','py_class','py_tuple','py_str','freestanding_allocator','freestanding_c_linux_start')
 TARGET='x86_64-unknown-linux-gnu'
 def need(ok,msg):
     if not ok:raise ValueError(msg)
@@ -26,6 +26,33 @@ def start_overlay(raw,recorded_sha):
     text=raw.decode('utf8');a=text.index('define external void @_start(');b=text.index('\n}\n',a);fn=text[a:b+1];lines=fn.splitlines(keepends=True);hits=[i for i,l in enumerate(lines)if ' = call i64 ' in l and '@pcc_process_call_main(' in l];need(len(hits)==1,'unique main call in _start');i=hits[0];previous=lines[i-1].strip();need(previous.endswith(':'),'main call block');block=previous[:-1];ssa=lines[i].strip().split(' = ',1)[0];tail=''.join(lines[i+1:i+4]);m=re.fullmatch(r'  (%[^ ]+) = trunc i64 '+re.escape(ssa)+r' to i32\n  call void \(i32\) @exit\(i32 \1\)\n  br label %[^\n]+\n',tail);need(m is not None,'exact main exit tail')
     new='  %pcc.perf.whole.status.zero = icmp eq i64 '+ssa+', 0\n  br i1 %pcc.perf.whole.status.zero, label %pcc.perf.whole.finish, label %pcc.perf.whole.exit\n\npcc.perf.whole.finish:\n  call void () @pcc_perf_alloc_whole_finish()\n  br label %pcc.perf.whole.exit\n\npcc.perf.whole.exit:\n'+tail
     phi='['+ssa+', %'+block+']';phi_new='['+ssa+', %pcc.perf.whole.exit]';decl='declare external void @exit(i32)\n';decl_new=decl+'declare external void @pcc_perf_alloc_whole_finish()\n';need(text.count(tail)==text.count(phi)==text.count(decl)==1 and 'pcc.perf.whole.' not in text,'unique diagnostic anchors');out=text.replace(tail,new).replace(phi,phi_new).replace(decl,decl_new);need(out.replace(new,tail).replace(phi_new,phi).replace(decl_new,decl)==text,'reversible diagnostic overlay');return out.encode('utf8')
+def allocator_overlay(raw,recorded_sha):
+    need(sha(raw)==recorded_sha,'original allocator IR identity')
+    text=raw.decode('utf8')
+    header='define external ptr @pcc_allocator_alloc_object(i64 %size) "no-builtins" {'
+    symbol='@pcc_perf_alloc_route_note_pointer'
+    need(text.count(header)==1 and symbol not in text,'unique allocator diagnostic anchors')
+    a=text.index(header); z=text.index('\n}\n',a)+3
+    fn=text[a:z]
+    returns=re.findall(r'^  ret ptr (null|%[\w.]+)\n',fn,re.M)
+    direct=re.findall(r'^  (%[\w.]+) = call ptr \(i64, i64\) @pcc_allocator_allocate_raw\(i64 %size, i64 16\)\n',fn,re.M)
+    need(len(returns)==4 and returns.count('null')==2 and len(direct)==1 and returns.count(direct[0])==1,'allocator return topology')
+    small=[v for v in returns if v!='null' and v!=direct[0]]
+    need(len(small)==1 and len(re.findall(r'^  '+re.escape(small[0])+r' = phi ptr ',fn,re.M))==1,'allocator small pointer origin')
+    added=[]
+    def instrument(m):
+        call='  call void (i64, ptr) '+symbol+'(i64 %size, ptr '+m[1]+')\n'
+        added.append(call)
+        return call+m[0]
+    edited=re.sub(r'^  ret ptr (null|%[\w.]+)\n',instrument,fn,flags=re.M)
+    decl='declare external void '+symbol+'(i64, ptr)\n'
+    first=text.index('define ')
+    need(first<=a,'allocator declaration insertion')
+    out=text[:first]+decl+text[first:a]+edited+text[z:]
+    undo=out.replace(decl,'',1)
+    for call in added:undo=undo.replace(call,'',1)
+    need(undo==text,'reversible allocator diagnostic overlay')
+    return out.encode('utf8')
 def build(original_root,overlay,archive,out,helper,exporter):
     from pcc.backend.elf_x86_64 import read_archive_payloads,parse_relocatable,STB_GLOBAL,STB_WEAK,SHN_UNDEF
     from pcc.backend.ar_writer import write_archive
@@ -48,6 +75,7 @@ def build(original_root,overlay,archive,out,helper,exporter):
     config={'threads':True,'refcount':'atomic'};runtime=overlay/'pcc/runtime';passes=runtime_ir_passes(str(runtime));replaced={}
     for name in SELECTED:
         if name=='freestanding_c_linux_start':ir=start_overlay(original_ir[name],members[name+'.o']['ir_sha256'])
+        elif name=='freestanding_allocator':ir=allocator_overlay(original_ir[name],members[name+'.o']['ir_sha256'])
         else:
             _build_runtime_module(str(runtime),name,TARGET,str(out),passes,config,phase='ir')
             _build_runtime_module(str(runtime),name,TARGET,str(out),passes,config,phase='object',image_local_globals=frozenset(image_local))
