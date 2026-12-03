@@ -100,6 +100,35 @@ def test_unsupported_unsafe_import_never_becomes_an_empty_package():
     assert (failure.value.filename, failure.value.line, failure.value.column) == ("size.go", 2, 8)
 
 
+def test_unowned_unsafe_member_does_not_mask_an_earlier_blocker(monkeypatch):
+    # Go spec, Package initialization / Declarations and scope: the package's
+    # declarations are checked before the unsafe.Pointer use in f's signature,
+    # so the init function is the first unsupported construct.
+    from pcc.frontends.go.lowering import Lowerer
+    monkeypatch.setattr(Lowerer, "lower", lambda *_: pytest.fail("unsafe frontier reached IR"))
+    source = 'package main\nimport "unsafe"\nfunc init(){}\nfunc f(p unsafe.Pointer){}\nfunc main(){}\n'
+    with pytest.raises(UnsupportedGo) as failure:
+        compile_go(source, "init.go")
+    assert failure.value.code == "go.unsupported.package-initialization"
+    assert (failure.value.filename, failure.value.line, failure.value.column) == ("init.go", 3, 6)
+
+
+@pytest.mark.parametrize("declaration", (
+    "func f(p unsafe.Pointer){}",
+    "func f()(n unsafe.Pointer){return}",
+    "type P unsafe.Pointer",
+    "var g = unsafe.Sizeof(0)",
+))
+def test_each_reached_unowned_unsafe_member_fails_at_the_import(declaration, monkeypatch):
+    from pcc.frontends.go.lowering import Lowerer
+    monkeypatch.setattr(Lowerer, "lower", lambda *_: pytest.fail("unsafe frontier reached IR"))
+    source = 'package main\nimport "unsafe"\n' + declaration + '\nfunc main(){}\n'
+    with pytest.raises(UnsupportedGo, match="package unsafe operations") as failure:
+        compile_go(source, "use.go")
+    assert failure.value.code == "go.unsupported.unsafe-operations"
+    assert (failure.value.filename, failure.value.line, failure.value.column) == ("use.go", 2, 8)
+
+
 def test_shadowed_import_cannot_be_used_by_intrinsic_binding():
     with pytest.raises(GoDiagnostic, match="shadowed|no method|imported and not used"):
         compile_go('package main;import "unsafe";var r struct{X int};'
@@ -159,12 +188,14 @@ def test_original_bytealg_component_constants_before_next_frontier(monkeypatch):
     }.items()}
 
     # The complete original selected bytealg source package still fails
-    # closed, now at the actual next distinct unsafe.Pointer admission.
+    # closed. equal_native.go's unowned unsafe.Pointer import no longer masks
+    # the package's earlier blocker, the init function in index_amd64.go.
     instances["internal/bytealg"] = SourceInstance(
         "internal/bytealg", plan.units("internal/bytealg"),
         {"internal/cpu": "internal/cpu", "unsafe": "unsafe"},
     )
     with pytest.raises(UnsupportedGo) as whole:
         analyze_source_instances(instances, main_instance="main", target_triple=plan.target)
-    assert whole.value.code == "go.unsupported.unsafe-operations"
-    assert whole.value.filename == "src/internal/bytealg/equal_native.go"
+    assert whole.value.code == "go.unsupported.package-initialization", str(whole.value)
+    assert (whole.value.filename, whole.value.line, whole.value.column) == (
+        "src/internal/bytealg/index_amd64.go", 11, 6)

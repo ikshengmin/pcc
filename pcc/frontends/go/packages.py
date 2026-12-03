@@ -46,6 +46,9 @@ class ImportBinding:
     analyzer: object
     used: bool = False
     offsetof_only: bool = False
+    # The file also names an unowned unsafe member (anything but a direct
+    # Offsetof call). Analyzer.analyze reports it after earlier blockers.
+    unowned_unsafe: bool = False
 
 
 @dataclass(frozen=True)
@@ -158,8 +161,7 @@ def _analyze_packages(packages, *, main_package, target_triple, standard_library
                     continue
                 alias = imported.alias or "unsafe"
                 if (alias == "." or alias in PREDECLARED
-                        or not supported_target(target_triple)
-                        or not offsetof_only_import(units, imported.token.filename, alias)):
+                        or not supported_target(target_triple)):
                     raise UnsupportedGo(imported.token, "go.unsupported.unsafe-operations",
                                         "package unsafe operations require pointer and layout semantics, which are not implemented")
                 file_imports = imports.setdefault(imported.token.filename, {})
@@ -167,7 +169,13 @@ def _analyze_packages(packages, *, main_package, target_triple, standard_library
                     raise GoDiagnostic(imported.token, "duplicate import name " + alias)
                 # This is an intrinsic binding, not a synthetic source package.
                 # No value, type, address, assembly or runtime ABI is supplied.
-                file_imports[alias] = ImportBinding(imported.token, alias, None, offsetof_only=True)
+                # Unowned members stay an import-position gap, but no longer
+                # mask the package's earlier blockers or its other imports:
+                # the binder fails closed at each one it reaches, and the
+                # analyzer reports the rest before the package can pass.
+                file_imports[alias] = ImportBinding(
+                    imported.token, alias, None, offsetof_only=True,
+                    unowned_unsafe=not offsetof_only_import(units, imported.token.filename, alias))
                 continue
             dependency = visit(destination, imported.token)
             if imported.alias == "_":

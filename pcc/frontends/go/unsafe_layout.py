@@ -13,11 +13,13 @@ from pcc.frontends.go.types import ArrayType, FLOAT_TYPES, INTEGER_TYPES
 
 
 def offsetof_only_import(units, filename, alias):
-    """Keep all unowned unsafe members at the existing import frontier.
+    """Whether the file's only unsafe members are direct Offsetof calls.
 
-    This is only a conservative lexical admission screen. The real binder
-    still proves exact file-scoped import identity, shadowing and field
-    semantics at each call; no token is altered or executed.
+    A conservative lexical screen. False keeps every unowned member at the
+    import frontier: the binder fails closed at each one it reaches, and the
+    analyzer reports the import after the package's earlier blockers. The
+    binder still proves exact file-scoped import identity, shadowing and
+    field semantics at each call; no token is altered or executed.
     """
     for name, source in units:
         if name != filename:

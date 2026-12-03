@@ -803,6 +803,14 @@ class Analyzer:
         for function in self.program.functions:
             if not function.declaration_only and function.byte_append_summary is None:
                 self.analyze_function(function)
+        # An unowned unsafe member the binder did not reach (packages.py)
+        # still fails closed at its import before this package can pass, and
+        # before an unbound use could read as an unused import.
+        for file_imports in self.imports.values():
+            for binding in file_imports.values():
+                if binding.unowned_unsafe:
+                    raise UnsupportedGo(binding.token, 'go.unsupported.unsafe-operations',
+                                        "package unsafe operations require pointer and layout semantics, which are not implemented")
         self.program.functions.extend(self.static_procedures)
         for file_imports in self.imports.values():
             for binding in file_imports.values():
