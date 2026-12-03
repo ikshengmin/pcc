@@ -8,12 +8,14 @@ variable's storage, so the package declares only a reference (no global, no
 initializer). The whole operand of a terminal panic reports the runtime
 object's Error() text (test_runtime_error_panics.py); every other value use
 needs the owned runtime error object and interface values, an explicit gap.
-Every other target, the one-name form and function aliases stay explicit gaps.
+Other runtime targets and runtime function aliases stay explicit gaps. The
+one-name form only exports the declaration's object symbol; links between
+supplied source packages are in test_linkname_link.py.
 The unchanged math/bits bits_errors.go is the first project input.
 """
 import pytest
 
-from pcc.frontends.go import GoDiagnostic, UnsupportedGo, compile_go
+from pcc.frontends.go import GoDiagnostic, UnsupportedGo, compile_go, function_symbol
 from pcc.frontends.go.runtime_provider import RUNTIME_ERROR_VALUES, runtime_object
 from pcc.frontends.go.syntax import GoParser
 
@@ -30,8 +32,6 @@ INVALID = (
      'duplicated definition of symbol runtime.divideError', (4, 5)),
 )
 GAPS = (
-    ('one-name-form', HEADER + '//go:linkname X\nvar X int\nfunc main(){}\n',
-     'go.unsupported.linkname-directives', (3, 1)),
     ('other-package-target', HEADER + '//go:linkname X dep.X\nvar X int\nfunc main(){}\n',
      'go.unsupported.linkname-directives', (3, 1)),
     ('unowned-runtime-target', HEADER + '//go:linkname e runtime.unknownError\nvar e error\nfunc main(){_=e}\n',
@@ -88,6 +88,14 @@ def test_unused_runtime_owned_declaration_compiles_without_package_storage():
     text = str(module)
     assert 'divideError' not in text and 'overflowError' not in text
     assert not any(line.startswith('@') and ' global ' in line for line in text.splitlines())
+
+
+def test_one_name_form_exports_the_declaration_under_its_own_object_symbol():
+    # cmd/compile: the one-name form only lets other packages name localname;
+    # the declaration keeps its storage and definition.
+    module = compile_go(HEADER + '//go:linkname X\nvar X = 4\n//go:linkname f\nfunc f() int { return X }\n'
+                        'func main(){ println(f()) }\n', 'original.go')
+    assert function_symbol('X') in module.globals and function_symbol('f') in module.globals
 
 
 @pytest.mark.parametrize('name,original,message,position', INVALID, ids=[row[0] for row in INVALID])

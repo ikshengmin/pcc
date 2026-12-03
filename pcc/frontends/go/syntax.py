@@ -394,6 +394,13 @@ class Function:
     variadic_alloc_sites: int = 0
     variadic_frame_bytes: int = 0
     declaration_only: bool = False
+    # cmd/compile object symbol ("importpath.name") and its //go:linkname.
+    object_name: str = ""
+    link_directive: object = None
+    # A bodyless declaration resolved by the package graph link.
+    link_pending: bool = False
+    # Expressions naming this function; the link rebinds them.
+    references: list = field(default_factory=list)
     byte_append_summary: object = None
     scalar_slice_owner_proof: object = None
     scalar_slice_consumer_proof: object = None

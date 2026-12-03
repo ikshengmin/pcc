@@ -49,8 +49,8 @@ def test_original_runtime_source_is_not_an_owned_test_provider():
     assert caught.value.code == "go.unsupported.owned-runtime-surface"
 
 
-def test_one_argument_linkname_records_source_owner_but_has_no_link_admission():
-    from pcc.frontends.go import compile_go
+def test_one_argument_linkname_records_source_owner_and_keeps_its_definition():
+    from pcc.frontends.go import compile_go, function_symbol
     from pcc.frontends.go.packages import SourceInstance, analyze_source_instances
 
     source = 'package main\nimport _ "unsafe"\n//go:linkname Flag\nvar Flag int\nfunc main(){Flag=8}\n'
@@ -62,9 +62,9 @@ def test_one_argument_linkname_records_source_owner_but_has_no_link_admission():
     assert result[MAIN].linkname_exports == {"Flag": "variable"}
     assert result[MAIN].globals["Flag"].linkname is None
     assert "unsafe" not in result
-    with pytest.raises(UnsupportedGo) as caught:
-        compile_go(source)
-    assert caught.value.code == "go.unsupported.linkname-directives"
+    # The one-name form exports main.Flag; the package keeps its storage.
+    module = compile_go(source)
+    assert function_symbol("Flag") in module.globals
 
 
 def test_source_only_linkname_requires_file_local_unsafe_import_and_real_definition():

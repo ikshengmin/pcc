@@ -222,6 +222,7 @@ def _analyze_packages(packages, *, main_package, target_triple, standard_library
     if not supported_target(target_triple):
         raise GoDiagnostic(main.token, "Go scalar frontend requires a supported 64-bit target")
     generics.materialize()
+    link_object_symbols(order, analyzed)
     for program in order:
         validate_value_types(program, source_only=instances is not None)
     # One closed check includes every concrete function plus all independently
@@ -229,6 +230,92 @@ def _analyze_packages(packages, *, main_package, target_triple, standard_library
     # Filtering non-emitted declarations afterward does not weaken the proof.
     generics.validate_abstract(order, source_only=instances is not None)
     return main, analyzed, order, standard_used
+
+
+def link_object_symbols(programs, analyzed):
+    """cmd/link over the supplied package graph: one definition per symbol.
+
+    A //go:linkname declaration takes its definition's object symbol, so its
+    calls and storage need no second function or global. Observed with
+    go1.26.2: an unreferenced undefined pull is dropped, a referenced one is
+    "relocation target X not defined", and a second definition (a function
+    body, or an initialized variable) is "duplicated definition of symbol X".
+    cmd/link does not compare declarations; PCC's owned ABI requires the
+    same lowered signature or storage type. A target outside the graph has
+    no owned definition.
+    """
+    from pcc.frontends.go.lowering import ir_type
+    from pcc.frontends.go.sema import linkname_object
+    from pcc.frontends.go.types import PointerType
+
+    packages = {analyzer.package_path or "main" for analyzer in analyzed.values()}
+
+    def require_supplied(owner):
+        directive = owner.link_directive
+        if directive is not None and directive.target is not None:
+            if linkname_object(directive.target)[0] not in packages:
+                raise UnsupportedGo(directive.token, "go.unsupported.linkname-directives",
+                                    "linkname target " + directive.target + " is not defined by a supplied package")
+
+    def lowered(function):
+        return ([str(ir_type(dtype)) for _, dtype in function.params], str(ir_type(function.result)),
+                function.variadic)
+
+    definitions = {}
+    for program in programs:
+        for function in program.functions:
+            if function.link_pending:
+                continue
+            if function.abi_symbol in definitions:
+                raise GoDiagnostic(function.token, "duplicated definition of symbol " + function.object_name)
+            definitions[function.abi_symbol] = function
+    for program in programs:
+        kept = []
+        for function in program.functions:
+            if not function.link_pending:
+                require_supplied(function)
+                kept.append(function)
+                continue
+            definition = definitions.get(function.abi_symbol)
+            if (definition is not None and definition.receiver is not None
+                    and isinstance(definition.receiver[1], PointerType)):
+                definition = None  # cmd/compile names it importpath.(*T).name
+            if definition is None:
+                if not function.references:
+                    continue
+                require_supplied(function)
+                raise GoDiagnostic(function.token, "relocation target " + function.object_name + " not defined")
+            if lowered(function) != lowered(definition):
+                raise UnsupportedGo(function.link_directive.token, "go.unsupported.linkname-directives",
+                                    "linkname declaration " + function.token.text
+                                    + " differs from the signature of " + function.object_name)
+            for expr in function.references:
+                expr.symbol = definition
+        program.functions[:] = kept
+
+    storage = {}
+    for program in programs:
+        for declaration in program.variables:
+            for symbol in declaration.symbols:
+                if symbol.linkname is None and symbol.abi_symbol:
+                    storage.setdefault(symbol.abi_symbol, []).append(symbol)
+    for symbols in storage.values():
+        for symbol in symbols:
+            require_supplied(symbol)
+        if len(symbols) == 1:
+            continue
+        defined = [symbol for symbol in symbols if symbol.declaration is not None]
+        if len(defined) > 1:
+            raise GoDiagnostic(defined[1].token, "duplicated definition of symbol " + defined[1].object_name)
+        owner = defined[0] if defined else symbols[0]
+        for symbol in symbols:
+            if str(ir_type(symbol.type)) != str(ir_type(owner.type)):
+                directive = symbol.link_directive or owner.link_directive
+                raise UnsupportedGo(directive.token, "go.unsupported.linkname-directives",
+                                    "linkname variable " + symbol.token.text
+                                    + " differs from the storage type of " + owner.object_name)
+            if symbol is not owner:
+                symbol.link_storage = owner
 
 
 def initialization_order(analyzed):

@@ -189,15 +189,16 @@ def test_original_bytealg_component_constants_before_next_frontier(monkeypatch):
 
     # The complete original selected bytealg source package still fails
     # closed. equal_native.go's unowned unsafe.Pointer import no longer masks
-    # the package's earlier blockers; index_amd64.go's init function is now
-    # admitted (test_package_init), so the first is compare_native.go's
-    # //go:linkname directive.
+    # the package's earlier blockers; index_amd64.go's init function
+    # (test_package_init) and compare_native.go's //go:linkname directive
+    # (test_linkname_link) are admitted, so the first is hashStr's union
+    # constraint T string | []byte.
     instances["internal/bytealg"] = SourceInstance(
         "internal/bytealg", plan.units("internal/bytealg"),
         {"internal/cpu": "internal/cpu", "unsafe": "unsafe"},
     )
     with pytest.raises(UnsupportedGo) as whole:
         analyze_source_instances(instances, main_instance="main", target_triple=plan.target)
-    assert whole.value.code == "go.unsupported.linkname-directives", str(whole.value)
+    assert whole.value.code == "go.unsupported.generic-boundaries", str(whole.value)
     assert (whole.value.filename, whole.value.line, whole.value.column) == (
-        "src/internal/bytealg/compare_native.go", 22, 1)
+        "src/internal/bytealg/bytealg.go", 37, 16)

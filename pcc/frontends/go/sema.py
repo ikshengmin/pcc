@@ -73,6 +73,11 @@ class Symbol:
     variadic_formal: bool = False
     # The owned runtime object a //go:linkname directive bound, if any.
     linkname: object = None
+    # cmd/compile object symbol ("importpath.name"), its //go:linkname, and
+    # the variable whose storage this declaration shares after the link.
+    object_name: str = ""
+    link_directive: object = None
+    link_storage: object = None
     static_option_catalog_proof: object = None
     static_catalog_copy: object = None
 
@@ -540,6 +545,16 @@ def validate_containment_cycles(declarations):
         visit(declaration.resolved, declaration.token)
 
 
+def linkname_object(target):
+    """Split a //go:linkname target into (import path, name) as cmd/link names
+    symbols: the first dot after the last slash. (None, target) has no path."""
+    slash = target.rfind("/")
+    dot = target.find(".", slash + 1)
+    if dot <= 0:
+        return None, target
+    return target[:dot], target[dot + 1:]
+
+
 def check_init_declaration(function):
     """Go specification, Package initialization, with gc's wording and positions."""
     if function.type_parameters:
@@ -662,6 +677,7 @@ class Analyzer:
             self.check_name(function.token)
             function.abi_symbol = function_symbol(function.token.text, self.package_path)
             name = function.token.text
+            function.object_name = (self.package_path or "main") + "." + name
             if name == "_":
                 # Blank functions have no source binding, but their signatures
                 # and bodies still pass every ordinary check below. Give each
@@ -693,7 +709,8 @@ class Analyzer:
                     raise GoDiagnostic(token, "duplicate package declaration " + token.text)
                 symbol = Symbol(token, declaration.type, declaration=expr, resolved=False,
                                 package_variable=declaration.kind == "var",
-                                abi_symbol=function_symbol(token.text, self.package_path), iota=declaration.iota)
+                                abi_symbol=function_symbol(token.text, self.package_path), iota=declaration.iota,
+                                object_name=(self.package_path or "main") + "." + token.text)
                 if token.text != "_":
                     self.globals[token.text] = symbol
                 declaration.symbols.append(symbol)
@@ -723,7 +740,11 @@ class Analyzer:
             if function.declaration_only:
                 owner = (self.native_functions.get(function.token.text)
                          if self.source_only or self.managed_scalar_execution else None)
-                if type(owner) is not NativeFunctionBinding or function.receiver is not None:
+                if owner is None and self.link_resolves(function):
+                    # A //go:linkname declaration that a supplied package
+                    # may define: packages.link_object_symbols resolves it.
+                    function.link_pending = True
+                elif type(owner) is not NativeFunctionBinding or function.receiver is not None:
                     raise UnsupportedGo(function.token, 'go.unsupported.external-function-owner',
                                         "bodyless function requires an owned implementation and ABI binding")
             if self.source_only and function.variadic and isinstance(function.result, SliceSyntax):
@@ -799,6 +820,7 @@ class Analyzer:
                 if isinstance(base, StructType) and any(field.name == name for field in base.fields):
                     raise GoDiagnostic(function.token, "method name conflicts with struct field " + name)
                 dtype.methods[name] = function
+                function.object_name = (self.package_path or "main") + "." + dtype.name + "." + name
                 function.receiver = (token, receiver_type)
                 function.params.insert(0, (token, receiver_type))
                 function.abi_symbol = function_symbol(dtype.name + "." + name, self.package_path)
@@ -1231,29 +1253,59 @@ class Analyzer:
 
     def bind_linknames(self):
         """cmd/compile //go:linkname: the local name is a declared package
-        function or variable; only owned runtime objects can be bound."""
+        function or variable. A target in a supplied package names that
+        object symbol, resolved by packages.link_object_symbols. The
+        compiler-owned runtime binds only its owned objects and functions."""
+        from pcc.frontends.go.lowering import function_symbol
         from pcc.frontends.go.runtime_provider import runtime_object
+        from pcc.frontends.go.source_plan import runtime_owner
+        named = set()
         for directive in self.program.linknames:
             symbol = self.globals.get(directive.local)
             variable = symbol is not None and symbol.package_variable
-            if not variable and directive.local not in self.functions:
+            function = None if variable else self.functions.get(directive.local)
+            if not variable and function is None:
                 raise GoDiagnostic(directive.token, "//go:linkname must refer to declared function or variable")
-            if directive.target is None and self.source_only:
-                # Permission to name this source-owned declaration is not an
-                # object symbol, ABI mapping, or grant to load host assembly.
+            if directive.local in named:
+                raise GoDiagnostic(directive.token, "duplicate //go:linkname for " + directive.local)
+            named.add(directive.local)
+            if directive.target is None:
+                # Permission for other packages to name this declaration. Its
+                # object symbol is unchanged; a bodyless function so marked
+                # is resolved by the package graph link.
                 self.linkname_exports[directive.local] = "variable" if variable else "function"
+                if function is not None:
+                    function.link_directive = directive
                 continue
-            provided = runtime_object(directive.target)
-            if not variable or provided is None:
+            provided = runtime_object(directive.target) if variable else None
+            if provided is not None:
+                if symbol.declaration is not None:
+                    # The target already owns its definition and initializer.
+                    raise GoDiagnostic(symbol.token, "duplicated definition of symbol " + provided.symbol)
+                if not is_error_interface(self.resolve_type(symbol.type)):
+                    raise UnsupportedGo(directive.token, 'go.unsupported.linkname-directives',
+                                        "linkname binding requires the runtime object's declared type")
+                symbol.linkname = provided
+                continue
+            path, name = linkname_object(directive.target)
+            # No owned symbol namespace for bare or pointer-method symbols,
+            # generic code, or runtime storage and definitions. A pulled
+            # runtime function needs its owned implementation instead.
+            if (path is None or "(" in name or (function is not None and function.type_parameters)
+                    or (runtime_owner(path) and (variable or not function.declaration_only))):
                 raise UnsupportedGo(directive.token, 'go.unsupported.linkname-directives',
                                     "linkname directives require owned object-symbol binding and runtime ownership")
-            if symbol.declaration is not None:
-                # The target already owns its definition and initializer.
-                raise GoDiagnostic(symbol.token, "duplicated definition of symbol " + provided.symbol)
-            if not is_error_interface(self.resolve_type(symbol.type)):
-                raise UnsupportedGo(directive.token, 'go.unsupported.linkname-directives',
-                                    "linkname binding requires the runtime object's declared type")
-            symbol.linkname = provided
+            owner = symbol if variable else function
+            owner.abi_symbol = function_symbol(name, None if path == "main" else path)
+            owner.object_name = directive.target
+            owner.link_directive = directive
+
+    def link_resolves(self, function):
+        """Whether the package graph link may define this bodyless function."""
+        from pcc.frontends.go.source_plan import runtime_owner
+        return (function.link_directive is not None and function.receiver is None
+                and not self.managed_scalar_execution
+                and not runtime_owner(linkname_object(function.object_name)[0] or ""))
 
     def _resolve_constant(self, symbol):
         if symbol.resolved:
@@ -2841,6 +2893,7 @@ class Analyzer:
                                 "copied string result requires an owned call boundary")
 
     def function_reference(self, expr, function):
+        function.references.append(expr)
         self.require_copied_result_boundary(expr, function)
         sig = CallableType(tuple(t for _, t in function.params), function.result, function.variadic)
         require_callable_abi(sig, expr.token)
@@ -2860,6 +2913,7 @@ class Analyzer:
         expr.kind, expr.type = 'indirect_call', sig.result
 
     def call(self, expr, function, *, receiver=None, pointer_receiver_type=None):
+        function.references.append(expr)
         self.require_copied_result_boundary(expr, function)
         consumer = getattr(self.function, "scalar_slice_consumer_proof", None)
         producer_call = ((self.source_only or self.managed_scalar_execution)

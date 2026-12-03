@@ -185,8 +185,7 @@ def test_linkname_spelling_inside_inert_comments_or_literals_does_not_rewrite_so
 
 
 @pytest.mark.parametrize('directive', (
-    '//go:linkname X', '//go:linkname X dep.X', '//go:linknamestd X dep.X',
-    '//go:linkname  X\u00a0dep.X',
+    '//go:linkname X dep.X', '//go:linknamestd X dep.X', '//go:linkname  X\u00a0dep.X',
 ))
 def test_recognized_linker_aliases_cannot_manufacture_ordinary_scalar_globals(directive, monkeypatch):
     from pcc.frontends.go.lowering import Lowerer
@@ -234,13 +233,14 @@ def test_misplaced_directives_are_invalid_before_keyword_arity_or_capability(row
 
 @pytest.mark.parametrize('row', PLACEMENT['standalone'], ids=lambda row: row['name'])
 def test_standalone_directives_allow_only_source_whitespace_before_the_comment(row, monkeypatch):
-    from pcc.frontends.go.lowering import Lowerer
-    monkeypatch.setattr(Lowerer, 'lower', lambda *args: pytest.fail('unowned linker alias reached IR'))
-    with pytest.raises(UnsupportedGo) as caught:
-        compile_go(row['source'], 'original.go')
-    assert caught.value.code == 'go.unsupported.linkname-directives'
-    assert (caught.value.filename, caught.value.line, caught.value.column) == (
-        'original.go', row['line'], row['column'])
+    from pcc.frontends.go.syntax import GoParser
+    # Recognized at the directive's own position; the one-name form only
+    # exports X, which keeps its package storage.
+    directive, = GoParser().parse(row['source'], 'original.go').linknames
+    assert (directive.local, directive.target) == ('X', None)
+    assert (directive.token.line, directive.token.column) == (row['line'], row['column'])
+    forbid_external_compiler(monkeypatch)
+    assert function_symbol('X') in compile_go(row['source'], 'original.go').globals
 
 
 @pytest.mark.parametrize('row', PLACEMENT['invalid_bom'], ids=lambda row: row['name'])
@@ -332,15 +332,11 @@ def test_identical_invalid_blank_dependencies_have_attributed_official_rejection
 @pytest.mark.integration
 @pytest.mark.pcc_gate(env='PCC_GO_REFERENCE')
 @pytest.mark.xdist_group(name='go-reference')
-def test_actual_initialization_and_linkname_frontiers_remain_reference_only(tmp_path):
-    initialization = tuple(graph(row) for row in FRONTIERS)
-    linknames = (LINKNAME,) + tuple(row['source'] for row in PLACEMENT['standalone'])
-    cases = initialization + tuple({'main': (('main.go', original),)} for original in linknames)
-    for index, packages in enumerate(cases):
+def test_actual_initialization_frontiers_remain_reference_only(tmp_path):
+    for index, packages in enumerate(tuple(graph(row) for row in FRONTIERS)):
         with pytest.raises(UnsupportedGo) as caught:
             compile_go_packages(packages)
-        assert caught.value.code == ('go.unsupported.linkname-directives' if index >= len(initialization)
-                                     else 'go.unsupported.package-initialization')
+        assert caught.value.code == 'go.unsupported.package-initialization'
         record_diagnostic(tmp_path / ('pcc-diagnostic-'+str(index)+'.json'), packages, caught.value)
         reference = compile_reference_packages(packages, tmp_path / ('reference-'+str(index)),
             compiler=os.environ['PCC_GO_REFERENCE'], cache=os.environ['PCC_GO_REFERENCE_CACHE'])
@@ -354,8 +350,8 @@ def test_actual_initialization_and_linkname_frontiers_remain_reference_only(tmp_
 @pytest.mark.integration
 @pytest.mark.pcc_gate(env='PCC_GO_REFERENCE')
 @pytest.mark.xdist_group(name='go-reference')
-@pytest.mark.parametrize('original', INERT)
-def test_identical_inert_directive_spellings_match_official_processes(original, tmp_path, monkeypatch):
+@pytest.mark.parametrize('original', INERT + (LINKNAME,) + tuple(row['source'] for row in PLACEMENT['standalone']))
+def test_identical_inert_and_one_name_directives_match_official_processes(original, tmp_path, monkeypatch):
     originals = (('original.go', original),)
     with monkeypatch.context() as denied:
         forbid_external_compiler(denied)

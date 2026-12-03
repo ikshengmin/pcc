@@ -151,9 +151,16 @@ class Lowerer:
                 if symbol.linkname is not None:
                     # Runtime-owned (//go:linkname): sema admits no value use.
                     continue
+                if symbol.link_storage is not None:
+                    continue
                 storage = ir.GlobalVariable(self.module, ir_type(symbol.type), symbol.abi_symbol)
                 storage.initializer = self.static_initializer(symbol.type, symbol.initializer)
                 self.globals[symbol] = storage
+        for declaration in self.program.variables:
+            for symbol in declaration.symbols:
+                if symbol.link_storage is not None:
+                    # //go:linkname: the definition's storage, one global.
+                    self.globals[symbol] = self.globals[symbol.link_storage]
         for source in self.program.functions:
             ftype = ir.FunctionType(ir_type(source.result), [ir_type(dtype) for _, dtype in source.params])
             self.functions[source.abi_symbol] = ir.Function(self.module, ftype, source.abi_symbol)

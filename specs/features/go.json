@@ -3460,18 +3460,16 @@
         "lexical",
         "packages"
       ],
-      "scope": "Recognized //go:linkname directives are admitted only in files that import unsafe and must name a declared package function or variable; both violations are normal diagnostics. A variable with no initializer and the predeclared error type binds an owned runtime error value (runtime.divideError, runtime.overflowError), which then reaches the package interface storage boundary. The one-name form, //go:linknamestd, function aliases, other targets and differently typed variables require owned object-symbol binding and runtime ownership. Keyword-plus-ASCII-space recognition and Unicode White_Space argument splitting follow pinned Go 1.27.3 source. Nonblank line-prefix placement is checked first for every //go: directive, excluding only the already-consumed file-initial BOM. Misplacement and malformed arity are normal diagnostics; the capability boundary does not certify the validity of the remaining source.",
+      "scope": "Recognized //go:linkname directives are admitted only in files that import unsafe and must name a declared package function or variable; both violations are normal diagnostics, as are a second directive for one local and the graph-link errors of go.linkname.source-object-symbols. A variable with no initializer and the predeclared error type binds an owned runtime error value (runtime.divideError, runtime.overflowError), which then reaches the package interface storage boundary. Targets outside the supplied package graph, bare targets, pointer-receiver method symbols, generic functions, //go:linknamestd, runtime function aliases with bodies, and declarations whose lowered signature or storage type differs from the definition require owned object-symbol binding and runtime ownership. Keyword-plus-ASCII-space recognition and Unicode White_Space argument splitting follow pinned Go 1.27.3 source. Nonblank line-prefix placement is checked first for every //go: directive, excluding only the already-consumed file-initial BOM. Misplacement and malformed arity are normal diagnostics; the capability boundary does not certify the validity of the remaining source.",
       "status": "explicitly_unimplemented",
       "tests": [
         "tests/go/test_diagnostics.py::test_capability_codes_are_explicit_source_located_and_fail_before_ir",
         "tests/go/test_diagnostics.py::test_registry_and_feature_ledger_are_bijective_and_source_hash_bound",
         "tests/go/test_blank_imports.py::test_recognized_linker_aliases_cannot_manufacture_ordinary_scalar_globals",
         "tests/go/test_blank_imports.py::test_misplaced_directives_are_invalid_before_keyword_arity_or_capability",
-        "tests/go/test_blank_imports.py::test_standalone_directives_allow_only_source_whitespace_before_the_comment",
         "tests/go/test_blank_imports.py::test_complete_normal_math_bits_stays_at_real_symbol_ownership_boundary",
-        "tests/go/test_blank_imports.py::test_actual_initialization_and_linkname_frontiers_remain_reference_only",
-        "tests/go/test_linkname_directives.py",
-        "tests/go/test_package_instance_admission.py"
+        "tests/go/test_linkname_link.py::test_unowned_object_symbols_remain_explicit_gaps",
+        "tests/go/test_linkname_directives.py"
       ],
       "diagnostics": [
         "go.unsupported.linkname-directives"
@@ -3507,6 +3505,47 @@
           {
             "path": "pcc/frontends/go/sema.py",
             "sha256": "c4ab428bb33db424390448636746a348b5ea0bbf5d08333faf159da600de5b17"
+          }
+        ]
+      }
+    },
+    {
+      "id": "go.linkname.source-object-symbols",
+      "title": "Object-symbol linkname binding within the supplied package graph",
+      "chapter_ids": [
+        "declarations",
+        "packages",
+        "lexical"
+      ],
+      "scope": "cmd/compile //go:linkname localname importpath.name makes importpath.name the object symbol of the declared function or variable; the target splits at the first dot after the last slash, and T.M names a value-receiver method. A bodyless function pulls the symbol's definition, a function with a body defines it, and a variable without an initializer shares the definition's storage: calls and loads use the one definition, with no second function or global. The one-name form exports the declaration and keeps its definition. Linking the supplied graph reports cmd/link's 'duplicated definition of symbol X' and, for a referenced undefined pull, 'relocation target X not defined'; an unreferenced undefined pull is dropped. Symbols keep PCC's owned Go ABI. Native arm64 Darwin execution of a pull, push, method, one-name and shared-storage program matches the official go1.26.2 build (exit status, stdout, stderr), and go1.26.2 rejects the same invalid graphs. The original internal/bytealg package moved from compare_native.go:22:1 to bytealg.go:37:16 at this boundary.",
+      "tests": [
+        "tests/go/test_linkname_link.py",
+        "tests/go/test_linkname_directives.py::test_one_name_form_exports_the_declaration_under_its_own_object_symbol",
+        "tests/go/test_blank_imports.py::test_standalone_directives_allow_only_source_whitespace_before_the_comment",
+        "tests/go/test_blank_imports.py::test_identical_inert_and_one_name_directives_match_official_processes",
+        "tests/go/test_package_instance_admission.py::test_one_argument_linkname_records_source_owner_and_keeps_its_definition"
+      ],
+      "diagnostics": [],
+      "evidence": [],
+      "implementation": {
+        "status": "supported",
+        "source_revision": "sha256:c6163d13b21ec97ad75addabbb5a7dfb3ea8e3a6a35a7e9b94634d35fa5c5a0b",
+        "sources": [
+          {
+            "path": "pcc/frontends/go/lowering.py",
+            "sha256": "bf9b13fe0ca023d8ba2a908ab5d5c24ef29b5fc46d11e3f7b561384b346a9489"
+          },
+          {
+            "path": "pcc/frontends/go/packages.py",
+            "sha256": "b004f2dde7cc76d5dff8fbeb652471ecd51b0059aaf87054053f332692300d7f"
+          },
+          {
+            "path": "pcc/frontends/go/sema.py",
+            "sha256": "fede390f4476657212addc02fbf150d3e0d8d4e74ab20635feb551478812da75"
+          },
+          {
+            "path": "pcc/frontends/go/syntax.py",
+            "sha256": "6ff470b33b58c3b1e9db1f507ceab840533cb9447a3e7cdf4865df2bced63fab"
           }
         ]
       }

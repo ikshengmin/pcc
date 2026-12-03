@@ -92,6 +92,8 @@ CASES = [
     ('channel-storage', original(body='_ = make(chan bool)')),
     ('select', original(body='select {}')),
     ('external-function-owner', original('func External()')),
+    # No supplied package defines dep.X (test_linkname_link).
+    ('linkname-directives', 'package main\nimport _ "unsafe"\n//go:linkname X dep.X\nvar X int\nfunc main(){}\n'),
 ]
 
 
@@ -118,6 +120,9 @@ GRADUATED_AGGREGATE_CASES = (
 GRADUATED_DIVISION_CASE = ('division-panic', original('func f(a,b int)int{return a/b}'))
 # Package init functions run before main.main in test_package_init.
 GRADUATED_INIT_FUNCTION_CASE = ('package-initialization', original('func init(){}'))
+# The one-name form exports X and keeps its storage (test_linkname_directives).
+GRADUATED_LINKNAME_CASE = ('linkname-directives',
+                           'package main\nimport _ "unsafe"\n//go:linkname X\nvar X int\nfunc main(){}\n')
 RETIRED_DOT_IMPORT_CASE = ('dot-imports', 'package main;import . "local";func main(){}')
 # Exact historical input/index retained. It now reaches missing supplied source
 # (or unused import with that source), not positive program acceptance.
@@ -130,7 +135,7 @@ GRADUATED_CASES = (GRADUATED_SIGNED_SHIFT_CASE, GRADUATED_RECEIVER_CASE, GRADUAT
                   GRADUATED_STRUCT_TAG_CASE, GRADUATED_BLANK_FUNCTION_CASE, GRADUATED_BLANK_TYPE_CASE,
                   GRADUATED_RECORD_ARRAY_CASE, *GRADUATED_AGGREGATE_CASES, GRADUATED_DIVISION_CASE,
                   GRADUATED_LOCAL_TYPE_CASE, GRADUATED_FUNCTION_TYPE_CASE,
-                  GRADUATED_INIT_FUNCTION_CASE)
+                  GRADUATED_INIT_FUNCTION_CASE, GRADUATED_LINKNAME_CASE)
 assert all(CASES.count(case) == 1 for case in GRADUATED_CASES)
 assert all(CASES.count(case) == 1 for case in RETIRED_CASES)
 ACTIVE_CASES = [(i, name, text) for i, (name, text) in enumerate(CASES)

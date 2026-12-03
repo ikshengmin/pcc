@@ -1303,8 +1303,21 @@ and dynamic initializers still fail before IR. A blank-imported package's `init`
 functions run in program initialization order. No initialization is skipped,
 and no `unsafe` or runtime replacement is supplied.
 
-Recognized `//go:linkname ` and `//go:linknamestd ` directives remain explicit
-`go.unsupported.linkname-directives` failures. Recognition and argument splitting
+`//go:linkname` binds object symbols within the supplied package graph
+(`test_linkname_link.py`, native execution matched with go1.26.2). The target
+`importpath.name` splits at the first dot after the last slash, as cmd/link
+does; `T.M` names a value-receiver method. A bodyless function pulls the
+symbol's definition, a function with a body defines it, and a variable without
+an initializer shares the definition's storage: calls and loads use the one
+definition, with no second function or global. The one-name form exports the
+declaration and keeps its definition. The graph link reports cmd/link's
+`duplicated definition of symbol X` and, for a referenced undefined pull,
+`relocation target X not defined`; an unreferenced undefined pull is dropped.
+Targets in unsupplied packages, bare targets, pointer-receiver methods, generic
+functions, `//go:linknamestd`, and declarations whose lowered signature or
+storage type differs from the definition (cmd/link does not compare them)
+remain `go.unsupported.linkname-directives`. A pulled runtime function needs
+its owned implementation (`go.unsupported.external-function-owner`). Recognition and argument splitting
 follow the pinned Go 1.27.3 compiler's exact keyword-plus-space and Unicode
 White_Space rules. Every `//go:` directive first requires a line prefix containing
 only source whitespace. A preceding declaration or same-line block comment is
@@ -1312,8 +1325,8 @@ an ordinary `misplaced compiler directive` error before keyword or arity checks.
 The single permitted file-initial BOM is an encoding marker, not a preceding
 token; a later or second BOM remains a lexical error.
 Bad argument counts are ordinary source errors. Standalone similar comments,
-block comments and string literals remain inert. This guard does not
-implement object-symbol aliases, the official Go ABI or runtime-owned globals.
+block comments and string literals remain inert. Symbols keep PCC's owned Go
+ABI, not the official one.
 
 `test_blank_imports.py` pins six complete authored package graphs and both exact
 former blank-import boundary graphs. It authors six full-width native observers,
