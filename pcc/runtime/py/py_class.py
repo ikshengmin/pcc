@@ -148,6 +148,19 @@ from pcc.unsafe import (
 # this is zero -- the common program, and every pcc1 compile.
 define_global_i32("pcc_class_del_defined_count", 0)
 define_global_i64("pcc_object_new_cache_mutex_bits", 0)
+# abc: an ABCMeta-managed class (``metaclass=ABCMeta``, or any class deriving
+# from a managed one such as abc.ABC) computes ``__abstractmethods__`` when
+# its class statement creates it (py_class_init_abc). A class whose set is
+# non-empty is abstract and object.__new__ (py_instance_new) refuses it. Bits
+# 26 and 28 are function and exception roles elsewhere and free on classes.
+# Defined before every use, so each use reads a typed integer.
+_ABC_MANAGED_CLASS_FLAG = 67108864
+_ABSTRACT_CLASS_FLAG = 268435456
+# A function's attribute dict, where py_obj_setattr keeps
+# ``__isabstractmethod__``.
+_FUNC_ATTRS_OFFSET = 88
+# abc.ABC, published once (an immortal class pointer).
+define_global_i64("pcc_abc_class_bits", 0)
 # object's members (CPython vars(object)): built once, scheduler-rooted.
 define_global_ptr_null("pcc_object_namespace")
 define_global_i32("pcc_object_namespace_registered", 0)
@@ -2499,9 +2512,18 @@ def py_class_setattr(cls, name, value) -> int:
                 py_decref(meta_attr)
                 return rc
             py_decref(meta_attr)
+    # ``type.__abstractmethods__``'s setter also decides whether
+    # object.__new__ refuses the class.
+    abstract: int = -1
+    if _strs_eq(name, cstr("__abstractmethods__")) != 0:
+        abstract = py_obj_truthy(value)
+        if py_err_occurred() != 0:
+            return -1
     stored: int = py_class_setattr_raw(cls, name, value)
     if stored == 0:
         _class_method_alias_sync(cls, name, value)
+        if abstract >= 0:
+            _abc_set_abstract_flag(cls, abstract)
     return stored
 
 
@@ -2530,6 +2552,8 @@ def py_class_delattr(cls, name) -> int:
     if rc == 0:
         _class_method_alias_sync(cls, name, null())
         _bump_class_attr_cache_epoch()
+        if _strs_eq(name, cstr("__abstractmethods__")) != 0:
+            _abc_set_abstract_flag(cls, 0)
     return rc
 
 
@@ -2667,6 +2691,10 @@ def py_instance_new(cls) -> c_ptr:
     if not _ptr_is_class(cls):
         return null()
     cls = cls
+    # object.__new__ refuses an abstract class (abc). The bit is set only on
+    # classes this allocator serves (_abc_set_abstract_flag).
+    if (load_i32(cls, PYOBJECTHEADER_FLAGS_OFFSET) & _ABSTRACT_CLASS_FLAG) != 0:
+        return _abc_refuse_instantiation(cls)
     n_fields_i32: int = load_i32(cls, PYCLASSOBJECT_N_FIELDS_OFFSET)
     if n_fields_i32 < 0:
         n_fields_i32 = 0
@@ -6984,6 +7012,10 @@ def _class_new_from_objects_body(slots: c_ptr, tokens: c_ptr) -> int:
         return _special_error(cstr("class construction failed"))
     status: int = _class_apply_namespace_bound(ptr_add(slots, _CLASS_OBJECTS_RESULT * C_POINTER_SIZE),
                                               ptr_add(slots, _CLASS_OBJECTS_NAMESPACE * C_POINTER_SIZE), 0)
+    if status == 0:
+        # type(name, bases, ns) over an ABCMeta-managed base runs
+        # ABCMeta.__new__, so the new class gets its __abstractmethods__.
+        status = py_class_init_abc(load_ptr(slots, _CLASS_OBJECTS_RESULT * C_POINTER_SIZE), null(), 0, 0)
     if status != 0:
         # This fresh class has not escaped. Its partially installed namespace
         # may refer back to it, so detach it now instead of leaving the cycle
@@ -7062,6 +7094,436 @@ def py_class_mark_dict_subclass(cls) -> None:
     # lock, where it cannot build it: publish it before any instance exists.
     _builtin_namespace(2)
     atomic_rmw_i32("or", cls, PYOBJECTHEADER_FLAGS_OFFSET, PY_FLAG_CLASS_DICT_SUBCLASS, "relaxed")
+
+
+# ---- abc: abstract base classes -------------------------------------------
+# The class flags and the ABC class global are defined with the module's
+# other globals at the top of this file.
+
+py_set_add = extern("py_set_add", (c_ptr, c_ptr), c_void)
+py_str_join = extern("py_str_join", (c_ptr, c_ptr), c_ptr)
+py_obj_setattr = extern("py_obj_setattr", (c_ptr, c_ptr, c_ptr), c_int64)
+
+
+def _abc_text(text):
+    return py_str_new(text, strlen(text))
+
+
+def _abc_set_text_attr(cls, name, text) -> int:
+    value = _abc_text(text)
+    if ptr_is_null(value) != 0:
+        return -1
+    status: int = py_class_setattr_raw(cls, name, value)
+    py_decref(value)
+    return status
+
+
+def _abc_set_owned_attr(cls, name, value) -> int:
+    if ptr_is_null(value) != 0:
+        return -1
+    status: int = py_class_setattr_raw(cls, name, value)
+    py_decref(value)
+    return status
+
+
+@c_abi_export("py_abc_class")
+def py_abc_class():
+    """abc.ABC: the helper class whose subclasses are ABCMeta-managed.
+
+    Made once, immortal and untracked like a builtin type, so the result
+    needs no owner. Its namespace is CPython's: module ``abc``, an empty
+    ``__slots__`` and an empty ``__abstractmethods__``.
+    """
+    slot = global_addr("pcc_abc_class_bits")
+    bits: int = atomic_load_i64(slot, 0, "acquire")
+    if bits != 0:
+        return int_to_ptr(bits)
+    cls = py_class_new_builtin(cstr("ABC"), null(), 0, null(), 0)
+    if ptr_is_null(cls) != 0:
+        return null()
+    status: int = _abc_set_text_attr(cls, cstr("__module__"), cstr("abc"))
+    if status == 0:
+        status = _abc_set_text_attr(cls, cstr("__qualname__"), cstr("ABC"))
+    if status == 0:
+        status = _abc_set_text_attr(cls, cstr("__doc__"), cstr(
+            "Helper class that provides a standard way to create an ABC using\ninheritance."
+        ))
+    if status == 0:
+        status = _abc_set_owned_attr(cls, cstr("__slots__"), py_tuple_new(0))
+    if status == 0:
+        status = _abc_set_owned_attr(cls, cstr("__abstractmethods__"), py_set_new())
+    if status != 0:
+        if py_err_occurred() == 0:
+            py_raise_owned(py_exc_new(19, cstr("abc.ABC: out of memory")))
+        return null()
+    atomic_rmw_i32("or", cls, PYOBJECTHEADER_FLAGS_OFFSET, _ABC_MANAGED_CLASS_FLAG, "relaxed")
+    installed: int = atomic_cas_i64(slot, 0, 0, ptr_to_int(cls), "acq_rel", "acquire")
+    if installed != 0:
+        # Another thread published first; this immortal copy stays unseen.
+        return int_to_ptr(installed)
+    return cls
+
+
+def _abc_function_is_abstract(function) -> int:
+    """``function.__isabstractmethod__`` is true; -1 with an exception set."""
+    if ptr_is_null(function) != 0 or is_tagged_int(function) != 0:
+        return 0
+    if not _ptr_can_have_header(function):
+        return 0
+    if load_i32(function, PYOBJECTHEADER_TYPE_TAG_OFFSET) != PY_TYPE_FUNC:
+        return 0
+    attrs = pcc_gc_load_ptr(function, ptr_add(function, _FUNC_ATTRS_OFFSET))
+    if ptr_is_null(attrs) != 0:
+        return 0
+    key = _abc_text(cstr("__isabstractmethod__"))
+    if ptr_is_null(key) != 0:
+        return -1
+    flag = py_dict_get(attrs, key)
+    py_decref(key)
+    if ptr_is_null(flag) != 0:
+        return -1 if py_err_occurred() != 0 else 0
+    truth: int = py_obj_truthy(flag)
+    py_decref(flag)
+    return -1 if py_err_occurred() != 0 else truth
+
+
+def _abc_value_is_abstract(value) -> int:
+    """CPython's ``getattr(value, "__isabstractmethod__", False)`` for the
+    values a class body binds: a function, a classmethod or staticmethod
+    (abstract with its function) and a property (abstract when an accessor
+    is). Other values are not abstract."""
+    if ptr_is_null(value) != 0 or is_tagged_int(value) != 0:
+        return 0
+    if not _ptr_can_have_header(value):
+        return 0
+    tag: int = load_i32(value, PYOBJECTHEADER_TYPE_TAG_OFFSET)
+    if tag == PY_TYPE_FUNC:
+        return _abc_function_is_abstract(value)
+    if tag == PY_TYPE_CLASSMETHOD:
+        return _abc_function_is_abstract(
+            pcc_gc_load_ptr(value, ptr_add(value, PYCLASSMETHODOBJECT_FUNC_OFFSET)))
+    if tag == PY_TYPE_STATICMETHOD:
+        return _abc_function_is_abstract(
+            pcc_gc_load_ptr(value, ptr_add(value, PYSTATICMETHODOBJECT_FUNC_OFFSET)))
+    if tag == PY_TYPE_PROPERTY:
+        result: int = _abc_function_is_abstract(
+            pcc_gc_load_ptr(value, ptr_add(value, PYPROPERTYOBJECT_FGET_OFFSET)))
+        if result == 0:
+            result = _abc_function_is_abstract(
+                pcc_gc_load_ptr(value, ptr_add(value, PYPROPERTYOBJECT_FSET_OFFSET)))
+        if result == 0:
+            result = _abc_function_is_abstract(
+                pcc_gc_load_ptr(value, ptr_add(value, PYPROPERTYOBJECT_FDEL_OFFSET)))
+        return result
+    return 0
+
+
+def _abc_mark_function(function) -> int:
+    """abc.abstractmethod: ``function.__isabstractmethod__ = True``. 1 when
+    marked, 0 when ``function`` is not a function object, -1 on error."""
+    if ptr_is_null(function) != 0 or is_tagged_int(function) != 0:
+        return 0
+    if not _ptr_can_have_header(function):
+        return 0
+    if load_i32(function, PYOBJECTHEADER_TYPE_TAG_OFFSET) != PY_TYPE_FUNC:
+        return 0
+    if py_obj_setattr(function, cstr("__isabstractmethod__"), py_bool_from_bit(1)) != 0:
+        return -1
+    return 1
+
+
+def _abc_mark_value(value) -> int:
+    """Mark the function an abstract class-body value was made from; a
+    property's decorated accessor is its first one."""
+    if ptr_is_null(value) != 0 or is_tagged_int(value) != 0:
+        return 0
+    if not _ptr_can_have_header(value):
+        return 0
+    tag: int = load_i32(value, PYOBJECTHEADER_TYPE_TAG_OFFSET)
+    if tag == PY_TYPE_FUNC:
+        return _abc_mark_function(value)
+    if tag == PY_TYPE_CLASSMETHOD:
+        return _abc_mark_function(
+            pcc_gc_load_ptr(value, ptr_add(value, PYCLASSMETHODOBJECT_FUNC_OFFSET)))
+    if tag == PY_TYPE_STATICMETHOD:
+        return _abc_mark_function(
+            pcc_gc_load_ptr(value, ptr_add(value, PYSTATICMETHODOBJECT_FUNC_OFFSET)))
+    if tag == PY_TYPE_PROPERTY:
+        result: int = _abc_mark_function(
+            pcc_gc_load_ptr(value, ptr_add(value, PYPROPERTYOBJECT_FGET_OFFSET)))
+        if result == 0:
+            result = _abc_mark_function(
+                pcc_gc_load_ptr(value, ptr_add(value, PYPROPERTYOBJECT_FSET_OFFSET)))
+        if result == 0:
+            result = _abc_mark_function(
+                pcc_gc_load_ptr(value, ptr_add(value, PYPROPERTYOBJECT_FDEL_OFFSET)))
+        return result
+    return 0
+
+
+def _abc_mark_own(cls, key) -> int:
+    """Mark ``cls``'s own namespace value for ``key``; -1 on error."""
+    attrs = py_class_attrs_dict(cls, 0)
+    value = null()
+    if ptr_is_null(attrs) == 0:
+        value = py_dict_get(attrs, key)
+    if ptr_is_null(value) == 0:
+        marked: int = _abc_mark_value(value)
+        py_decref(value)
+        return -1 if marked < 0 else 0
+    if py_err_occurred() != 0:
+        return -1
+    index: int = _class_method_alias_index(cls, py_str_utf8(key))
+    if index < 0:
+        return 0
+    methods = load_ptr(cls, PYCLASSOBJECT_METHODS_OFFSET)
+    marked: int = _abc_mark_value(
+        load_ptr(methods, index * PYCLASSMETHOD_SIZE + PYCLASSMETHOD_FUNC_OFFSET))
+    return -1 if marked < 0 else 0
+
+
+def _abc_resolves_abstract(cls, key) -> int:
+    """Whether ``getattr(cls, key)`` is abstract: the first MRO entry whose
+    namespace defines ``key`` decides. -1 with an exception set."""
+    name = py_str_utf8(key)
+    n_mro: int = load_i32(cls, PYCLASSOBJECT_N_MRO_OFFSET)
+    mro = load_ptr(cls, PYCLASSOBJECT_MRO_OFFSET)
+    result: int = 0
+    found: int = 0
+    index: int = 0
+    while found == 0 and index < n_mro:
+        m = pcc_gc_load_ptr(cls, ptr_add(mro, index * C_POINTER_SIZE))
+        if ptr_is_null(m) == 0:
+            attrs = py_class_attrs_dict(m, 0)
+            value = null()
+            if ptr_is_null(attrs) == 0:
+                value = py_dict_get(attrs, key)
+            if ptr_is_null(value) == 0:
+                found = 1
+                result = _abc_value_is_abstract(value)
+                py_decref(value)
+            elif py_err_occurred() != 0:
+                found = 1
+                result = -1
+            else:
+                method_index: int = _class_method_alias_index(m, name)
+                if method_index >= 0:
+                    found = 1
+                    methods = load_ptr(m, PYCLASSOBJECT_METHODS_OFFSET)
+                    result = _abc_value_is_abstract(load_ptr(
+                        methods, method_index * PYCLASSMETHOD_SIZE + PYCLASSMETHOD_FUNC_OFFSET))
+                else:
+                    namespace_index: int = _builtin_namespace_index(m)
+                    if (namespace_index >= 0
+                            and _names_contain(_builtin_namespace_names(namespace_index), name) != 0):
+                        found = 1
+        index = index + 1
+    return result
+
+
+def _abc_names(source):
+    """A NEW list of the items of the iterable ``source``, or null."""
+    names = py_list_new(0)
+    if ptr_is_null(names) != 0:
+        return null()
+    py_list_extend(names, source)
+    if py_err_occurred() != 0:
+        py_decref(names)
+        return null()
+    return names
+
+
+def _abc_collect_own(cls, abstracts) -> int:
+    """Add ``cls``'s own namespace names whose values are abstract."""
+    attrs = py_class_attrs_dict(cls, 0)
+    if ptr_is_null(attrs) != 0:
+        return 0
+    keys = _abc_names(attrs)
+    if ptr_is_null(keys) != 0:
+        return -1
+    status: int = 0
+    count: int = py_list_len(keys)
+    index: int = 0
+    while status == 0 and index < count:
+        key = py_list_get(keys, index)
+        value = py_dict_get(attrs, key)
+        if ptr_is_null(value) == 0:
+            abstract: int = _abc_value_is_abstract(value)
+            py_decref(value)
+            if abstract < 0:
+                status = -1
+            elif abstract > 0:
+                py_set_add(abstracts, key)
+        elif py_err_occurred() != 0:
+            status = -1
+        py_decref(key)
+        index = index + 1
+    py_decref(keys)
+    return -1 if status != 0 or py_err_occurred() != 0 else 0
+
+
+def _abc_collect_base(cls, base, abstracts) -> int:
+    """Add the names of ``getattr(base, "__abstractmethods__", ())`` that
+    are still abstract on ``cls``."""
+    inherited = _class_attr_lookup_in_mro(base, cstr("__abstractmethods__"))
+    if ptr_is_null(inherited) != 0:
+        return -1 if py_err_occurred() != 0 else 0
+    names = _abc_names(inherited)
+    py_decref(inherited)
+    if ptr_is_null(names) != 0:
+        return -1
+    status: int = 0
+    count: int = py_list_len(names)
+    index: int = 0
+    while status == 0 and index < count:
+        key = py_list_get(names, index)
+        abstract: int = _abc_resolves_abstract(cls, key)
+        if abstract < 0:
+            status = -1
+        elif abstract > 0:
+            py_set_add(abstracts, key)
+        py_decref(key)
+        index = index + 1
+    py_decref(names)
+    return -1 if status != 0 or py_err_occurred() != 0 else 0
+
+
+def _abc_set_abstract_flag(cls, abstract: int) -> None:
+    """CPython's ``type.__abstractmethods__`` setter: object.__new__ refuses
+    the class while the set is true. str, tuple, exception and container
+    subclasses allocate without that check, so only a class object.__new__
+    allocates is marked."""
+    if abstract != 0 and _object_allocator_supports_class(cls):
+        atomic_rmw_i32("or", cls, PYOBJECTHEADER_FLAGS_OFFSET, _ABSTRACT_CLASS_FLAG, "relaxed")
+    else:
+        atomic_rmw_i32("and", cls, PYOBJECTHEADER_FLAGS_OFFSET, ~_ABSTRACT_CLASS_FLAG, "relaxed")
+
+
+@c_abi_export("py_class_init_abc")
+def py_class_init_abc(cls, names: c_ptr, n_names: int, root: int) -> int:
+    """abc semantics for a class its class statement just created.
+
+    ``names`` holds ``n_names`` C strings: the names whose own namespace
+    value the class body decorated with ``abstractmethod``; their functions
+    get ``__isabstractmethod__`` as abc.abstractmethod sets it. A class is
+    ABCMeta-managed when ``root`` (its metaclass is ABCMeta) or a base is
+    managed. A managed class gets ``__abstractmethods__``, computed as
+    ABCMeta.__new__ does (Lib/_py_abc.py): its own abstract values and each
+    base's abstract names that still resolve to an abstract value on it.
+    Returns 0, or -1 with an exception set.
+    """
+    if not _ptr_is_class(cls):
+        return 0
+    cls = cls
+    status: int = 0
+    index: int = 0
+    while status == 0 and index < n_names:
+        key = _abc_text(load_ptr(names, index * C_POINTER_SIZE))
+        if ptr_is_null(key) != 0:
+            status = -1
+        else:
+            status = _abc_mark_own(cls, key)
+            py_decref(key)
+        index = index + 1
+    if status != 0:
+        return -1
+    managed: int = root
+    n_mro: int = load_i32(cls, PYCLASSOBJECT_N_MRO_OFFSET)
+    mro = load_ptr(cls, PYCLASSOBJECT_MRO_OFFSET)
+    index = 0
+    while managed == 0 and index < n_mro:
+        m = pcc_gc_load_ptr(cls, ptr_add(mro, index * C_POINTER_SIZE))
+        if ptr_is_null(m) == 0 and ptr_eq(m, cls) == 0:
+            if (load_i32(m, PYOBJECTHEADER_FLAGS_OFFSET) & _ABC_MANAGED_CLASS_FLAG) != 0:
+                managed = 1
+        index = index + 1
+    if managed == 0:
+        return 0
+    atomic_rmw_i32("or", cls, PYOBJECTHEADER_FLAGS_OFFSET, _ABC_MANAGED_CLASS_FLAG, "relaxed")
+    abstracts = py_set_new()
+    if ptr_is_null(abstracts) != 0:
+        return -1
+    status = _abc_collect_own(cls, abstracts)
+    n_bases: int = load_i32(cls, PYCLASSOBJECT_N_BASES_OFFSET)
+    bases = load_ptr(cls, PYCLASSOBJECT_BASES_OFFSET)
+    index = 0
+    while status == 0 and index < n_bases:
+        base = pcc_gc_load_ptr(cls, ptr_add(bases, index * C_POINTER_SIZE))
+        if ptr_is_null(base) == 0:
+            status = _abc_collect_base(cls, base, abstracts)
+        index = index + 1
+    if status == 0:
+        status = py_class_setattr_raw(cls, cstr("__abstractmethods__"), abstracts)
+    if status == 0:
+        _abc_set_abstract_flag(cls, 1 if py_obj_len(abstracts) > 0 else 0)
+    py_decref(abstracts)
+    if status != 0:
+        if py_err_occurred() == 0:
+            py_raise_owned(py_exc_new(19, cstr("abc: out of memory computing __abstractmethods__")))
+        return -1
+    return 0
+
+
+def _abc_concat(left, right):
+    """``left + right`` for two strs, consuming both; null on failure."""
+    if ptr_is_null(left) != 0 or ptr_is_null(right) != 0:
+        if ptr_is_null(left) == 0:
+            py_decref(left)
+        if ptr_is_null(right) == 0:
+            py_decref(right)
+        return null()
+    result = py_obj_add(left, right)
+    py_decref(left)
+    py_decref(right)
+    return result
+
+
+def _abc_refuse_instantiation(cls):
+    """object.__new__ on an abstract class (CPython object_new): TypeError
+    naming the sorted abstract methods. Returns null."""
+    attrs = py_class_attrs_dict(cls, 0)
+    abstracts = null()
+    if ptr_is_null(attrs) == 0:
+        key = _abc_text(cstr("__abstractmethods__"))
+        if ptr_is_null(key) == 0:
+            abstracts = py_dict_get(attrs, key)
+            py_decref(key)
+    if ptr_is_null(abstracts) != 0:
+        if py_err_occurred() == 0:
+            py_raise_owned(py_exc_new(6, cstr("__abstractmethods__")))
+        return null()
+    slots = stack_alloc(2 * C_POINTER_SIZE)
+    store_ptr(slots, 0, abstracts)
+    store_ptr(slots, C_POINTER_SIZE, null())
+    status: int = py_obj_sorted_slots(slots, null(), null(), 0, ptr_add(slots, C_POINTER_SIZE))
+    py_decref(abstracts)
+    names = load_ptr(slots, C_POINTER_SIZE)
+    if status != 0 or ptr_is_null(names) != 0:
+        if ptr_is_null(names) == 0:
+            py_decref(names)
+        return null()
+    count: int = py_list_len(names)
+    separator = _abc_text(cstr("', '"))
+    joined = null()
+    if ptr_is_null(separator) == 0:
+        joined = py_str_join(separator, names)
+        py_decref(separator)
+    py_decref(names)
+    message = _abc_text(cstr("Can't instantiate abstract class "))
+    message = _abc_concat(message, _abc_text(load_ptr(cls, PYCLASSOBJECT_NAME_OFFSET)))
+    if count > 1:
+        message = _abc_concat(message, _abc_text(cstr(" without an implementation for abstract methods '")))
+    else:
+        message = _abc_concat(message, _abc_text(cstr(" without an implementation for abstract method '")))
+    message = _abc_concat(message, joined)
+    message = _abc_concat(message, _abc_text(cstr("'")))
+    if ptr_is_null(message) != 0:
+        if py_err_occurred() == 0:
+            py_raise_owned(py_exc_new(19, cstr("abstract class message: out of memory")))
+        return null()
+    py_raise_owned(py_exc_new_with_value(3, message))
+    py_decref(message)
+    return null()
 
 
 @c_abi_export("py_instance_method_call_direct")

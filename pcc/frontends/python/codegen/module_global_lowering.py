@@ -393,6 +393,10 @@ class ModuleGlobalLoweringMixin:
                     continue
                 if isinstance(s, Import):
                     for module_name, alias in _import_names_from_stmt(s):
+                        # Statement lowering executes no compile-time-only
+                        # import, so a live slot for one would stay unbound.
+                        if module_name.split(".", 1)[0] in ("__future__", "typing", "abc", "click"):
+                            continue
                         if (module_name in getattr(self, "_sibling_module_inits", ())
                                 or self._resolve_pcc_native_extension_path(module_name) is not None):
                             name = alias or module_name.split(".", 1)[0]

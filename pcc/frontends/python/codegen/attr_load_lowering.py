@@ -841,6 +841,12 @@ class AttrLoadLoweringMixin:
         return result
 
     def _emit_attr(self, expr: Attr) -> ir.Value:
+        if expr.name in ("ABC", "ABCMeta") and hasattr(self, "class_lowering"):
+            # ``abc.ABC`` through ``import abc``: the compile-time-only
+            # module never runs, so the attribute is the runtime's class.
+            marker = self.class_lowering._abc_marker(expr)
+            if marker:
+                return self._emit_abc_value(marker, expr)
         if not isinstance(expr.ty, RawPointerType):
             if live_import_expr_binding(self, expr.obj):
                 value = self._take_slot_call_root(

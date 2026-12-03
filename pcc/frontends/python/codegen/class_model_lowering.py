@@ -255,6 +255,15 @@ class ClassModelLoweringMixin:
             return None
         module_name, info = candidates[0]
         owning_module = info.get("owning_module", module_name)
+        from pcc.frontends.python.pipeline_import_policy import COMPILE_TIME_ONLY_IMPORT_MODULES
+        if (module_name in COMPILE_TIME_ONLY_IMPORT_MODULES
+                or owning_module in COMPILE_TIME_ONLY_IMPORT_MODULES):
+            # A compile-time-only module (typing, abc) is never initialized,
+            # so its classes have no class object: binding this type to the
+            # provider's class global read null. Its values (abc.ABC) lower
+            # through their own owners instead.
+            self._class_type_export_cache[cache_key] = None
+            return None
         for base_name in info.get("base_names", ()):
             for base_module, base_info in self._native_class_export_candidates(
                 native_table,

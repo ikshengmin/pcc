@@ -2128,6 +2128,9 @@ class ClassInfo:
         # attributes in the instance dictionary.
         self.runtime_bases: tuple = ()
         self.dynamic_layout = False
+        # Names of own methods decorated with abc.abstractmethod; the class
+        # statement passes them to the runtime abc hook.
+        self.abstract_methods: tuple = ()
         self.field_names: list[str] = []
         self.field_types: dict[str, Type] = {}
         self.owning_module: Optional[str] = None
@@ -2314,6 +2317,85 @@ class ClassLowering:
                 continue
             raise _classgen_owned_module_base_error(cd.name, qualified)
 
+    def _abc_marker(self, expr) -> str:
+        """"abc.ABC" or "abc.ABCMeta" when ``expr`` names that abc value.
+
+        abc is a compile-time-only import: its provider module never runs,
+        so these names have no run-time binding to read. ``ABC`` lowers to
+        the runtime's abc.ABC class and ``metaclass=ABCMeta`` makes the class
+        ABCMeta-managed. A local, a class statement or a module-level value
+        binding of the same name is that binding instead.
+        """
+        from pcc.frontends.python.pipeline_exports import module_value_binding_names
+
+        origins = self._module_import_origins
+        if origins is None:
+            origins = _classgen_module_import_origins(self.parent.ast_module.body)
+            self._module_import_origins = origins
+        names = self._module_value_names
+        if names is None:
+            names = module_value_binding_names(self.parent.ast_module.body)
+            self._module_value_names = names
+        ident = ""
+        exported = ""
+        if _is_ast_node(expr, Name):
+            origin = origins.get(expr.ident)
+            if origin is not None and origin[0] == "abc":
+                ident = expr.ident
+                exported = origin[1]
+        elif _is_ast_node(expr, Attr) and _is_ast_node(expr.obj, Name):
+            origin = origins.get(expr.obj.ident)
+            if origin is not None and origin[0] == "abc" and not origin[1]:
+                ident = expr.obj.ident
+                exported = expr.name
+        if exported not in ("ABC", "ABCMeta"):
+            return ""
+        if ident in self.classes or ident in names or ident in self.parent.env:
+            return ""
+        return "abc." + exported
+
+    def _class_may_be_abc_managed(self, cd: ClassDef, info: ClassInfo) -> bool:
+        """Whether the class statement must run the runtime abc hook.
+
+        A class is ABCMeta-managed when its metaclass is ABCMeta or one of
+        its bases is managed; only then can it have abstract methods that
+        refuse instantiation. object, builtin types and builtin exceptions
+        never are, so a class over only those skips the hook unless its own
+        body marks a method abstract.
+        """
+        if info.abstract_methods:
+            return True
+        for key, value in cd.keywords:
+            if key == "metaclass" and self._abc_marker(value) == "abc.ABCMeta":
+                return True
+        for index, base in enumerate(info.bases_ast):
+            if index < len(info.runtime_bases) and info.runtime_bases[index]:
+                return True
+            if self._abc_marker(base) == "abc.ABC":
+                return True
+            if _is_ast_node(base, Name) and base.ident in self.classes:
+                return True
+        return False
+
+    def _emit_class_abc_init(self, cd: ClassDef, info: ClassInfo, class_root) -> None:
+        """Run abc's class-creation step on the class the statement made."""
+        if not self._class_may_be_abc_managed(cd, info):
+            return
+        builder = self.parent.builder
+        root = 0
+        for key, value in cd.keywords:
+            if key == "metaclass" and self._abc_marker(value) == "abc.ABCMeta":
+                root = 1
+        names = info.abstract_methods
+        current_class = builder.load(class_root, name=self._fresh("abc.class.current"))
+        status = builder.call(
+            self.parent.runtime["py_class_init_abc"],
+            [current_class, self._field_names_global(names),
+             ir.Constant(_I64, len(names)), ir.Constant(_I64, root)],
+            name=self._fresh("abc.init"),
+        )
+        self.parent._slot_call_check_status(status, "abc class creation", cd.span)
+
     def _normalize_native_class_bases(self, cd: ClassDef) -> ClassDef:
         """Bind qualified owned bases to their collision-safe class identities.
 
@@ -2343,6 +2425,10 @@ class ClassLowering:
                     # dropped as in its bare-name form; any other name is an
                     # owned base without a native class.
                     qualified = module_name + "." + base.name
+                    if qualified == "abc.ABC":
+                        # abc.ABC is a real class the runtime provides.
+                        bases.append(base)
+                        continue
                     if qualified in CLASS_LOWERING_OWNED_BASES:
                         changed = True
                         continue
@@ -3609,19 +3695,14 @@ class ClassLowering:
             # phase picks them up.
             # Only the leading string expression is class documentation.
 
-        if abstract_methods:
-            elem_ty = StrType(name="str")
-            abstract_expr = TupleExpr(
-                span=cd.span,
-                ty=TupleType(
-                    name="tuple", elems=tuple(elem_ty for _ in abstract_methods)
-                ),
-                elems=tuple(
-                    StrLit(span=cd.span, ty=elem_ty, value=name)
-                    for name in abstract_methods
-                ),
-            )
-            self._declare_class_attr(info, "__abstractmethods__", abstract_expr)
+        # The class statement hands these to the runtime abc hook, which
+        # marks their functions and computes __abstractmethods__ as
+        # ABCMeta.__new__ does; a class abc does not manage has none.
+        unique_abstract: list[str] = []
+        for name in abstract_methods:
+            if name not in unique_abstract:
+                unique_abstract.append(name)
+        info.abstract_methods = tuple(unique_abstract)
 
     def _collect_method_instance_fields(
         self,
@@ -5894,6 +5975,12 @@ class ClassLowering:
                     base_owned.append(self.parent._owned_release_needed(value, b))
                     base_values.append(value)
                     continue
+            if self._abc_marker(b) == "abc.ABC":
+                base_values.append(builder.call(
+                    runtime["py_abc_class"], [], name=self._fresh(".base.abc"),
+                ))
+                self.parent._emit_post_call_err_check(cd.span)
+                continue
             if not _is_ast_node(b, Name):
                 # Foreign / qualified bases such as
                 # ``ctypes.Structure`` are left out of the native
@@ -6374,6 +6461,7 @@ class ClassLowering:
                 name=self._fresh("structseq.class.current"))
             builder.call(seal, [current_class])
             self.parent._emit_post_call_err_check()
+        self._emit_class_abc_init(cd, info, class_body_root)
         self.parent._leave_container_temp_root(class_body_root)
         self.parent._try_err_block = class_error_target
 

@@ -61,6 +61,11 @@
       "id": "library.typing-protocols",
       "title": "typing.Protocol: structural subtyping",
       "url": "https://docs.python.org/3.15/library/typing.html#typing.Protocol"
+    },
+    {
+      "id": "library.abc",
+      "title": "abc: Abstract Base Classes",
+      "url": "https://docs.python.org/3.15/library/abc.html"
     }
   ],
   "features": [
@@ -148,7 +153,7 @@
           },
           {
             "path": "pcc/frontends/python/codegen/runtime_abi.py",
-            "sha256": "c22b3d93e895822da8654245cfe6a99525f537baa6e1db6d3005893d3dc708bc"
+            "sha256": "cf259502a639c3a526697a471dbb69f2175904a7de8906bade495b0a9af1c149"
           },
           {
             "path": "pcc/frontends/python/codegen/vthread_effect_analysis.py",
@@ -156,7 +161,7 @@
           },
           {
             "path": "pcc/frontends/python/codegen/native_modules.py",
-            "sha256": "b3c7a636a37d5b3a13092eeaf60b3abd203d522117974d6898b2aff6bdbd214e"
+            "sha256": "5ade9eee21a70462bbac21f70e7145a262b92b9c4e443a6bc7d32fdddd5e28e3"
           },
           {
             "path": "pcc/frontends/python/pipeline_import_policy.py",
@@ -203,11 +208,11 @@
         "sources": [
           {
             "path": "pcc/frontends/python/codegen/class_gen.py",
-            "sha256": "2421f3a43fe896d5946617144c858a8fcdc8640a12a035b394aa36de085650fa"
+            "sha256": "cf600333e597ae81bea8c556f40d12eb9e94ce12b4522f7c51d910c51f942adb"
           },
           {
             "path": "pcc/runtime/py/py_class.py",
-            "sha256": "de9d130eb1720539873d89931ea6ef9f41c24dc141f3c93b448a9165f1f12dff"
+            "sha256": "57992c0dff06aef9192fb43ad78c4978344151c5ae5c6afefb29f5ee68dd2641"
           },
           {
             "path": "pcc/runtime/py/py_obj_ops_dispatch.py",
@@ -264,11 +269,11 @@
         "sources": [
           {
             "path": "pcc/frontends/python/codegen/class_gen.py",
-            "sha256": "2421f3a43fe896d5946617144c858a8fcdc8640a12a035b394aa36de085650fa"
+            "sha256": "cf600333e597ae81bea8c556f40d12eb9e94ce12b4522f7c51d910c51f942adb"
           },
           {
             "path": "pcc/frontends/python/codegen/class_model_lowering.py",
-            "sha256": "61ba137b857d0984c2df74ca041ef4704cb73a71fb57d52c623f002d2dead246"
+            "sha256": "06981544494fd66d6a5a576634a41f2f103e0bb7dfd3197b3d15de352469d5f7"
           },
           {
             "path": "pcc/frontends/python/pipeline_closed_world.py",
@@ -314,14 +319,14 @@
       "chapter_ids": [
         "library.typing-protocols"
       ],
-      "scope": "A class that lists typing.Protocol (by name, module alias or Protocol[T]) among its bases is a protocol (PEP 544). A parameter, return, variable or container element annotated with it accepts any object with the members, also across modules through the class export's protocol flag, and its receivers dispatch on the object instead of calling the protocol's own body. A class deriving from a protocol without listing Protocol stays nominal and inherits the protocol's default methods. The qualified markers typing.Protocol, typing.Generic and abc.ABC are dropped from the native class like their bare-name forms; another class of a compile-time-only provider as a base is PCC-PY-OWNED-MODULE-BASE-UNIMPLEMENTED. isinstance against a runtime_checkable protocol is still nominal. Host-pcc0 IR obligations and native programs (one module and two modules) matched with CPython are present; native-pcc1 acceptance is unrecorded.",
+      "scope": "A class that lists typing.Protocol (by name, module alias or Protocol[T]) among its bases is a protocol (PEP 544). A parameter, return, variable or container element annotated with it accepts any object with the members, also across modules through the class export's protocol flag, and its receivers dispatch on the object instead of calling the protocol's own body. A class deriving from a protocol without listing Protocol stays nominal and inherits the protocol's default methods. The qualified markers typing.Protocol and typing.Generic are dropped from the native class like their bare-name forms, and abc.ABC is the runtime's class (python.classes.abstract-base-classes); another class of a compile-time-only provider as a base is PCC-PY-OWNED-MODULE-BASE-UNIMPLEMENTED. isinstance against a runtime_checkable protocol is still nominal. Host-pcc0 IR obligations and native programs (one module and two modules) matched with CPython are present; native-pcc1 acceptance is unrecorded.",
       "implementation": {
         "status": "supported",
         "source_revision": "sha256:9d29f58213712cc1481d070864d33f62865600a68bd25454850dbbcc75fde8de",
         "sources": [
           {
             "path": "pcc/frontends/python/codegen/class_gen.py",
-            "sha256": "2421f3a43fe896d5946617144c858a8fcdc8640a12a035b394aa36de085650fa"
+            "sha256": "cf600333e597ae81bea8c556f40d12eb9e94ce12b4522f7c51d910c51f942adb"
           },
           {
             "path": "pcc/frontends/python/pipeline_context.py",
@@ -358,7 +363,7 @@
         "sources": [
           {
             "path": "pcc/frontends/python/codegen/class_gen.py",
-            "sha256": "2421f3a43fe896d5946617144c858a8fcdc8640a12a035b394aa36de085650fa"
+            "sha256": "cf600333e597ae81bea8c556f40d12eb9e94ce12b4522f7c51d910c51f942adb"
           }
         ]
       },
@@ -406,6 +411,75 @@
       ],
       "diagnostics": [],
       "evidence": []
+    },
+    {
+      "id": "python.classes.abstract-base-classes",
+      "title": "Abstract base classes: abc.ABC, metaclass=ABCMeta and abstractmethod",
+      "chapter_ids": [
+        "library.abc",
+        "compound.class-definitions"
+      ],
+      "scope": "abc.ABC (from abc import ABC [as X], or abc.ABC through import abc [as m]) is a real class in the MRO and a value: isinstance, issubclass, identity, attributes and repr match CPython. A class whose metaclass keyword is abc.ABCMeta, or one of whose bases is ABCMeta-managed, gets __abstractmethods__ as ABCMeta.__new__ computes it at run time: its own namespace values marked abstract (functions, classmethod, staticmethod and property accessors decorated with abstractmethod, which sets __isabstractmethod__) and each base's abstract names that still resolve to an abstract value, also across modules and for three-argument type() over a managed base. object.__new__ (a class call or object.__new__(C)) refuses an abstract class with CPython's TypeError message; builtin str, tuple, exception and container subclasses are exempt as in CPython. Assigning or deleting __abstractmethods__ updates abstractness, and a class abc does not manage has no __abstractmethods__. Gaps: __abstractmethods__ is a set because pcc's frozenset is not a distinct type; type(C) of a managed class is type, and ABCMeta.register, __subclasshook__ and ABCMeta as a value are python.abc.abcmeta-values; abstractclassmethod, abstractstaticmethod and abstractproperty make their names abstract but compile as plain methods; abstractmethod on a module-level function does not set __isabstractmethod__. Host-pcc0 IR obligations and native programs (one module and three modules) matched with CPython are present; native-pcc1 acceptance is unrecorded.",
+      "implementation": {
+        "status": "supported",
+        "source_revision": "sha256:b02e9643608eb51ddb69fa1a94e987a29a39dbe8d6a146d7b0e84e21a3cff220",
+        "sources": [
+          {
+            "path": "pcc/frontends/python/codegen/attr_load_lowering.py",
+            "sha256": "3f3d441847d1d44c3e37a7b7bdd6f9924efad07b2b0212ca478842aa1eb40b2a"
+          },
+          {
+            "path": "pcc/frontends/python/codegen/class_gen.py",
+            "sha256": "cf600333e597ae81bea8c556f40d12eb9e94ce12b4522f7c51d910c51f942adb"
+          },
+          {
+            "path": "pcc/frontends/python/codegen/class_model_lowering.py",
+            "sha256": "06981544494fd66d6a5a576634a41f2f103e0bb7dfd3197b3d15de352469d5f7"
+          },
+          {
+            "path": "pcc/frontends/python/codegen/module_global_lowering.py",
+            "sha256": "b667284feba652a4bfd81fb1a81af84608aefdd0560ce9032950ecdc8e25a994"
+          },
+          {
+            "path": "pcc/frontends/python/codegen/name_lowering.py",
+            "sha256": "e5bd003b4fba2ec2967c4585186ab29277e4394e6dda788c50b22e89dfbfb122"
+          },
+          {
+            "path": "pcc/frontends/python/codegen/native_modules.py",
+            "sha256": "5ade9eee21a70462bbac21f70e7145a262b92b9c4e443a6bc7d32fdddd5e28e3"
+          },
+          {
+            "path": "pcc/frontends/python/codegen/runtime_abi.py",
+            "sha256": "cf259502a639c3a526697a471dbb69f2175904a7de8906bade495b0a9af1c149"
+          },
+          {
+            "path": "pcc/runtime/py/py_class.py",
+            "sha256": "57992c0dff06aef9192fb43ad78c4978344151c5ae5c6afefb29f5ee68dd2641"
+          }
+        ]
+      },
+      "acceptance": [],
+      "tests": [
+        "tests/python/test_abc_abstract_classes.py"
+      ],
+      "diagnostics": [],
+      "evidence": []
+    },
+    {
+      "id": "python.abc.abcmeta-values",
+      "title": "abc.ABCMeta and the abstract decorators as run-time values",
+      "chapter_ids": [
+        "library.abc"
+      ],
+      "scope": "abc is a compile-time-only import. ABCMeta is honoured as a class statement's metaclass keyword and abstractmethod with its deprecated variants as method decorators; reading any of them as a value (type(C) is ABCMeta, ABCMeta.register, a subclass of ABCMeta, abstractmethod(f)) has no run-time object and is rejected explicitly. No runtime support is claimed.",
+      "status": "explicitly_unimplemented",
+      "tests": [
+        "tests/python/test_abc_abstract_classes.py::test_abcmeta_value_is_rejected"
+      ],
+      "diagnostics": [
+        "PCC-PY-ABC-VALUE-UNIMPLEMENTED"
+      ],
+      "evidence": []
     }
   ],
   "diagnostics": {
@@ -433,7 +507,7 @@
         "feature_id": "python.classes.builtin-container-bases",
         "source": {
           "path": "pcc/frontends/python/codegen/class_gen.py",
-          "sha256": "2421f3a43fe896d5946617144c858a8fcdc8640a12a035b394aa36de085650fa"
+          "sha256": "cf600333e597ae81bea8c556f40d12eb9e94ce12b4522f7c51d910c51f942adb"
         }
       },
       {
@@ -441,7 +515,15 @@
         "feature_id": "python.classes.owned-module-bases",
         "source": {
           "path": "pcc/frontends/python/codegen/class_gen.py",
-          "sha256": "2421f3a43fe896d5946617144c858a8fcdc8640a12a035b394aa36de085650fa"
+          "sha256": "cf600333e597ae81bea8c556f40d12eb9e94ce12b4522f7c51d910c51f942adb"
+        }
+      },
+      {
+        "code": "PCC-PY-ABC-VALUE-UNIMPLEMENTED",
+        "feature_id": "python.abc.abcmeta-values",
+        "source": {
+          "path": "pcc/frontends/python/codegen/name_lowering.py",
+          "sha256": "e5bd003b4fba2ec2967c4585186ab29277e4394e6dda788c50b22e89dfbfb122"
         }
       }
     ],

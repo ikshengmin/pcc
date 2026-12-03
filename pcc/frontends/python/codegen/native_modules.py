@@ -217,6 +217,15 @@ _NATIVE_TIME_CALLS = (
 )
 # ``from time import ...`` names resolved natively (``sleep`` only as ``time.sleep``).
 _NATIVE_TIME_IMPORTS = tuple(name for name in _NATIVE_TIME_CALLS if name != "sleep")
+# ``from abc import ...`` names class lowering and the runtime own.
+_ABC_OWNED_NAMES = (
+    "ABC",
+    "ABCMeta",
+    "abstractmethod",
+    "abstractclassmethod",
+    "abstractstaticmethod",
+    "abstractproperty",
+)
 
 class NativeModuleAliasMixin:
     def _extern_user_function_return_ir_type(
@@ -1420,6 +1429,8 @@ class NativeModuleAliasMixin:
                 attr_name in ("Enum", "IntEnum", "auto")
                 for attr_name, _as_name in stmt.names
             )
+        if import_module == "abc":
+            return all(attr_name in _ABC_OWNED_NAMES for attr_name, _as_name in stmt.names)
         if import_module == "typing":
             return all(
                 attr_name
@@ -1734,6 +1745,12 @@ class NativeModuleAliasMixin:
                     local_name,
                     "sys." + attr_name,
                 )
+                continue
+            if attr_name in _ABC_OWNED_NAMES and import_module == "abc":
+                # abc never runs: ABC is the runtime's class and the rest are
+                # consumed by class lowering. Binding the provider's export
+                # instead read a class global its module never initialized.
+                self._register_native_builtin_value_alias(local_name, "abc." + attr_name)
                 continue
             if attr_name in ("Enum", "IntEnum", "auto") and import_module == "enum":
                 self._register_native_builtin_value_alias(

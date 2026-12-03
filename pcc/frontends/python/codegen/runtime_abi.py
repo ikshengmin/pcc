@@ -1455,6 +1455,13 @@ def _runtime_signatures_part_34():
     "py_super_getattr": (_PYOBJ, [_PYOBJ, _PYOBJ, _PYOBJ, _CSTR], False),
     # py_obj_pow(a, b) -> NEW: ``a ** b`` by actual operand types.
     "py_obj_pow": (_PYOBJ, [_PYOBJ, _PYOBJ], False),
+    # py_abc_class() -> abc.ABC, an immortal class (needs no owner).
+    "py_abc_class": (_PYOBJ, [], False),
+    # py_class_init_abc(cls, names, n_names, metaclass_is_abcmeta): marks
+    # the class body's abstract methods (``names`` is a C-string array) and
+    # computes ``__abstractmethods__`` for an ABCMeta-managed class; -1 on
+    # error.
+    "py_class_init_abc": (_I64, [_PYOBJ, _PTR, _I64, _I64], False),
     }
 
 

@@ -145,6 +145,21 @@ class NameLoweringMixin:
             return self.builder.load(output, name=self._fresh("namespace.value.current"))
         return self._take_slot_call_root(output)
 
+    def _emit_abc_value(self, qualified, expr):
+        """A value of compile-time-only abc: ``abc.ABC`` is the runtime's
+        class. ``ABCMeta`` is honoured only as a class statement's metaclass
+        and the abstract decorators only as decorators; their values have
+        no run-time object."""
+        if qualified == "abc.ABC":
+            return self._emit_owned_namespace_runtime_value("py_abc_class", (), expr)
+        from pcc.frontends.python.codegen.errors import L1CodegenError
+
+        raise L1CodegenError(
+            "PCC-PY-ABC-VALUE-UNIMPLEMENTED: " + qualified
+            + " has no run-time value; it is supported only as a class statement's"
+            + (" metaclass" if qualified == "abc.ABCMeta" else " method decorator")
+        )
+
     def _emit_owned_builtin_exception_class(self, tag, expr=None):
         """Copy a canonical class from its mapped cache into a real owner."""
         sink = self._slot_call_result_sink(expr) if expr is not None else None
@@ -1061,6 +1076,8 @@ class NameLoweringMixin:
                 if native_callable is not None:
                     return native_callable
             builtin_value = self._native_builtin_value_for_name(expr.ident)
+            if builtin_value is not None and builtin_value.startswith("abc."):
+                return self._emit_abc_value(builtin_value, expr)
             if builtin_value == "tempfile.TemporaryDirectory":
                 return self._emit_owned_namespace_runtime_value("py_tempdir_type", (), expr)
             if builtin_value in ("os.fdopen", "os.open", "os.close", "os.mkdir", "os.pwrite", "os.ftruncate"):
