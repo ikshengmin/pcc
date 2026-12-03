@@ -464,6 +464,31 @@ class _Decoder:
     def _parse_object(self):
         assert self.s[self.pos] == "{"
         self.pos += 1
+        if self.object_pairs_hook is None:
+            # Ordinary objects have no callback observing intermediate
+            # pairs. Preserve first-insertion order and overwrite duplicates
+            # directly, without a pair list and one tuple per member.
+            out: dict = {}
+            self.skip_ws()
+            if self.pos < len(self.s) and self.s[self.pos] == "}":
+                self.pos += 1
+                return out
+            while True:
+                self.skip_ws()
+                key = self._parse_string()
+                self.skip_ws()
+                if self.pos >= len(self.s) or self.s[self.pos] != ":":
+                    raise JSONDecodeError("missing :", self.s, self.pos)
+                self.pos += 1
+                out[key] = self.parse_value()
+                self.skip_ws()
+                if self.pos < len(self.s) and self.s[self.pos] == ",":
+                    self.pos += 1
+                    continue
+                if self.pos < len(self.s) and self.s[self.pos] == "}":
+                    self.pos += 1
+                    return out
+                raise JSONDecodeError("bad object", self.s, self.pos)
         pairs: list = []
         self.skip_ws()
         if self.pos < len(self.s) and self.s[self.pos] == "}":
