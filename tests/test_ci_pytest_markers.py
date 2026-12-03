@@ -439,7 +439,7 @@ def test_unified_workflow_covers_both_groups_on_four_native_platforms(tmp_path, 
         job_ids = re.findall(r'^  ([a-z][a-z0-9-]*):$', text.split('jobs:\n', 1)[1], re.M)
         ab_jobs = {'pcc-ab-qualification', 'pcc-compile-ab'}
         assert len(job_ids) == len(set(job_ids))
-        assert set(job_ids) == original_jobs | ab_jobs
+        assert set(job_ids) == original_jobs | ab_jobs | {'numpy-private-config-frontier'}
         dispatch = _workflow_job(text.split('\nconcurrency:\n', 1)[0], 'workflow_dispatch')
         options = re.findall(r'(?ms)^      performance_ab:\n(.*?)(?=^      [A-Za-z0-9_-]+:|\Z)', dispatch)
         assert len(options) == 1

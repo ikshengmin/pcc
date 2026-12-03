@@ -40,6 +40,24 @@ def admit(root, directory, *, domain, lane, platform="linux-x86_64", environ=Non
     env = os.environ if environ is None else environ
     if not requires_native_inputs(domain, lane, platform=platform) or directory is None:
         raise ValueError('native-dependent source validation requires an explicit same-run Stage1 bundle')
+    return _admit(root, directory, domain=domain, platform=platform, env=env)
+
+
+def admit_numpy_private_config(root, directory, *, environ=None):
+    """Admit the runtime of this run's Linux Stage1 for host config probes only.
+
+    This is a distinct owner, not a source-testing domain. Never expose the
+    producer compiler or native fixture environment to the host-PCC runner.
+    """
+    env = os.environ if environ is None else environ
+    if directory is None:
+        raise ValueError('NumPy private config requires an explicit same-run Stage1 bundle')
+    state, _updates = _admit(root, directory, domain='numpy-private-config',
+                             platform='linux-x86_64', env=env)
+    return state
+
+
+def _admit(root, directory, *, domain, platform, env):
     if bundle.host_platform() != platform:
         raise ValueError('source native inputs require Linux x86-64' if platform == 'linux-x86_64'
                          else 'source native inputs require macOS arm64')
@@ -48,7 +66,7 @@ def admit(root, directory, *, domain, lane, platform="linux-x86_64", environ=Non
             'PCC_THREADED_RUNTIME_ARCHIVE', 'PCC_CI_STAGE1_MANIFEST',
             'PCC_CI_STAGE1_MANIFEST_SHA256')):
         raise ValueError('refuse inherited native source-test input overrides')
-    if domain == 'rust' and env.get('PCC_REQUIRE_CURRENT_PCC1'):
+    if domain in ('rust', 'numpy-private-config') and env.get('PCC_REQUIRE_CURRENT_PCC1'):
         raise ValueError('refuse inherited native source-test input overrides')
     root, directory = Path(root).resolve(strict=True), Path(directory).resolve(strict=True)
     source = source_identity()
@@ -77,7 +95,7 @@ def admit(root, directory, *, domain, lane, platform="linux-x86_64", environ=Non
                'PCC_NO_AUTO_PCC1': '1', 'PCC_TEST_NO_NATIVE_PROVISIONING': '1',
                'PCC_CI_STAGE1_MANIFEST': str(manifest_path),
                'PCC_CI_STAGE1_MANIFEST_SHA256': manifest_sha}
-    if domain != 'rust':
+    if domain not in ('rust', 'numpy-private-config'):
         updates.update(PCC_THREADED_RUNTIME_ARCHIVE=str(runtime),
                        PCC_CURRENT_PCC1=str(compiler), PCC_PLATFORM_TEST_COMPILER=str(compiler),
                        PCC_REQUIRE_CURRENT_PCC1='1')

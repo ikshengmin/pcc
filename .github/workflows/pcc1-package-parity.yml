@@ -1102,6 +1102,57 @@ jobs:
           if-no-files-found: warn
           path: ${{ runner.temp }}/numpy-source-frontier-${{ github.run_id }}-${{ github.run_attempt }}/
 
+  numpy-private-config-frontier:
+    name: NumPy stock private config and alloc.c (host-PCC prerequisite only)
+    needs: [validation-plan, other-platform-native-wheel]
+    # Consume only an already scheduled same-run Linux Stage1 producer. Its
+    # later qualification may fail after the separately admitted bundle ships.
+    if: ${{ !cancelled() && needs.validation-plan.result == 'success' && needs.validation-plan.outputs.source == 'true' && needs.validation-plan.outputs.native_stage1 == 'true' && (!inputs.full_chain || inputs.pytest_selection == 'not integration') && contains(fromJSON(needs.validation-plan.outputs.matrix_native_stage1).include.*.platform, 'linux-x86_64') && !inputs.performance_ab }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    env:
+      CI: "true"
+      PCC_NO_AUTO_PCC1: "1"
+      PCC_TEST_NO_NATIVE_PROVISIONING: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version-file: .python-version
+      - uses: astral-sh/setup-uv@v7
+      - name: Install frozen host dependencies without building PCC
+        run: uv sync --frozen --dev --no-install-project
+      - name: Download this run attempt's existing Linux Stage1 bundle
+        uses: actions/download-artifact@v7
+        with:
+          name: stage1-native-linux-x86_64-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/numpy-private-config-native-input
+      - name: Prove stock private headers and the unchanged alloc.c relocatable object
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          OUT="$RUNNER_TEMP/numpy-private-config-frontier-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          mkdir "$OUT"
+          uv run --frozen --no-sync python scripts/numpy_source_frontier.py \
+            --host-pcc-development --stage1-private-config-bundle "$RUNNER_TEMP/numpy-private-config-native-input" \
+            --output-dir "$OUT/frontier" >"$OUT/runner.stdout" 2>"$OUT/runner.stderr"
+      - name: Retain bounded prerequisite evidence, not native or project qualification
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: numpy-private-config-frontier-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: warn
+          path: ${{ runner.temp }}/numpy-private-config-frontier-${{ github.run_id }}-${{ github.run_attempt }}/
+
   orjson-source-frontier:
     name: orjson Rust/C host-PCC source frontier (not native pcc1)
     needs: validation-plan
