@@ -191,7 +191,8 @@ def _native_sparse_window_ready(p, mode: int, retained_start: int) -> bool:
     # verification-each run, custom observer, lost proof or host projection
     # retains the ordinary matcher and all its reads.
     mask = p.window_mask
-    return (mode in (1, 2, 3, 4, 5, 6, 7, 8, 10, 12) and retained_start >= 0
+    return (((mode in (1, 2, 3, 4, 5, 6, 7, 8, 10, 12) and retained_start >= 0)
+             or (mode == 9 and retained_start == -1))
             and mask is not None and mask.valid and mask.ready
             and type(p.fragments) is AArch64EmissionFragments
             and p.semantics is p.fragments.semantics
@@ -283,6 +284,32 @@ def _native_next_peephole_candidate(ids: CompilerIntArena, headers: CompilerIntA
                     fourth: int = load_i64(header_base, d * 32)
                     if fourth == _NATIVE_CBZ or fourth == _NATIVE_CBNZ:
                         return index
+        index += 1
+    return n
+
+
+def _native_next_scratch_move(ids: CompilerIntArena, headers: CompilerIntArena,
+                              start: int) -> int:
+    # Mode9 sees previous selected output, so only the current MOV opcode
+    # is a necessary predicate. Keep this separate from the other native
+    # window scanner: their bounds and predicate costs remain unchanged.
+    n: int = ids._length
+    header_words: int = headers._length
+    if (start < 0 or start > n or n < 0 or n > ids._capacity
+            or header_words < 0 or header_words > headers._capacity
+            or header_words % 4 or ids._closed or headers._closed
+            or ids._address == 0 or headers._address == 0):
+        return -1
+    count: int = header_words // 4
+    id_base = int_to_ptr(ids._address)
+    header_base = int_to_ptr(headers._address)
+    index: int = start
+    while index < n:
+        rid: int = load_i64(id_base, index * 8)
+        if rid < 0 or rid >= count:
+            return -1
+        if load_i64(header_base, rid * 32) == _NATIVE_MOV:
+            return index
         index += 1
     return n
 
@@ -913,15 +940,22 @@ def _run(fragments, semantics, span, mode, owned_matcher_only: bool = False, win
                 # native prefilter authority after it was lost.
                 native_sparse = False
             if native_sparse:
-                # Skipped IDs stay in the already-proved retained prefix.
-                # Original rewrite sites replay that prefix in one bulk copy;
-                # a no-rewrite pass snapshots the unchanged root in O(1).
-                next_index: int = _native_next_peephole_candidate(
+                # Retained-prefix modes replay skipped IDs at rewrite sites.
+                # Mode9 instead copies them immediately because its matcher
+                # observes prior output; no-rewrite roots remain snapshots.
+                next_index: int = (_native_next_scratch_move(
+                    p.ids, p.semantics.headers, index,
+                ) if mode == 9 else _native_next_peephole_candidate(
                     p.ids, p.semantics.headers, index, mode,
-                )
+                ))
                 if next_index < 0:
                     native_sparse = False
                 elif next_index > index:
+                    if mode == 9:
+                        # Unlike retained-prefix passes, this matcher reads
+                        # and truncates the previous selected output. Publish
+                        # every skipped ID before the unchanged matcher runs.
+                        p.output.extend_from(p.ids, index, next_index - index)
                     index = next_index
                     if index >= len(p.ids):
                         break

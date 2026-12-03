@@ -63,6 +63,8 @@ def _possible(mode, seq, i):
         return a[:2] in (("mov", "cbz"), ("mov", "cbnz"))
     if mode == 8:
         return a[:2] in (("mov", "add"), ("mov", "sub"))
+    if mode == 9:
+        return bool(a) and a[0] == "mov"
     if mode == 10:
         return a[:2] == ("mov", "mov")
     return len(a) >= 4 and a[:3] == ("cset", "sturb", "and") and a[3] in ("cbz", "cbnz")
@@ -90,7 +92,8 @@ def test_native_necessary_predicate_exhaustive_live_order(monkeypatch, mode, alp
         model.bind(monkeypatch)
         for start in range(width + 1):
             expected = next((i for i in range(start, width) if _possible(mode, seq, i)), width)
-            actual = typed._native_next_peephole_candidate(model.ids, model.headers, start, mode)
+            actual = (typed._native_next_scratch_move(model.ids, model.headers, start)
+                      if mode == 9 else typed._native_next_peephole_candidate(model.ids, model.headers, start, mode))
             assert actual == expected, (mode, seq, start)
 
 
@@ -104,13 +107,18 @@ def test_native_necessary_predicate_exhaustive_live_order(monkeypatch, mode, alp
     (6, [0, 2], ("mov", "cmp")),
     (7, [0, 2], ("mov", "cbz")),
     (8, [0, 2], ("mov", "add")),
+    (9, [-1], ("mov",)),
+    (9, [1], ("mov",)),
     (10, [0, 2], ("mov", "mov")),
     (12, [0, 1, 2, 4], ("cset", "sturb", "and", "cbnz")),
 ])
 def test_native_scan_denies_invalid_record_before_header_load(monkeypatch, mode, ids, names):
     model = _RawModel(ids, _headers(names))
     model.bind(monkeypatch)
-    assert typed._native_next_peephole_candidate(model.ids, model.headers, 0, mode) == -1
+    if mode == 9:
+        assert typed._native_next_scratch_move(model.ids, model.headers, 0) == -1
+    else:
+        assert typed._native_next_peephole_candidate(model.ids, model.headers, 0, mode) == -1
 
 
 @pytest.mark.parametrize("field,value", [("_closed", True), ("_address", 0), ("_capacity", 0), ("_length", -1)])
@@ -237,6 +245,7 @@ def test_native_sparse_gate_requires_exact_private_validated_state():
                 assert typed._native_sparse_window_ready(p, 10, 0)
                 assert not typed._native_sparse_window_ready(p, 1, -1)
                 assert not typed._native_sparse_window_ready(p, 9, 0)
+                assert typed._native_sparse_window_ready(p, 9, -1)
                 p.window_mask = None
                 assert not typed._native_sparse_window_ready(p, 1, 0)
                 p.window_mask = mask
@@ -297,7 +306,7 @@ def _native_raw_helper_source():
     lines = source.splitlines()
     body = []
     for node in ast.parse(source).body:
-        take = isinstance(node, ast.FunctionDef) and node.name in ("_native_next_peephole_candidate", "_native_next_peephole_label")
+        take = isinstance(node, ast.FunctionDef) and node.name in ("_native_next_peephole_candidate", "_native_next_peephole_label", "_native_next_scratch_move")
         if isinstance(node, ast.Assign):
             take = any(isinstance(t, ast.Name) and t.id.startswith("_NATIVE_")
                        for t in node.targets)
@@ -395,6 +404,10 @@ def main() -> int:
         if _native_next_peephole_candidate(ids, headers, 0, 10) != 23:
             print(26)
             return 26
+        if (_native_next_scratch_move(ids, headers, 0) != 13
+                or _native_next_scratch_move(ids, headers, 24) != 24
+                or _native_next_scratch_move(ids, headers, 25) != 25):
+            return 29
         # Grow both actual raw owners. Scanner must reacquire addresses.
         i: int = 0
         while i < 1024:
@@ -646,5 +659,85 @@ def test_public_identity_retains_inventory_and_mutable_label_callback(monkeypatc
         with pytest.raises(AttributeError, match="startswith"):
             typed.drop_dead_cset_branch_stores(f, s, span)
         assert len(calls) > 1
+    finally:
+        f.close()
+
+
+@pytest.mark.parametrize("deny", ("none", "after_candidate", "mask_revoke"))
+@pytest.mark.parametrize("gap", (False, True))
+def test_native_mode9_bulk_skip_preserves_previous_selected_output(monkeypatch, deny, gap):
+    I, R, N = oracle.I, oracle.R, oracle.N
+    # First record is a mov with no preceding output. Later chained mov
+    # candidates inspect the previous selected output, not the preceding
+    # source ID. A gap event prevents the original rewrite.
+    items = [I("mov", R("x19"), R("x9")), I("nop"), "L_begin:",
+             I("movz", R("x9"), N(7)), I("mov", R("x10"), R("x9")),
+             I("mov", R("x19"), R("x10")), I("ret")]
+    if gap:
+        items.insert(4, "")
+    items += [I("nop"), I("movz", R("x9"), N(8)), I("mov", R("x19"), R("x9"))]
+    exact_scan = typed._native_next_scratch_move
+    outputs = []
+    calls = []
+    for sparse in (False, True):
+        f, s, span, _ = oracle._fixture(items, owned=True)
+        try:
+            s.require_complete(f.records, len(f.symbol_names))
+            mask = NecessaryWindowMask()
+            mask.finish_initial()
+            if sparse and deny == "mask_revoke":
+                original_note = mask.note_edit
+                def revoke(start, end):
+                    original_note(start, end)
+                    mask.revoke()
+                monkeypatch.setattr(mask, "note_edit", revoke)
+            monkeypatch.setattr(typed, "_native_sparse_window_ready", lambda p, mode, retained: sparse)
+            def scan(ids, headers, start):
+                calls.append(start)
+                if deny == "after_candidate" and len(calls) == 3:
+                    return -1
+                model = _RawModel(ids._values, headers._values)
+                model.bind(monkeypatch)
+                return exact_scan(model.ids, model.headers, start)
+            monkeypatch.setattr(typed, "_native_next_scratch_move", scan)
+            original = oracle._ids(f, span)
+            result = typed._run(f, s, span, 9, window_mask=mask)
+            assert oracle._ids(f, span) == original
+            s.require_complete(f.records, len(f.symbol_names))
+            selected = oracle._ids(f, result)
+            assert len(selected) < len(original)
+            if sparse and deny == "mask_revoke":
+                assert not mask.valid
+            outputs.append((selected, list(f.records._values),
+                            list(s.headers._values), list(s.tokens._values), list(f.symbol_names)))
+        finally:
+            f.close()
+    assert calls and calls[0] == 0
+    if deny == "after_candidate":
+        assert len(calls) == 3
+    assert outputs[0] == outputs[1]
+
+
+def test_public_mode9_keeps_dense_callback_observation(monkeypatch):
+    I, R, N = oracle.I, oracle.R, oracle.N
+    items = [I("nop"), I("movz", R("x9"), N(7)),
+             I("mov", R("x19"), R("x9")), I("ret")]
+    f, s, span, _ = oracle._fixture(items, owned=True)
+    try:
+        s.require_complete(f.records, len(f.symbol_names))
+        calls = []
+        move = typed._Pass.move
+        def observed(self, rid):
+            calls.append(rid)
+            return move(self, rid)
+        def deny(*args):
+            raise AssertionError("public route must not use private scanner")
+        monkeypatch.setattr(typed._Pass, "move", observed)
+        monkeypatch.setattr(typed, "_native_next_scratch_move", deny)
+        original = oracle._ids(f, span)
+        result = typed.fold_scratch_def_into_move(f, s, span)
+        assert oracle._ids(f, span) == original
+        assert len(oracle._ids(f, result)) < len(original)
+        assert calls == original
     finally:
         f.close()
