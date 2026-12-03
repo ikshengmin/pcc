@@ -1365,8 +1365,8 @@ class LiteralLoweringMixin:
         words.append(self._static_descriptor_word(header, word_cache))
         if header == 2:
             pairs = expr.pairs
-            if not pairs:
-                return False
+            # A zero-count dictionary is an ordinary fresh mutable value;
+            # the descriptor walker uses the same allocation as literal {}.
             words.append(self._static_descriptor_word((len(pairs) << 1) | 1, word_cache))
             for key_expr, value_expr in pairs:
                 if isinstance(key_expr, Name) and key_expr.ident == "**":

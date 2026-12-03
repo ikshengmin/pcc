@@ -210,3 +210,234 @@ def test_large_descriptor_numeric_memo_stops_admitting_at_bound(monkeypatch):
     assert list(map(str, words[2:])) == [
         "inttoptr (i64 " + str((i << 1) | 1) + " to ptr)" for i in items
     ]
+
+
+def test_empty_dict_descriptor_real_goto_and_rejected_side_effects():
+    import ast
+    from pathlib import Path
+    from pcc.frontends.python.codegen.layer1 import L1CodeGen
+    from pcc.frontends.python.py_lift import parse_and_lift
+
+    path = Path(__file__).resolve().parents[2] / "pcc/frontends/c/parse/c_parsetab.py"
+    original = path.read_text()
+    stmt = next(row for row in ast.parse(original).body
+                if isinstance(row, ast.AnnAssign) and row.target.id == "GOTO")
+    literal = ast.get_source_segment(original, stmt.value)
+    host, expr = _descriptor_host(literal)
+    words = host._static_aggregate_words(expr)
+    # Real table, not a synthetic replacement of its empty rows.
+    pairs = len(stmt.value.keys) + sum(len(row.keys) for row in stmt.value.values)
+    empty = sum(not row.keys for row in stmt.value.values)
+    assert empty > 0
+    assert len(words) == 2 * (1 + len(stmt.value.values)) + 2 * pairs - len(stmt.value.values)
+    rendered = list(map(str, words))
+    assert sum(a == "inttoptr (i64 2 to ptr)" and b == "inttoptr (i64 1 to ptr)"
+               for a, b in zip(rendered, rendered[1:])) == empty
+    module = parse_and_lift("table = " + literal + "\n", "table.py", "table")
+    ir = str(L1CodeGen(module, ir_scaffold_mode="on").generate(module))
+    calls = [line for line in ir.splitlines() if "call " in line]
+    assert sum("@py_static_aggregate_build(" in line for line in calls) == 1
+    assert not any("@py_dict_set(" in line for line in calls)
+
+    host, expr = _descriptor_host('{"early": {}, "bad": make(), "late": 42}')
+    assert host._static_aggregate_words(expr) is None
+    assert list(host._str_obj_pool) == ["early", "bad"]
+    # Top-level {} is still the normal small literal (two words are below
+    # the static aggregate admission threshold); only nested empties benefit.
+    host, expr = _descriptor_host("{}")
+    assert len(host._static_aggregate_words(expr)) == 2
+    module = parse_and_lift("table = {}\n", "table.py", "table")
+    ir = str(L1CodeGen(module, ir_scaffold_mode="on").generate(module))
+    assert any("call " in line and "@py_dict_new_presized(i64 0)" in line for line in ir.splitlines())
+    assert not any("call " in line and "@py_static_aggregate_build(" in line for line in ir.splitlines())
+
+
+EMPTY_ROWS_PROGRAM = """
+def tables():
+    return {"first": {}, "second": {}, "inside": ({"deep": {}}, {})}
+
+def main():
+    left = tables()
+    right = tables()
+    print(left["first"] is left["second"], left["first"] is right["first"])
+    print(left["inside"][0]["deep"] is left["inside"][1])
+    left["first"]["x"] = 42
+    left["inside"][0]["deep"]["y"] = 9
+    print(left["first"]["x"], len(left["second"]), len(right["first"]))
+    print(left["inside"][0]["deep"]["y"], len(left["inside"][1]), len(right["inside"][0]["deep"]))
+    events = []
+    def dynamic():
+        events.append(1)
+        return {}
+    try:
+        mixed = {"empty": {}, "dynamic": dynamic(), "error": 1 // 0}
+    except ZeroDivisionError:
+        print(events)
+
+main()
+"""
+
+
+def test_static_nested_empty_dicts_native_matches_reference(
+    tmp_path, monkeypatch, pcc_runtime_archive, python_program_compiler,
+):
+    monkeypatch.setenv("PCC_STATIC_AGGREGATE", "1")
+    source = tmp_path / "empty_rows.py"
+    source.write_text(EMPTY_ROWS_PROGRAM)
+    expected = subprocess.run([sys.executable, str(source)], capture_output=True,
+                              text=True, timeout=10)
+    assert expected.returncode == 0, expected.stderr
+    binary = tmp_path / "empty_rows"
+    python_program_compiler(str(source), str(binary), backend="self",
+                            runtime_archive=str(pcc_runtime_archive))
+    actual = subprocess.run([str(binary)], capture_output=True, text=True, timeout=10)
+    assert (actual.returncode, actual.stdout, actual.stderr) == (0, expected.stdout, "")
+
+
+def test_static_aggregate_runtime_empty_dict_capacity_identity_and_failure_cleanup():
+    """Execute the actual descriptor walker and partial-parent cleanup with
+    a small owning-reference model; no native runtime or allocator is substituted
+    in the separate native differential test."""
+    import ast
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[2] / "pcc/runtime/py/py_dict.py"
+    names = {"_static_agg_header_kind", "_static_agg_element", "_static_agg_dict",
+             "_static_agg_sequence", "_static_agg_at"}
+
+    class Model:
+        def __init__(self, fail=0):
+            self.fail = fail
+            self.allocations = 0
+            self.handles, self.refs, self.capacity, self.slots = {}, {}, {}, {}
+            self.next_slot = 100000
+            self.pending = object()
+            self.saved_pending = self.pending
+            self.ns = {
+                "ptr_to_int": int, "untag_int": lambda value: value >> 1,
+                "load_ptr": self.load, "load_i64": self.load,
+                "store_ptr": self.store, "store_i64": self.store,
+                "stack_alloc": self.stack, "null": lambda: None,
+                "ptr_is_null": lambda value: int(value is None),
+                "py_dict_new": lambda: self.allocate({}, 8),
+                "py_dict_new_presized": self.presized,
+                "py_tuple_new": lambda count: self.allocate([None] * count, count),
+                "py_list_new": lambda count: self.allocate([], count),
+                "py_dict_set": self.set, "py_tuple_set_item": self.set,
+                "py_list_append": self.append, "py_decref": self.drop,
+                "global_load_ptr": lambda name: name,
+            }
+            module = ast.parse(path.read_text())
+            tree = ast.Module(body=[node for node in module.body
+                                   if isinstance(node, ast.FunctionDef) and node.name in names],
+                              type_ignores=[])
+            exec(compile(tree, str(path), "exec"), self.ns)
+
+        def stack(self, size):
+            self.next_slot += size + 16
+            return self.next_slot
+
+        def load(self, ptr, off):
+            return ptr[off // 8] if isinstance(ptr, list) else self.slots[ptr + off]
+
+        def store(self, ptr, off, value):
+            self.slots[ptr + off] = value
+
+        def allocate(self, value, capacity):
+            self.allocations += 1
+            if self.allocations == self.fail:
+                return None
+            handle = 64 * self.allocations
+            self.handles[handle] = value
+            self.refs[handle] = 1
+            self.capacity[handle] = capacity
+            return handle
+
+        def presized(self, count):
+            assert count == 0
+            return self.allocate({}, 4)
+
+        def retain(self, value):
+            if value in self.refs:
+                self.refs[value] += 1
+
+        def set(self, parent, key, value):
+            self.retain(value)
+            self.handles[parent][key] = value
+
+        def append(self, parent, value):
+            self.retain(value)
+            self.handles[parent].append(value)
+
+        def drop(self, value):
+            if value not in self.refs:
+                return
+            self.refs[value] -= 1
+            if self.refs[value] != 0:
+                return
+            del self.refs[value]
+            contents = self.handles.pop(value)
+            self.capacity.pop(value)
+            for child in contents.values() if isinstance(contents, dict) else contents:
+                self.drop(child)
+
+        def build(self, desc):
+            slot = self.stack(8)
+            self.store(slot, 0, 0)
+            result = self.ns["_static_agg_at"](desc, slot)
+            assert self.pending is self.saved_pending
+            return result
+
+    # Outer dict two key/value pairs; two empty dicts use separate capacity-4
+    # owners, never a shared singleton. A second build has distinct children.
+    desc = [2, 5, 3, 2, 1, 5, 2, 1]
+    model = Model()
+    left = model.build(desc)
+    right = model.build(desc)
+    handles = [model.handles[root][key] for root in (left, right) for key in (3, 5)]
+    assert len(set(handles)) == 4
+    assert all(model.capacity[handle] == 4 for handle in handles)
+    model.set(handles[0], 7, 85)
+    assert model.handles[handles[0]] == {7: 85}
+    assert all(model.handles[handle] == {} for handle in handles[1:])
+    model.drop(left); model.drop(right)
+    assert model.refs == model.handles == {}
+
+    # Outer dict, tuple, and list each contain the first initialized empty
+    # dict before the second nested allocation fails. Every prior owner is
+    # released; the inherited pending-error identity is untouched.
+    for words in (desc, [4, 5, 2, 1, 2, 1], [6, 5, 2, 1, 2, 1]):
+        for failure in (1, 2, 3):
+            model = Model(fail=failure)
+            assert model.build(words) is None
+            assert model.refs == model.handles == {}
+
+    # The generated LR table itself has hundreds of independent empty rows.
+    # Walk its exact original AST constants with the same runtime descriptor
+    # grammar, using distinct synthetic immortal addresses for string leaves.
+    # path = root/pcc/runtime/py/py_dict.py, parents[2] = pcc
+    original = path.parents[2] / "frontends/c/parse/c_parsetab.py"
+    table = ast.parse(original.read_text())
+    goto = next(ast.literal_eval(row.value) for row in table.body
+                if isinstance(row, ast.AnnAssign) and row.target.id == "GOTO")
+    intern = {}
+    def word(value):
+        if type(value) is int:
+            return (value << 1) | 1
+        assert type(value) is str
+        return intern.setdefault(value, 10_000_000 + 64 * len(intern))
+
+    words = [2, (len(goto) << 1) | 1]
+    for state, row in goto.items():
+        words.extend([word(state), 2, (len(row) << 1) | 1])
+        for name, target in row.items():
+            words.extend([word(name), word(target)])
+    model = Model()
+    root = model.build(words)
+    empty = [model.handles[root][word(state)] for state, row in goto.items() if not row]
+    assert len(empty) > 100 and len(set(empty)) == len(empty)
+    assert all(model.capacity[handle] == 4 for handle in empty)
+    model.set(empty[0], word("new"), word(42))
+    assert all(model.handles[handle] == {} for handle in empty[1:])
+    model.drop(root)
+    assert model.refs == model.handles == {}

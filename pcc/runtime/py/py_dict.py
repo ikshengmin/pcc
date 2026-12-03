@@ -1304,6 +1304,10 @@ def _static_agg_element(desc, cursor, owned_slot):
 
 
 def _static_agg_dict(desc, cursor, count: int):
+    # Keep empty literal allocation identical to the ordinary lowering.
+    # No immutable/singleton shortcut: each entry remains independently mutable.
+    if count == 0:
+        return py_dict_new_presized(0)
     dict_slot = stack_alloc(8)
     owned_slot = stack_alloc(8)
     d = py_dict_new()
@@ -1316,6 +1320,9 @@ def _static_agg_dict(desc, cursor, count: int):
         value = _static_agg_element(desc, cursor, owned_slot)
         value_owned: int = load_i64(owned_slot, 0)
         if ptr_is_null(value) != 0:
+            # Discard the partial parent; nested owners already stored in it
+            # retire through its ordinary destruction path.
+            py_decref(load_ptr(dict_slot, 0))
             return null()
         # The nested build above may have allocated and moved the container.
         d = load_ptr(dict_slot, 0)
@@ -1342,6 +1349,7 @@ def _static_agg_sequence(desc, cursor, count: int, is_tuple: int):
         value = _static_agg_element(desc, cursor, owned_slot)
         value_owned: int = load_i64(owned_slot, 0)
         if ptr_is_null(value) != 0:
+            py_decref(load_ptr(seq_slot, 0))
             return null()
         seq = load_ptr(seq_slot, 0)
         if is_tuple != 0:
