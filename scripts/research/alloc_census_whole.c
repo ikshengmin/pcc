@@ -29,7 +29,7 @@ static unsigned char names[NAME_CAP];
 static snapshot whole_snapshot;
 #define SITE_CAP 8192u
 typedef struct tuple_site {uint64_t pc,success,failure,sum_n,bytes,n2;} tuple_site;
-static tuple_site sites[SITE_CAP];
+static tuple_site sites[SITE_CAP],owned_root_sites[SITE_CAP];
 typedef struct string_site {uint64_t pc,success,bytes;} string_site;
 static string_site string_sites[2*SITE_CAP];
 static uint64_t tuple_arity_success[66],tuple_arity_failure[66];
@@ -154,22 +154,24 @@ static int validrow(const row *r) {
     return r->failure<=r->attempt && r->success==r->attempt-r->failure && r->successful_bytes<=r->requested;
 }
 /* Count canonical py_tuple_new only. Shared-managed tag7 remains residual. */
-void pcc_perf_tuple_note(int64_t pc,int64_t n,int32_t success) {
+static void tuple_note(tuple_site *table,int64_t pc,int64_t n,int32_t success,int canonical) {
     if(!enter())return;
     if(!active()){leave();return;}
-    if(pc<=0||n<0||n>134217728||(success!=0&&success!=1)){bad(E_RECEIPT);leave();return;}
+    if(pc<=0||n<0||n>134217728||(!canonical&&n==0)||(success!=0&&success!=1)){bad(E_RECEIPT);leave();return;}
     uint64_t key=(uint64_t)pc;uint32_t start=(uint32_t)(key>>4)&(SITE_CAP-1);tuple_site*site=0;
     for(uint32_t step=0;step<SITE_CAP;step++) {
-        uint32_t i=(start+step)&(SITE_CAP-1);uint64_t old=__atomic_load_n(&sites[i].pc,__ATOMIC_ACQUIRE);
-        if(!old&&__atomic_compare_exchange_n(&sites[i].pc,&old,key,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)){site=&sites[i];break;}
-        if(old==key){site=&sites[i];break;}
+        uint32_t i=(start+step)&(SITE_CAP-1);uint64_t old=__atomic_load_n(&table[i].pc,__ATOMIC_ACQUIRE);
+        if(!old&&__atomic_compare_exchange_n(&table[i].pc,&old,key,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)){site=&table[i];break;}
+        if(old==key){site=&table[i];break;}
     }
     if(!site){bad(E_CAPACITY);leave();return;}
     uint64_t bucket=(uint64_t)n;if(bucket>64)bucket=65;
-    if(success){(void)add(&site->success,1);(void)add(&site->sum_n,(uint64_t)n);(void)add(&site->bytes,24+8*(uint64_t)n);if(n==2)(void)add(&site->n2,1);(void)add(&tuple_arity_success[bucket],1);}
-    else{(void)add(&site->failure,1);(void)add(&tuple_arity_failure[bucket],1);}
+    if(success){(void)add(&site->success,1);(void)add(&site->sum_n,(uint64_t)n);(void)add(&site->bytes,24+8*(uint64_t)n);if(n==2)(void)add(&site->n2,1);if(canonical)(void)add(&tuple_arity_success[bucket],1);}
+    else{(void)add(&site->failure,1);if(canonical)(void)add(&tuple_arity_failure[bucket],1);}
     leave();
 }
+void pcc_perf_tuple_note(int64_t pc,int64_t n,int32_t success){tuple_note(sites,pc,n,success,1);}
+void pcc_perf_tuple_owned_root_note(int64_t pc,int64_t n,int32_t success){tuple_note(owned_root_sites,pc,n,success,0);}
 /* Both planes count only successful allocated strings: ordinary allocation
  * origin, and canonical py_str_new return PC. No heap or managed callbacks. */
 void pcc_perf_string_note(int32_t kind,int64_t pc,int64_t size) {
@@ -269,3 +271,6 @@ const void*pcc_perf_alloc_routes(void){return pcc_perf_alloc_whole_view()?route_
 const void*pcc_perf_alloc_route_failures(void){return pcc_perf_alloc_whole_view()?route_fail:0;}
 const void*pcc_perf_alloc_route_subbins(void){return pcc_perf_alloc_whole_view()?route_sub:0;}
 uint64_t pcc_perf_alloc_route_size(void){return sizeof(route_rows)+sizeof(route_fail)+sizeof(route_sub);}
+
+const void*pcc_perf_tuple_owned_root_sites(void){return pcc_perf_alloc_whole_view()?owned_root_sites:0;}
+uint64_t pcc_perf_tuple_owned_root_sites_size(void){return sizeof(owned_root_sites);}

@@ -179,24 +179,25 @@ def test_route_plane_rejects_wrong_census_totals_and_extent():
 
 def _synthetic_route_export(version):
     import struct
-    h=[decode.MAGIC,version,1,decode.SNAP,decode.DENSE*8,0,decode.SITE*48,decode.ARITY,1,96,0,0,0,0,decode.STRING_BYTES if version>=2 else 0,decode.ROUTE_BYTES if version==3 else 0]
+    h=[decode.MAGIC,version,1,decode.SNAP,decode.DENSE*8,0,decode.SITE*48,decode.ARITY,1,96,0,0,0,0,decode.STRING_BYTES if version>=2 else 0,decode.ROUTE_BYTES+(decode.OWNED_ROOT_BYTES if version==4 else 0) if version>=3 else 0]
     snap=bytearray(decode.SNAP)
     struct.pack_into('<5Q',snap,32+9*40,1,96,1,96,0)
-    route=bytearray(decode.ROUTE_BYTES if version==3 else 0)
+    route=bytearray(h[15])
     if route:
         struct.pack_into('<4Q',route,5*32,1,96,128,160)
         struct.pack_into('<2Q',route,2016,1,96)
     return struct.pack('<16Q',*h)+bytes(snap)+bytes(2*decode.DENSE*8+decode.SITE*48+2*decode.ARITY*8+h[14])+bytes(route)+struct.pack('<Q',decode.TERM)
 
 
-@pytest.mark.parametrize('version',(1,2,3))
+@pytest.mark.parametrize('version',(1,2,3,4))
 def test_route_export_preserves_v1_v2_compatibility(monkeypatch,version):
     data=_synthetic_route_export(version)
     monkeypatch.setattr(decode,'read',lambda *args:data)
-    monkeypatch.setattr(decode,'map_sites',lambda *args:([],{'image_sha256':'synthetic'},[[],[]]))
+    monkeypatch.setattr(decode,'map_sites',lambda *args:([],{'image_sha256':'synthetic'},[[],[]],[]))
     result=decode.parse('a','b','c')
     assert result['total_success']==1 and result['total_bytes']==96
-    assert ('allocator_routes' in result)==(version==3)
+    assert ('allocator_routes' in result)==(version>=3)
+    assert ('owned_root_tuple_parents' in result)==(version==4)
     assert ('string_origins' in result)==(version>=2)
 
 
@@ -209,3 +210,75 @@ def test_v3_route_export_rejects_bad_envelope(monkeypatch,corruption):
     elif corruption=='wrong_terminal':data[-1]^=1
     monkeypatch.setattr(decode,'read',lambda *args:bytes(data))
     with pytest.raises(ValueError):decode.parse('a','b','c')
+
+def test_owned_root_parent_overlay_only_counts_real_allocations():
+    import ast
+    raw=(ROOT/'pcc/runtime/py/py_tuple.py').read_text()
+    edited=ast.parse(sources.edit_tuple(raw))
+    fn=next(n for n in edited.body if isinstance(n,ast.FunctionDef) and n.name=='py_tuple_from_owned_roots')
+    capture=next(i for i,n in enumerate(fn.body) if isinstance(n,ast.AnnAssign) and ast.unparse(n.target)=='parent_pc')
+    allocation=next(i for i,n in enumerate(fn.body) if isinstance(n,ast.Expr) and 'py_tuple_new(count)' in ast.unparse(n))
+    failure=fn.body[allocation+1]
+    success=fn.body[allocation+2]
+    assert capture<allocation and isinstance(failure,ast.If)
+    assert ast.unparse(failure.body[0])=='pcc_perf_tuple_owned_root_note(parent_pc, count, 0)'
+    assert ast.unparse(success)=='pcc_perf_tuple_owned_root_note(parent_pc, count, 1)'
+
+
+def test_owned_root_parent_map_reconciles_exact_nested_subset(monkeypatch):
+    import struct
+    raw=bytearray(_synthetic_route_export(4))
+    # Independent canonical and parent rows; both mapped to exact code owners below.
+    h=list(struct.unpack_from('<16Q',raw))
+    h[8:14]=[1,40,1,40,0,0]
+    struct.pack_into('<16Q',raw,0,*h)
+    dense=128+32
+    struct.pack_into('<5Q',raw,dense+9*40,0,0,0,0,0)
+    struct.pack_into('<5Q',raw,dense+7*40,1,40,1,40,0)
+    canonical=128+decode.SNAP+2*decode.DENSE*8
+    struct.pack_into('<6Q',raw,canonical,1024,1,0,2,40,1)
+    struct.pack_into('<Q',raw,canonical+decode.SITE*48+2*8,1)
+    route=len(raw)-8-decode.OWNED_ROOT_BYTES-decode.ROUTE_BYTES
+    raw[route:route+decode.ROUTE_BYTES]=bytes(decode.ROUTE_BYTES)
+    struct.pack_into('<4Q',raw,route+2*32,1,40,48,80)
+    parent=len(raw)-8-decode.OWNED_ROOT_BYTES
+    struct.pack_into('<6Q',raw,parent,2048,1,0,2,40,1)
+    def mapped(_image,_map,sites,strings,parents):
+        assert sites==[(1024,1,0,2,40,1)] and parents==[(2048,1,0,2,40,1)]
+        def row(pc,caller):return dict(return_pc=pc,caller=caller,success=1,failure=0,sum_arity=2,requested_bytes=40,arity2=1)
+        return [row(1024,'py_tuple_from_owned_roots')],{'image_sha256':'synthetic'},[[],[]],[row(2048,'generated')]
+    monkeypatch.setattr(decode,'read',lambda *args:bytes(raw))
+    monkeypatch.setattr(decode,'map_sites',mapped)
+    report=decode.parse('a','b','c')
+    assert report['canonical_tuple_success']==report['owned_root_tuple_parents']['success']==1
+    assert report['owned_root_tuple_parents']['requested_bytes']==40
+    def wrong(*args):
+        rows,head,strings,parents=mapped(*args)
+        rows[0]['caller']='UNKNOWN'
+        return rows,head,strings,parents
+    monkeypatch.setattr(decode,'map_sites',wrong)
+    with pytest.raises(ValueError,match='parent/direct reconciliation'):decode.parse('a','b','c')
+
+def test_owned_root_parent_requires_exact_direct_target_and_owner(tmp_path):
+    import json,struct
+    image=bytearray(64)
+    # Synthetic owned-link function map; no machine execution. Two direct calls,
+    # canonical constructor from the wrapper and wrapper from user code.
+    image[4:9]=b'\xe8'+struct.pack('<i',48-(4+5))
+    image[20:25]=b'\xe8'+struct.pack('<i',0-(20+5))
+    rows=[dict(name='py_tuple_from_owned_roots',start=0x1000,end=0x1010,file_offset=0),
+          dict(name='generated',start=0x1010,end=0x1020,file_offset=16),
+          dict(name='py_tuple_new',start=0x1030,end=0x1040,file_offset=48)]
+    ip=tmp_path/'image';mp=tmp_path/'map';ip.write_bytes(image)
+    def write_map():
+        head=dict(schema='pcc.owned-elf-function-map.v1',image_sha256=hashlib.sha256(image).hexdigest(),image_bytes=len(image),function_count=len(rows))
+        mp.write_text('\n'.join(json.dumps(x) for x in [head]+rows)+'\n')
+    write_map()
+    sites=[(0x1009,1,0,2,40,1)];parents=[(0x1019,1,0,2,40,1)]
+    canonical,head,strings,owned=decode.map_sites(ip,mp,sites,None,parents)
+    assert canonical[0]['caller']=='py_tuple_from_owned_roots'
+    assert owned[0]['caller']=='generated'
+    # Valid map identity but a different call target must not be misattributed.
+    image[21:25]=struct.pack('<i',48-(20+5));ip.write_bytes(image);write_map()
+    canonical,head,strings,owned=decode.map_sites(ip,mp,sites,None,parents)
+    assert owned[0]['caller']=='UNKNOWN'

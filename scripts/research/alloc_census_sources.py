@@ -48,11 +48,17 @@ def edit_class(s):
 def edit_tuple(s):
     s=exact(s,'from pcc.unsafe import (\n    cstr,','from pcc.unsafe import (\n    frame_address,\n    cstr,')
     marker='@c_abi_export("py_tuple_new")'
-    s=exact(s,marker,'pcc_perf_tuple_note = extern("pcc_perf_tuple_note", (c_int64, c_int64, c_int32), c_void)\n\n\n'+marker)
+    s=exact(s,marker,'pcc_perf_tuple_note = extern("pcc_perf_tuple_note", (c_int64, c_int64, c_int32), c_void)\npcc_perf_tuple_owned_root_note = extern("pcc_perf_tuple_owned_root_note", (c_int64, c_int64, c_int32), c_void)\n\n\n'+marker)
     a='    bytes_total: int = PYTUPLEOBJECT_SIZE + n * 8';s=exact(s,a,'    caller_pc: i64 = i64(load_i64(frame_address(), 8))\n'+a)
     a='    if ptr_is_null(t):\n        if py_err_occurred() == 0:\n            py_raise_owned(py_exc_new(19, cstr("tuple: out of memory")))';s=exact(s,a,'    if ptr_is_null(t):\n        pcc_perf_tuple_note(caller_pc, n, 0)\n        if py_err_occurred() == 0:\n            py_raise_owned(py_exc_new(19, cstr("tuple: out of memory")))')
     a='        memset(items_ptr, 0, n * 8)\n    return t';s=exact(s,a,'        memset(items_ptr, 0, n * 8)\n    pcc_perf_tuple_note(caller_pc, n, 1)\n    return t')
-    return s
+    def owned_root(f):
+        anchor='    store_ptr(output, 0, py_tuple_new(count))'
+        f=exact(f,anchor,'    parent_pc: i64 = i64(load_i64(frame_address(), 8))\n'+anchor)
+        anchor='    if ptr_is_null(load_ptr(output, 0)) != 0:\n        return _tuple_owned_construction_failed(output)'
+        f=exact(f,anchor,'    if ptr_is_null(load_ptr(output, 0)) != 0:\n        pcc_perf_tuple_owned_root_note(parent_pc, count, 0)\n        return _tuple_owned_construction_failed(output)\n    pcc_perf_tuple_owned_root_note(parent_pc, count, 1)')
+        return f
+    return edit_fn(s,'py_tuple_from_owned_roots',owned_root)
 
 def edit_string(s):
     s=exact(s,'from pcc.extern import extern, c_abi_export, c_int32, c_int64, c_ptr','from pcc.extern import extern, c_abi_export, c_int32, c_int64, c_ptr, c_void')

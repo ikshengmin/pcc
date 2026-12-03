@@ -24,6 +24,8 @@ typedef struct alloc_pair {uint64_t count,requested;} alloc_pair;
 #define ROUTE_BYTES 2160u
 extern const void*pcc_perf_alloc_routes(void),*pcc_perf_alloc_route_failures(void),*pcc_perf_alloc_route_subbins(void);
 extern uint64_t pcc_perf_alloc_route_size(void);
+extern const void*pcc_perf_tuple_owned_root_sites(void);
+extern uint64_t pcc_perf_tuple_owned_root_sites_size(void);
 static int admitted(void){const char*m=pcc_platform_getenv("PCC_PERF_ALLOC_WHOLE_FD");const char*expected="91:class_gen";if(!m)return 0;for(uint32_t i=0;i<13;i++)if(m[i]!=expected[i])return 0;return 1;}
 static int ready(void){return __atomic_load_n(&pcc_world_init_state_py,__ATOMIC_ACQUIRE)==2&&__atomic_load_n(&pcc_thread_stop_requested,__ATOMIC_ACQUIRE)==0&&__atomic_load_n(&pcc_thread_world_stop_py,__ATOMIC_ACQUIRE)==0&&pcc_thread_registered()==1&&pcc_thread_is_running()==1&&pcc_thread_no_park_depth()==0&&pcc_thread_live_count()==1;}
 static int plus(uint64_t*a,uint64_t b){if(b>LIMIT||*a>LIMIT-b)return 0;*a+=b;return 1;}
@@ -96,9 +98,19 @@ void pcc_perf_alloc_whole_finish(void){
     const alloc_pair*route_fail=(const alloc_pair*)pcc_perf_alloc_route_failures();
     const alloc_pair*route_sub=(const alloc_pair*)pcc_perf_alloc_route_subbins();
     if(pcc_perf_alloc_route_size()!=ROUTE_BYTES||!valid_routes(routes,route_fail,route_sub,success,bytes))return;
-    /* V3 adds physical allocator-return routes and class128 request subbins. */
-    uint64_t h[16]={UINT64_C(0x314c4f48454c4f57),3,1,sizeof(snapshot),DENSE*8u,names_n,SITE_CAP*sizeof(tuple_site),66,success,bytes,canonical,canonical_bytes,s->dense[7].success-canonical,s->dense[7].successful_bytes-canonical_bytes,2*SITE_CAP*sizeof(string_site),ROUTE_BYTES};
-    if(!write_all(h,sizeof(h))||!write_all(s,sizeof(snapshot))||!write_all(off,DENSE*8u)||!write_all(len,DENSE*8u)||!write_all(names,names_n)||!write_all(sites,SITE_CAP*sizeof(tuple_site))||!write_all(arity,66*8u)||!write_all(arity_fail,66*8u)||!write_all(string_sites,2*SITE_CAP*sizeof(string_site))||!write_all(routes,56*sizeof(alloc_route_row))||!write_all(route_fail,14*sizeof(alloc_pair))||!write_all(route_sub,9*sizeof(alloc_pair)))return;
+    const tuple_site*parents=(const tuple_site*)pcc_perf_tuple_owned_root_sites();
+    if(!parents||pcc_perf_tuple_owned_root_sites_size()!=SITE_CAP*sizeof(tuple_site))return;
+    uint64_t parent_n=0,parent_bytes=0;
+    for(uint32_t i=0;i<SITE_CAP;i++){
+        const tuple_site*t=&parents[i];
+        if(!t->pc){if(t->success||t->failure||t->sum_n||t->bytes||t->n2)return;continue;}
+        if(!t->success||t->failure||t->sum_n<t->success||t->n2>t->success||t->success>LIMIT/24||t->sum_n>LIMIT/8||t->success*24>LIMIT-t->sum_n*8||t->bytes!=t->success*24+t->sum_n*8)return;
+        if(!plus(&parent_n,t->success)||!plus(&parent_bytes,t->bytes))return;
+    }
+    if(parent_n>canonical||parent_bytes>canonical_bytes)return;
+    /* V4 adds a disjoint parent-callsite plane for owned-root tuple construction. */
+    uint64_t h[16]={UINT64_C(0x314c4f48454c4f57),4,1,sizeof(snapshot),DENSE*8u,names_n,SITE_CAP*sizeof(tuple_site),66,success,bytes,canonical,canonical_bytes,s->dense[7].success-canonical,s->dense[7].successful_bytes-canonical_bytes,2*SITE_CAP*sizeof(string_site),ROUTE_BYTES+SITE_CAP*sizeof(tuple_site)};
+    if(!write_all(h,sizeof(h))||!write_all(s,sizeof(snapshot))||!write_all(off,DENSE*8u)||!write_all(len,DENSE*8u)||!write_all(names,names_n)||!write_all(sites,SITE_CAP*sizeof(tuple_site))||!write_all(arity,66*8u)||!write_all(arity_fail,66*8u)||!write_all(string_sites,2*SITE_CAP*sizeof(string_site))||!write_all(routes,56*sizeof(alloc_route_row))||!write_all(route_fail,14*sizeof(alloc_pair))||!write_all(route_sub,9*sizeof(alloc_pair))||!write_all(parents,SITE_CAP*sizeof(tuple_site)))return;
     if(pcc_perf_alloc_error()||!ready()||pcc_gc_metric_allocation_count()!=metric)return;
     uint64_t terminal=UINT64_C(0x3154454c504d4f43);(void)write_all(&terminal,sizeof(terminal));
 }
