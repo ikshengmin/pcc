@@ -1169,3 +1169,63 @@ def test_owned_dyn_trait_shared_reference_and_method_abi(source):
 def test_owned_dyn_trait_keeps_object_safety_and_loan_gates(source,message):
     with pytest.raises(RustError,match=message):
         compile_source(source)
+
+
+
+@pytest.mark.parametrize("source", [
+    "struct S;fn f()->&'static S{&S}",
+    "struct S;fn f()->&'static S{&(S{})}",
+    "struct S;impl S{fn get(&self)->i64{42}}fn f()->i64{(&S).get()}",
+    "struct S;trait T{fn get(&self)->i64;}impl T for S{fn get(&self)->i64{42}}fn f()->&'static dyn T{let t:&dyn T=&S;t}",
+])
+def test_owned_unit_promotion_static_reference(source):
+    result = compile_source(source)
+    assert '@__pcc_rust_promoted_unit_0 = private constant i8 0' in result.ir_text
+    assert result.emit_object().startswith(b'\x7fELF')
+
+
+def test_owned_unit_promotion_distinct_sites_real_readonly_addresses():
+    from pcc.backend.elf_x86_64 import parse_relocatable
+    source = "struct S;fn f()->&'static S{&S}fn g()->&'static S{&S}"
+    result = compile_source(source)
+    image = parse_relocatable(result.emit_object())
+    sites = [(index,symbol) for index,symbol in enumerate(image.symbols)
+             if '__pcc_rust_promoted_unit_' in symbol.name]
+    assert len(sites) == 2
+    # Site-local real readonly storage, not null, stack, or fake reference bits.
+    assert len({(sym.section_index,sym.value) for _,sym in sites}) == 2
+    for _,sym in sites:
+        assert sym.binding == 0 and sym.size == 1 and sym.section_index > 0
+        section = image.sections[sym.section_index-1]
+        assert section.name == '.rodata' and not section.flags & 1
+        assert sym.value < len(section.data)
+    references = {rel.symbol_index for section in image.sections for rel in section.relocations}
+    assert all(index in references for index,_ in sites)
+
+
+def test_owned_unit_promotion_real_envgetter_dyn_input_link():
+    from pcc.driver.cli_rust_program import link_rust_program
+    source = (
+        "struct StdEnvGetter;trait EnvGetter{fn get(&self,name:&'static str)->i64;}"
+        "impl EnvGetter for StdEnvGetter{fn get(&self,name:&'static str)->i64{42}}"
+        "fn lookup(x:&dyn EnvGetter)->i64{x.get(\"PATH\")}"
+        "fn main(){let answer=lookup(&StdEnvGetter);println!(\"{answer}\");}")
+    x64 = compile_source(source)
+    assert '@__pcc_rust_promoted_unit_0 = private constant i8 0' in x64.ir_text
+    assert 'call i64 (ptr, { ptr, i64 }) %' in x64.ir_text
+    assert link_rust_program(x64, 'x86_64-unknown-linux-gnu').startswith(b'\x7fELF')
+    arm = compile_source(source,target_triple='arm64-apple-darwin')
+    assert arm.emit_object().startswith(b'\xcf\xfa\xed\xfe')
+
+
+@pytest.mark.parametrize("source,message", [
+    ("struct S;fn f()->&'static S{let s=S;&s}", "cannot return a reference"),
+    ("struct S;fn f()->&'static mut S{&mut S}", "borrowing of temporaries"),
+    ("struct S;fn make()->S{S}fn f()->&'static S{&make()}", "borrowing of temporaries"),
+    ("struct S{x:i64}fn f()->&'static S{&S{x:1}}", "borrowing of temporaries"),
+    ("struct S;fn f()->&S{&S}", "missing lifetime specifier"),
+    ("struct S;fn f(){let r=&S;let m=&mut *r;}", "cannot borrow an immutable place"),
+])
+def test_owned_unit_promotion_does_not_extend_local_or_mutable_temporaries(source,message):
+    with pytest.raises(RustError,match=message):
+        compile_source(source)

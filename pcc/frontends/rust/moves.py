@@ -326,6 +326,9 @@ class MoveChecker:
     def reference_value(self, expr, state):
         """What a value with regions holds: read from a place, forwarded or built."""
         kind = expr.kind
+        if kind == "promoted_unit_borrow":
+            from .regions import STATIC
+            return frozenset({(("origin", STATIC), None)})
         if kind in {"group", "unsafe", "reference_coerce"}:
             child = expr.children[0]
             if kind == "reference_coerce":
@@ -758,7 +761,8 @@ class MoveChecker:
         if kind == "panic":
             self.expression(children[0], state)
             return None  # diverges
-        if kind in {"integer", "bool", "character", "unit", "variant", "const", "static", "string"}:
+        if kind in {"integer", "bool", "character", "unit", "variant", "const", "static", "string",
+                    "promoted_unit_borrow"}:
             return state
         if kind == "borrow":
             from .semantics import TWO_PHASE

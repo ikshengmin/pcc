@@ -1141,6 +1141,20 @@ class Checker:
             # owned by the move checker (moves.py); escapes need regions.
             referent = self.expression(children[0], place_context=True)
             if self.place(children[0]) is None:
+                literal = children[0]
+                while literal.kind == "group":
+                    literal = literal.children[0]
+                record = self.records.get(referent)
+                # Only a no-field nominal literal, with no evaluation effects,
+                # destructor or interior mutability in our owned unit model.
+                # This is shared rvalue static promotion, never stack extension.
+                if (not expr.value and record is not None and record.unit_struct
+                        and literal.kind == "construct" and not literal.children):
+                    expr.kind, expr.binding, expr.value, expr.children = "promoted_unit_borrow", referent, None, []
+                    ty = SharedReference(referent, False, "'static")
+                    self.valid_type(ty, expr.token)
+                    expr.ty = ty
+                    return ty
                 raise expr.token.error("shared borrowing of temporaries requires lifetime extension, which is not implemented")
             if expr.value and not self.mutable_place(children[0]):
                 raise expr.token.error("cannot borrow an immutable place as mutable")

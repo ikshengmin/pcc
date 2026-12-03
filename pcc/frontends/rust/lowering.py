@@ -433,6 +433,21 @@ class Lowerer:
             return None
         if kind == "phantom_data":
             return ir.Constant(self.type(expr.ty), None)
+        if kind == "promoted_unit_borrow":
+            # A reference to a ZST needs a non-null aligned address, and
+            # a promoted literal lives for the entire program. One readonly
+            # byte per promotion site provides real storage without turning
+            # the nominal zero-sized value into an ordinary one-byte value.
+            serial = self.__dict__.setdefault("promoted_unit_sites", {})
+            key = id(expr)
+            if key not in serial:
+                storage = ir.GlobalVariable(self.module, ir.IntType(8),
+                    name=f"__pcc_rust_promoted_unit_{len(serial)}")
+                storage.linkage = "private"
+                storage.global_constant = True
+                storage.initializer = ir.Constant(ir.IntType(8), 0)
+                serial[key] = storage
+            return self.builder.bitcast(serial[key], self.type(expr.ty))
         if kind == "name":
             if expr.ty == "()":
                 return None
