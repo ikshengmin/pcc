@@ -28,7 +28,7 @@ not rebuilding all of CPython.
 | `pathlib` | skeleton | PurePath, Path |
 | `ntpath` | finite port | lexical Windows path operations used by cross-platform build tools |
 | `msvcrt` | platform boundary | compile-owned Windows import; non-Windows import parity and unowned CRT operations fail closed |
-| `unicodedata` | finite port | East-Asian-width classes used by Meson terminal formatting |
+| `unicodedata` | finite port | Complete Unicode 17.0.0 general categories; bounded East-Asian-width used by Meson terminal formatting |
 | `xml.etree.ElementTree` | finite port | bounded element construction, parsing, XPath subset, and deterministic XML output |
 | `hashlib` | stub | binds OpenSSL via extern |
 | `time` | stub | binds libc via extern (time, monotonic, sleep) |
