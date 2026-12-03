@@ -5,6 +5,7 @@ import re
 from dataclasses import dataclass
 
 from .syntax import ConstItem, Enumeration, Expr, Function, Record, RustError, StaticItem, Token
+from .standard_enums import STANDARD_ENUM_TYPES
 from .types import (
     CORE_PHANTOM_DATA, INTEGER_TYPES, RUST_CHAR, RUST_U8, STATIC_STR, STR_POINTEE, FixedArrayType, SharedReference, TupleType, TypeApplication, TypeParameter, integer_bits,
     is_borrowed_str, is_static_str,
@@ -301,6 +302,8 @@ class Checker:
         if (self.module_resolution is not None and token.text != 'self'
                 and self.module_resolution.phantom_value(token.text, self.current_module, token)):
             raise token.error("PhantomData unit-struct patterns and shadowing bindings are not implemented")
+        if self.standard_variant_named(token.text, token) is not None:
+            raise token.error("binding cannot shadow a standard enum variant; refutable patterns are not supported here")
         item = self.constant_named(token.text, token)
         if isinstance(item, StaticItem):
             raise token.error(f'let bindings cannot shadow statics: {token.text!r} (rustc E0530)')
@@ -346,6 +349,8 @@ class Checker:
         pending = [pattern]
         while pending:
             item = pending.pop()
+            if (item.kind in {"binding","at"} and self.standard_variant_named(item.token.text, item.token) is not None):
+                raise item.token.error("refutable standard enum variant in let binding pattern")
             if item.kind not in IRREFUTABLE_PATTERNS:
                 raise item.token.error("let patterns other than tuple, reference, binding and wildcard patterns "
                                        "require irrefutability checking, which is not implemented")
@@ -420,13 +425,48 @@ class Checker:
         from .call_inference import partial
         from .derives import implements
         ty = partial(ty)
-        if (isinstance(ty, TypeApplication) and ty.name != CORE_PHANTOM_DATA
+        from .standard_enums import STANDARD_ENUM_IDS
+        if (isinstance(ty, TypeApplication) and ty.name not in STANDARD_ENUM_IDS and ty.name != CORE_PHANTOM_DATA
                 or isinstance(ty, (InferredInteger, InferredType))):
             return False
         base = ty
         if (base, "clone") in self.methods.declarations or self.traits.candidates(ty, "clone"):
             return False
         return implements(self, ty, "Clone")
+
+    def standard_variant_named(self, name, token):
+        if name == 'self':
+            return None
+        if self.module_resolution is not None:
+            return self.module_resolution.standard_variant(name, self.current_module, token)
+        if (name in self.names or name in self.const_names
+                or isinstance(self.generics.definitions.get(name), Record) and
+                self.generics.definitions[name].tuple_fields):
+            return None
+        from .standard_enums import STANDARD_ENUM_VARIANTS
+        return STANDARD_ENUM_VARIANTS.get(name) if self.standard_markers.policy.standard_prelude_path is not None else None
+
+    def construct_standard_variant(self, expr, variant, arguments, children, *, call):
+        raw = variant.owner.identity if arguments is None else TypeApplication(variant.owner.identity, arguments)
+        ty = self.generics.enum_constructor_type(raw, expr.token)
+        self.valid_type(ty, expr.token)
+        fields = self.generics.specialized_payload(ty, variant.name)
+        if fields is None:
+            if call:
+                raise expr.token.error("unit enum variant does not take constructor arguments")
+            if children:
+                raise expr.token.error("unit enum variant has no fields")
+            expr.kind, expr.value, expr.binding = "variant", self.generics.definitions[variant.owner.identity].discriminants[variant.name], variant.name
+        else:
+            if not call:
+                raise expr.token.error("payload variant requires constructor arguments")
+            if len(children) != len(fields):
+                raise expr.token.error("enum constructor argument count mismatch")
+            for child, field_ty in zip(children, fields):
+                unify(field_ty, self.expression(child), child.token)
+            expr.kind, expr.value, expr.binding, expr.children = "enum_construct", variant.name, None, children
+        expr.ty = ty
+        return ty
 
     def phantom_constructor(self, path, token, arguments=None):
         if self.module_resolution is None:
@@ -580,7 +620,9 @@ class Checker:
         if isinstance(ty, TypeParameter):
             return self.standard_markers.copy_parameter(ty)
         if isinstance(ty, TypeApplication):
-            return ty.name == CORE_PHANTOM_DATA
+            from .standard_enums import STANDARD_ENUM_IDS
+            return (ty.name == CORE_PHANTOM_DATA or
+                    ty.name in STANDARD_ENUM_IDS and all(self.copy_type(item) for item in ty.arguments))
         if isinstance(ty, SharedReference):
             return not ty.mutable
         if isinstance(ty, FixedArrayType):
@@ -1016,7 +1058,7 @@ class Checker:
             ty = STATIC_STR
         elif kind == "variant":
             enum_name, variant = expr.value
-            if isinstance(enum_name, TypeApplication) or enum_name in self.generics.definitions or enum_name == "Self" or self.module_resolution is not None:
+            if isinstance(enum_name, TypeApplication) or enum_name in self.generics.definitions or enum_name in STANDARD_ENUM_TYPES or enum_name == "Self" or self.module_resolution is not None:
                 enum_name = self.generics.enum_constructor_type(enum_name, expr.token)
                 self.valid_type(enum_name, expr.token)
             enum = self.generics.definitions.get(
@@ -1176,6 +1218,10 @@ class Checker:
             path = expr.value
             name = path.name if isinstance(path, TypeApplication) else str(path)
             binding = self.local(str(path), expr.token)
+            variant = self.standard_variant_named(name, expr.token) if binding is None else None
+            if variant is not None:
+                return self.construct_standard_variant(expr, variant,
+                    path.arguments if isinstance(path, TypeApplication) else None, [], call=False)
             phantom_ty = (self.phantom_constructor(name, expr.token, path.arguments if isinstance(path, TypeApplication) else None)
                           if binding is None else None)
             const = self.constant_named(str(path), expr.token) if binding is None and phantom_ty is None else None
@@ -1210,6 +1256,13 @@ class Checker:
             callee = children[0]
             while callee.kind == "group":
                 callee = callee.children[0]
+            if callee.kind == "name":
+                path = callee.value
+                name = path.name if isinstance(path, TypeApplication) else str(path)
+                variant = self.standard_variant_named(name, callee.token) if self.local(name, callee.token) is None else None
+                if variant is not None:
+                    return self.construct_standard_variant(expr, variant,
+                        path.arguments if isinstance(path, TypeApplication) else None, children[1:], call=True)
             fn = None
             fixed_arguments = ()
             pinned_method = self.function_generics.replay_bound_call(expr, callee.token)
@@ -1279,7 +1332,7 @@ class Checker:
                 if explicit_arguments is not None:
                     raise callee.token.error("type arguments on enum constructor segments are not implemented; supply them on the enum owner")
                 enum_name, variant = callee.value
-                if isinstance(enum_name, TypeApplication) or enum_name in self.generics.definitions or enum_name == "Self" or self.module_resolution is not None:
+                if isinstance(enum_name, TypeApplication) or enum_name in self.generics.definitions or enum_name in STANDARD_ENUM_TYPES or enum_name == "Self" or self.module_resolution is not None:
                     enum_name = self.generics.enum_constructor_type(enum_name, callee.token)
                     self.valid_type(enum_name, callee.token)
                 enum = self.generics.definitions.get(

@@ -800,3 +800,123 @@ def test_owned_phantom_data_exact_size_alignment_and_distinct_identity():
         assert (layout.slot_size,layout.align) == expected
     with pytest.raises(RustError,match="type mismatch"):
         compile_source("use core::marker::PhantomData; fn f(p:PhantomData<u32>)->PhantomData<u64>{p}")
+
+
+
+@pytest.mark.parametrize("source", [
+    "fn f(a:i64)->Option<i64>{Some(a)} fn g()->i64{match f(42){Some(x)=>x,None=>0}}",
+    "fn f()->Option<i64>{None} fn g()->i64{match f(){None=>42,Some(x)=>x}}",
+    "fn f(a:i64)->Result<i64,u8>{Ok(a)} fn g()->i64{match f(42){Ok(x)=>x,Err(_)=>0}}",
+    "fn f()->Result<i64,u8>{Err(7u8)} fn g()->i64{match f(){Ok(x)=>x,Err(_)=>42}}",
+    "fn f()->Option<i64>{Option::Some(42)} fn g()->i64{match f(){Option::Some(x)=>x,Option::None=>0}}",
+    "fn f()->Result<i64,u8>{Result::<i64,u8>::Ok(42)} fn g()->i64{match f(){Result::Ok(x)=>x,Result::Err(_)=>0}}",
+    "fn f()->Option<i64>{Some::<i64>(42)} fn g()->i64{match f(){Some(x)=>x,None=>0}}",
+    "fn f()->Option<i64>{None::<i64>} fn g()->i64{match f(){None=>42,Some(_)=>0}}",
+    "#![no_std] use core::option::Option as O; use core::option::Option::{Some as S,None as N}; fn f()->O<i64>{S(42)} fn g()->i64{match f(){S(x)=>x,N=>0}}",
+    "use std::result::Result as R; use std::result::Result::{Ok as Yes,Err as No}; fn f()->R<i64,u8>{Yes(42)} fn g()->i64{match f(){Yes(x)=>x,No(_)=>0}}",
+    "fn f()->core::option::Option<i64>{core::option::Option::Some(42)} fn g()->i64{match f(){Some(x)=>x,None=>0}}",
+    "use core::option as o; fn f()->o::Option<i64>{o::Option::Some(42)} fn g()->i64{match f(){Some(x)=>x,None=>0}}",
+    "fn f(x:Option<Result<i64,u8>>)->i64{match x{Some(Ok(v))=>v,Some(Err(_))|None=>0}}",
+    "fn f(x:Option<i64>)->i64{if let Some(v)=x{v}else{0}}",
+    "fn f(x:Option<i64>)->i64{if let None=x{42}else{0}}",
+    "use core::option::Option::None as Some; fn f()->i64{match Some::<i64>{Some=>42,_=>0}}",
+    "fn f(mut x:Option<i64>)->i64{let mut total=0;while let Some(v)=x{total=total+v;x=None;}total}",
+    "fn f()->Result<(),i32>{Ok(())} fn g()->i32{match f(){Ok(())=>42,Err(e)=>e}}",
+    "fn f()->i32{match Some(42){Some(v)=>v,None=>0}}",
+])
+def test_owned_standard_enum_construction_and_pattern(source):
+    result=compile_source(source)
+    assert result.emit_object().startswith(b'\x7fELF')
+
+
+def test_owned_standard_enum_copy_and_noncopy_moves():
+    result=compile_source("""
+      struct Data{x:i64}
+      fn duplicate<T:Copy>(p:Option<T>)->(Option<T>,Option<T>){(p,p)}
+      fn f()->i64{let x=Some(42i64);let a=x;let b=x;let c=duplicate(x);match b{Some(v)=>v,None=>0}}
+      fn g()->Option<Data>{Some(Data{x:42})}
+    """)
+    assert result.emit_object().startswith(b'\x7fELF')
+    with pytest.raises(RustError,match="moved"):
+        compile_source("struct Data{x:i64} fn f(){let a=Some(Data{x:1});let b=a;let c=a;}")
+
+
+def test_owned_standard_enum_aliases_share_core_not_std_identity():
+    from pcc.frontends.rust.standard_enums import OPTION
+    resolver = ModuleNamespaces(graph("use core::option::Option as A; use std::option::Option as B;"))
+    token=resolver.crate.root.body.uses[0].token
+    a=resolver.resolve("A","type",resolver.root,token)
+    b=resolver.resolve("B","type",resolver.root,token)
+    assert a is b and a.syntax.identity==OPTION.identity
+
+
+def test_owned_standard_enum_local_names_win_separately():
+    assert compile_source("""
+      struct Option<T>{value:T}
+      fn Some(x:i64)->i64{x+1}
+      fn f()->i64{let x=Option::<i64>{value:Some(41)};x.value}
+    """).emit_object().startswith(b'\x7fELF')
+    assert compile_source("""
+      mod shadow{pub fn Some(x:i64)->i64{x+1}}
+      use shadow::Some;
+      fn f()->i64{Some(41)}
+    """).emit_object().startswith(b'\x7fELF')
+
+
+@pytest.mark.parametrize("source,message", [
+    ("fn f()->Option<i64>{Some(42u64)}","type mismatch"),
+    ("fn f()->Result<i64,u8>{None}","type mismatch"),
+    ("fn f()->Option<i64>{None()}","unit enum variant"),
+    ("fn f()->Option<i64>{Some()}","argument count"),
+    ("fn f(){let p=None;}","cannot infer"),
+    ("fn f(x:Option<i64>)->i64{match x{Some(v)=>v}}","non-exhaustive"),
+    ("fn f(x:i64)->i64{match x{Some(v)=>v,_=>0}}","does not match the scrutinee"),
+    ("fn f(x:i64)->i64{match x{None=>0,_=>1}}","does not match the scrutinee"),
+    ("fn f(x:Option<i64>){let None=x;}","refutable"),
+    ("fn f(x:Option<i64>){let mut None=x;}","refutable"),
+    ("fn f(x:Option<&i64>){}","reference"),
+    ("fn f<T:?Sized>(x:Option<T>){}","Sized"),
+    ("struct Option<T>{x:T} fn f()->Option<i64>{Some(42)}","type mismatch"),
+    ("fn f()->i32{None::<i32> as i32}","enum with payload fields"),
+    ("#![no_implicit_prelude] fn f()->Option<i64>{None}","unsupported semantic crate attribute"),
+    ("#![no_std] use std::option::Option;","unknown"),
+    ("use core::option::IntoIter;","unsupported owned core enum module member"),
+    ("impl<T> Option<T>{fn fake(){}}","local nominal"),
+])
+def test_owned_standard_enum_fail_closed(source,message):
+    with pytest.raises(RustError,match=message):
+        compile_source(source)
+
+
+def test_owned_standard_enum_edition_and_private_layout():
+    for edition in (2015,2018,2021,2024):
+        result=compile_source("fn f()->Option<i64>{Some(42)}",edition=edition)
+        assert result.emit_object().startswith(b'\x7fELF')
+    arm=compile_source("#![no_std] use core::result::Result; fn f()->Result<i64,u8>{Ok(42)}",
+                       edition=2015,target_triple="aarch64-apple-darwin")
+    assert arm.emit_object().startswith(b'\xcf\xfa\xed\xfe')
+    # Internal typed tag/payload storage; do not claim rustc niche or foreign ABI.
+    assert "store i64 0" in arm.ir_text
+
+
+
+def test_owned_standard_enum_conditional_clone_and_nested_phantom():
+    result=compile_source("""
+      use core::marker::PhantomData;
+      #[derive(Clone)] struct Data{x:i64}
+      #[derive(Copy,Clone)] struct Wrapper{marker:Option<PhantomData<Data>>}
+      fn f()->i64{let a=Some(Data{x:42});let b=a.clone();match b{Some(v)=>v.x,None=>0}}
+      fn g()->Wrapper{let a=Wrapper{marker:Some(PhantomData)};let b=a;a}
+    """)
+    assert result.emit_object().startswith(b'\x7fELF')
+
+
+
+def test_owned_standard_enum_exact_canonical_variant_tags():
+    def emitted(source, tag):
+        ir=compile_source(source).ir_text
+        assert ("store i64 "+str(tag)+", ptr") in ir
+    emitted("fn f()->Option<i64>{None}",0)
+    emitted("fn f()->Option<i64>{Some(42)}",1)
+    emitted("fn f()->Result<i64,u8>{Ok(42)}",0)
+    emitted("fn f()->Result<i64,u8>{Err(7u8)}",1)

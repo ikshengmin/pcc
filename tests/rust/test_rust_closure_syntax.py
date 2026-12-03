@@ -8,9 +8,8 @@ https://doc.rust-lang.org/error_codes/E0658.html, E0531.html
 `Fn(A) -> R` sugar names a standard closure trait; a closure expression has a
 unique anonymous type implementing those traits from its captures; and an
 unqualified `Some(e)` pattern resolves through the value namespace to a prelude
-variant. No closure type, capture, Fn-family trait or core Option/Result model
-exists, so each is parsed with its source structure and then reported as an
-explicit semantic gap. The unchanged fallible-streaming-iterator crate uses all
+variant. Finite owned Option/Result constructors and patterns are implemented;
+closure types, captures and Fn-family trait obligations remain explicit gaps. The unchanged fallible-streaming-iterator crate uses all
 three before its next parser boundary.
 """
 from pathlib import Path
@@ -25,7 +24,7 @@ from tests.rust.certification_support import actual_check_prerequisite, certify_
 
 BOUND_GAP = 'standard Fn-family closure-trait obligations require closure traits, which are not implemented'
 CLOSURE_GAP = 'closure expressions require closure types, captures and Fn-family closure traits, which are not implemented'
-PRELUDE_GAP = 'prelude {} variant patterns require the core Option/Result model, which is not implemented'
+PRELUDE_GAP = 'standard enum variant pattern does not match the scrutinee type'
 UNQUALIFIED_GAP = 'unqualified tuple-struct/variant patterns require value-namespace pattern resolution'
 SUGAR_ONLY = 'parenthesized arguments are only Fn, FnMut and FnOnce trait sugar'
 
@@ -58,13 +57,15 @@ VALID = (
     ('fn-once-unit', 'pub fn f<F:FnOnce()>(f:F){}', BOUND_GAP),
     ('closure-argument', 'fn twice(x:u64)->u64{x*2}pub fn f()->u64{let g=|x:u64|twice(x);0}', CLOSURE_GAP),
     ('some-pattern', 'pub fn f(x:Option<u64>)->u64{match x{Some(v)=>v,None=>0}}',
-     "unsupported Rust type 'Option'|" + re.escape(PRELUDE_GAP.format('Option'))),
+     None),
+    ('result-pattern', 'pub fn f(x:Result<u64,u8>)->u64{match x{Ok(v)=>v,Err(_)=>0}}', None),
+    ('core-alias-pattern', '#![no_std] use core::option::Option as O; use core::option::Option::{None as N,Some as S};pub fn f(x:O<u64>)->u64{match x{N=>0,S(v)=>v}}', None),
     ('project-default-method-shape',
      'pub trait It{type Item;type Error;fn next(&mut self)->Result<Option<&Self::Item>,Self::Error>;'
      'fn all<F>(&mut self,mut f:F)->Result<bool,Self::Error> where Self:Sized,F:FnMut(&Self::Item)->bool'
      '{while let Some(e)=self.next()?{if !f(e){return Ok(false);}}Ok(true)}'
      'fn any<F>(&mut self,mut f:F)->Result<bool,Self::Error> where Self:Sized,F:FnMut(&Self::Item)->bool'
-     '{self.all(|e|!f(e)).map(|r|!r)}}', re.escape(BOUND_GAP) + "|unsupported Rust type"),
+     '{self.all(|e|!f(e)).map(|r|!r)}}', "reference returns and aggregate reference storage require lifetime analysis"),
 )
 # Invalid Rust. rustc 1.91.1 rejects each with the given code (parenthesized
 # arguments on a non-Fn-family trait are E0658 with E0107/E0220); so does PCC.
@@ -74,6 +75,10 @@ INVALID = (
     ('local-trait-named-fn', 'pub trait Fn{} pub fn f<T:Fn(u64)>(x:T){}', 'local trait', 'E0658'),
     ('unknown-unqualified-variant', 'pub enum E{A(u64)} pub fn f(e:E)->u64{match e{A(x)=>x}}',
      UNQUALIFIED_GAP, 'E0531'),
+    ('none-is-not-binding', 'pub fn f(x:u64)->u64{match x{None=>0,_=>1}}',
+     PRELUDE_GAP, 'E0308'),
+    ('none-let-is-refutable', 'pub fn f(x:Option<u64>){let None=x;}',
+     'binding cannot shadow a standard enum variant', 'E0005'),
 )
 
 
@@ -169,8 +174,8 @@ def test_unit_like_names_remain_binding_patterns():
     ('pub fn f<F:core::marker::Fn()>(f:F){}', 'standard marker path is unavailable'),
     ('pub fn f()->u64{let g=||1;0}', CLOSURE_GAP),
     ('pub enum E{A(u64)} pub fn f(e:E)->u64{match e{A(x)=>x}}', UNQUALIFIED_GAP),
-    ('pub enum E{A(u64)} pub fn f(e:E)->u64{match e{Some(x)=>x,_=>0}}', PRELUDE_GAP.format('Option')),
-    ('pub enum E{A(u64)} pub fn f(e:E)->u64{match e{Err(x)=>x,_=>0}}', PRELUDE_GAP.format('Result')),
+    ('pub enum E{A(u64)} pub fn f(e:E)->u64{match e{Some(x)=>x,_=>0}}', PRELUDE_GAP),
+    ('pub enum E{A(u64)} pub fn f(e:E)->u64{match e{Err(x)=>x,_=>0}}', PRELUDE_GAP),
 ], ids=['where', 'core-ops', 'std-ops', 'not-marker-module', 'closure', 'unqualified', 'some', 'err'])
 def test_closure_family_semantics_stay_explicit_gaps(source, message, monkeypatch):
     from pcc.frontends.rust.lowering import Lowerer
@@ -203,8 +208,11 @@ def test_original_project_lines_are_unchanged():
 def test_actual_rustc_accepts_closure_family_originals_with_explicit_owned_gap(tmp_path):
     for name, text, message in VALID:
         checked = certify_source(text, tmp_path / name)
-        with pytest.raises(RustError, match=message if '|' in message else re.escape(message)):
-            checked.compile_owned()
+        if message is None:
+            assert checked.compile_owned().emit_object().startswith(b'\x7fELF')
+        else:
+            with pytest.raises(RustError, match=message if '|' in message else re.escape(message)):
+                checked.compile_owned()
 
 
 @pytest.mark.integration

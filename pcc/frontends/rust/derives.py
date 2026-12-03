@@ -54,6 +54,13 @@ def implements(checker, ty, trait):
     from .types import CORE_PHANTOM_DATA, STATIC_STR, FixedArrayType, SharedReference, TupleType, TypeApplication
     if isinstance(ty, TypeApplication) and ty.name == CORE_PHANTOM_DATA:
         return trait in ('Copy', 'Clone')
+    from .standard_enums import STANDARD_ENUM_IDS
+    if isinstance(ty, TypeApplication) and ty.name in STANDARD_ENUM_IDS:
+        if trait == 'Copy':
+            return all(checker.copy_type(item) for item in ty.arguments)
+        if trait == 'Clone':
+            return all(checker.copy_type(item) or implements(checker, item, 'Clone') for item in ty.arguments)
+        return False
     if isinstance(ty, SharedReference):
         # `&T` is Copy and Clone; `&mut T` is neither (stage 6 reference fields).
         return trait in ('Copy', 'Clone') and not ty.mutable

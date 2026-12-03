@@ -28,8 +28,9 @@ class InherentMethods:
                 self.checker.current_module = implementation.module
             owner = implementation.owner
             name = owner.name if isinstance(owner, TypeApplication) else owner
+            from .standard_enums import STANDARD_ENUM_IDS
             definition = self.checker.generics.definitions.get(name)
-            if definition is None:
+            if definition is None or name in STANDARD_ENUM_IDS:
                 raise implementation.token.error('inherent impl requires a local nominal struct or enum')
             names = [p.text for p in implementation.type_parameters]
             if len(names) != len(set(names)):

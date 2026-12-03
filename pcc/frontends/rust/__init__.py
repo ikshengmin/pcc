@@ -161,6 +161,8 @@ def _module_relative_paths(tokens):
                 for token, following in zip(tokens, tokens[1:])) or
             any(first.text == 'core' and separator.text == '::' and member.text == 'cmp'
                 for first, separator, member in zip(tokens, tokens[1:], tokens[2:])) or
+            any(first.text in {'core', 'std'} and separator.text == '::' and member.text in {'option','result'}
+                for first, separator, member in zip(tokens, tokens[1:], tokens[2:])) or
             any(first.text == 'core' and sep1.text == '::' and module.text == 'marker'
                 and sep2.text == '::' and member.text == 'PhantomData'
                 for first, sep1, module, sep2, member in zip(tokens, tokens[1:], tokens[2:], tokens[3:], tokens[4:])))

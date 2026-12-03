@@ -14,8 +14,8 @@ them is an explicit error instead of a wrong "not defined".
 
 Both macros are evaluated at parse time and every expansion is recorded on
 the parser. `env!` yields a string literal expression (`&'static str`);
-`option_env!` yields `Option<&'static str>`, which stops at the explicit gap
-of the missing core Option model.
+`option_env!` yields `Option<&'static str>`; its hygienic canonical constructor
+expansion remains an explicit gap.
 """
 from __future__ import annotations
 
@@ -117,8 +117,8 @@ def expand_expression_macro(parser, token):
     if token.text == 'env':
         from .syntax import Expr
         return Expr('string', token, value)
-    raise token.error(f"option_env!({name!r}) yields Option<&'static str>; the core Option model and "
-                      'runtime string values are not implemented')
+    raise token.error(f"option_env!({name!r}) yields Option<&'static str>; the hygienic core Option macro constructor "
+                      'expansion is not implemented')
 
 
 def expand_matches(parser, token):

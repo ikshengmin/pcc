@@ -9,7 +9,7 @@ messages follow rustc; values follow the environment, and Cargo's crate
 environment is derived from manifests. Every expansion is recorded on the
 parser. `env!` yields a `&'static str` literal (executed natively in
 test_rust_static_str and for uv-version); `option_env!` stops at the
-explicit gap of the missing core Option model.
+explicit gap of hygienic core Option macro constructor expansion.
 """
 import os
 import shutil
@@ -61,7 +61,7 @@ def test_expansion_records_the_value_and_env_yields_a_string_literal(body, name,
     if name == 'env':
         assert message is None
     else:
-        assert 'the core Option model' in message
+        assert 'the hygienic core Option macro constructor expansion' in message
 
 
 REJECTED = (

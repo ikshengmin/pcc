@@ -74,7 +74,9 @@ def test_question_mark_stays_an_explicit_semantic_gap(name, text, message, code,
 def test_actual_rustc_accepts_question_mark_originals_with_explicit_owned_gap(tmp_path):
     for name, text in VALID:
         checked = certify_source(text, tmp_path / name)
-        with pytest.raises(RustError, match="unsupported Rust type 'Result'|unsupported Rust type 'Option'|" + re.escape(GAP)):
+        expected = ("reference returns and aggregate reference storage require lifetime analysis"
+                    if name == "default-method-shape" else GAP)
+        with pytest.raises(RustError, match=re.escape(expected)):
             checked.compile_owned()
 
 

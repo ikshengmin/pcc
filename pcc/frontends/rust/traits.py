@@ -149,7 +149,8 @@ class StaticTraits:
                 raise implementation.token.error('trait impls require a declared local trait; external traits/lang items are not implemented')
             owner = checker.generics.normalize_owner(implementation, implementation.token, {})
             base = owner.name if isinstance(owner, TypeApplication) else owner
-            if base not in checker.generics.definitions:
+            from .standard_enums import STANDARD_ENUM_IDS
+            if base not in checker.generics.definitions or base in STANDARD_ENUM_IDS:
                 raise implementation.token.error('trait impl requires a concrete local nominal struct or enum')
             checker.valid_type(owner, implementation.token)
             # Canonical owner arguments (including evaluated array lengths)

@@ -91,14 +91,32 @@ class GenericDeclarations:
         self.parameters = {}
         self.instances = InstanceRegistry()
 
+    def ensure_standard_enum(self, name):
+        from .standard_enums import STANDARD_ENUM_IDS, enum_declaration
+        if name in STANDARD_ENUM_IDS and name not in self.definitions:
+            declaration, parameters = enum_declaration(name)
+            self.definitions[name] = declaration
+            self.parameters[name] = parameters
+        return name
+
     def canonical_name(self, name, token, scope=None):
         scope = self.checker.type_scope if scope is None else scope
         if name in scope or name in PRIMITIVES or name in self.definitions or name == CORE_PHANTOM_DATA:
             return name
+        from .standard_enums import STANDARD_ENUM_IDS
+        if name in STANDARD_ENUM_IDS:
+            return self.ensure_standard_enum(name)
         if isinstance(name, str) and '::' in name and name.split('::', 1)[0] in scope:
             raise token.error('associated types on generic parameters are not implemented')
         resolution = self.checker.module_resolution
-        return resolution.type_name(name, self.checker.current_module, token) if resolution is not None else name
+        if resolution is not None:
+            return self.ensure_standard_enum(resolution.type_name(name, self.checker.current_module, token))
+        from .standard_enums import STANDARD_ENUM_TYPES
+        contract = STANDARD_ENUM_TYPES.get(name)
+        if (contract is not None and self.checker.standard_markers.policy.standard_prelude_path is not None
+                and not any(trait.token.text == name for trait in self.checker.traits.declarations)):
+            return self.ensure_standard_enum(contract.identity)
+        return name
 
     def unshadowed_primitive(self, spelling, token, scope=None, *, allow_module=False):
         """Ask the scoped namespace before choosing a built-in type."""
@@ -275,7 +293,9 @@ class GenericDeclarations:
         return self.normalize(owner, token, placeholder_context="enum constructor")
 
     def prepare(self):
-        for name, declaration in self.definitions.items():
+        # Standard enum declarations may be materialized when a source type
+        # first mentions them. Their canonical symbolic payloads are already checked.
+        for name, declaration in tuple(self.definitions.items()):
             if (declaration.lifetime_parameters and not self.checker.externally_checked
                     and (len(declaration.lifetime_parameters) != 1 or declaration.type_parameters)):
                 # One lifetime parameter is owned (stage 6, a value has one

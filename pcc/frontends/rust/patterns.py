@@ -57,8 +57,21 @@ def contains_binding(pattern):
     return pattern.kind in BINDING_KINDS or any(contains_binding(child) for child in pattern.children)
 
 
-# Standard prelude tuple variants (std::prelude::v1).
-PRELUDE_VARIANTS = {"Some": "Option", "Ok": "Result", "Err": "Result"}
+from .standard_enums import STANDARD_ENUM_IDS, STANDARD_ENUM_TYPES
+
+
+def resolve_unit_variants(checker, pattern):
+    # Resolve unit variants before checking bindings (including inside an
+    # or-pattern). Never reinterpret a local value-namespace declaration.
+    pending = [pattern]
+    while pending:
+        item = pending.pop()
+        if item.kind == "binding" and not item.value:
+            variant = checker.standard_variant_named(item.token.text, item.token)
+            if variant is not None and variant.payload is None:
+                item.kind, item.value = "variant", (variant.owner.identity, variant.name)
+        if pattern.kind == 'or':
+            pending.extend(item.children)
 
 
 def _partial(ty):
@@ -67,6 +80,7 @@ def _partial(ty):
 
 
 def check_pattern(checker, pattern, ty, *, allow_inferred=False):
+    resolve_unit_variants(checker, pattern)
     pattern.ty = ty
     if pattern.kind == "wildcard":
         return
@@ -120,14 +134,17 @@ def check_pattern(checker, pattern, ty, *, allow_inferred=False):
     elif pattern.kind in {"variant", "payload"}:
         name, variant = pattern.value
         if name is None:
-            if variant in PRELUDE_VARIANTS:
+            resolved = checker.standard_variant_named(variant, pattern.token)
+            if resolved is None:
                 raise pattern.token.error(
-                    f"prelude {PRELUDE_VARIANTS[variant]} variant patterns require the core "
-                    "Option/Result model, which is not implemented")
-            raise pattern.token.error(
-                "unqualified tuple-struct/variant patterns require value-namespace pattern "
-                "resolution, which is not implemented; qualify the enum variant")
-        if isinstance(name, TypeApplication) or name in checker.generics.definitions or name == "Self" or checker.module_resolution is not None:
+                    "unqualified tuple-struct/variant patterns require value-namespace pattern "
+                    "resolution, which is not implemented; qualify the enum variant")
+            name, variant = resolved.owner.identity, resolved.name
+        if name in STANDARD_ENUM_IDS:
+            expected = _partial(ty)
+            if not isinstance(expected, TypeApplication) or expected.name != name:
+                raise pattern.token.error("standard enum variant pattern does not match the scrutinee type")
+        if isinstance(name, TypeApplication) or name in checker.generics.definitions or name in STANDARD_ENUM_TYPES or name == "Self" or checker.module_resolution is not None:
             name = checker.generics.path_type(
                 name, pattern.token, expected=ty, allow_inferred=allow_inferred)
             checker.valid_type(name, pattern.token)

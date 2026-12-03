@@ -23,6 +23,8 @@ from .syntax import (
     Function, Module, ModuleBody, Record, RustError, StaticItem, Trait,
 )
 from .types import CORE_PHANTOM_DATA, TypeApplication
+from .standard_enums import (STANDARD_ENUM_MODULES, STANDARD_ENUM_TYPES, STANDARD_ENUM_VARIANTS,
+                             StandardEnumContract, StandardEnumVariant)
 from .visibility import scope_components, within
 
 
@@ -57,6 +59,54 @@ class OwnedCoreMarkerModule:
 
 class OwnedCorePhantomData:
     pass
+
+
+class OwnedCoreEnumModule:
+    def __init__(self, contract):
+        self.contract = contract
+
+
+def _enum_item(contract, components, namespace, name, syntax):
+    defining_crate = CrateId('core', contract.identity, 2021, contract.identity)
+    return ItemDeclaration(ItemId(ModuleId(defining_crate, components), namespace, name),
+                           True, syntax)
+
+
+_CORE_ENUM_MODULES = {
+    module: _enum_item(contract, (), 'type', module, OwnedCoreEnumModule(contract))
+    for module, contract in STANDARD_ENUM_MODULES.items()
+}
+_CORE_ENUM_TYPES = {
+    contract.name: _enum_item(contract, (module,), 'type', contract.name, contract)
+    for module, contract in STANDARD_ENUM_MODULES.items()
+}
+_CORE_ENUM_VARIANTS = {
+    name: _enum_item(variant.owner, (variant.owner.name.lower(),variant.owner.name),
+                     'value', name, variant)
+    for name, variant in STANDARD_ENUM_VARIANTS.items()
+}
+
+
+def _core_enum_variant(contract, parts, namespace, token, optional):
+    if len(parts) == 1:
+        variant = _CORE_ENUM_VARIANTS.get(parts[0])
+        if variant is not None and variant.syntax.owner == contract:
+            if namespace == 'value':
+                return variant
+            if optional:
+                return None
+    raise token.error('unknown member of owned core ' + contract.name + ' enum contract')
+
+
+def _core_enum_member(contract, parts, namespace, token, optional):
+    if parts == [contract.name]:
+        if namespace == 'type':
+            return _CORE_ENUM_TYPES[contract.name]
+        if optional:
+            return None
+    if len(parts) > 1 and parts[0] == contract.name:
+        return _core_enum_variant(contract, parts[1:], namespace, token, optional)
+    raise token.error('implicit library/prelude source dependency is unavailable; unsupported owned core enum module member')
 
 
 _CORE_CMP = ItemDeclaration(ItemId(ModuleId(_CORE_CMP_CRATE, ()), 'type', 'cmp'),
@@ -333,14 +383,17 @@ class ModuleNamespaces:
             space = namespace if index == len(parts) - 1 else 'type'
             implicit = index == 0 and space == 'type' and unqualified
             outer = self.extern_prelude.get(name) if implicit else None
-            owned_core_path = (implicit and name == 'core' and name in self.policy.implicit_extern_prelude
-                              and (self.policy.edition >= 2018 or
-                                   self.policy.implicit_library_import == 'core' and current == self.root)
-                              and parts[index + 1:index + 2] in (['cmp'], ['marker']))
+            core_module = parts[index + 1] if index + 1 < len(parts) else None
+            owned_core_path = (implicit and name in {'core', 'std'}
+                               and name in self.policy.implicit_extern_prelude
+                               and (self.policy.edition >= 2018 or
+                                    self.policy.implicit_library_import == name and current == self.root)
+                               and (core_module in STANDARD_ENUM_MODULES or
+                                    name == 'core' and core_module in {'cmp', 'marker'}))
             if (owned_core_path and _use_path and outer is None
                     and self._strong_binding(current, space, name) is None
                     and self.globs.weak(current, space, name)):
-                raise token.error("'core' is ambiguous between a glob import and an extern-prelude crate (rustc E0659)")
+                raise token.error(f"{name!r} is ambiguous between a glob import and an extern-prelude crate (rustc E0659)")
             if owned_core_path and self.globs.binding_targets and self.globs.entries.get(current):
                 # The builtin is not a complete extern crate. A provisional
                 # glob closure cannot establish absence of a local shadow.
@@ -359,15 +412,20 @@ class ModuleNamespaces:
                 if implicit and self.policy.edition == 2015 and name in self._source_libraries:
                     raise token.error('a supplied Rust 2015 extern crate requires an explicit declaration in scope')
                 if owned_core_path:
-                    is_cmp = parts[index + 1] == 'cmp'
+                    module_item = (_CORE_CMP if core_module == 'cmp' else
+                                   _CORE_MARKER if core_module == 'marker' else
+                                   _CORE_ENUM_MODULES[core_module])
                     if index + 2 == len(parts):
                         if namespace == 'type':
-                            return _CORE_CMP if is_cmp else _CORE_MARKER
+                            return module_item
                         if _optional_final:
                             return None
                         raise token.error('owned core module is not a value')
-                    member = _core_cmp_member if is_cmp else _core_marker_member
-                    return member(parts[index + 2:], namespace, token, _optional_final)
+                    members = parts[index + 2:]
+                    if core_module in STANDARD_ENUM_MODULES:
+                        return _core_enum_member(STANDARD_ENUM_MODULES[core_module], members, namespace, token, _optional_final)
+                    member = _core_cmp_member if core_module == 'cmp' else _core_marker_member
+                    return member(members, namespace, token, _optional_final)
                 if implicit and name in self.policy.implicit_extern_prelude:
                     raise token.error('implicit library/prelude source dependency is unavailable; external crate loading is not implemented')
                 if _optional_final and index == len(parts) - 1:
@@ -389,6 +447,10 @@ class ModuleNamespaces:
                 return _core_cmp_member(parts[index + 1:], namespace, token, _optional_final)
             elif isinstance(declaration.syntax, OwnedCoreMarkerModule):
                 return _core_marker_member(parts[index + 1:], namespace, token, _optional_final)
+            elif isinstance(declaration.syntax, OwnedCoreEnumModule):
+                return _core_enum_member(declaration.syntax.contract, parts[index + 1:], namespace, token, _optional_final)
+            elif isinstance(declaration.syntax, StandardEnumContract):
+                return _core_enum_variant(declaration.syntax, parts[index + 1:], namespace, token, _optional_final)
             elif isinstance(declaration.syntax, CompiledSourceLibrary):
                 return self._source_member(declaration.syntax, parts[index + 1:], namespace,
                                            requester, token, optional=_optional_final)
@@ -540,7 +602,12 @@ class ModuleResolution(ModuleNamespaces):
     def type_name(self, path, requester, token):
         if path in self.by_key:
             return path  # Already-resolved nominal type, not a lexical spelling.
-        declaration = self.resolve(path, 'type', requester, token)
+        prelude = STANDARD_ENUM_TYPES.get(path) if self.policy.standard_prelude_path is not None else None
+        declaration = self.resolve(path, 'type', requester, token, _optional_final=prelude is not None)
+        if declaration is None and prelude is not None:
+            return prelude.identity
+        if isinstance(declaration.syntax, StandardEnumContract):
+            return declaration.syntax.identity
         if isinstance(declaration.syntax, OwnedCorePhantomData):
             return CORE_PHANTOM_DATA
         if not isinstance(declaration.syntax, (Record, Enumeration)):
@@ -552,6 +619,14 @@ class ModuleResolution(ModuleNamespaces):
         if isinstance(declaration.syntax, (ConstItem, StaticItem)):
             raise token.error(f'expected function, found {"static" if isinstance(declaration.syntax, StaticItem) else "constant"} {path!r} (rustc E0618)')
         return declaration.syntax
+
+    def standard_variant(self, name, requester, token):
+        # This prelude is a fallback for value lookup, never for use targets.
+        # Explicit source declarations win in their own namespace.
+        declaration = self.resolve(name, 'value', requester, token, _optional_final=True)
+        if declaration is not None:
+            return declaration.syntax if isinstance(declaration.syntax, StandardEnumVariant) else None
+        return STANDARD_ENUM_VARIANTS.get(name) if self.policy.standard_prelude_path is not None else None
 
     def phantom_value(self, path, requester, token):
         declaration = self.resolve(path, 'value', requester, token, _optional_final=True)
@@ -569,7 +644,7 @@ class ModuleResolution(ModuleNamespaces):
         if path in {'crate', 'self'} or all(part == 'super' for part in path.split('::')):
             return True
         declaration = self.resolve(path, 'type', requester, token, _optional_final=True)
-        return declaration is not None and isinstance(declaration.syntax, (Module, CrateSelfAlias, CompiledSourceLibrary, OwnedCoreCmpModule, OwnedCoreMarkerModule))
+        return declaration is not None and isinstance(declaration.syntax, (Module, CrateSelfAlias, CompiledSourceLibrary, OwnedCoreCmpModule, OwnedCoreMarkerModule, OwnedCoreEnumModule))
 
     def associated_function(self, owner, name, requester, token):
         if isinstance(owner, TypeApplication):
@@ -589,8 +664,11 @@ class ModuleResolution(ModuleNamespaces):
             return None
         if owner in {'crate', 'self'} or all(p == 'super' for p in owner.split('::')):
             return self.function(owner + '::' + name, requester, token)
-        declaration = self.resolve(owner, 'type', requester, token)
-        if not isinstance(declaration.syntax, (Module, CrateSelfAlias, CompiledSourceLibrary, OwnedCoreCmpModule, OwnedCoreMarkerModule)):
+        prelude = STANDARD_ENUM_TYPES.get(owner) if self.policy.standard_prelude_path is not None else None
+        declaration = self.resolve(owner, 'type', requester, token, _optional_final=prelude is not None)
+        if declaration is None:
+            return None
+        if not isinstance(declaration.syntax, (Module, CrateSelfAlias, CompiledSourceLibrary, OwnedCoreCmpModule, OwnedCoreMarkerModule, OwnedCoreEnumModule)):
             return None
         return self.function(owner + '::' + name, requester, token)
 
