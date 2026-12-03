@@ -1785,6 +1785,9 @@ class MethodCallExpressionLoweringMixin:
                         # Every base is in the run-time MRO, which ends at
                         # object's namespace: CPython's lookup and errors.
                         return self._emit_dynamic_super_call(expr, attr.name, from_class, super_args)
+                    imported = self._cpython_import_super_initializer(expr, from_class, super_args)
+                    if imported is not None:
+                        return self._emit_expr(imported)
                 raise L1CodegenError(
                     "native super()." + attr.name
                     + " has no implemented initializer for this foreign base"
@@ -2579,6 +2582,53 @@ class MethodCallExpressionLoweringMixin:
                 return "BaseException"
             return None
         return None
+
+    def _cpython_import_super_initializer(self, expr, from_class, super_args):
+        """``Base.__init__(receiver, ...)`` for a CPython-backed imported base.
+
+        Native class creation leaves a base bound by a CPython-backed import
+        out of the native MRO; attribute lookups through ``self`` reach it by
+        CPython dispatch. With a single-inheritance chain that ends at such a
+        base, the next ``__init__`` in the MRO is the base's own, so the call
+        is the explicit ``Base.__init__(receiver, *args, **kwargs)`` and takes
+        the same CPython call path; strict no-libpython compilation turns that
+        function into its fail-closed stub. Any other unresolved base returns
+        None and stays an explicit error.
+        """
+        seen = set()
+        info = from_class
+        terminal = None
+        while info is not None and info.name not in seen:
+            seen.add(info.name)
+            names = self.class_lowering._class_declared_base_names(info)
+            if len(names) != 1:
+                return None
+            name = names[0]
+            parent = self.class_lowering.classes.get(self._resolve_class_alias(name))
+            if parent is None:
+                terminal = name
+                break
+            if "__init__" in parent.methods:
+                return None
+            info = parent
+        if terminal is None or terminal not in self._cpy_modules():
+            return None
+        if super_args:
+            receiver = super_args[1]
+        else:
+            receiver_param = self._super_receiver_param(from_class)
+            if receiver_param is None:
+                return None
+            receiver = Name(span=expr.span, ty=DynType(name="dyn"), ident=receiver_param.name)
+        method = Attr(span=expr.span, ty=DynType(name="dyn"),
+                      obj=Name(span=expr.span, ty=DynType(name="dyn"), ident=terminal), name="__init__")
+        order = expr.operand_order
+        if order:
+            order = (("arg", 0),) + tuple(
+                (kind, index + 1 if kind == "arg" else index) for kind, index in order
+            )
+        return Call(span=expr.span, ty=expr.ty, func=method, args=(receiver,) + tuple(expr.args),
+                    kwargs=expr.kwargs, operand_order=order)
 
     def _is_method_super_call(self, expr) -> bool:
         """Whether ``expr`` is ``super()`` or ``super(T, obj)`` in a method."""

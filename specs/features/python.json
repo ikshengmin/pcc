@@ -223,6 +223,30 @@
       "evidence": []
     },
     {
+      "id": "python.classes.cpython-import-super-init",
+      "title": "super().__init__ through a CPython-backed imported base",
+      "chapter_ids": [
+        "compound.class-definitions"
+      ],
+      "scope": "A class whose single-inheritance chain ends at a base bound by a CPython-backed import calls super().__init__(...) as Base.__init__(receiver, ...): native class creation leaves that base out of the native MRO, so the next __init__ is the base's own and the call takes the explicit call's CPython path. Strict no-libpython compilation turns the method into the same fail-closed stub, so a standalone pcc --python-library compile of a package module whose sibling import is unresolved now succeeds; the closed-world build binds the sibling's native class and runs its initializer. Several bases, owned runtime classes such as threading.Thread, and bases bound by assignment stay explicit errors. Host-pcc0 IR obligations, a standalone library compile and a closed-world native program matched with CPython are present; native-pcc1 acceptance is unrecorded.",
+      "implementation": {
+        "status": "supported",
+        "source_revision": "sha256:6ff5101f625d899c50ca8cc4071c453ffeb47b0a85bb55cb56dac19a55ffdeef",
+        "sources": [
+          {
+            "path": "pcc/frontends/python/codegen/method_call_expression_lowering.py",
+            "sha256": "864fa84ec8247185e31c50ea96ad2935ef8e02df8824500a9bd2f0198db34cf1"
+          }
+        ]
+      },
+      "acceptance": [],
+      "tests": [
+        "tests/python/test_cpython_import_super_init.py"
+      ],
+      "diagnostics": [],
+      "evidence": []
+    },
+    {
       "id": "python.dataclasses.eq-repr-hash-options",
       "title": "dataclass eq, repr and unsafe_hash options",
       "chapter_ids": [
