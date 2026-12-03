@@ -573,3 +573,51 @@ def test_nominal_final_fields_native_child_edges_survive_collection(tmp_path, mo
         "companion": identity,
     }, indent=2))
     assert (result.returncode, result.stdout, result.stderr) == (0,b"",b"")
+
+
+@pytest.mark.integration
+@pytest.mark.xdist_group(name="java-managed-reference")
+@pytest.mark.pcc_gate(probe=lambda: bool(os.environ.get("PCC_RUNTIME_ARCHIVE")) and
+                      (os.environ.get("PCC_CI_REQUIRE_JAVA_MANAGED_INPUT")=="1" or bool(os.environ.get("PCC_JAVA_MANAGED_OBJECT"))) and sys.platform=="linux"
+                      and platform.machine()=="x86_64")
+def test_mixed_managed_fields_native_slot_identity_and_root_cleanup(tmp_path, monkeypatch):
+    import resource
+    from pcc.driver.project import TranslationUnit
+    from pcc.frontends.c.evaluator.c_evaluator import CEvaluator
+    from scripts.ci_validation_java_managed import object_identity
+    from tests.owned_runtime_c_fixture import admitted_runtime
+    from tests.java.test_source_frontend import forbid_bytecode_or_external_owner
+    from tests.java.test_source_managed_reference_calls import MIXED_MANAGED_FIELDS
+
+    archive = admitted_runtime()
+    selected = Path(os.environ["PCC_JAVA_MANAGED_OBJECT"]).resolve(strict=True)
+    assert selected.name == "py_shared_managed.o"
+    identity = object_identity(ROOT, selected.parent)
+    payload = selected.read_bytes()
+    assert hashlib.sha256(payload).hexdigest() == identity["sha256"]
+    local = tmp_path / selected.name
+    local.write_bytes(payload)
+    with monkeypatch.context() as patch:
+        forbid_bytecode_or_external_owner(patch)
+        compilation = compile_source(MIXED_MANAGED_FIELDS, filename="Mixed.java", target=TARGET)
+        assert compilation.managed_runtime
+        adapter = tmp_path / "java-mixed-fields.o"
+        adapter.write_bytes(compilation.emit_object())
+        fixture = Path(__file__).with_name("fixtures") / "java_mixed_managed_fields.c"
+        evaluator = CEvaluator(backend="self", target_triple=TARGET)
+        units = evaluator.compile_translation_units(
+            [TranslationUnit(fixture.name, str(fixture), fixture.read_text())],
+            use_system_cpp=False, use_compile_cache=False,
+            cpp_args=["-DMIXED_RUN=" + compilation.entry_symbol,
+                      "-DMIXED_ROOT=" + method_symbol("Mixed", "root", "()LMixed;"),
+                      "-DMIXED_BASE=" + method_symbol("Mixed", "base", "()LMixed;"),
+                      "-DMIXED_FRESH=" + method_symbol("Mixed", "fresh", "(LMixed;)LMixed;")],
+            include_dirs=[str(ROOT/"pcc/runtime/include"), str(ROOT/"utils/fake_libc_include")])
+        executable = tmp_path / "observe-mixed-fields"
+        evaluator.emit_executable(units, str(executable), link_args=[str(adapter), str(local), str(archive)])
+    def limit():
+        resource.setrlimit(resource.RLIMIT_AS, (64*1024*1024,64*1024*1024))
+    result = subprocess.run([str(executable)], capture_output=True, timeout=8, preexec_fn=limit)
+    assert object_identity(ROOT, selected.parent) == identity
+    assert hashlib.sha256(local.read_bytes()).hexdigest() == identity["sha256"]
+    assert (result.returncode, result.stdout, result.stderr) == (0,b"",b"")

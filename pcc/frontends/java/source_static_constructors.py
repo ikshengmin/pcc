@@ -28,9 +28,11 @@ def native_constructor_plan(program, constructor, *, bind=False):
         token.error("native constructor requires exact private final int/int[] or nominal parameter assignments",
                     code="java.unsupported.constructor-execution")
     nominal = any(isinstance(field.dtype, ClassType) for field in fields)
-    if (nominal and ("final" not in program.modifiers
-                     or any(isinstance(field.dtype, ArrayType) for field in fields))):
+    if nominal and "final" not in program.modifiers:
         gap(constructor.token)
+    # Arrays and nominal values share the same managed reference-slot plane.
+    # The exact field ordinal, source assignment and argument binding below
+    # still determine each slot independently of the scalar payload.
     if (program.enclosing_name is not None or program.superclass is not None or program.interfaces
             or len(program.constructors) != 1 or constructor.modifiers not in ({"private"}, {"public"})
             or not constructor.parameters or len(constructor.parameters) != len(constructor.parameter_types)

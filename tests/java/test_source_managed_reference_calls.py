@@ -906,3 +906,98 @@ def test_nominal_final_fields_recheck_actual_bound_source(mutation):
         root.initializer = Node("null", root.initializer.token, dtype="null")
     with pytest.raises(UnsupportedJava):
         SourceLowerer(program, "x86_64-unknown-linux-gnu", project.programs).lower(("run", "()I"))
+
+
+# First independent, valid mixed-field prerequisite of ZXing's original
+# GenericGF/GenericGFPoly layout. It does not claim the original cross-class
+# constructor, array argument, receiver methods or project gate.
+MIXED_MANAGED_FIELDS = """final class Mixed {
+ private final Mixed child;
+ private final int[] data;
+ private final int value;
+ private Mixed(int value, Mixed child, int size) {
+   this.value = value;
+   this.child = child;
+   this.data = new int[size];
+ }
+ static final Mixed BASE = new Mixed(7,null,2);
+ static final Mixed ROOT = new Mixed(30,BASE,5);
+ static Mixed root() { return ROOT; }
+ static Mixed base() { return BASE; }
+ static Mixed fresh(Mixed child) { return new Mixed(30,child,5); }
+ static int run() {
+   if (ROOT.child != BASE || BASE.child != null) return 0;
+   return ROOT.value + BASE.value + ROOT.data.length;
+ }
+}"""
+
+
+@pytest.mark.parametrize("array_first", (False, True))
+def test_mixed_managed_fields_share_exact_traced_slot_plane(array_first, monkeypatch):
+    from pcc.frontends.java.artifact import method_symbol
+    from pcc.frontends.java.source_syntax import SourceParser
+    from pcc.frontends.java.source_project import SourceProject
+    from pcc.frontends.java.source_static_constructors import native_constructor_plan
+    source = MIXED_MANAGED_FIELDS
+    if array_first:
+        source = source.replace(" private final Mixed child;\n private final int[] data;",
+                                " private final int[] data;\n private final Mixed child;")
+    forbid_bytecode_or_external_owner(monkeypatch)
+    program = SourceParser(source, "Mixed.java").parse()
+    SourceProject([program]).analyze()
+    plan = native_constructor_plan(program, program.constructors[0])
+    assert [(field.token.text, offset, parameter) for field, offset, parameter in plan] == [
+        ("value", 0, 0), ("child", int(array_first), 1), ("data", int(not array_first), 2)]
+    compiled = compile_source(source, filename="Mixed.java")
+    assert compiled.managed_runtime
+    assert "[i64 1, i64 4, i64 0, i64 4, i64 2, i64 0]" in str(compiled.module)
+    fresh = compiled.module.globals[method_symbol("Mixed", "fresh", "(LMixed;)LMixed;")].render()
+    stores = [line for line in fresh.splitlines() if "call" in line and "@pcc_rt_managed_ref_store" in line]
+    assert len(stores) == 2
+    assert "i64 " + str(int(array_first)) in stores[0]
+    assert "i64 " + str(int(not array_first)) in stores[1]
+    # Allocation failure drops the cloned nominal argument and parent; store
+    # failure also drops the newly allocated array. No reference is released
+    # twice on a successful path or hidden inside raw payload.
+    for label, count in (("java_object_array_allocation_failed", 2),
+                         ("java_object_array_store_failed", 3)):
+        block = next(block for block in fresh.split("\n\n") if block.startswith(label))
+        assert block.count("@pcc_rt_managed_drop") == count and "unreachable" in block
+    run = compiled.module.globals[compiled.entry_symbol].render()
+    reads = [line for line in run.splitlines() if "call" in line and "@pcc_rt_managed_ref_load" in line]
+    assert len(reads) == 3 and "i64 " + str(int(not array_first)) in reads[-1]
+    assert compiled.emit_object().startswith(b"\x7fELF")
+
+
+@pytest.mark.parametrize("old,new", (
+    ("final class Mixed", "class Mixed"),
+    ("private final Mixed child;", "private Mixed child;"),
+    ("this.child = child;", "child = child;"),
+    ("this.child = child;", "this.child = child; this.child = child;"),
+    ("this.data = new int[size];", "this.data = new int[value+size];"),
+    ("new Mixed(30,BASE,5)", "new Mixed(30,BASE,-1)"),
+    ("new Mixed(30,BASE,5)", "new Mixed(30,BASE,65537)"),
+    ("this.data = new int[size];", "this.data = new int[size]; this.value = value;"),
+))
+def test_mixed_managed_fields_keep_incomplete_or_unproved_constructors_closed(old,new,monkeypatch):
+    from pcc.frontends.java.source_lowering import SourceLowerer
+    assert old in MIXED_MANAGED_FIELDS
+    monkeypatch.setattr(SourceLowerer, "lower", lambda *_: pytest.fail("unproved mixed constructor reached IR"))
+    with pytest.raises(JavaError):
+        compile_source(MIXED_MANAGED_FIELDS.replace(old,new,1), filename="Mixed.java")
+
+
+def test_mixed_managed_fields_revalidates_array_and_nominal_binding():
+    from pcc.frontends.java.source_lowering import SourceLowerer
+    from pcc.frontends.java.source_project import SourceProject
+    from pcc.frontends.java.source_syntax import SourceParser
+    for mutation in ("array-length-binding", "reference-field-binding"):
+        program = SourceParser(MIXED_MANAGED_FIELDS, "Mixed.java").parse()
+        project = SourceProject([program]).analyze()
+        constructor = program.constructors[0]
+        if mutation == "array-length-binding":
+            constructor.body.children[2].children[0].children[0].symbol = constructor.parameters[0]
+        else:
+            constructor.body.children[1].symbol = constructor.body.children[2].symbol
+        with pytest.raises(UnsupportedJava):
+            SourceLowerer(program, "x86_64-unknown-linux-gnu", project.programs).lower(("run","()I"))

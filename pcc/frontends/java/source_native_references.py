@@ -190,7 +190,7 @@ class NativeReferenceLowering:
                     status = builder.call(store, [result, ir.Constant(ir.IntType(64), offset), arguments[index]])
                     self.child_failure(status, "java_object_reference_store", [*reversed(owners), result])
                 else:
-                    self.construct_array_field(node, result, offset, arguments[index])
+                    self.construct_array_field(node, result, offset, arguments[index], owners)
             for handle in reversed(owners):
                 self.drop(handle)
             table = native_constructor_table_plan(program, program.constructors[0], plan)
@@ -291,7 +291,7 @@ class NativeReferenceLowering:
         builder.unreachable()
         builder.position_at_end(ready)
 
-    def construct_array_field(self, node, parent, index, length):
+    def construct_array_field(self, node, parent, index, length, owners):
         lower = self.lowerer
         builder = lower.builder
         output = self.child_scratch()
@@ -300,11 +300,11 @@ class NativeReferenceLowering:
                                  [self.pointer, i64, self.pointer.as_pointer()])
         descriptor = builder.bitcast(lower.arrays.descriptor("int"), self.pointer)
         status = builder.call(allocate, [descriptor, builder.sext(length, i64), output])
-        self.child_failure(status, "java_object_array_allocation", [parent])
+        self.child_failure(status, "java_object_array_allocation", [*reversed(owners), parent])
         child = builder.load(output)
         store = self.external("pcc_rt_managed_ref_store", lower.i32, [self.pointer, i64, self.pointer])
         status = builder.call(store, [parent, ir.Constant(i64, index), child])
-        self.child_failure(status, "java_object_array_store", [child, parent])
+        self.child_failure(status, "java_object_array_store", [child, *reversed(owners), parent])
         # The parent's real traced edge now owns the child. Retire only
         # the temporary root, never smuggle a raw pointer into the payload.
         self.drop(child)
@@ -314,11 +314,18 @@ class NativeReferenceLowering:
         builder = lower.builder
         binding, field = node.symbol
         from .source_native_statics import known_nonnull_nominal
+        from .source_static_constructors import native_constructor_plan
         program = next(p for p in lower.programs if p.name == lower.method.owner)
         qualifier, member, suffix = node.value.split(".")
-        fields = tuple(f for f in program.fields if "static" not in f.modifiers and f.dtype == ArrayType("int"))
-        indices = [i for i,f in enumerate(fields) if f is field]
-        if (suffix != "length" or len(indices) != 1 or field.token.text != member
+        if len(program.constructors) != 1:
+            node.token.error("unproven native array field constructor", code="java.unsupported.constructor-execution")
+        # Both nominal references and arrays occupy the descriptor's same
+        # traced slot plane. Filtering arrays before assigning indices can
+        # load a nominal object rather than the actual array.
+        plan = native_constructor_plan(program, program.constructors[0])
+        indices = [index for f, index, _ in plan or () if f is field]
+        if (suffix != "length" or len(indices) != 1 or field.dtype != ArrayType("int")
+                or node.dtype != "int" or field.token.text != member
                 or binding.field.token.text != qualifier or binding.field.owner != program.name
                 or binding.field.native_storage is not binding or not known_nonnull_nominal(binding)
                 or binding.dtype != ClassType(program.name)):
