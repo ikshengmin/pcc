@@ -47,7 +47,7 @@ class _LookupCleanupModel(SpecialCallModel):
             py_current_exception=lambda: self.error,
             py_raise=self.restore_error,
             _metaclass_call_body=self.body,
-            _instance_getattr_default_body=self.instance_body,
+            _instance_getattr_default_body=self.default_instance_body,
             _instance_getattr_custom_body=self.instance_body,
         )
         _functions(
@@ -134,6 +134,10 @@ class _LookupCleanupModel(SpecialCallModel):
 
     def instance_body(self, _inst, _cls, _name, slots, pins):
         return self.body(slots, pins)
+
+    def default_instance_body(self, inst, cls, name, slots, pins, out_self):
+        assert out_self == 0, "ordinary attribute lookup must not request an unbound receiver"
+        return self.instance_body(inst, cls, name, slots, pins)
 
     def invoke(self, entry):
         if entry == "metaclass":
