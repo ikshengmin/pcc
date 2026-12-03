@@ -152,4 +152,4 @@ def test_exact_pinned_find_msvc_tools_enum_marker_and_full_source_frontier():
         parse_crate_sources("src/lib.rs", {n:r.decode() for n,r in raws.items()},
                             crate_name="find_msvc_tools", edition=2021,
                             configuration=OwnedRustConfiguration(TARGET,2021,CfgOptions()))
-    assert str(next_error.value) == "src/lib.rs: src/find_tools.rs: 101:20: expected '{', found ';'"
+    assert str(next_error.value) == "src/lib.rs: src/find_tools.rs: 210:27: unsupported Rust type 'impl'; references and traits are not implemented"
