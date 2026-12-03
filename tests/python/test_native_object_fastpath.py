@@ -807,7 +807,7 @@ def test_packed_relocation_target_execution_requires_exact_host(host, executes):
 
 @pytest.mark.integration
 def test_packed_relocation_native_link_executes_under_all_collectors(
-    tmp_path, monkeypatch, python_program_compiler, pcc_runtime_archive,
+    tmp_path, monkeypatch, python_program_compiler, pcc_runtime_archive, request,
 ):
     import os
     from pcc.backend import owned_link_driver
@@ -817,10 +817,32 @@ def test_packed_relocation_native_link_executes_under_all_collectors(
     executes_target = _packed_relocation_target_execution(host)
     monkeypatch.setenv("PCC_PYTHON_IR_PASSES", "off")
     linker = tmp_path / ("native-linker.exe" if sys.platform == "win32" else "native-linker")
-    python_program_compiler(
-        str(Path(owned_link_driver.__file__)), str(linker), backend="self",
-        runtime_archive=str(pcc_runtime_archive),
-    )
+    from contextlib import nullcontext
+    compile_observer = nullcontext()
+    trace_path = os.environ.get("PCC_CI_PACKED_LINK_ADMISSION_TRACE", "")
+    if trace_path:
+        from scripts.ci_validation_run import (
+            PACKED_LINK_TRACE_CAP, PACKED_LINK_TRACE_NAME, PACKED_LINK_TRACE_NODE,
+        )
+        from scripts.research.trace_stage1_admission import Stage1AdmissionObserver
+
+        selection = Path(os.environ["PCC_VALIDATION_SELECTION"])
+        trace = Path(trace_path)
+        if (request.node.callspec.params["python_program_compiler"] != "pcc0"
+                or request.node.nodeid.split("@")[0] != PACKED_LINK_TRACE_NODE
+                or not selection.is_absolute() or not selection.is_file() or selection.is_symlink()
+                or json.loads(selection.read_text()) != [PACKED_LINK_TRACE_NODE]
+                or not trace.is_absolute() or trace.parent != selection.parent
+                or trace.name != PACKED_LINK_TRACE_NAME or trace.exists() or trace.is_symlink()):
+            raise ValueError("packed-link admission trace requires exact selected pcc0 fixture")
+        compile_observer = Stage1AdmissionObserver(
+            trace, phase="", max_bytes=PACKED_LINK_TRACE_CAP, task_priors=True, advisory=True,
+        )
+    with compile_observer:
+        python_program_compiler(
+            str(Path(owned_link_driver.__file__)), str(linker), backend="self",
+            runtime_archive=str(pcc_runtime_archive),
+        )
     caller = tmp_path / "caller.pco"
     helper = tmp_path / "helper.pco"
     # Tail-call through a real external BRANCH26 relocation, preserving LR.

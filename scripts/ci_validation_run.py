@@ -353,6 +353,108 @@ SHARED_MACOS_PACKED_LINK_NODES = (
 )
 
 
+# The exact already-isolated pcc0 test is the first #692 failing timeout.
+# No new node, timeout, worker count, compile option or default is introduced.
+PACKED_LINK_TRACE_REQUEST = "PCC_CI_PACKED_LINK_ADMISSION_REQUESTED"
+PACKED_LINK_TRACE_ENV = "PCC_CI_PACKED_LINK_ADMISSION_TRACE"
+PACKED_LINK_TRACE_NAME = "packed-link-admission.jsonl"
+PACKED_LINK_TRACE_CAP = 8 * 1024 * 1024
+PACKED_LINK_TRACE_NODE = SHARED_MACOS_PACKED_LINK_NODES[0]
+
+
+def packed_link_trace_requested(environment, domain, lane, platform):
+    request = environment.pop(PACKED_LINK_TRACE_REQUEST, None)
+    if PACKED_LINK_TRACE_ENV in environment:
+        raise ValueError("ambient packed-link admission trace is not an explicit request")
+    if request in (None, "0"):
+        return False
+    if (request != "1" or domain != "shared" or lane != "integration"
+            or platform not in ("linux-x86_64", "macos-arm64")):
+        raise ValueError("packed-link admission trace requires exact shared integration platform")
+    return True
+
+
+def packed_link_trace_environment(environment, directory, expected, requested):
+    if not requested or expected != [PACKED_LINK_TRACE_NODE]:
+        return environment
+    path = (directory / PACKED_LINK_TRACE_NAME).absolute()
+    if path.exists() or path.is_symlink():
+        raise ValueError("packed-link admission trace requires fresh output")
+    return dict(environment, **{PACKED_LINK_TRACE_ENV: str(path)})
+
+
+def packed_link_trace_receipt(directory):
+    # A killed test leaves a useful complete prefix. It remains telemetry;
+    # neither a valid prefix nor a completed observation grants test PASS.
+    path = directory / PACKED_LINK_TRACE_NAME
+    receipt = {"scope": "bounded actual scheduler observer; timing perturbed; no PASS inference",
+               "status": "NOT_RECORDED", "path": PACKED_LINK_TRACE_NAME}
+    if not path.is_file() or path.is_symlink():
+        return receipt
+    size = path.stat().st_size
+    if not 0 < size <= PACKED_LINK_TRACE_CAP + 4096:
+        return dict(receipt, status="INVALID_SIZE", size_bytes=size)
+    raw = path.read_bytes()
+    if len(raw) != size:
+        return dict(receipt, status="INVALID_SIZE", size_bytes=size)
+    receipt.update(size_bytes=size, sha256=hashlib.sha256(raw).hexdigest())
+    source_sha = hashlib.sha256((ROOT / "pcc/frontends/python/worker_process_pool.py").read_bytes()).hexdigest()
+    owner, stamp = None, -1
+    pools, events = set(), {}
+    event_names = frozenset(("pool_begin", "task", "task_prior", "poll_exit",
+                             "seal_begin", "seal_end", "retire_end", "snapshot",
+                             "cancel_begin", "cancel_end", "prepare_begin", "prepare_end",
+                             "decision_begin", "decision", "launch_begin", "launch_end",
+                             "cleanup_begin", "pool_return", "trace_truncated", "observer_status"))
+    observer_status = "no_terminal_observer_status"
+    rows = raw.splitlines()
+    tail_complete = raw.endswith(b"\n")
+    if not tail_complete:
+        rows = rows[:-1]
+    try:
+        for index, line in enumerate(rows):
+            row = json.loads(line)
+            if (set(row) != {"schema", "source_sha256", "owner_pid", "pool", "seq",
+                            "monotonic_ns", "event", "data"}
+                    or row["schema"] != "pcc.stage1.admission_observation.v1"
+                    or row["source_sha256"] != source_sha or type(row["seq"]) is not int or row["seq"] != index
+                    or type(row["owner_pid"]) is not int or row["owner_pid"] <= 0
+                    or type(row["pool"]) is not int or row["pool"] <= 0
+                    or type(row["monotonic_ns"]) is not int or row["monotonic_ns"] < stamp
+                    or type(row["event"]) is not str or type(row["data"]) is not list):
+                raise ValueError("invalid scheduler trace row")
+            if owner is None:
+                owner = row["owner_pid"]
+            if row["owner_pid"] != owner:
+                raise ValueError("mixed scheduler owners")
+            stamp = row["monotonic_ns"]
+            event = row["event"]
+            if event not in event_names:
+                raise ValueError("unknown scheduler trace event")
+            if event == "pool_begin":
+                if (row["pool"] in pools or len(row["data"]) != 3
+                        or any(type(value) is not int or value <= 0 for value in row["data"])
+                        or row["data"][2] > RSS):
+                    raise ValueError("invalid scheduler pool identity/cap")
+                pools.add(row["pool"])
+            elif row["pool"] not in pools:
+                raise ValueError("scheduler event before pool begin")
+            if event == "observer_status":
+                if (index != len(rows) - 1 or len(row["data"]) != 1
+                        or row["data"][0] not in ("complete", "incomplete", "aborted")):
+                    raise ValueError("invalid terminal observer status")
+                observer_status = row["data"][0]
+            events[event] = events.get(event, 0) + 1
+    except (ValueError, TypeError, KeyError):
+        return dict(receipt, status="INVALID_ROWS")
+    if not rows or not events.get("pool_begin"):
+        return dict(receipt, status="INVALID_ROWS")
+    return dict(receipt, status="RECORDED_PREFIX", source_sha256=source_sha,
+                owner_pid=owner, complete_rows=len(rows), last_line_complete=tail_complete,
+                pools=len(pools), events=events, observer_status=observer_status,
+                truncated=bool(events.get("trace_truncated")))
+
+
 # #687 Linux C++ reference batch000: six simultaneous owned+clang pairs from
 # this exact newly admitted function reached 1,119,174,656 bytes under the
 # unchanged 1-GiB guard before any call completed. The ordinary nodes in the
@@ -826,6 +928,9 @@ def run(args):
                    PCC_VALIDATION_REFERENCES=str(REFERENCES),
                    PCC_VALIDATION_SOURCE_MANIFEST=str(args.out / "source-before.json"))
         env.pop("PCC_VALIDATION_SELECTION", None)
+        packed_link_trace = packed_link_trace_requested(env, args.domain, args.lane, platform)
+        if packed_link_trace:
+            receipt["packed_link_trace_requested"] = True
         if args.domain == "java":
             bind_java_darwin_clang(env, tool_receipt)
         env.update(native_updates)
@@ -879,6 +984,10 @@ def run(args):
                             if row["canonical_nodeid"] in local_ids and not row["selected_by_repository"]]
         plan = campaign_batches(planner_rows, args.domain, args.lane,
                                 resource_groups=resources, compile_files=compile_files, platform=platform)
+        if packed_link_trace and sum(
+                [row["canonical_nodeid"] for row in batch] == [PACKED_LINK_TRACE_NODE]
+                for batch in plan) != 1:
+            raise ValueError("packed-link trace requires one exact pcc0 singleton")
         receipt["unattempted"] = [row["canonical_nodeid"] for batch in plan for row in batch]
         save(args.out / "batch-plan.json", [[row["canonical_nodeid"] for row in batch] for batch in plan])
         for index, batch in enumerate(plan):
@@ -891,10 +1000,11 @@ def run(args):
                        PCC_VALIDATION_INVENTORY=str(directory / "inventory"),
                        PCC_VALIDATION_WORKERS=str(workers),
                        PCC_MARKER_REPORT_DIR=str(directory / "marker-reports"))
+            batch_environment = packed_link_trace_environment(env, directory, expected, packed_link_trace)
             code, guard_error = None, None
             try:
                 code = run_guard(directory, pytest_command(directory, sorted({row["file"] for row in batch}),
-                                                           workers=workers), env, original)
+                                                           workers=workers), batch_environment, original)
             except Exception as error:
                 guard_error = type(error).__name__ + ": " + str(error)
             batch_files = {row["file"] for row in batch}
@@ -903,6 +1013,8 @@ def run(args):
             save(directory / "outcomes.json", summary)
             result = {"directory": directory.name, "returncode": code, "guard_error": guard_error,
                       "workers": workers, **summary}
+            if packed_link_trace and expected == [PACKED_LINK_TRACE_NODE]:
+                result["packed_link_admission"] = packed_link_trace_receipt(directory)
             proceed, reason = batch_continuation(result)
             result.update(continue_independent_batches=proceed, continuation_reason=reason)
             receipt["batches"].append(result)

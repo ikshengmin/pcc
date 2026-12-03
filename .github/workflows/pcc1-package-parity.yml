@@ -819,6 +819,8 @@ jobs:
         # Preserve the original prerequisite. Even after companion download
         # failure the original shared tests still run; the new ABI gate fails.
         if: ${{ !cancelled() && steps.source_native_download.outcome == 'success' }}
+        env:
+          PCC_CI_PACKED_LINK_ADMISSION_REQUESTED: "${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && github.run_attempt == '1' && matrix.domain == 'shared' && matrix.lane == 'integration' && contains(github.event.head_commit.message, '[packed-link-admission]') && '1' || '0' }}"
         run: uv run --frozen --no-sync python scripts/ci_validation_run.py --platform linux-x86_64 --domain "${{ matrix.domain }}" --lane "${{ matrix.lane }}" --stage1-bundle "$RUNNER_TEMP/source-native-input" --out "$RUNNER_TEMP/source-validation" ${{ matrix.domain == 'shared' && matrix.lane == 'integration' && '--java-managed-input "$RUNNER_TEMP/source-java-managed-input"' || '' }}
       - name: Retain raw inventory, prerequisite UNRUN, failures and resource receipts
         if: always()
@@ -846,6 +848,7 @@ jobs:
             ${{ runner.temp }}/source-validation/batch-*/selection.json
             ${{ runner.temp }}/source-validation/batch-*/result.json
             ${{ runner.temp }}/source-validation/batch-*/live.jsonl
+            ${{ runner.temp }}/source-validation/batch-*/packed-link-admission.jsonl
             ${{ runner.temp }}/source-validation/batch-*/outcomes.json
             ${{ runner.temp }}/source-validation/batch-*/inventory/*.json
 
@@ -976,6 +979,8 @@ jobs:
           path: ${{ runner.temp }}/source-native-input
       - name: Execute exact source-platform native ownership partition
         if: ${{ !cancelled() && steps.source_macos_native_download.outcome == 'success' }}
+        env:
+          PCC_CI_PACKED_LINK_ADMISSION_REQUESTED: "${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && github.run_attempt == '1' && matrix.domain == 'shared' && matrix.lane == 'integration' && contains(github.event.head_commit.message, '[packed-link-admission]') && '1' || '0' }}"
         run: uv run --frozen --no-sync python scripts/ci_validation_run.py --platform "${{ matrix.platform }}" --domain "${{ matrix.domain }}" --lane "${{ matrix.lane }}" --stage1-bundle "$RUNNER_TEMP/source-native-input" --out "$RUNNER_TEMP/source-validation"
       - name: Retain original node outcomes and platform evidence
         if: always()
@@ -1003,6 +1008,7 @@ jobs:
             ${{ runner.temp }}/source-validation/batch-*/selection.json
             ${{ runner.temp }}/source-validation/batch-*/result.json
             ${{ runner.temp }}/source-validation/batch-*/live.jsonl
+            ${{ runner.temp }}/source-validation/batch-*/packed-link-admission.jsonl
             ${{ runner.temp }}/source-validation/batch-*/outcomes.json
             ${{ runner.temp }}/source-validation/batch-*/inventory/*.json
 

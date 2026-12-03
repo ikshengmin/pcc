@@ -39,9 +39,11 @@ _SITES = {
 
 
 class Stage1AdmissionObserver:
-    def __init__(self, path, *, phase='indexed-backend', max_bytes=64*1024*1024):
+    def __init__(self, path, *, phase='indexed-backend', max_bytes=64*1024*1024, task_priors=False, advisory=False):
         self.path = Path(path)
         self.phase = phase
+        self.task_priors = task_priors
+        self.advisory = advisory
         self.max_bytes = max_bytes
         self.bytes = 0
         self.seq = 0
@@ -92,9 +94,18 @@ class Stage1AdmissionObserver:
         self.monitor.register_callback(self.tool, self.monitor.events.LINE, None)
         self.monitor.register_callback(self.tool, self.monitor.events.PY_RETURN, None)
         self.monitor.free_tool_id(self.tool)
-        self.stream.close()
         successful = kind is None or (kind is SystemExit and value.code in (None, 0))
-        if successful and (self.failure is not None or self.frames or self.truncated or not self.pool):
+        incomplete = bool(self.failure is not None or self.frames or self.truncated or not self.pool)
+        if self.advisory and self.pool and not self.truncated:
+            # The original test outcome remains primary. A failed diagnostic
+            # receipt is not evidence of a failed compiler or vice versa.
+            try:
+                status = "incomplete" if incomplete else ("complete" if successful else "aborted")
+                self._record(self.pool, "observer_status", (status,))
+            except Exception:
+                pass
+        self.stream.close()
+        if successful and incomplete and not self.advisory:
             raise RuntimeError('Stage1 admission observation incomplete') from self.failure
 
     def _record(self, pool, event, data):
@@ -113,7 +124,22 @@ class Stage1AdmissionObserver:
         self.bytes += len(encoded.encode())
         self.seq += 1
 
+    def _task_prior(self, pool, index, task):
+        # Opt-in bounded numeric attribution only; never copy task objects,
+        # source bytes, paths, environment, class text, command or token.
+        inputs = task.get("inputs", [])
+        model = task.get("startup_prior_model", "")
+        estimate = task.get("estimate_bytes", 0)
+        if (type(inputs) is not list or len(inputs) > 47
+                or any(type(value) is not int or value < 0 for value in inputs)
+                or type(model) is not str or len(model) > 64
+                or type(estimate) is not int or estimate < 0):
+            raise RuntimeError("invalid bounded scheduler prior observation")
+        self._record(pool, "task_prior", (index, model, inputs, estimate))
+
     def _line(self, code, lineno):
+        if self.advisory and self.truncated:
+            return self.monitor.DISABLE
         event = self.sites.get(lineno)
         if event is None:
             return self.monitor.DISABLE
@@ -135,6 +161,8 @@ class Stage1AdmissionObserver:
                         self._record(self.pool, 'task', (i, t.get('diagnostic_phase', ''),
                                      t.get('diagnostic_indices', []), t.get('depends_on', -1),
                                      t.get('handoff_slot', -1)))
+                        if self.task_priors:
+                            self._task_prior(self.pool, i, t)
                 return None
             pool = self.frames.get(key)
             if pool is None:
@@ -160,6 +188,8 @@ class Stage1AdmissionObserver:
                 if self.prepare_pending.get(pool) != loc['item']:
                     return None
                 self.prepare_pending.pop(pool, None)
+                if self.task_priors:
+                    self._task_prior(pool, loc['item'], loc['tasks'][loc['item']])
                 data = (loc['item'],)
             elif event == 'decision_begin':
                 if pool in self.decision_pending:

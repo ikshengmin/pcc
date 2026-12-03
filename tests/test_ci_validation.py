@@ -2416,3 +2416,84 @@ def test_cpp_reference_partial_owner_fails_closed_on_inventory_drift(fault, owne
         return
     with pytest.raises(ValueError,match=label + " owner inventory changed"):
         run.campaign_batches(entries,"cpp","reference",platform="linux-x86_64")
+
+
+def test_packed_link_trace_selector_and_batch_scope(tmp_path):
+    req, trace = run.PACKED_LINK_TRACE_REQUEST, run.PACKED_LINK_TRACE_ENV
+    node = run.PACKED_LINK_TRACE_NODE
+    for platform in ("linux-x86_64", "macos-arm64"):
+        env = {req: "1", "unrelated": "keep"}
+        assert run.packed_link_trace_requested(env, "shared", "integration", platform)
+        assert env == {"unrelated": "keep"}
+        assert run.packed_link_trace_environment(env, tmp_path, [node, "other"], True) is env
+        assert run.packed_link_trace_environment(env, tmp_path, [node], False) is env
+        packed = run.packed_link_trace_environment(env, tmp_path, [node], True)
+        assert packed == dict(env, **{trace: str(tmp_path / run.PACKED_LINK_TRACE_NAME)})
+        assert trace not in env
+    assert not run.packed_link_trace_requested({}, "shared", "integration", "macos-arm64")
+    for domain, lane, platform in (("java", "integration", "linux-x86_64"),
+                                  ("shared", "ordinary", "linux-x86_64"),
+                                  ("shared", "integration", "linux-aarch64")):
+        with pytest.raises(ValueError, match="requires exact"):
+            run.packed_link_trace_requested({req: "1"}, domain, lane, platform)
+    with pytest.raises(ValueError, match="ambient"):
+        run.packed_link_trace_requested({trace: "existing"}, "shared", "integration", "macos-arm64")
+    path = tmp_path / run.PACKED_LINK_TRACE_NAME
+    path.write_text("stale")
+    with pytest.raises(ValueError, match="fresh"):
+        run.packed_link_trace_environment({}, tmp_path, [node], True)
+
+
+def test_packed_link_trace_prefix_retains_actual_source_and_does_not_grant_pass(tmp_path):
+    path = tmp_path / run.PACKED_LINK_TRACE_NAME
+    assert run.packed_link_trace_receipt(tmp_path)["status"] == "NOT_RECORDED"
+    source_sha = hashlib.sha256((ROOT / "pcc/frontends/python/worker_process_pool.py").read_bytes()).hexdigest()
+    rows = [{"schema": "pcc.stage1.admission_observation.v1", "source_sha256": source_sha,
+             "owner_pid": 20, "pool": 1, "seq": i, "monotonic_ns": i,
+             "event": event, "data": data}
+            for i, (event, data) in enumerate((("pool_begin", [3, 2, 1073741824]),
+                                               ("task_prior", [0, "host-codegen-module-v1", [1]*6, 0])))]
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows) + "{partial")
+    proof = run.packed_link_trace_receipt(tmp_path)
+    assert proof["status"] == "RECORDED_PREFIX" and proof["complete_rows"] == 2
+    assert proof["last_line_complete"] is False and proof["owner_pid"] == 20
+    assert proof["observer_status"] == "no_terminal_observer_status"
+    rows[1]["source_sha256"] = "0"*64
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    assert run.packed_link_trace_receipt(tmp_path)["status"] == "INVALID_ROWS"
+
+
+def test_packed_link_trace_prior_projection_is_bounded(monkeypatch, tmp_path):
+    from scripts.research.trace_stage1_admission import Stage1AdmissionObserver
+    observer = Stage1AdmissionObserver(tmp_path / "trace", phase="", task_priors=True)
+    recorded = []
+    monkeypatch.setattr(observer, "_record", lambda *args: recorded.append(args))
+    task = {"inputs": [1, 2, 3, 4, 5, 6], "startup_prior_model": "host-codegen-module-v1",
+            "estimate_bytes": 0, "source_identity": "private-source", "report_path": "private-path"}
+    observer._task_prior(1, 0, task)
+    assert recorded == [(1, "task_prior", (0, "host-codegen-module-v1", [1, 2, 3, 4, 5, 6], 0))]
+    for bad in ([1]*48, [-1], ["private-source"]):
+        with pytest.raises(RuntimeError, match="invalid bounded"):
+            observer._task_prior(1, 1, dict(task, inputs=bad))
+    assert len(recorded) == 1
+
+
+def test_packed_link_advisory_truncation_does_not_replace_original_success(tmp_path):
+    from scripts.research.trace_stage1_admission import Stage1AdmissionObserver
+    for advisory in (False, True):
+        observer = Stage1AdmissionObserver(tmp_path / str(advisory), advisory=advisory)
+        observer.monitor = SimpleNamespace(
+            set_local_events=lambda *args: None, register_callback=lambda *args: None,
+            free_tool_id=lambda *args: None, events=SimpleNamespace(LINE=1, PY_RETURN=2),
+        )
+        observer.code = object()
+        observer.tool = 0
+        observer.stream = observer.path.open("x")
+        observer.pool = 1
+        observer.truncated = True
+        if advisory:
+            assert observer.__exit__(None, None, None) is None
+        else:
+            with pytest.raises(RuntimeError, match="observation incomplete"):
+                observer.__exit__(None, None, None)
+        assert observer.stream.closed
