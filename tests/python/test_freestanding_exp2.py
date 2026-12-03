@@ -184,6 +184,10 @@ def test_exp2_owned_static_reference_and_stock_link(tmp_path, monkeypatch):
           "owned sha",hashlib.sha256(result.stdout).hexdigest())
 
 
+# The reference is host cc with glibc fenv and <xmmintrin.h>: a Linux x86-64
+# reference-lane check, like the owned comparison above, not an ordinary test.
+@pytest.mark.integration
+@pytest.mark.pcc_gate(probe=lambda: sys.platform.startswith("linux") and platform.machine() in ("x86_64","amd64"))
 def test_exp2_independent_reference_policy(tmp_path):
     rows=vectors()
     output=_reference(tmp_path,rows)
