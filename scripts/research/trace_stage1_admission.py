@@ -28,7 +28,9 @@ _SITES = {
     '                active.pop()': 'cancel_end',
     '                        prepare_handoff_task(tasks[item], completed_tokens[dependency])': 'prepare_begin',
     '                    input_path = str(tasks[item].get("input_path", "") or "")': 'prepare_end',
-    '                index, demand, exclusive = choose_task(': 'decision_begin',
+    # The single common boundary after the repeated-decision skip and
+    # before either covered or ordinary scheduling chooses a task.
+    '                covered_choice = None': 'decision_begin',
     '                if index < 0:': 'decision',
     '                pid = _start_resource_worker(specs, index)': 'launch_begin',
     '                argv, vector = [], []': 'launch_end',
