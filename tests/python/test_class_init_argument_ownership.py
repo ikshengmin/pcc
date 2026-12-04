@@ -1,4 +1,11 @@
-"""Constructor staging borrows arguments without retaining completed trees."""
+"""Constructor staging borrows arguments without retaining completed trees.
+
+The heap programs read settled live bytes after a same-size warm-up:
+gc.collect() resets the young log, whose chunks stay allocated for reuse
+(at most 1 MiB), and the tracked-node pool (at most 4096 nodes) is drained.
+Both are bounded collector capacity that the first window needing it
+allocates; the ownership bound then measures program objects only.
+"""
 
 import os
 from pathlib import Path
@@ -12,9 +19,11 @@ def test_constructor_temporaries_are_released(tmp_path: Path, pcc_runtime_archiv
     from pcc.frontends.python.pipeline import compile_python
 
     source = tmp_path / "constructor_temps.py"
-    source.write_text('''from dataclasses import dataclass, field
-from pcc.extern import c_int64, extern
+    source.write_text('''import gc
+from dataclasses import dataclass, field
+from pcc.extern import c_int64, c_void, extern
 live_bytes = extern("pcc_os_heap_in_use_bytes", (), c_int64)
+drain_nodes = extern("pcc_gc_tracked_node_pool_drain", (), c_void)
 @dataclass
 class Holder:
     values: list[int] = field(default_factory=list)
@@ -31,13 +40,17 @@ def scan(count: int) -> int:
         total += exercise()
         index += 1
     return total
+def settled() -> int:
+    gc.collect()
+    drain_nodes()
+    return live_bytes()
 def main():
-    scan(16)
-    before = live_bytes()
+    scan(2000)
+    before = settled()
     first = scan(2000)
-    middle = live_bytes()
+    middle = settled()
     second = scan(2000)
-    print(first, second, middle - before, live_bytes() - middle)
+    print(first, second, middle - before, settled() - middle)
 main()
 '''.replace("ARGUMENT", argument))
     binary = tmp_path / "constructor_temps"
@@ -119,8 +132,9 @@ def test_classmethod_constructor_consumes_temporary_tuples(
     monkeypatch.setenv("PCC_PYTHON_IR_PASSES", "off")
     source = tmp_path / "classmethod_owners.py"
     source.write_text('''import gc
-from pcc.extern import extern, c_int64
-heap = extern("pcc_os_heap_in_use_bytes", (), c_int64)
+from pcc.extern import extern, c_int64, c_void
+live_bytes = extern("pcc_os_heap_in_use_bytes", (), c_int64)
+drain_nodes = extern("pcc_gc_tracked_node_pool_drain", (), c_void)
 created = 0
 destroyed = 0
 class Item:
@@ -143,17 +157,19 @@ def run():
     right = [Item() for i in range(1000)]
     result = Group.make(left, right)
     assert len(result.left) == len(result.right) == 1000
+def settled() -> int:
+    gc.collect()
+    gc.collect()
+    drain_nodes()
+    return live_bytes()
 def main():
     run()
-    gc.collect()
-    gc.collect()
+    before = settled()
     assert destroyed == created == 2000
-    before = heap()
     run()
-    gc.collect()
-    gc.collect()
+    after = settled()
     assert destroyed == created == 4000
-    print(created, destroyed, heap() - before)
+    print(created, destroyed, after - before)
 main()
 '''.replace("ARGUMENTS", arguments))
     binary = tmp_path / "classmethod_owners"

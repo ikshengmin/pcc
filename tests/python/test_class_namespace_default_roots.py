@@ -12,11 +12,15 @@ from pcc.frontends.python.py_lift import parse_and_lift
 from pcc.frontends.python.type_infer import infer_module
 
 
-def _emit(source):
+def _emit(source, target_triple=""):
     module = infer_module(parse_and_lift(source, "class_namespace.py", "class_namespace"))
     codegen = L1CodeGen(module, ir_scaffold_mode="on")
     codegen._strict_no_libpython = True
     codegen._prefer_native_callable_values = True
+    # As compile_python does for an explicit target.
+    codegen._target_triple = target_triple
+    if target_triple:
+        codegen.module.triple = target_triple
     return str(codegen.generate(module))
 
 
@@ -178,8 +182,9 @@ except Exception:
     if custom:
         program = program.replace("return {}", "return Namespace()")
         program = program.replace("type(name, bases, namespace)", "type(name, bases, namespace.data)")
-    text = _emit(namespace + program)
+    target = "x86_64-unknown-linux-gnu"
+    text = _emit(namespace + program, target)
     (tmp_path / "prepared_namespace.ll").write_text(text)
-    object_bytes = emit_owned_object(text, "x86_64-unknown-linux-gnu")
+    object_bytes = emit_owned_object(text, target)
     (tmp_path / "prepared_namespace.o").write_bytes(object_bytes)
     assert object_bytes[:4] == b"\x7fELF"
