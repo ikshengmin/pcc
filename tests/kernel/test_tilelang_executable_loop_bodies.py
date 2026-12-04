@@ -66,7 +66,7 @@ def _import_vectorized():
     ("module_factory", "loop_kind", "extent", "statement"),
     [
         (_import_parallel, "T.Parallel", 15, "C[gid] = (A[gid] + B[gid]);"),
-        (_import_vectorized, "T.vectorized", 7, "C[gid] = (A[gid] * 2.0);"),
+        (_import_vectorized, "T.vectorized", 7, "C[gid] = (A[gid] * 2.0f);"),
     ],
 )
 def test_scheduled_assignment_reuses_indexed_ir_and_metal_lowering(

@@ -17,7 +17,9 @@ Importable standalone::
 
 from __future__ import annotations
 
+import math
 import shutil
+import struct
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -190,6 +192,8 @@ def _written_buffer_names(func: dict[str, Any]) -> set[str]:
             written.add(str(args[2]))
         elif tir_op == "tir.indexed_store" and args:
             written.add(str(args[0]))
+        elif tir_op == "tir.fault_scope" and args:
+            written.add(str(args[0]))
         elif tir_op == "tir.atomic_add" and args:
             written.add(str(args[0]))
     return written
@@ -243,9 +247,115 @@ def _fill_literal(dtype: str, value: Any) -> str:
     return f"{ctype}({_literal(converted)})"
 
 
-def _indexed_expr_to_metal(expr: Any) -> str:
+def _f32_literal(value: float) -> str:
+    """The binary32 value of ``value`` as an exact ``float`` literal.
+
+    The shortest decimal of the binary32 value, with an ``f`` suffix, parses
+    to that value; an unsuffixed decimal of the binary64 value could be
+    rounded twice.
+    """
+    try:
+        single = struct.unpack("<f", struct.pack("<f", value))[0]
+    except OverflowError:
+        raise MetalFinalizeError(f"literal {value!r} does not fit binary32") from None
+    if not math.isfinite(single):
+        raise MetalFinalizeError(f"literal {value!r} is not finite")
+    return repr(single) + "f"
+
+
+_CONVERSION_TYPES = {"f32": "float", "i32": "int", "i64": "long"}
+_COMPARE_SYMBOLS = {"lt": "<", "le": "<=", "gt": ">", "ge": ">=", "eq": "==", "ne": "!="}
+# compare_exact helpers take the binary32 value first.
+_MIRRORED_COMPARE = {"lt": "gt", "le": "ge", "gt": "lt", "ge": "le", "eq": "eq", "ne": "ne"}
+
+# Fault codes in the low four bits of a fault key; gpu_host_launch maps each
+# to the exception Python raises.
+FAULT_ZERO_DIVISION = 1
+FAULT_INT_NAN = 2
+FAULT_INT_INFINITY = 3
+FAULT_INT_RANGE = 4
+NO_FAULT = 0xFFFFFFFF
+
+# Helpers for the Python meaning of @gpu.kernel arithmetic. An operation that
+# can raise records min(fault, site << 4 | code) in the thread's fault word and
+# returns a placeholder; the statement then reports the fault and the thread
+# returns, so the lowest site of the statement, the one Python evaluates first,
+# is the one reported.
+PYTHON_RUNTIME_MSL = f"""#pragma METAL fp contract(off)
+namespace pcc_rt {{
+inline void fault_at(thread uint& fault, uint key) {{ fault = min(fault, key); }}
+inline float truediv_f32(float a, float b, uint key, thread uint& fault) {{
+    if (b == 0.0f) {{ fault_at(fault, key); return 0.0f; }}
+    return a / b;
+}}
+inline int floordiv_i32(int a, int b, uint key, thread uint& fault) {{
+    if (b == 0) {{ fault_at(fault, key); return 0; }}
+    long q = (long)a / (long)b;
+    if ((long)a % (long)b != 0 && ((a < 0) != (b < 0))) {{ q -= 1; }}
+    return (int)q;
+}}
+inline int mod_i32(int a, int b, uint key, thread uint& fault) {{
+    if (b == 0) {{ fault_at(fault, key); return 0; }}
+    long r = (long)a % (long)b;
+    if (r != 0 && ((r < 0) != (b < 0))) {{ r += (long)b; }}
+    return (int)r;
+}}
+inline uint floordiv_u32(uint a, uint b, uint key, thread uint& fault) {{
+    if (b == 0u) {{ fault_at(fault, key); return 0u; }}
+    return a / b;
+}}
+inline uint mod_u32(uint a, uint b, uint key, thread uint& fault) {{
+    if (b == 0u) {{ fault_at(fault, key); return 0u; }}
+    return a % b;
+}}
+inline int int_from_f32(float x, uint site, thread uint& fault) {{
+    if (isnan(x)) {{ fault_at(fault, site | {FAULT_INT_NAN}u); return 0; }}
+    if (isinf(x)) {{ fault_at(fault, site | {FAULT_INT_INFINITY}u); return 0; }}
+    float t = trunc(x);
+    if (t < -2147483648.0f || t >= 2147483648.0f) {{
+        fault_at(fault, site | {FAULT_INT_RANGE}u);
+        return 0;
+    }}
+    return (int)t;
+}}
+inline int int_from_u32(uint x, uint site, thread uint& fault) {{
+    if (x > 2147483647u) {{ fault_at(fault, site | {FAULT_INT_RANGE}u); return 0; }}
+    return (int)x;
+}}
+// A binary32 value f against an integer i, compared as numbers. When (float)i
+// differs from f, i lies on the same side of f as (float)i; when they are
+// equal, f is an integer and both are exact as long.
+inline bool cmp_lt(float f, long i) {{ float g = (float)i; return g != f ? f < g : (long)f < i; }}
+inline bool cmp_le(float f, long i) {{ float g = (float)i; return g != f ? f < g : (long)f <= i; }}
+inline bool cmp_gt(float f, long i) {{ float g = (float)i; return g != f ? f > g : (long)f > i; }}
+inline bool cmp_ge(float f, long i) {{ float g = (float)i; return g != f ? f > g : (long)f >= i; }}
+inline bool cmp_eq(float f, long i) {{ float g = (float)i; return g != f ? false : (long)f == i; }}
+inline bool cmp_ne(float f, long i) {{ float g = (float)i; return g != f ? true : (long)f != i; }}
+inline void report(device uint* status, uint gid, uint fault) {{
+    atomic_fetch_min_explicit(
+        reinterpret_cast<device atomic_uint*>(status), (gid << 4) | (fault & 15u),
+        memory_order_relaxed);
+}}
+}}  // namespace pcc_rt
+"""
+
+
+def _indexed_expr_to_metal(expr: Any, fault: str | None = None) -> str:
+    """Metal for one expression record; ``fault`` names the thread's fault
+    word, which an operation that can raise needs."""
     if not isinstance(expr, dict):
         raise MetalFinalizeError(f"indexed expression must be a record, got {expr!r}")
+
+    def sub(child: Any) -> str:
+        return _indexed_expr_to_metal(child, fault)
+
+    def needs_fault() -> str:
+        if fault is None:
+            raise MetalFinalizeError(
+                f"{expr.get('kind')} can raise but the kernel has no fault_scope"
+            )
+        return fault
+
     kind = expr.get("kind")
     if kind == "name":
         name = expr.get("name")
@@ -253,33 +363,73 @@ def _indexed_expr_to_metal(expr: Any) -> str:
             raise MetalFinalizeError(f"indexed name expression is invalid: {expr!r}")
         return name
     if kind == "literal":
-        return _literal(expr.get("value"))
+        value = expr.get("value")
+        if isinstance(value, float):
+            return _f32_literal(value)
+        return _literal(value)
     if kind == "thread_id_x":
         return "gid"
     if kind == "load":
         buffer = expr.get("buffer")
         if not isinstance(buffer, str):
             raise MetalFinalizeError(f"indexed load buffer is invalid: {expr!r}")
-        return f"{buffer}[{_indexed_expr_to_metal(expr.get('index'))}]"
+        return f"{buffer}[{sub(expr.get('index'))}]"
     if kind == "binary":
         symbols = {"add": "+", "sub": "-", "mul": "*", "div": "/"}
         op = expr.get("op")
         if op not in symbols:
             raise MetalFinalizeError(f"unsupported indexed binary op {op!r}")
-        return (
-            f"({_indexed_expr_to_metal(expr.get('left'))} {symbols[op]} "
-            f"{_indexed_expr_to_metal(expr.get('right'))})"
-        )
+        return f"({sub(expr.get('left'))} {symbols[op]} {sub(expr.get('right'))})"
     if kind == "compare":
-        symbols = {"lt": "<", "le": "<=", "gt": ">", "ge": ">=", "eq": "==", "ne": "!="}
         op = expr.get("op")
-        if op not in symbols:
+        if op not in _COMPARE_SYMBOLS:
             raise MetalFinalizeError(f"unsupported indexed compare op {op!r}")
         return (
-            f"({_indexed_expr_to_metal(expr.get('left'))} {symbols[op]} "
-            f"{_indexed_expr_to_metal(expr.get('right'))})"
+            f"({sub(expr.get('left'))} {_COMPARE_SYMBOLS[op]} "
+            f"{sub(expr.get('right'))})"
         )
+    if kind == "convert":
+        ctype = _CONVERSION_TYPES.get(expr.get("to"))
+        if ctype is None:
+            raise MetalFinalizeError(f"unsupported conversion record {expr!r}")
+        return f"(({ctype})({sub(expr.get('value'))}))"
+    if kind == "checked_binary":
+        op, dtype, site = expr.get("op"), expr.get("dtype"), expr.get("site")
+        if (op, dtype) not in {
+            ("truediv", "f32"), ("floordiv", "i32"), ("floordiv", "u32"),
+            ("mod", "i32"), ("mod", "u32"),
+        } or not isinstance(site, int):
+            raise MetalFinalizeError(f"unsupported checked binary record {expr!r}")
+        key = (site << 4) | FAULT_ZERO_DIVISION
+        return (
+            f"pcc_rt::{op}_{dtype}({sub(expr.get('left'))}, "
+            f"{sub(expr.get('right'))}, {key}u, {needs_fault()})"
+        )
+    if kind == "checked_convert":
+        source, site = expr.get("from"), expr.get("site")
+        if expr.get("to") != "i32" or source not in {"f32", "u32"} or not isinstance(site, int):
+            raise MetalFinalizeError(f"unsupported checked conversion record {expr!r}")
+        return (
+            f"pcc_rt::int_from_{source}({sub(expr.get('value'))}, "
+            f"{site << 4}u, {needs_fault()})"
+        )
+    if kind == "compare_exact":
+        op = expr.get("op")
+        left, right = expr.get("left"), expr.get("right")
+        if op not in _COMPARE_SYMBOLS:
+            raise MetalFinalizeError(f"unsupported compare_exact op {op!r}")
+        if isinstance(left, dict) and left.get("kind") == "convert" and left.get("to") == "i64":
+            return f"pcc_rt::cmp_{_MIRRORED_COMPARE[op]}({sub(right)}, {sub(left)})"
+        return f"pcc_rt::cmp_{op}({sub(left)}, {sub(right)})"
     raise MetalFinalizeError(f"unsupported indexed expression kind {kind!r}")
+
+
+def _expr_can_raise(expr: Any) -> bool:
+    if not isinstance(expr, dict):
+        return False
+    if expr.get("kind") in {"checked_binary", "checked_convert"}:
+        return True
+    return any(_expr_can_raise(value) for value in expr.values() if isinstance(value, dict))
 
 
 def _validate_gemm_policy_metadata(*, entry: str, policy: object) -> None:
@@ -2120,6 +2270,11 @@ def emit_metal_source(module: KernelModule | PlainTirModule) -> str:
         "using namespace metal;",
         "",
     ]
+    if any(
+        op.get("tir_op") == "tir.launch_guard"
+        for func in plain.funcs for op in func.get("ops", [])
+    ):
+        lines.append(PYTHON_RUNTIME_MSL)
     for func in plain.funcs:
         entry = func.get("name")
         device_entry = metal_device_entry_name(entry)
@@ -2218,6 +2373,20 @@ def emit_metal_source(module: KernelModule | PlainTirModule) -> str:
         structured_depth = 1
         taken_names = _kernel_identifiers(func)
         loop_serial = 0
+        # The thread's fault word and the status buffer it is reported to,
+        # once a fault_scope has opened them.
+        fault: str | None = None
+        status: str | None = None
+
+        def fault_check(indent: str) -> str:
+            return (
+                f"{indent}if ({fault} != 0xFFFFFFFFu) {{ "
+                f"pcc_rt::report({status}, gid, {fault}); return; }}"
+            )
+
+        def expr(record: Any) -> str:
+            return _indexed_expr_to_metal(record, fault)
+
         for op in func.get("ops", []):
             tir_op = op.get("tir_op")
             args = list(op.get("args", []))
@@ -2308,6 +2477,13 @@ def emit_metal_source(module: KernelModule | PlainTirModule) -> str:
                     body.append("    }")
                 else:
                     body.append(f"    {dst}[{index}] = ({lhs}[{index}] + {rhs}[{index}]);")
+            elif tir_op == "tir.launch_guard" and len(args) == 1:
+                # Exactly ``count`` threads run the body, as in Python.
+                body.append(f"    if (gid >= {args[0]}) {{ return; }}")
+            elif tir_op == "tir.fault_scope" and len(args) == 1:
+                status = str(args[0])
+                fault = _fresh_identifier("pcc_fault", taken_names)
+                body.append(f"    uint {fault} = 0xFFFFFFFFu;")
             elif tir_op == "tir.scalar_assign":
                 target = attrs.get("target")
                 dtype = attrs.get("dtype")
@@ -2316,22 +2492,36 @@ def emit_metal_source(module: KernelModule | PlainTirModule) -> str:
                     raise MetalFinalizeError(f"{entry}: bad scalar assignment {attrs!r}")
                 prefix = f"{_metal_scalar_type(dtype)} " if declare else ""
                 indent = "    " * structured_depth
-                body.append(
-                    f"{indent}{prefix}{target} = "
-                    f"{_indexed_expr_to_metal(attrs.get('expr'))};"
-                )
+                body.append(f"{indent}{prefix}{target} = {expr(attrs.get('expr'))};")
+                if _expr_can_raise(attrs.get("expr")):
+                    body.append(fault_check(indent))
             elif tir_op == "tir.indexed_store" and args:
                 indent = "    " * structured_depth
-                body.append(
-                    f"{indent}{args[0]}["
-                    f"{_indexed_expr_to_metal(attrs.get('index'))}] = "
-                    f"{_indexed_expr_to_metal(attrs.get('value'))};"
-                )
+                value, index = attrs.get("value"), attrs.get("index")
+                if _expr_can_raise(value) or _expr_can_raise(index):
+                    # Nothing is stored when the value or the index raises.
+                    value_name = _fresh_identifier("pcc_value", taken_names)
+                    index_name = _fresh_identifier("pcc_index", taken_names)
+                    body.extend([
+                        f"{indent}{{",
+                        f"{indent}    const auto {value_name} = {expr(value)};",
+                        f"{indent}    const auto {index_name} = {expr(index)};",
+                        fault_check(indent + "    "),
+                        f"{indent}    {args[0]}[{index_name}] = {value_name};",
+                        f"{indent}}}",
+                    ])
+                else:
+                    body.append(f"{indent}{args[0]}[{expr(index)}] = {expr(value)};")
             elif tir_op == "tir.if_begin":
                 indent = "    " * structured_depth
-                body.append(
-                    f"{indent}if ({_indexed_expr_to_metal(attrs.get('condition'))}) {{"
-                )
+                condition = attrs.get("condition")
+                if _expr_can_raise(condition):
+                    name = _fresh_identifier("pcc_condition", taken_names)
+                    body.append(f"{indent}const bool {name} = {expr(condition)};")
+                    body.append(fault_check(indent))
+                    body.append(f"{indent}if ({name}) {{")
+                else:
+                    body.append(f"{indent}if ({expr(condition)}) {{")
                 structured_depth += 1
             elif tir_op == "tir.else":
                 structured_depth -= 1
@@ -2359,13 +2549,22 @@ def emit_metal_source(module: KernelModule | PlainTirModule) -> str:
                     raise MetalFinalizeError(f"{entry}: bad for_begin {attrs!r}")
                 counter = _fresh_identifier(f"pcc_for{loop_serial}_at", taken_names)
                 stop = _fresh_identifier(f"pcc_for{loop_serial}_stop", taken_names)
-                loop_serial += 1
                 indent = "    " * structured_depth
                 compare = "<" if step > 0 else ">"
+                start_text = expr(attrs.get("start"))
+                stop_text = expr(attrs.get("stop"))
+                if _expr_can_raise(attrs.get("start")) or _expr_can_raise(attrs.get("stop")):
+                    # range() evaluates both bounds before the loop starts.
+                    first = _fresh_identifier(f"pcc_for{loop_serial}_first", taken_names)
+                    last = _fresh_identifier(f"pcc_for{loop_serial}_last", taken_names)
+                    body.append(f"{indent}const long {first} = (long)({start_text});")
+                    body.append(f"{indent}const long {last} = (long)({stop_text});")
+                    body.append(fault_check(indent))
+                    start_text, stop_text = first, last
+                loop_serial += 1
                 body.append(
-                    f"{indent}for (long {counter} = (long)"
-                    f"({_indexed_expr_to_metal(attrs.get('start'))}), "
-                    f"{stop} = (long)({_indexed_expr_to_metal(attrs.get('stop'))}); "
+                    f"{indent}for (long {counter} = (long)({start_text}), "
+                    f"{stop} = (long)({stop_text}); "
                     f"{counter} {compare} {stop}; {counter} += {step}) {{"
                 )
                 ctype = _metal_scalar_type(dtype)
@@ -2373,9 +2572,19 @@ def emit_metal_source(module: KernelModule | PlainTirModule) -> str:
                 structured_depth += 1
             elif tir_op == "tir.while_begin":
                 indent = "    " * structured_depth
-                body.append(
-                    f"{indent}while ({_indexed_expr_to_metal(attrs.get('condition'))}) {{"
-                )
+                condition = attrs.get("condition")
+                if _expr_can_raise(condition):
+                    # The condition is evaluated, and can raise, before every
+                    # iteration; continue returns to it.
+                    name = _fresh_identifier("pcc_condition", taken_names)
+                    body.extend([
+                        f"{indent}while (true) {{",
+                        f"{indent}    const bool {name} = {expr(condition)};",
+                        fault_check(indent + "    "),
+                        f"{indent}    if (!{name}) {{ break; }}",
+                    ])
+                else:
+                    body.append(f"{indent}while ({expr(condition)}) {{")
                 structured_depth += 1
             elif tir_op in {"tir.break", "tir.continue"}:
                 indent = "    " * structured_depth

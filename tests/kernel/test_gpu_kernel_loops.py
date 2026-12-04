@@ -44,7 +44,10 @@ def _kernel(body: str, params: str = "out: gpu.ptr_f32, n: gpu.i32, m: gpu.u32")
 
 
 def _ops(body: str) -> list[KernelOp]:
-    return list(lower_function_to_kernel_ir(_kernel(body)).funcs[0].body)
+    """The kernel's own ops, after the launch guard every kernel starts with."""
+    ops = list(lower_function_to_kernel_ir(_kernel(body)).funcs[0].body)
+    assert ops[0].op == "launch_guard"
+    return ops[1:]
 
 
 def test_for_range_lowers_to_a_bounded_loop_with_a_read_only_variable():

@@ -116,10 +116,12 @@ def runner(tmp_path_factory):
 
 def test_packet_layout_matches_the_runtime_constants():
     packet = _probe_packet(8, 4)
-    header = struct.unpack_from("<11q", packet)
+    header = struct.unpack_from("<12q", packet)
     assert len(header) * 8 == abi.PACKET_HEADER_BYTES
     assert header[0] == abi.PACKET_MAGIC
     assert header[abi.PACKET_LANGUAGE_VERSION // 8] == 0
+    # Packets compile with IEEE binary32 arithmetic unless asked otherwise.
+    assert header[abi.PACKET_MATH_MODE // 8] == abi.MATH_MODE_SAFE == 0
     assert header[abi.PACKET_BINDING_COUNT // 8] == 3
     assert header[abi.PACKET_GRID // 8:abi.PACKET_GRID // 8 + 3] == (2, 1, 1)
     assert header[abi.PACKET_THREADS // 8:abi.PACKET_THREADS // 8 + 3] == (4, 1, 1)
@@ -157,6 +159,18 @@ def test_packet_layout_matches_the_runtime_constants():
         metal_host.encode_launch_packet(
             PROBE_SOURCE, "pcc_probe", [], (1, 1, 1), (1, 1, 1), language_version=-1,
         )
+    fast = metal_host.encode_launch_packet(
+        PROBE_SOURCE, "pcc_probe", [], (1, 1, 1), (1, 1, 1),
+        math_mode=abi.MATH_MODE_FAST,
+    )
+    assert struct.unpack_from("<q", fast, abi.PACKET_MATH_MODE) == (
+        abi.MATH_MODE_FAST,
+    )
+    for mode in (abi.MATH_MODE_DEFAULT - 1, abi.MATH_MODE_FAST + 1):
+        with pytest.raises(MetalHostError, match="unknown Metal math mode"):
+            metal_host.encode_launch_packet(
+                PROBE_SOURCE, "pcc_probe", [], (1, 1, 1), (1, 1, 1), math_mode=mode,
+            )
 
 
 @pytest.mark.parametrize("bindings,grid,threads,message", [
@@ -236,6 +250,12 @@ def test_runner_rejects_malformed_packets_before_opening_a_device(runner):
         "short": good[:-8],
         "long": good + bytes(8),
         "count": good[:count_at] + struct.pack("<q", 40) + good[count_at + 8:],
+        "math-mode-low": good[:abi.PACKET_MATH_MODE]
+        + struct.pack("<q", abi.MATH_MODE_DEFAULT - 1)
+        + good[abi.PACKET_MATH_MODE + 8:],
+        "math-mode-high": good[:abi.PACKET_MATH_MODE]
+        + struct.pack("<q", abi.MATH_MODE_FAST + 1)
+        + good[abi.PACKET_MATH_MODE + 8:],
         "readback-bytes": bytes(readback_bytes),
         "unterminated-source": bytes(unterminated),
     }

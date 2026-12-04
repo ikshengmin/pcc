@@ -8,7 +8,11 @@ wait for a thread blocked on the device once the context's wait hooks are the
 runtime's blocking enter/leave. Another compiles a kernel program that imports
 the standard library and a local module (a multi-module compile) and launches
 from a worker thread while the main thread collects. The loop gate runs for,
-while, break and continue against the same kernel executed as Python.
+while, break and continue against the same kernel executed as Python. The
+arithmetic gates run division, floor division, modulo, conversions and exact
+comparisons against the kernel executed as Python with every float operation
+rounded to binary32, and check that each raising operation reaches the caller
+as the exception Python raises, with the caller's buffers unchanged.
 
 Contract: pcc/gpu.py and docs/design/pcc-local-model-architecture.md, L0/L1.
 MSL semantics: Metal Shading Language specification, kernel functions and
@@ -17,8 +21,12 @@ thread_position_in_grid. The arithmetic oracle is ordinary host Python.
 
 from __future__ import annotations
 
+import ast
 import ctypes
+import math
+import operator
 import os
+import random
 import struct
 import subprocess
 import sys
@@ -254,6 +262,367 @@ def test_cli_kernel_loops_match_python(tmp_path, pcc_runtime_archive):
     _assert_all_collectors(
         binary, env, (struct.pack(f"<{rows * 6}f", *expected) + canary).hex(),
     )
+
+
+def _f32(value: float) -> float:
+    return struct.unpack("<f", struct.pack("<f", value))[0]
+
+
+class _F32Buffer(list):
+    """A binary32 buffer: a stored integer or float is rounded to binary32."""
+
+    def __setitem__(self, index, value):
+        super().__setitem__(index, _f32(float(value)))
+
+
+_ARITHMETIC = {
+    "Add": operator.add, "Sub": operator.sub, "Mult": operator.mul,
+}
+
+
+def _b32_binary(op: str, left, right):
+    if op == "Div":
+        # True division of the operands as binary32 values, rounded once.
+        return _f32(_f32(float(left)) / _f32(float(right)))
+    if op == "FloorDiv":
+        return left // right
+    if op == "Mod":
+        return left % right
+    if isinstance(left, float) or isinstance(right, float):
+        return _f32(_ARITHMETIC[op](_f32(float(left)), _f32(float(right))))
+    return _ARITHMETIC[op](left, right)
+
+
+def _b32_int(value):
+    result = int(value)
+    if not -(1 << 31) <= result < (1 << 31):
+        raise OverflowError("int() result does not fit gpu.i32")
+    return result
+
+
+class _Binary32Python(ast.NodeTransformer):
+    """Kernel source as Python whose float operations round to binary32.
+
+    Integers stay Python integers; comparisons stay Python's exact ones."""
+
+    def visit_BinOp(self, node):
+        self.generic_visit(node)
+        return ast.Call(
+            ast.Name("_b32_binary", ast.Load()),
+            [ast.Constant(type(node.op).__name__), node.left, node.right], [],
+        )
+
+    def visit_Constant(self, node):
+        if isinstance(node.value, float):
+            return ast.Call(ast.Name("_f32", ast.Load()), [node], [])
+        return node
+
+    def visit_Call(self, node):
+        self.generic_visit(node)
+        if isinstance(node.func, ast.Name) and node.func.id in {"float", "int"}:
+            name = "_b32_float" if node.func.id == "float" else "_b32_int"
+            return ast.Call(ast.Name(name, ast.Load()), node.args, [])
+        return node
+
+
+def _binary32_kernels(source: str) -> tuple[dict, _PythonGpu]:
+    tree = ast.fix_missing_locations(_Binary32Python().visit(ast.parse(
+        source.replace("gpu.ptr_f32", "object").replace("gpu.u32", "int")
+        .replace("gpu.i32", "int").replace("gpu.f32", "float")
+    )))
+    python_gpu = _PythonGpu()
+    namespace = {
+        "gpu": python_gpu, "_f32": _f32, "_b32_binary": _b32_binary,
+        "_b32_float": lambda value: _f32(float(value)), "_b32_int": _b32_int,
+    }
+    exec(compile(tree, "<binary32 kernel>", "exec"), namespace)
+    return namespace, python_gpu
+
+
+def _run_python_launch(namespace, python_gpu, name, args, count):
+    """Run ``count`` threads in order; the first exception ends the launch and
+    leaves every buffer as it was, as the device launch does."""
+    buffers = [_F32Buffer(arg) if isinstance(arg, list) else arg for arg in args]
+    for thread in range(count):
+        python_gpu.thread = thread
+        try:
+            namespace[name](*buffers)
+        except (ZeroDivisionError, ValueError, OverflowError) as error:
+            return type(error).__name__, str(error)
+    return buffers
+
+
+def _f32_list(data: bytes) -> list[float]:
+    return list(struct.unpack(f"<{len(data) // 4}f", data))
+
+
+ARITH_KERNEL = """\
+@gpu.kernel
+def arith(a: gpu.ptr_f32, b: gpu.ptr_f32, out: gpu.ptr_f32, k: gpu.i32, big: gpu.i32):
+    r = gpu.thread_id_x()
+    x = a[r]
+    y = b[r]
+    s = int(r) - 150
+    base = int(r) * 10
+    out[base] = x / y
+    out[base + 1] = s / 7
+    out[base + 2] = s // k
+    out[base + 3] = s % k
+    out[base + 4] = int(x * 1000.0)
+    wide = big + s
+    near = float(wide)
+    out[base + 5] = near
+    if near < wide:
+        out[base + 6] = 1.0
+    elif wide >= near:
+        out[base + 6] = 2.0
+    else:
+        out[base + 6] = 3.0
+    if s * 3 < r // 2:
+        out[base + 7] = 1.0
+    else:
+        out[base + 7] = 2.0
+    product = x * y
+    out[base + 8] = x * y - product
+    flags = 0
+    if near < wide:
+        flags = flags + 1
+    if near <= wide:
+        flags = flags + 2
+    if near > wide:
+        flags = flags + 4
+    if near >= wide:
+        flags = flags + 8
+    if near == wide:
+        flags = flags + 16
+    if near != wide:
+        flags = flags + 32
+    out[base + 9] = flags
+"""
+
+ARITH = """\
+from pcc import gpu
+
+{kernel}
+
+def main():
+    a = {a!r}
+    b = {b!r}
+    out = bytearray({initial!r})
+    gpu.launch(arith, a, b, out, -7, 16777216, count={count})
+    print(out.hex())
+
+main()
+"""
+
+
+def test_cli_kernel_arithmetic_matches_binary32_python(tmp_path, pcc_runtime_archive):
+    # Each thread divides two binary32 values (a fast-math reciprocal is not
+    # correctly rounded), divides integers truly and with floor and modulo by
+    # a negative divisor, and truncates a negative product with int(). It
+    # converts integers above 2**24 to binary32 and compares the rounded value
+    # with the integer exactly, from both sides and with all six operators.
+    # It compares an i32 that is negative for the first rows with a u32 (as
+    # u32 it would be huge). It subtracts a rounded product from the same
+    # product, which is zero only when the product is rounded before the
+    # subtraction (no fused multiply-add). The kernel has no bound check of
+    # its own: the launch runs exactly 300 threads, so the canary after the
+    # last row is intact.
+    count = 300
+    generator = random.Random(20261204)
+    a = [_f32(generator.uniform(-50.0, 50.0)) for _ in range(count)]
+    b = [
+        _f32(generator.choice((-1.0, 1.0)) * generator.uniform(0.25, 9.0))
+        for _ in range(count)
+    ]
+    namespace, python_gpu = _binary32_kernels(ARITH_KERNEL)
+    expected = _run_python_launch(
+        namespace, python_gpu, "arith",
+        [a, b, [0.0] * (count * 10), -7, 16777216], count,
+    )
+    out = expected[2]
+    assert set(out[6::10]) == {1.0, 2.0, 3.0}
+    assert set(out[7::10]) == {1.0, 2.0}
+    assert set(out[8::10]) == {0.0}
+    # All six comparisons for an integer equal to, above and below its
+    # binary32 rounding.
+    assert set(out[9::10]) == {2.0 + 8 + 16, 1.0 + 2 + 32, 4.0 + 8 + 32}
+    # Floor division has both signs; modulo by -7 is never positive, while C's
+    # truncating remainder is positive for every positive dividend.
+    assert min(out[2::10]) < 0 < max(out[2::10])
+    assert min(out[3::10]) < 0 and max(out[3::10]) <= 0
+    canary = b"\x5a\xa5\x5a\xa5" * 2
+    text = ARITH.format(
+        kernel=ARITH_KERNEL,
+        a=struct.pack(f"<{count}f", *a),
+        b=struct.pack(f"<{count}f", *b),
+        initial=bytes(count * 10 * 4) + canary,
+        count=count,
+    )
+    binary, env = _compile_program(tmp_path, "arith", text, pcc_runtime_archive)
+    metal = (tmp_path / "arith.gpu" / "arith.metal").read_text()
+    assert "#pragma METAL fp contract(off)" in metal
+    assert "if (gid >= pcc_count) { return; }" in metal
+    _assert_all_collectors(
+        binary, env, (struct.pack(f"<{count * 10}f", *out) + canary).hex(),
+    )
+
+
+RAISING_KERNELS = """\
+@gpu.kernel
+def floor_zero(out: gpu.ptr_f32, d: gpu.i32):
+    j = int(gpu.thread_id_x())
+    out[j] = 100 // (d - j)
+
+
+@gpu.kernel
+def divide(a: gpu.ptr_f32, b: gpu.ptr_f32, out: gpu.ptr_f32):
+    j = gpu.thread_id_x()
+    out[j] = a[j] / b[j]
+
+
+@gpu.kernel
+def truncate(a: gpu.ptr_f32, out: gpu.ptr_f32):
+    j = gpu.thread_id_x()
+    out[j] = int(a[j])
+
+
+@gpu.kernel
+def narrow(out: gpu.ptr_f32, m: gpu.u32):
+    j = gpu.thread_id_x()
+    out[j] = int(m + j)
+
+
+@gpu.kernel
+def first(a: gpu.ptr_f32, out: gpu.ptr_f32, d: gpu.i32):
+    j = int(gpu.thread_id_x())
+    out[j] = int(a[j]) + 100 // (d - j)
+"""
+
+RAISING = """\
+from pcc import gpu
+
+{kernel}
+
+def report(label, error, out, initial):
+    print(label, type(error).__name__, str(error), bytes(out) == initial)
+
+
+def main():
+    initial = {initial!r}
+    out = bytearray(initial)
+    try:
+        gpu.launch(floor_zero, out, 37, count=64)
+        print("floor-zero", out.hex())
+    except ZeroDivisionError as error:
+        report("floor-zero", error, out, initial)
+    out = bytearray(initial)
+    gpu.launch(floor_zero, out, -1, count=64)
+    print("floor-ok", out.hex())
+    out = bytearray(initial)
+    try:
+        gpu.launch(divide, {ones!r}, {divisors!r}, out, count=64)
+        print("divide", out.hex())
+    except ZeroDivisionError as error:
+        report("divide", error, out, initial)
+    out = bytearray(initial)
+    try:
+        gpu.launch(truncate, {nan_then_inf!r}, out, count=64)
+        print("nan", out.hex())
+    except ValueError as error:
+        report("nan", error, out, initial)
+    out = bytearray(initial)
+    try:
+        gpu.launch(truncate, {negative_inf!r}, out, count=64)
+        print("infinity", out.hex())
+    except OverflowError as error:
+        report("infinity", error, out, initial)
+    out = bytearray(initial)
+    try:
+        gpu.launch(truncate, {too_large!r}, out, count=64)
+        print("range", out.hex())
+    except OverflowError as error:
+        report("range", error, out, initial)
+    out = bytearray(initial)
+    try:
+        gpu.launch(narrow, out, 2147483640, count=64)
+        print("narrow", out.hex())
+    except OverflowError as error:
+        report("narrow", error, out, initial)
+    out = bytearray(initial)
+    try:
+        gpu.launch(first, {nan_at_four!r}, out, 4, count=64)
+        print("first", out.hex())
+    except ValueError as error:
+        report("first", error, out, initial)
+    except ZeroDivisionError as error:
+        report("first", error, out, initial)
+
+main()
+"""
+
+
+def test_cli_kernel_raises_python_exceptions_and_keeps_buffers(tmp_path, pcc_runtime_archive):
+    # Every case is also run through the binary32 Python executor; the device
+    # result must name the same exception, with Python's message, and leave
+    # the caller's buffer as it was. "nan" has a NaN at thread 5 and an
+    # infinity at thread 9: the lowest thread's exception is the one raised.
+    # "first" fails twice in one statement of thread 4: int(NaN) is evaluated
+    # before the floor division by zero, so ValueError, not ZeroDivisionError.
+    count = 64
+    initial = [7.0] * count
+    ones = [1.5] * count
+    divisors = [float(index + 1) for index in range(count)]
+    divisors[7] = -0.0
+    nan_then_inf = [float(index) - 20.5 for index in range(count)]
+    nan_then_inf[5] = math.nan
+    nan_then_inf[9] = math.inf
+    negative_inf = [float(index) for index in range(count)]
+    negative_inf[3] = -math.inf
+    too_large = [float(index) for index in range(count)]
+    too_large[2] = 3.0e9
+    nan_at_four = [float(index) for index in range(count)]
+    nan_at_four[4] = math.nan
+    namespace, python_gpu = _binary32_kernels(RAISING_KERNELS)
+
+    def python(name, *args):
+        return _run_python_launch(namespace, python_gpu, name, list(args), count)
+
+    def raised(label, outcome):
+        assert isinstance(outcome, tuple), (label, outcome)
+        error, message = outcome
+        return f"{label} {error} {message} True"
+
+    floor_ok = python("floor_zero", list(initial), -1)[0]
+    lines = [
+        raised("floor-zero", python("floor_zero", list(initial), 37)),
+        "floor-ok " + struct.pack(f"<{count}f", *floor_ok).hex(),
+        raised("divide", python("divide", ones, divisors, list(initial))),
+        raised("nan", python("truncate", nan_then_inf, list(initial))),
+        raised("infinity", python("truncate", negative_inf, list(initial))),
+        raised("range", python("truncate", too_large, list(initial))),
+        raised("narrow", python("narrow", list(initial), 2147483640)),
+        raised("first", python("first", nan_at_four, list(initial), 4)),
+    ]
+    assert lines[0] == "floor-zero ZeroDivisionError division by zero True"
+    assert lines[3] == "nan ValueError cannot convert float NaN to integer True"
+    assert lines[7] == "first ValueError cannot convert float NaN to integer True"
+
+    def packed(values):
+        return struct.pack(f"<{count}f", *values)
+
+    text = RAISING.format(
+        kernel=RAISING_KERNELS,
+        initial=packed(initial),
+        ones=packed(ones),
+        divisors=packed(divisors),
+        nan_then_inf=packed(nan_then_inf),
+        negative_inf=packed(negative_inf),
+        too_large=packed(too_large),
+        nan_at_four=packed(nan_at_four),
+    )
+    binary, env = _compile_program(tmp_path, "raising", text, pcc_runtime_archive)
+    _assert_all_collectors(binary, env, "\n".join(lines))
 
 
 def test_cli_rejects_aliased_writable_buffers_before_dispatch(tmp_path, pcc_runtime_archive):

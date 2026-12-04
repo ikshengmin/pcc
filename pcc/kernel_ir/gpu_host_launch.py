@@ -22,6 +22,8 @@ from dataclasses import dataclass
 from typing import Sequence
 
 from pcc.gpu_runtime import metal_device as abi
+from pcc.kernel_ir import ir as kernel_ir
+from pcc.kernel_ir import metal_finalize
 
 
 class GpuHostLaunchError(ValueError):
@@ -37,6 +39,9 @@ class GpuLaunchBinding:
     dtype: str
     index: int
     written: bool = False
+    role: str = "argument"
+    """``argument`` for a kernel parameter; ``count`` and ``status`` for the
+    thread count and the status word the launch itself supplies."""
 
 
 @dataclass(frozen=True)
@@ -180,6 +185,32 @@ def __pcc_gpu_buffer_bytes(value, element_bytes: int, name: str) -> bytes:
     return data
 
 
+def __pcc_gpu_count(count) -> int:
+    number: int = int(count)
+    if number < 1:
+        raise ValueError("gpu.launch: count must be at least 1")
+    if number > @COUNT_LIMIT@:
+        raise ValueError("gpu.launch: count must be at most @COUNT_LIMIT@")
+    return number
+
+
+def __pcc_gpu_check_status(data) -> None:
+    """Raise the exception the first failing thread recorded, if any."""
+    word: int = data[0] | (data[1] << 8) | (data[2] << 16) | (data[3] << 24)
+    if word == @NO_FAULT@:
+        return
+    code: int = word & 15
+    if code == @FAULT_ZERO_DIVISION@:
+        raise ZeroDivisionError("division by zero")
+    if code == @FAULT_INT_NAN@:
+        raise ValueError("cannot convert float NaN to integer")
+    if code == @FAULT_INT_INFINITY@:
+        raise OverflowError("cannot convert float infinity to integer")
+    if code == @FAULT_INT_RANGE@:
+        raise OverflowError("int() result does not fit gpu.i32")
+    raise RuntimeError("pcc gpu: unknown fault code " + str(code))
+
+
 def __pcc_gpu_launch(
     source, entry, kinds, indexes, payloads, readbacks, threads: int, count: int
 ):
@@ -290,11 +321,22 @@ def _substituted(template: str) -> str:
         )
     }
     values["DIAGNOSTIC_LIMIT"] = abi.RESULT_DIAGNOSTIC_BYTES - 1
+    values["COUNT_LIMIT"] = COUNT_LIMIT
+    for name in (
+        "NO_FAULT", "FAULT_ZERO_DIVISION", "FAULT_INT_NAN",
+        "FAULT_INT_INFINITY", "FAULT_INT_RANGE",
+    ):
+        values[name] = getattr(metal_finalize, name)
     for name in sorted(values, key=len, reverse=True):
         template = template.replace("@" + name + "@", str(values[name]))
     if "@" in template:
         raise AssertionError("unreplaced placeholder in the GPU launch helper")
     return template
+
+
+# A fault key carries the thread id above four code bits.
+COUNT_LIMIT = kernel_ir.FAULT_SITE_LIMIT
+_NO_FAULT_BYTES = (0xFFFFFFFF).to_bytes(4, "little")
 
 
 def launcher_name(kernel: str) -> str:
@@ -313,19 +355,45 @@ def _kernel_launcher_source(kernel: GpuKernelLaunch) -> str:
             f"{kernel.name}: at most {abi.MAX_BINDING_INDEX + 1} parameters "
             "fit a Metal launch"
         )
-    names = [f"__pcc_a{position}" for position in range(len(kernel.bindings))]
+    arguments = [b for b in kernel.bindings if b.role == "argument"]
+    names_by_binding = {
+        binding.name: f"__pcc_a{position}" for position, binding in enumerate(arguments)
+    }
+    names = [names_by_binding[binding.name] for binding in arguments]
     lines = [
         "",
         f"def {launcher_name(kernel.name)}({', '.join(names + ['count'])}) -> None:",
+        "    __pcc_count: int = __pcc_gpu_count(count)",
     ]
     kinds: list[str] = []
     indexes: list[str] = []
     payloads: list[str] = []
     readbacks: list[str] = []
     written: list[str] = []
-    for position, binding in enumerate(kernel.bindings):
-        argument = names[position]
+    status_output: int | None = None
+    for binding in kernel.bindings:
         indexes.append(str(binding.index))
+        if binding.role == "count":
+            if (binding.kind, binding.dtype) != ("scalar", "u32"):
+                raise GpuHostLaunchError(f"{kernel.name}: the thread count must be a u32 scalar")
+            payloads.append("__pcc_gpu_u32_bytes(__pcc_count)")
+            kinds.append(str(abi.BINDING_KIND_BYTES))
+            readbacks.append("0")
+            continue
+        if binding.role == "status":
+            if (binding.kind, binding.dtype) != ("buffer", "u32") or not binding.written:
+                raise GpuHostLaunchError(f"{kernel.name}: the status must be a written u32 buffer")
+            payloads.append(repr(_NO_FAULT_BYTES))
+            kinds.append(str(abi.BINDING_KIND_BUFFER))
+            readbacks.append("1")
+            status_output = len(written)
+            written.append("")
+            continue
+        if binding.role != "argument":
+            raise GpuHostLaunchError(
+                f"{kernel.name}: binding {binding.name!r} has unknown role {binding.role!r}"
+            )
+        argument = names_by_binding[binding.name]
         if binding.kind == "buffer":
             element = _ELEMENT_BYTES.get(binding.dtype)
             if element is None:
@@ -371,11 +439,11 @@ def _kernel_launcher_source(kernel: GpuKernelLaunch) -> str:
     # The packet owns a separate copy per binding, not a shared-buffer table.
     # Preserving a writable alias needs that table; never silently break the
     # kernel's pointer identity by giving the same host buffer two copies.
-    for left, first in enumerate(kernel.bindings):
+    for left, first in enumerate(arguments):
         if first.kind != "buffer":
             continue
-        for right in range(left + 1, len(kernel.bindings)):
-            second = kernel.bindings[right]
+        for right in range(left + 1, len(arguments)):
+            second = arguments[right]
             if second.kind != "buffer" or not (first.written or second.written):
                 continue
             lines += [
@@ -396,13 +464,18 @@ def _kernel_launcher_source(kernel: GpuKernelLaunch) -> str:
         f"        [{', '.join(payloads)}],",
         f"        [{', '.join(readbacks)}],",
         f"        {kernel.threads},",
-        "        count,",
+        "        __pcc_count,",
         "    )",
         f"    if len(__pcc_outputs) != {len(written)}:",
         "        raise RuntimeError("
         "\"pcc gpu: the launch result has the wrong number of buffers\")",
     ]
+    if status_output is not None:
+        # A launch that raises leaves the caller's buffers unchanged.
+        lines.append(f"    __pcc_gpu_check_status(__pcc_outputs[{status_output}])")
     for position, argument in enumerate(written):
+        if not argument:
+            continue
         lines += [
             f"    __pcc_data{position} = __pcc_outputs[{position}]",
             f"    {argument}[0:len(__pcc_data{position})] = __pcc_data{position}",
@@ -411,7 +484,10 @@ def _kernel_launcher_source(kernel: GpuKernelLaunch) -> str:
 
 
 def _add_demo_source(kernel: GpuKernelLaunch) -> str:
-    shape = [(binding.kind, binding.dtype, binding.written) for binding in kernel.bindings]
+    shape = [
+        (binding.kind, binding.dtype, binding.written)
+        for binding in kernel.bindings if binding.role == "argument"
+    ]
     expected_shape = [
         ("buffer", "f32", False), ("buffer", "f32", False), ("buffer", "f32", True),
     ]

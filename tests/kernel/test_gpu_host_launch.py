@@ -113,12 +113,18 @@ def test_kernel_bindings_follow_the_emitted_buffer_table():
         ("b", "buffer", "f32", 1, False),
         ("out", "buffer", "f32", 2, True),
         ("n", "scalar", "u32", 3, False),
+        # The launch supplies the thread count after the kernel's parameters.
+        ("pcc_count", "scalar", "u32", 4, False),
     ]
     launch = _launch(SAXPY_KERNEL)
     assert launch.entry == "saxpy"
     assert launch.threads == 256
-    assert [b.dtype for b in launch.bindings] == ["f32", "f32", "f32", "u32", "f32"]
+    assert [(b.dtype, b.role) for b in launch.bindings] == [
+        ("f32", "argument"), ("f32", "argument"), ("f32", "argument"),
+        ("u32", "argument"), ("f32", "argument"), ("u32", "count"),
+    ]
     assert "constant float& alpha [[buffer(4)]]" in launch.source
+    assert "if (gid >= pcc_count) { return; }" in launch.source
     for record in launch.bindings:
         assert f"[[buffer({record.index})]]" in launch.source
 
@@ -153,8 +159,12 @@ def test_prelude_is_python_with_runtime_offsets_and_one_launcher_per_kernel():
     add = ast.unparse(functions["__pcc_gpu_launch_add"])
     assert "isinstance(__pcc_a2, bytearray)" in add
     assert "isinstance(__pcc_a0, bytearray)" not in add
-    assert "[0, 0, 1, 0]" in add
+    # Read-back flags: only ``out`` among the arguments; then the count.
+    assert "[0, 0, 1, 0, 0]" in add
     assert "__pcc_gpu_u32_bytes(__pcc_a3)" in add
+    assert "__pcc_gpu_u32_bytes(__pcc_count)" in add
+    # No operation of add can raise, so no status word is bound or checked.
+    assert "__pcc_gpu_check_status" not in add
     assert "__pcc_gpu_f32_bytes(__pcc_a4)" in ast.unparse(
         functions["__pcc_gpu_launch_saxpy"]
     )

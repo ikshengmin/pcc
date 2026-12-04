@@ -11,6 +11,7 @@ No Metal toolchain, metallib or Objective-C bridge is involved.
 import ast
 import hashlib
 import math
+import struct
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
@@ -70,7 +71,7 @@ def host_source_launches_gpu(source: str) -> bool:
 
 def lower_function_to_launch(fn: ast.FunctionDef) -> GpuKernelLaunch:
     """Lower one kernel and describe how the host launches it."""
-    kernel_ir = lower_function_to_kernel_ir(fn)
+    kernel_ir, roles = _lower_kernel(fn)
     func = kernel_ir.funcs[0]
     bindings = tuple(
         GpuLaunchBinding(
@@ -79,6 +80,7 @@ def lower_function_to_launch(fn: ast.FunctionDef) -> GpuKernelLaunch:
             dtype=record["dtype"],
             index=record["index"],
             written=record["written"],
+            role=roles.get(record["name"], "argument"),
         )
         for record in metal_kernel_bindings(kernel_ir, func.name)
     )
@@ -197,9 +199,10 @@ def _launch_call_edit(
             "gpu.launch: pass the number of threads as the only keyword, count=..."
         )
     supplied = len(call.args) - 1
-    if supplied != len(kernel.bindings):
+    expected = sum(1 for binding in kernel.bindings if binding.role == "argument")
+    if supplied != expected:
         raise GpuKernelError(
-            f"gpu.launch: kernel {name!r} takes {len(kernel.bindings)} "
+            f"gpu.launch: kernel {name!r} takes {expected} "
             f"arguments, {supplied} were given"
         )
     first = call.args[0]
@@ -265,7 +268,17 @@ def lower_function_to_kernel_ir(fn: ast.FunctionDef) -> KernelModule:
     assignment, indexed load/store, arithmetic, comparison, and nested if/else
     syntax is represented by validated structured Kernel IR ops. Unsupported
     syntax fails closed; there is no direct AST-to-Metal route.
+
+    After the kernel's own parameters come the ones the launch supplies: the
+    thread count, so exactly ``count`` threads run the body, and, when an
+    operation can raise, the status word through which the first exception
+    reaches the host.
     """
+    return _lower_kernel(fn)[0]
+
+
+def _lower_kernel(fn: ast.FunctionDef) -> tuple[KernelModule, dict[str, str]]:
+    """The kernel and the launch role of each parameter the launch supplies."""
     if (
         fn.args.posonlyargs
         or fn.args.vararg is not None
@@ -349,25 +362,190 @@ def lower_function_to_kernel_ir(fn: ast.FunctionDef) -> KernelModule:
             )
         )
 
+    body, sites = _number_fault_sites(body)
+    taken = {param.name for param in params}
+    for op in body:
+        for key in ("target", "var"):
+            if isinstance(op.attrs.get(key), str):
+                taken.add(op.attrs[key])
+    roles: dict[str, str] = {}
+    count_name = _fresh_name("pcc_count", taken)
+    params.append(ScalarParam(count_name, ScalarType.U32))
+    roles[count_name] = "count"
+    prefix = [KernelOp("launch_guard", (count_name,))]
+    if sites:
+        status_name = _fresh_name("pcc_status", taken)
+        params.append(BufferParam(status_name, ScalarType.U32, rank=1))
+        roles[status_name] = "status"
+        prefix.append(KernelOp("fault_scope", (status_name,)))
     func = KernelFunc(
         name=_sanitize_name(fn.name),
         params=tuple(params),
-        body=body,
+        body=(*prefix, *body),
         grid=(1,),
         threads=256,
     )
-    return validate_kernel(
+    module = validate_kernel(
         KernelModule(_sanitize_name(fn.name) + "_gpu_kernel_ir", funcs=(func,))
     )
+    return module, roles
+
+
+def _fresh_name(base: str, taken: set[str]) -> str:
+    name = base
+    while name in taken:
+        name = "_" + name
+    taken.add(name)
+    return name
+
+
+# Expression attributes of each structured op, in the order Python evaluates
+# them: an assignment's value before its target's index.
+_EVALUATED_ATTRS = {
+    "scalar_assign": ("expr",),
+    "indexed_store": ("value", "index"),
+    "if_begin": ("condition",),
+    "while_begin": ("condition",),
+    "for_begin": ("start", "stop"),
+}
+_EVALUATED_FIELDS = {
+    "binary": ("left", "right"),
+    "compare": ("left", "right"),
+    "compare_exact": ("left", "right"),
+    "checked_binary": ("left", "right"),
+    "convert": ("value",),
+    "checked_convert": ("value",),
+    "load": ("index",),
+}
+
+
+def _number_fault_sites(body: Sequence[KernelOp]) -> tuple[tuple[KernelOp, ...], int]:
+    """Number every operation that can raise in Python's evaluation order.
+
+    An operation raises after its operands are evaluated, so the order is a
+    post-order walk. When several operations of one statement fail on the
+    device, the lowest number is the one Python would have raised.
+    """
+    counter = [0]
+
+    def walk(expr: dict) -> dict:
+        fields = _EVALUATED_FIELDS.get(expr.get("kind"), ())
+        record = dict(expr)
+        for field in fields:
+            record[field] = walk(expr[field])
+        if "site" in record:
+            counter[0] += 1
+            record["site"] = counter[0]
+        return record
+
+    numbered = []
+    for op in body:
+        names = _EVALUATED_ATTRS.get(op.op)
+        if names is None:
+            numbered.append(op)
+            continue
+        attrs = dict(op.attrs)
+        for name in names:
+            attrs[name] = walk(attrs[name])
+        numbered.append(KernelOp(op.op, op.args, attrs))
+    return tuple(numbered), counter[0]
 
 
 _NUMERIC_TYPES = frozenset({ScalarType.I32, ScalarType.U32, ScalarType.F32})
 
 
-def _type_compatible(destination: ScalarType, source: ScalarType) -> bool:
-    if destination == source:
-        return True
-    return destination in _NUMERIC_TYPES and source in _NUMERIC_TYPES
+_INT_TYPES = frozenset({ScalarType.I32, ScalarType.U32})
+_INT_RANGES = {
+    ScalarType.I32: (-(1 << 31), (1 << 31) - 1),
+    ScalarType.U32: (0, (1 << 32) - 1),
+}
+
+
+def _literal_int(record: dict) -> int | None:
+    """The value of an integer literal record, else None."""
+    if record.get("kind") != "literal":
+        return None
+    value = record.get("value")
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def _fits(value: int, dtype: ScalarType) -> bool:
+    low, high = _INT_RANGES[dtype]
+    return low <= value <= high
+
+
+def _f32_exact(value: int) -> bool:
+    """Whether the integer is a binary32 value, so converting it is exact."""
+    return struct.unpack("<f", struct.pack("<f", float(value)))[0] == value
+
+
+def _convert(record: dict, source: ScalarType, target: ScalarType) -> dict:
+    """``record`` converted from ``source`` to ``target`` without a check."""
+    if source == target:
+        return record
+    literal = _literal_int(record)
+    if literal is not None and target == ScalarType.F32 and _f32_exact(literal):
+        return {"kind": "literal", "value": float(literal)}
+    return {"kind": "convert", "to": target.value, "from": source.value, "value": record}
+
+
+def _common_int_type(
+    left: dict,
+    left_type: ScalarType,
+    right: dict,
+    right_type: ScalarType,
+    *,
+    what: str,
+    function_name: str,
+) -> ScalarType:
+    """The one integer type of two operands; a literal takes the other's type.
+
+    i32 and u32 values do not mix: Python's integers have no width, and the
+    operation would need one of the two types to hold the other's values.
+    """
+    if left_type == right_type:
+        return left_type
+    left_value = _literal_int(left)
+    if left_value is not None and _fits(left_value, right_type):
+        return right_type
+    right_value = _literal_int(right)
+    if right_value is not None and _fits(right_value, left_type):
+        return left_type
+    raise GpuKernelError(
+        f"{function_name}: {what} mixes i32 and u32 values; "
+        "convert the u32 value with int()"
+    )
+
+
+def _assigned_value(
+    value: dict,
+    value_type: ScalarType,
+    target_type: ScalarType,
+    *,
+    what: str,
+    function_name: str,
+) -> dict:
+    """``value`` for a name or element of ``target_type``.
+
+    A name keeps the type of its first value: assigning another type would
+    change the name's type in Python but not in a fixed-width kernel, so it is
+    refused unless an integer literal has the same value in the target type.
+    """
+    if value_type == target_type:
+        return value
+    literal = _literal_int(value)
+    if literal is not None:
+        if target_type == ScalarType.F32 and _f32_exact(literal):
+            return {"kind": "literal", "value": float(literal)}
+        if target_type in _INT_TYPES and _fits(literal, target_type):
+            return value
+    advice = "float()" if target_type == ScalarType.F32 else "int()"
+    raise GpuKernelError(
+        f"{function_name}: {what} would change from {target_type.value} to "
+        f"{value_type.value}; convert the value with {advice}"
+    )
 
 
 def _binary_result_type(left: ScalarType, right: ScalarType) -> ScalarType:
@@ -411,6 +589,13 @@ def _expr_record(
             dtype = ScalarType.I32 if value < (1 << 31) else ScalarType.U32
             return {"kind": "literal", "value": value}, dtype, set()
         if isinstance(value, float) and math.isfinite(value):
+            try:
+                # Packing raises exactly when rounding to binary32 overflows.
+                struct.pack("<f", value)
+            except OverflowError:
+                raise GpuKernelError(
+                    f"{function_name}: float literal {value!r} does not fit binary32"
+                ) from None
             return {"kind": "literal", "value": value}, ScalarType.F32, set()
         raise GpuKernelError(
             f"{function_name}: GPU literal must be bool/int/finite float"
@@ -446,6 +631,47 @@ def _expr_record(
             buffer_types=buffer_types,
             function_name=function_name,
         )
+        refs = left_refs | right_refs
+        if isinstance(expr.op, ast.Div):
+            # True division: the operands as binary32 values, their quotient
+            # rounded once; a zero divisor raises ZeroDivisionError.
+            _binary_result_type(left_type, right_type)
+            return (
+                {
+                    "kind": "checked_binary",
+                    "op": "truediv",
+                    "dtype": ScalarType.F32.value,
+                    "left": _convert(left, left_type, ScalarType.F32),
+                    "right": _convert(right, right_type, ScalarType.F32),
+                    "site": 0,
+                },
+                ScalarType.F32,
+                refs,
+            )
+        if isinstance(expr.op, (ast.FloorDiv, ast.Mod)):
+            _binary_result_type(left_type, right_type)
+            symbol = "//" if isinstance(expr.op, ast.FloorDiv) else "%"
+            if ScalarType.F32 in {left_type, right_type}:
+                raise GpuKernelError(
+                    f"{function_name}: GPU {symbol} on f32 values is not "
+                    "supported; it is defined for i32 and u32 values"
+                )
+            dtype = _common_int_type(
+                left, left_type, right, right_type,
+                what=f"GPU {symbol}", function_name=function_name,
+            )
+            return (
+                {
+                    "kind": "checked_binary",
+                    "op": "floordiv" if symbol == "//" else "mod",
+                    "dtype": dtype.value,
+                    "left": left,
+                    "right": right,
+                    "site": 0,
+                },
+                dtype,
+                refs,
+            )
         return (
             {
                 "kind": "binary",
@@ -454,7 +680,7 @@ def _expr_record(
                 "right": right,
             },
             _binary_result_type(left_type, right_type),
-            left_refs | right_refs,
+            refs,
         )
     if (
         isinstance(expr, ast.Compare)
@@ -474,20 +700,52 @@ def _expr_record(
             function_name=function_name,
         )
         op_name = _compare_op_name(expr.ops[0])
-        if op_name in {"lt", "le", "gt", "ge"}:
-            _binary_result_type(left_type, right_type)
-        elif not (
-            left_type == right_type
-            or (left_type in _NUMERIC_TYPES and right_type in _NUMERIC_TYPES)
-        ):
-            raise GpuKernelError(
-                f"{function_name}: incompatible GPU comparison types "
-                f"{left_type.value}/{right_type.value}"
-            )
         return (
-            {"kind": "compare", "op": op_name, "left": left, "right": right},
+            _compare_record(
+                op_name, left, left_type, right, right_type,
+                function_name=function_name,
+            ),
             ScalarType.BOOL,
             left_refs | right_refs,
+        )
+    if (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Name)
+        and expr.func.id in {"float", "int"}
+        and expr.func.id not in symbol_types
+    ):
+        builtin = expr.func.id
+        if (
+            len(expr.args) != 1
+            or expr.keywords
+            or isinstance(expr.args[0], ast.Starred)
+        ):
+            raise GpuKernelError(
+                f"{function_name}: GPU {builtin}() takes one positional argument"
+            )
+        value, value_type, refs = _expr_record(
+            expr.args[0],
+            symbol_types=symbol_types,
+            buffer_types=buffer_types,
+            function_name=function_name,
+        )
+        if builtin == "float":
+            return _convert(value, value_type, ScalarType.F32), ScalarType.F32, refs
+        if value_type in {ScalarType.I32, ScalarType.BOOL}:
+            return _convert(value, value_type, ScalarType.I32), ScalarType.I32, refs
+        # int() of a binary32 value truncates toward zero and raises for NaN
+        # and infinity; it and int() of a u32 value raise OverflowError when
+        # the result does not fit i32.
+        return (
+            {
+                "kind": "checked_convert",
+                "to": ScalarType.I32.value,
+                "from": value_type.value,
+                "value": value,
+                "site": 0,
+            },
+            ScalarType.I32,
+            refs,
         )
     if isinstance(expr, ast.Subscript):
         if not isinstance(expr.value, ast.Name):
@@ -519,6 +777,56 @@ def _expr_record(
         f"{function_name}: unsupported GPU expression {expr.__class__.__name__}; "
         "no direct Metal fallback exists"
     )
+
+
+def _compare_record(
+    op_name: str,
+    left: dict,
+    left_type: ScalarType,
+    right: dict,
+    right_type: ScalarType,
+    *,
+    function_name: str,
+) -> dict:
+    """A comparison of the two values themselves, as Python compares them."""
+    plain = {"kind": "compare", "op": op_name, "left": left, "right": right}
+    if left_type == right_type:
+        return plain
+    if ScalarType.BOOL in {left_type, right_type}:
+        raise GpuKernelError(
+            f"{function_name}: incompatible GPU comparison types "
+            f"{left_type.value}/{right_type.value}"
+        )
+    if left_type in _INT_TYPES and right_type in _INT_TYPES:
+        left_value, right_value = _literal_int(left), _literal_int(right)
+        if (left_value is not None and _fits(left_value, right_type)) or (
+            right_value is not None and _fits(right_value, left_type)
+        ):
+            return plain
+        # i32 against u32: both are exact as 64-bit integers.
+        return {
+            "kind": "compare",
+            "op": op_name,
+            "left": _convert(left, left_type, ScalarType.I64),
+            "right": _convert(right, right_type, ScalarType.I64),
+        }
+    # A binary32 value against an integer. A literal that is a binary32 value
+    # compares exactly as one; any other integer is compared exactly even
+    # where converting it to binary32 would round.
+    if left_type == ScalarType.F32:
+        float_side, int_side, int_type = left, right, right_type
+    else:
+        float_side, int_side, int_type = right, left, left_type
+    literal = _literal_int(int_side)
+    if literal is not None and _f32_exact(literal):
+        converted = {"kind": "literal", "value": float(literal)}
+        if left_type == ScalarType.F32:
+            return {"kind": "compare", "op": op_name, "left": left, "right": converted}
+        return {"kind": "compare", "op": op_name, "left": converted, "right": right}
+    wide = _convert(int_side, int_type, ScalarType.I64)
+    if left_type == ScalarType.F32:
+        return {"kind": "compare_exact", "op": op_name, "left": float_side, "right": wide}
+    return {"kind": "compare_exact", "op": op_name, "left": wide, "right": float_side}
 
 
 def _store_target_record(
@@ -612,10 +920,10 @@ def _lower_structured_statements(
                 declare = name not in symbol_types
                 if declare:
                     symbol_types[name] = value_type
-                elif not _type_compatible(symbol_types[name], value_type):
-                    raise GpuKernelError(
-                        f"{function_name}: assignment changes scalar {name!r} "
-                        f"from {symbol_types[name].value} to {value_type.value}"
+                else:
+                    value = _assigned_value(
+                        value, value_type, symbol_types[name],
+                        what=f"scalar {name!r}", function_name=function_name,
                     )
                 ops.append(
                     KernelOp(
@@ -637,10 +945,16 @@ def _lower_structured_statements(
                     buffer_types=buffer_types,
                     function_name=function_name,
                 )
-                if not _type_compatible(buffer_types[buffer], value_type):
+                element_type = buffer_types[buffer]
+                if element_type == ScalarType.F32 and value_type in (
+                    _INT_TYPES | {ScalarType.BOOL}
+                ):
+                    # Storing an integer into binary32 storage converts it.
+                    value = _convert(value, value_type, ScalarType.F32)
+                elif value_type != element_type:
                     raise GpuKernelError(
                         f"{function_name}: cannot store {value_type.value} into "
-                        f"{buffer_types[buffer].value} buffer {buffer!r}"
+                        f"{element_type.value} buffer {buffer!r}"
                     )
                 refs = {buffer} | index_refs | value_refs
                 ops.append(
@@ -816,9 +1130,11 @@ def _lower_for(
         bounds.append((record, bound_type))
         refs |= bound_refs
     (start, start_type), (stop, stop_type) = bounds
-    dtype = (
-        ScalarType.U32 if ScalarType.U32 in {start_type, stop_type}
-        else ScalarType.I32
+    # The loop variable holds every value of the range: both bounds have its
+    # type, or one is a literal that fits it.
+    dtype = _common_int_type(
+        start, start_type, stop, stop_type,
+        what="GPU range()", function_name=function_name,
     )
     var = _sanitize_name(stmt.target.id)
     if var in parameter_names:
@@ -963,8 +1279,6 @@ def _binary_op_name(op: ast.operator) -> str:
         return "sub"
     if isinstance(op, ast.Mult):
         return "mul"
-    if isinstance(op, ast.Div):
-        return "div"
     raise GpuKernelError("unsupported GPU binary operator: " + op.__class__.__name__)
 
 

@@ -49,6 +49,8 @@ _DISPATCH: dict[str, str] = {
     "while_end": "tir.while_end",
     "break": "tir.break",
     "continue": "tir.continue",
+    "launch_guard": "tir.launch_guard",
+    "fault_scope": "tir.fault_scope",
     "parallel": "tir.parallel_for",
     "barrier": "tir.barrier",
     "fence": "tir.fence",

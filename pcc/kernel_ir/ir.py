@@ -219,6 +219,8 @@ _ACCEPTED_OPS = frozenset(
         "while_end",
         "break",
         "continue",
+        "launch_guard",
+        "fault_scope",
         "swizzle",
         "layout_annotation",
     }
@@ -371,10 +373,45 @@ def _classify_escape(value: Any) -> str:
 
 _INDEXED_BINARY_OPS = frozenset({"add", "sub", "mul", "div"})
 _INDEXED_COMPARE_OPS = frozenset({"lt", "le", "gt", "ge", "eq", "ne"})
+# Conversions that cannot fail: (from, to).
+_CONVERSIONS = frozenset({
+    ("i32", "f32"), ("u32", "f32"), ("bool", "f32"), ("bool", "i32"),
+    ("i32", "i64"), ("u32", "i64"),
+})
+# Operations that can raise, by op: the operand types they accept.
+_CHECKED_BINARY = {
+    "truediv": frozenset({"f32"}),
+    "floordiv": frozenset({"i32", "u32"}),
+    "mod": frozenset({"i32", "u32"}),
+}
+_CHECKED_CONVERSIONS = frozenset({("f32", "i32"), ("u32", "i32")})
+# A fault key is site << 4 | code in 32 bits.
+FAULT_SITE_LIMIT = 1 << 28
 
 
-def _validate_indexed_expr(expr: Any, *, func_name: str) -> set[str]:
-    """Validate one JSON-shaped indexed expression and return name refs."""
+def _is_wide_int(expr: Any) -> bool:
+    return isinstance(expr, dict) and expr.get("kind") == "convert" and expr.get("to") == "i64"
+
+
+def _validate_site(expr: dict, *, func_name: str, faults: bool) -> None:
+    site = expr.get("site")
+    if isinstance(site, bool) or not isinstance(site, int) or not 0 < site < FAULT_SITE_LIMIT:
+        raise KernelIRError(f"kernel {func_name!r}: bad fault site {site!r}")
+    if not faults:
+        raise KernelIRError(
+            f"kernel {func_name!r}: {expr.get('kind')} {expr.get('op', '')!s} "
+            "can raise but no fault_scope precedes it"
+        )
+
+
+def _validate_indexed_expr(
+    expr: Any, *, func_name: str, faults: bool = False
+) -> set[str]:
+    """Validate one JSON-shaped indexed expression and return name refs.
+
+    ``faults`` says whether a ``fault_scope`` is open, which an operation that
+    can raise requires.
+    """
     if not isinstance(expr, dict):
         raise KernelIRError(
             f"kernel {func_name!r}: indexed expression must be a record, got "
@@ -420,8 +457,63 @@ def _validate_indexed_expr(expr: Any, *, func_name: str) -> set[str]:
         if not isinstance(buffer, str) or not buffer:
             raise KernelIRError(f"kernel {func_name!r}: indexed load has bad buffer")
         return {buffer} | _validate_indexed_expr(
-            expr.get("index"), func_name=func_name
+            expr.get("index"), func_name=func_name, faults=faults
         )
+    if kind == "convert":
+        if set(expr) != {"kind", "to", "from", "value"}:
+            raise KernelIRError(
+                f"kernel {func_name!r}: convert expression has unexpected fields"
+            )
+        if (expr.get("from"), expr.get("to")) not in _CONVERSIONS:
+            raise KernelIRError(
+                f"kernel {func_name!r}: unsupported conversion "
+                f"{expr.get('from')!r} -> {expr.get('to')!r}"
+            )
+        return _validate_indexed_expr(expr.get("value"), func_name=func_name, faults=faults)
+    if kind == "checked_convert":
+        if set(expr) != {"kind", "to", "from", "value", "site"}:
+            raise KernelIRError(
+                f"kernel {func_name!r}: checked_convert expression has unexpected fields"
+            )
+        if (expr.get("from"), expr.get("to")) not in _CHECKED_CONVERSIONS:
+            raise KernelIRError(
+                f"kernel {func_name!r}: unsupported checked conversion "
+                f"{expr.get('from')!r} -> {expr.get('to')!r}"
+            )
+        _validate_site(expr, func_name=func_name, faults=faults)
+        return _validate_indexed_expr(expr.get("value"), func_name=func_name, faults=faults)
+    if kind == "checked_binary":
+        if set(expr) != {"kind", "op", "dtype", "left", "right", "site"}:
+            raise KernelIRError(
+                f"kernel {func_name!r}: checked_binary expression has unexpected fields"
+            )
+        op = expr.get("op")
+        if expr.get("dtype") not in _CHECKED_BINARY.get(op, ()):
+            raise KernelIRError(
+                f"kernel {func_name!r}: unsupported checked binary "
+                f"{op!r} on {expr.get('dtype')!r}"
+            )
+        _validate_site(expr, func_name=func_name, faults=faults)
+        return _validate_indexed_expr(
+            expr.get("left"), func_name=func_name, faults=faults
+        ) | _validate_indexed_expr(expr.get("right"), func_name=func_name, faults=faults)
+    if kind == "compare_exact":
+        if set(expr) != {"kind", "op", "left", "right"}:
+            raise KernelIRError(
+                f"kernel {func_name!r}: compare_exact expression has unexpected fields"
+            )
+        if expr.get("op") not in _INDEXED_COMPARE_OPS:
+            raise KernelIRError(
+                f"kernel {func_name!r}: unsupported compare_exact op {expr.get('op')!r}"
+            )
+        if _is_wide_int(expr.get("left")) == _is_wide_int(expr.get("right")):
+            raise KernelIRError(
+                f"kernel {func_name!r}: compare_exact needs one binary32 side and "
+                "one integer side converted to i64"
+            )
+        return _validate_indexed_expr(
+            expr.get("left"), func_name=func_name, faults=faults
+        ) | _validate_indexed_expr(expr.get("right"), func_name=func_name, faults=faults)
     if kind == "binary":
         if set(expr) != {"kind", "op", "left", "right"}:
             raise KernelIRError(
@@ -433,8 +525,8 @@ def _validate_indexed_expr(expr: Any, *, func_name: str) -> set[str]:
                 f"kernel {func_name!r}: unsupported indexed binary op {op!r}"
             )
         return _validate_indexed_expr(
-            expr.get("left"), func_name=func_name
-        ) | _validate_indexed_expr(expr.get("right"), func_name=func_name)
+            expr.get("left"), func_name=func_name, faults=faults
+        ) | _validate_indexed_expr(expr.get("right"), func_name=func_name, faults=faults)
     if kind == "compare":
         if set(expr) != {"kind", "op", "left", "right"}:
             raise KernelIRError(
@@ -446,8 +538,8 @@ def _validate_indexed_expr(expr: Any, *, func_name: str) -> set[str]:
                 f"kernel {func_name!r}: unsupported indexed compare op {op!r}"
             )
         return _validate_indexed_expr(
-            expr.get("left"), func_name=func_name
-        ) | _validate_indexed_expr(expr.get("right"), func_name=func_name)
+            expr.get("left"), func_name=func_name, faults=faults
+        ) | _validate_indexed_expr(expr.get("right"), func_name=func_name, faults=faults)
     raise KernelIRError(
         f"kernel {func_name!r}: unsupported indexed expression kind {kind!r}"
     )
@@ -458,11 +550,19 @@ def _validate_indexed_op(
     *,
     func_name: str,
     visible: set[str],
+    faults: bool = False,
 ) -> tuple[set[str], str | None]:
     """Validate structured ops; return updated visible names + control action."""
     attrs = op.attrs
     refs: set[str]
-    if op.op == "scalar_assign":
+    if op.op in {"launch_guard", "fault_scope"}:
+        if attrs or len(op.args) != 1:
+            raise KernelIRError(
+                f"kernel {func_name!r}: {op.op} takes one parameter name and no attrs"
+            )
+        refs = {op.args[0]}
+        updated = set(visible)
+    elif op.op == "scalar_assign":
         if set(attrs) != {"target", "dtype", "declare", "expr"}:
             raise KernelIRError(
                 f"kernel {func_name!r}: scalar assign has unexpected attrs"
@@ -480,7 +580,7 @@ def _validate_indexed_op(
             raise KernelIRError(
                 f"kernel {func_name!r}: scalar assign declare flag must be bool"
             )
-        refs = _validate_indexed_expr(attrs.get("expr"), func_name=func_name)
+        refs = _validate_indexed_expr(attrs.get("expr"), func_name=func_name, faults=faults)
         if declare and target in visible:
             raise KernelIRError(
                 f"kernel {func_name!r}: scalar {target!r} redeclared in one scope"
@@ -499,22 +599,22 @@ def _validate_indexed_op(
         if not op.args:
             raise KernelIRError(f"kernel {func_name!r}: indexed store has no target")
         refs = {op.args[0]}
-        refs |= _validate_indexed_expr(attrs.get("index"), func_name=func_name)
-        refs |= _validate_indexed_expr(attrs.get("value"), func_name=func_name)
+        refs |= _validate_indexed_expr(attrs.get("index"), func_name=func_name, faults=faults)
+        refs |= _validate_indexed_expr(attrs.get("value"), func_name=func_name, faults=faults)
         updated = set(visible)
     elif op.op == "if_begin":
         if set(attrs) != {"condition"}:
             raise KernelIRError(
                 f"kernel {func_name!r}: if_begin has unexpected attrs"
             )
-        refs = _validate_indexed_expr(attrs.get("condition"), func_name=func_name)
+        refs = _validate_indexed_expr(attrs.get("condition"), func_name=func_name, faults=faults)
         updated = set(visible)
     elif op.op == "while_begin":
         if set(attrs) != {"condition"}:
             raise KernelIRError(
                 f"kernel {func_name!r}: while_begin has unexpected attrs"
             )
-        refs = _validate_indexed_expr(attrs.get("condition"), func_name=func_name)
+        refs = _validate_indexed_expr(attrs.get("condition"), func_name=func_name, faults=faults)
         updated = set(visible)
     elif op.op == "for_begin":
         # for var in range(start, stop, step): start and stop are evaluated
@@ -545,8 +645,8 @@ def _validate_indexed_op(
             raise KernelIRError(
                 f"kernel {func_name!r}: loop variable {var!r} is not a new name"
             )
-        refs = _validate_indexed_expr(attrs.get("start"), func_name=func_name)
-        refs |= _validate_indexed_expr(attrs.get("stop"), func_name=func_name)
+        refs = _validate_indexed_expr(attrs.get("start"), func_name=func_name, faults=faults)
+        refs |= _validate_indexed_expr(attrs.get("stop"), func_name=func_name, faults=faults)
         updated = set(visible)
         updated.add(var)
     elif op.op in {"else", "if_end", "for_end", "while_end", "break", "continue"}:
@@ -615,10 +715,17 @@ def validate_kernel(module: KernelModule) -> KernelModule:
         indexed_ops = {
             "scalar_assign", "indexed_store", "if_begin", "else", "if_end",
             "for_begin", "for_end", "while_begin", "while_end", "break",
-            "continue",
+            "continue", "launch_guard", "fault_scope",
         }
         closers = {"if_end": "if", "for_end": "for", "while_end": "while"}
-        for op in func.body:
+        # launch_guard names the u32 thread count and comes first; fault_scope
+        # names the u32 status buffer and comes right after it. Only after a
+        # fault_scope may an operation raise.
+        params_by_name = {
+            getattr(param, "name", None): param for param in func.params
+        }
+        faults = False
+        for position, op in enumerate(func.body):
             if not isinstance(op, KernelOp):
                 raise KernelIRError(
                     f"kernel {func.name!r}: body element {op!r} is not a KernelOp"
@@ -628,6 +735,24 @@ def validate_kernel(module: KernelModule) -> KernelModule:
                     f"kernel {func.name!r}: op {op.op!r} is not an accepted tile "
                     f"primitive (accepted: {sorted(_ACCEPTED_OPS)})"
                 )
+            if op.op in {"launch_guard", "fault_scope"}:
+                expected_position = 0 if op.op == "launch_guard" else 1
+                guarded = position == 1 and func.body[0].op == "launch_guard"
+                if position != expected_position or (
+                    op.op == "fault_scope" and not guarded
+                ):
+                    raise KernelIRError(
+                        f"kernel {func.name!r}: {op.op} must be op "
+                        f"{expected_position}, after launch_guard for fault_scope"
+                    )
+                param = params_by_name.get(op.args[0] if op.args else None)
+                wanted = ScalarParam if op.op == "launch_guard" else BufferParam
+                if not isinstance(param, wanted) or param.dtype != ScalarType.U32:
+                    raise KernelIRError(
+                        f"kernel {func.name!r}: {op.op} must name a u32 "
+                        f"{'scalar' if wanted is ScalarParam else 'buffer'} parameter"
+                    )
+                faults = faults or op.op == "fault_scope"
             if op.op in indexed_ops:
                 if op.op == "scalar_assign" and any(
                     frame[3] == op.attrs.get("target") for frame in control_stack
@@ -637,7 +762,7 @@ def validate_kernel(module: KernelModule) -> KernelModule:
                         f"{op.attrs.get('target')!r}"
                     )
                 updated, action = _validate_indexed_op(
-                    op, func_name=func.name, visible=visible
+                    op, func_name=func.name, visible=visible, faults=faults
                 )
                 if action in {"if_begin", "for_begin", "while_begin"}:
                     kind = action[:-len("_begin")]

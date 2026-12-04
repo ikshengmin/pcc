@@ -129,13 +129,19 @@ def test_gpu_kernel_vector_add_imports_to_kernel_ir_before_metal():
 
     assert data["module"] == "add_gpu_kernel_ir"
     assert data["funcs"][0]["name"] == "add"
-    assert [param["kind"] for param in data["funcs"][0]["params"]] == [
-        "buffer",
-        "buffer",
-        "buffer",
-        "scalar",
+    # The last parameter is the thread count the launch supplies; the guard
+    # on it runs exactly ``count`` threads.
+    assert [
+        (param["kind"], param["name"]) for param in data["funcs"][0]["params"]
+    ] == [
+        ("buffer", "a"),
+        ("buffer", "b"),
+        ("buffer", "out"),
+        ("scalar", "n"),
+        ("scalar", "pcc_count"),
     ]
     assert [op["op"] for op in data["funcs"][0]["body"]] == [
+        "launch_guard",
         "parallel",
         "elementwise_add",
     ]
@@ -155,6 +161,7 @@ def test_gpu_kernel_structured_subset_has_no_direct_ast_to_metal_route():
     ops = kernel_ir.to_dict()["funcs"][0]["body"]
 
     assert [op["op"] for op in ops] == [
+        "launch_guard",
         "scalar_assign",
         "if_begin",
         "scalar_assign",
@@ -165,8 +172,8 @@ def test_gpu_kernel_structured_subset_has_no_direct_ast_to_metal_route():
         "if_end",
         "if_end",
     ]
-    assert ops[0]["attrs"]["expr"] == {"kind": "thread_id_x"}
-    assert ops[2]["attrs"]["dtype"] == "f32"
+    assert ops[1]["attrs"]["expr"] == {"kind": "thread_id_x"}
+    assert ops[3]["attrs"]["dtype"] == "f32"
 
     metal_source = lower_function_to_metal(kernel)
     assert "pcc route: Kernel IR -> TIRx -> Metal" in metal_source

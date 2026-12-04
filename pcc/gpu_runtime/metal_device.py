@@ -311,7 +311,10 @@ PACKET_GRID = 32
 PACKET_THREADS = 56
 # Zero selects DEFAULT_LANGUAGE_VERSION.
 PACKET_LANGUAGE_VERSION = 80
-PACKET_HEADER_BYTES = 88
+# A MATH_MODE_* value. Zero is MATH_MODE_SAFE: a packet compiles with IEEE
+# binary32 arithmetic unless its producer asks for another mode.
+PACKET_MATH_MODE = 88
+PACKET_HEADER_BYTES = 96
 PACKET_BINDING_KIND = 0
 PACKET_BINDING_INDEX = 8
 PACKET_BINDING_NBYTES = 16
@@ -1786,6 +1789,10 @@ def pcc_metal_device_packet_result_bytes(packet, packet_bytes: i64) -> i64:
         return 0
     if load_i64(packet, PACKET_LANGUAGE_VERSION) < 0:
         return 0
+    if load_i64(packet, PACKET_MATH_MODE) < MATH_MODE_DEFAULT:
+        return 0
+    if load_i64(packet, PACKET_MATH_MODE) > MATH_MODE_FAST:
+        return 0
     source_at: i64 = PACKET_HEADER_BYTES + count * PACKET_BINDING_BYTES
     function_at: i64 = source_at + _align8(source_bytes)
     offset: i64 = function_at + _align8(function_bytes)
@@ -1881,6 +1888,7 @@ def pcc_metal_device_launch_packet(
         result, RESULT_LANGUAGE_VERSION,
         load_i64(context, CONTEXT_LANGUAGE_VERSION),
     )
+    pcc_metal_device_set_math_mode(context, load_i64(packet, PACKET_MATH_MODE))
 
     pipeline_slot = stack_alloc(8)
     status = pcc_metal_device_pipeline_create(

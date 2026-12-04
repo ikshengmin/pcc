@@ -140,14 +140,17 @@ def encode_launch_packet(
     threads: Sequence[int],
     *,
     language_version: int = 0,
+    math_mode: int = abi.MATH_MODE_SAFE,
 ) -> bytes:
     """Encode one launch as the packet ``pcc_metal_device_launch_packet`` reads.
 
     ``language_version`` is a ``MTLLanguageVersion`` value; zero selects the
-    runtime's default.
+    runtime's default. ``math_mode`` is a ``MATH_MODE_*`` value.
     """
     if language_version < 0:
         raise MetalHostError("Metal language version must not be negative")
+    if not abi.MATH_MODE_DEFAULT <= math_mode <= abi.MATH_MODE_FAST:
+        raise MetalHostError(f"unknown Metal math mode {math_mode!r}")
     source_bytes = _text("Metal source", source)
     function_bytes = _text("kernel entry name", function)
     grid_extent = _extent("grid", grid)
@@ -180,8 +183,9 @@ def encode_launch_packet(
         )
         payload += _pad8(data)
     header = struct.pack(
-        "<11q", abi.PACKET_MAGIC, len(source_bytes), len(function_bytes),
+        "<12q", abi.PACKET_MAGIC, len(source_bytes), len(function_bytes),
         len(bindings), *grid_extent, *threads_extent, language_version,
+        math_mode,
     )
     assert len(header) == abi.PACKET_HEADER_BYTES
     assert len(descriptors) == len(bindings) * abi.PACKET_BINDING_BYTES
