@@ -105,9 +105,10 @@ F32_BITS_SOURCE = '''def __pcc_gpu_f32_bits(bits: int) -> int:
 '''
 
 
-_PRELUDE_IMPORTS = '''from pcc.extern import extern, c_int64, c_obj, c_rawptr
+_PRELUDE_IMPORTS = '''from pcc.extern import extern, c_int64, c_obj, c_rawptr, c_void
 from pcc.unsafe import (
     f64_bits,
+    frame_address,
     free,
     load_i8,
     load_i64,
@@ -128,11 +129,16 @@ __pcc_gpu_packet_result_bytes = extern(
     "pcc_metal_device_packet_result_bytes", (c_rawptr, c_int64), c_int64
 )
 __pcc_gpu_bytes_new = extern("py_bytes_new", (c_rawptr, c_int64), c_obj)
+__pcc_gpu_blocking_enter = extern(
+    "pcc_thread_blocking_enter", (c_rawptr,), c_int64
+)
+__pcc_gpu_blocking_leave = extern("pcc_thread_blocking_leave", (c_int64,), c_void)
 '''
 
 # ``@NAME@`` placeholders are replaced with offsets from the device runtime.
 # Raw addresses stay local integers; every managed value is copied into the
-# packet before the device call, so the call itself touches native memory only.
+# packet before the device call, so the call itself touches native memory only
+# and runs in the runtime's blocked state.
 _LAUNCH_HELPER = '''
 def __pcc_gpu_word_bytes(value: int) -> bytes:
     return bytes([
@@ -227,7 +233,12 @@ def __pcc_gpu_launch(
     if ptr_is_null(result):
         free(packet)
         raise MemoryError("gpu.launch: launch result allocation failed")
+    # The launch compiles, dispatches and waits for the GPU on native memory
+    # only, so it runs in the blocked state: a collection on another thread
+    # walks this stack instead of waiting for the device.
+    entered: int = __pcc_gpu_blocking_enter(frame_address())
     written: int = __pcc_gpu_launch_packet(packet, total, result, capacity)
+    __pcc_gpu_blocking_leave(entered)
     free(packet)
     stage: int = load_i64(result, @RESULT_STAGE@)
     status: int = load_i64(result, @RESULT_STATUS@)

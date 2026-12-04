@@ -15,6 +15,7 @@ C ABI, all exported as ``pcc_metal_device_*``:
   open(context_out) -> status
   close(context) -> status
   set_language_version(context, version) -> status
+  set_wait_hooks(context, enter, leave) -> status
   name(context, out, capacity) -> bytes copied
   buffer_create(context, nbytes, buffer_out) -> status
   buffer_wrap(context, pages, nbytes, buffer_out) -> status
@@ -71,8 +72,18 @@ The command buffer does not retain its bindings, its pipeline or its events
 (``commandBufferWithUnretainedReferences``): they must stay alive until the
 signal value is observed, and a fence, not the command buffer, decides when
 they may be released. ``event_signal`` raises an event's value from the host,
-which releases GPU work waiting on it. The blocked thread is not reported to
-the collectors; a caller must not wait on a carrier thread.
+which releases GPU work waiting on it.
+
+A wait for the device blocks the calling thread for as long as the GPU takes,
+or forever behind an event nobody signals. ``set_wait_hooks`` names two C
+functions that make such a wait visible to the caller's runtime:
+``enter(frame) -> token`` runs right before each blocking wait of the context
+and ``leave(token)`` right after it, with this module's frame, which holds no
+managed object. A pcc program passes ``pcc_thread_blocking_enter`` and
+``pcc_thread_blocking_leave``, so a stop of the world does not wait for a thread
+blocked here. ``event_wait`` (and so ``retire_wait``), ``command_finish`` and
+``dispatch_sync`` wait; a value already reached does not. Without hooks a wait
+is invisible to the collectors, and a caller must not wait on a carrier thread.
 
 Release driven by a fence goes through a caller-owned retire record:
 
@@ -130,6 +141,7 @@ from pcc.unsafe import (
     dynamic_library_close,
     dynamic_library_open,
     dynamic_library_symbol,
+    frame_address,
     free,
     load_i8,
     load_i64,
@@ -189,7 +201,10 @@ CONTEXT_QUEUE = 64
 CONTEXT_OPTIONS_CLASS = 72
 CONTEXT_LANGUAGE_VERSION = 80
 CONTEXT_PAGE_BYTES = 88
-CONTEXT_BYTES = 96
+# set_wait_hooks(): both null, or both C function addresses.
+CONTEXT_WAIT_ENTER = 96
+CONTEXT_WAIT_LEAVE = 104
+CONTEXT_BYTES = 112
 
 # One launch binding. A zeroed record is invalid: both kinds are nonzero.
 BINDING_KIND = 0
@@ -591,6 +606,35 @@ def pcc_metal_device_set_language_version(context, version: i64) -> i64:
     return STATUS_OK
 
 
+@c_abi_export("pcc_metal_device_set_wait_hooks")
+def pcc_metal_device_set_wait_hooks(context, enter, leave) -> i64:
+    """Run ``enter``/``leave`` around every blocking wait; null clears both."""
+    if ptr_is_null(context) or ptr_is_null(enter) != ptr_is_null(leave):
+        return STATUS_BAD_ARGUMENT
+    store_ptr(context, CONTEXT_WAIT_ENTER, enter)
+    store_ptr(context, CONTEXT_WAIT_LEAVE, leave)
+    return STATUS_OK
+
+
+@c_abi_export("pcc_metal_device_wait_enter")
+def _wait_enter(context, frame) -> i64:
+    """The enter hook's token for ``frame``, or 0 without hooks."""
+    enter = load_ptr(context, CONTEXT_WAIT_ENTER)
+    if ptr_is_null(enter):
+        return 0
+    out = stack_alloc(8)
+    call_c_abi(enter, "i64", ("ptr",), (frame,), out)
+    return load_i64(out, 0)
+
+
+@c_abi_export("pcc_metal_device_wait_leave")
+def _wait_leave(context, token: i64) -> i64:
+    leave = load_ptr(context, CONTEXT_WAIT_LEAVE)
+    if not ptr_is_null(leave):
+        call_c_abi(leave, "void", ("i64",), (token,), None)
+    return 0
+
+
 @c_abi_export("pcc_metal_device_name")
 def pcc_metal_device_name(context, out, capacity: i64) -> i64:
     if ptr_is_null(context):
@@ -944,7 +988,9 @@ def pcc_metal_device_dispatch_sync(
         _pool_pop(context, pool)
         return encoded
     _send_void(context, command_buffer, cstr("commit"))
+    token: i64 = _wait_enter(context, frame_address())
     _send_void(context, command_buffer, cstr("waitUntilCompleted"))
+    _wait_leave(context, token)
     state: i64 = _send_word(context, command_buffer, cstr("status"))
     _pool_pop(context, pool)
     if state != COMMAND_BUFFER_COMPLETED:
@@ -999,10 +1045,12 @@ def pcc_metal_device_event_wait(
     if responds & 255 == 0:
         return STATUS_EVENT_UNAVAILABLE
     # The BOOL result is not read: the signaled value below is the answer.
+    token: i64 = _wait_enter(context, frame_address())
     _send_void_word2(
         context, event, cstr("waitUntilSignaledValue:timeoutMS:"),
         value, timeout_ms,
     )
+    _wait_leave(context, token)
     if _send_word(context, event, cstr("signaledValue")) >= value:
         return STATUS_OK
     return STATUS_EVENT_TIMEOUT
@@ -1144,7 +1192,9 @@ def pcc_metal_device_dispatch_async_queue(
 def pcc_metal_device_command_finish(context, command) -> i64:
     if ptr_is_null(context) or ptr_is_null(command):
         return STATUS_BAD_ARGUMENT
+    token: i64 = _wait_enter(context, frame_address())
     _send_void(context, command, cstr("waitUntilCompleted"))
+    _wait_leave(context, token)
     state: i64 = _send_word(context, command, cstr("status"))
     _send_void(context, command, cstr("release"))
     if state != COMMAND_BUFFER_COMPLETED:

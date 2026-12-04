@@ -54,6 +54,7 @@ event_create / event_release / event_value(event, value_out)
 event_wait(event, value, timeout_ms)                event_signal(event, value)
 dispatch_async(pipeline, bindings, binding_count, grid, threads,
                fence, command_out)                  command_finish(command)
+set_wait_hooks(enter, leave)                        around blocking waits
 queue_create(queue_out) / queue_release(queue)
 dispatch_async_queue(queue, pipeline, bindings, binding_count, grid,
                      threads, fence, command_out)
@@ -106,10 +107,14 @@ releases the ready entries in insertion order without blocking, and
 shared buffer over page-aligned caller pages; the record releases the buffer
 before it unmaps the pages. A context has one default queue and can create
 more on its device (`queue_create`, `dispatch_async_queue`); commands on one
-queue run in commit order and shared events order work across queues. Still
-missing at L0 and required by the layers above: device identity fields
-(family, memory limits) for the fit decision, and a wait that the collectors
-see as blocked.
+queue run in commit order and shared events order work across queues. Each
+blocking wait of a context (`event_wait`, so `retire_wait`, `command_finish`
+and `dispatch_sync`) runs between the context's wait hooks; a pcc program
+installs `pcc_thread_blocking_enter`/`pcc_thread_blocking_leave`, so a stop of
+the world walks the waiting thread's stack instead of waiting for the device.
+The `@gpu.kernel` host helper runs its packet launch in the same blocked state.
+Still missing at L0 and required by the layers above: device identity fields
+(family, memory limits) for the fit decision.
 
 ### L1 kernels
 
@@ -229,8 +234,9 @@ unified-memory footprint is separate from the application's managed heap. B is
 appropriate for small models and for tests.
 
 In B and C the device wait must not stall the runtime. A thread blocked in a
-device wait must be visible to the collectors as blocked, and a virtual-thread
-carrier must not be the thread that waits. The synchronous `dispatch_sync` is
+device wait must be visible to the collectors as blocked (the wait hooks of
+L0, with the runtime's blocking enter/leave), and a virtual-thread carrier
+must not be the thread that waits. The synchronous `dispatch_sync` is
 therefore a building block for a dedicated engine thread, not an API for
 application code on a carrier.
 
@@ -289,7 +295,7 @@ higher.
 | M1a | Public `@gpu.kernel` / `gpu.launch` through the owned device | `tests/gpu_hardware/test_gpu_kernel_launch.py`: five executed gates, CPU/binary32 references and observed GC0–4 identities; embedded-source binaries run without inspection sidecars. Host-pcc0/self, local Darwin arm64, 2026-11-12. No external host compiler with a verified prebuilt runtime. Not pcc1 or asynchronous lifetime evidence. |
 | M2 | pcc1-native and five-GC handle lifetime on the owned device | The workload from a pcc1-built program plus resource-handle lifetime checks under observed GC0–4; merely selecting a collector or running synchronous copies is insufficient. |
 | M3 | Harness local route to an external engine (S1) | One prompt and one tool call through the pcc1-built Harness against a running local server; stopped engine gives `model-unavailable`; no cloud request is made. |
-| M4 | Asynchronous fence, no-copy weights, foreign kernel assets (S4) | A fence-ordered release test; one foreign kernel equal to its CPU oracle. Prototype 2026-11-18 (`515280210`, host-pcc0): shared-event fences execute in `tests/gpu_hardware/test_metal_device_runtime.py`, including GPU-side ordering across two queues and an in-band host timeout. 2026-12-04 (host-pcc0, local Apple silicon): a fence-ordered release test executes there — with the GPU held by a host-signaled event, a retire record releases nothing and its bounded drain times out; after the signal it releases a no-copy buffer and unmaps its pages, and the readback equals the CPU oracle; a mutant that ignores the fence fails. The cross-queue ordering gate also runs on two queues of one context; a mutant that commits to the default queue times out. File-backed weights, foreign kernels and collector-visible waits remain open ([#21](https://github.com/ikshengmin/pcc/issues/21)), so M4 is not done. |
+| M4 | Asynchronous fence, no-copy weights, foreign kernel assets (S4) | A fence-ordered release test; one foreign kernel equal to its CPU oracle. Prototype 2026-11-18 (`515280210`, host-pcc0): shared-event fences execute in `tests/gpu_hardware/test_metal_device_runtime.py`, including GPU-side ordering across two queues and an in-band host timeout. 2026-12-04 (host-pcc0, local Apple silicon): a fence-ordered release test executes there — with the GPU held by a host-signaled event, a retire record releases nothing and its bounded drain times out; after the signal it releases a no-copy buffer and unmaps its pages, and the readback equals the CPU oracle; a mutant that ignores the fence fails. The cross-queue ordering gate also runs on two queues of one context; a mutant that commits to the default queue times out. A threaded pcc program with the runtime's blocking hooks completes `gc.collect()` while another thread waits on an unsignaled event (`tests/gpu_hardware/test_gpu_kernel_launch.py`); without the hooks the collection waits until the device wait times out, and a mutant missing the enter hook fails. File-backed weights and foreign kernels remain open ([#21](https://github.com/ikshengmin/pcc/issues/21)), so M4 is not done. |
 | M5 | One small model in an engine process (topology C) | Token-exact against a CPU oracle; Harness uses it through the M3 client unchanged. |
 | M6 | A Strata-class model family (S3, S5) | Separate plan. |
 
@@ -310,8 +316,6 @@ translation reaches a working HTTP client.
 - Completion no longer needs an Objective-C block: shared events give both a
   non-blocking read and a blocking wait. Which thread waits, and how a waiting
   engine thread hands results to virtual threads, is not designed.
-- The mechanism that marks a thread as blocked during a device wait is not
-  identified in the threaded runtime yet.
 - pcc-gui's window and render bridge is still Objective-C built by an external
   compiler. Replacing it needs runtime class creation for delegates, which the
   device runtime does not exercise.

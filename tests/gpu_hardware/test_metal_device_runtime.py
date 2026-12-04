@@ -11,7 +11,9 @@ pcc1-native or collector evidence. The shared-event gates prove GPU-side
 ordering, host waits with an in-band timeout and asynchronous completion of
 one launch. The retire gate proves that a no-copy buffer and the pages under
 it are released only after the fence that protects them, with the GPU held
-by a host-signaled event. Collector-visible blocking is not proven.
+by a host-signaled event. The wait-hook gate proves that exactly the waits
+that block run between the context's hooks; that a collection then completes
+during such a wait is proven with the runtime in ``test_gpu_kernel_launch.py``.
 
 A machine without a Metal device reports that in band. The report is accepted
 by default and rejected when ``PCC_GPU_HARDWARE_STRICT=1``.
@@ -196,6 +198,7 @@ _RUNTIME_CALLS = (
     ),
     ("command_finish", "command_finish", "i64", ("ptr", "ptr")),
     ("event_signal", "event_signal", "i64", ("ptr", "ptr", "i64")),
+    ("set_wait_hooks", "set_wait_hooks", "i64", ("ptr", "ptr", "ptr")),
     ("queue_create", "queue_create", "i64", ("ptr", "ptr")),
     ("queue_release", "queue_release", "i64", ("ptr", "ptr")),
     (
@@ -248,6 +251,8 @@ from pcc.unsafe import (
     global_addr,
     load_i64,
     load_ptr,
+    define_global_i64_array,
+    function_addr,
     null,
     page_alloc,
     ptr_add,
@@ -259,7 +264,7 @@ from pcc.unsafe import (
 )
 
 __pcc_freestanding__ = True
-
+@DRIVER_GLOBALS@
 
 @c_abi_export("pcc_test_raw_address")
 def raw_address(value):
@@ -446,6 +451,7 @@ def _substitutions() -> dict[str, str]:
 def _render(template: str, **extra: str) -> str:
     values = _substitutions()
     values["RUNTIME_CALLS"] = _runtime_call_wrappers()
+    values["DRIVER_GLOBALS"] = ""
     values.update(extra)
     # Substitute caller-supplied fragments first so the placeholders inside
     # them are expanded by the table as well.
@@ -608,6 +614,7 @@ def test_runtime_object_binds_only_libsystem_symbols(tmp_path):
         "event_create", "event_release", "event_value", "event_wait",
         "event_signal", "dispatch_async", "command_finish",
         "queue_create", "queue_release", "dispatch_async_queue",
+        "set_wait_hooks",
         "buffer_wrap", "retire_init", "release_after", "retire", "retire_wait",
         "packet_result_bytes", "launch_packet", "packet_main",
     ):
@@ -1269,5 +1276,152 @@ def test_fence_drives_release_of_wrapped_buffer_and_its_pages(tmp_path):
     assert retires[RETIRE_DONE_VALUE] == 1
     assert retires[RETIRE_FINISH] == abi.STATUS_OK
     payload = stdout[REPORT_BYTES + RETIRE_REPORT_BYTES:]
+    oracle = tuple(((i * 7 + 5) * 3 + 1) & 0xFFFFFFFF for i in range(count))
+    assert struct.unpack("<%dI" % count, payload) == oracle
+
+
+# --- waits visible to the caller's runtime ------------------------------------
+
+# Counting hooks: enters, leaves, null frames, token sum, nesting faults, depth.
+WAIT_HOOKS = '''
+define_global_i64_array("pcc_test_wait_counts", 0, 0, 0, 0, 0, 0)
+
+
+@c_abi_export("pcc_test_wait_enter")
+def wait_enter(frame) -> i64:
+    counts = global_addr("pcc_test_wait_counts")
+    store_i64(counts, 0, load_i64(counts, 0) + 1)
+    if ptr_is_null(frame):
+        store_i64(counts, 16, load_i64(counts, 16) + 1)
+    if load_i64(counts, 40) != 0:
+        store_i64(counts, 32, load_i64(counts, 32) + 1)
+    store_i64(counts, 40, 1)
+    return 77
+
+
+@c_abi_export("pcc_test_wait_leave")
+def wait_leave(token: i64) -> i64:
+    counts = global_addr("pcc_test_wait_counts")
+    store_i64(counts, 8, load_i64(counts, 8) + 1)
+    store_i64(counts, 24, load_i64(counts, 24) + token)
+    if load_i64(counts, 40) != 1:
+        store_i64(counts, 32, load_i64(counts, 32) + 1)
+    store_i64(counts, 40, 0)
+    return 0
+'''
+
+HOOK_COUNT_WORDS = 6
+HOOK_REPORT_WORDS = 10 + 2 * HOOK_COUNT_WORDS
+HOOK_REPORT_BYTES = HOOK_REPORT_WORDS * 8
+(
+    HOOK_HALF, HOOK_SET, HOOK_SYNC, HOOK_ASYNC, HOOK_EARLY_WAIT, HOOK_SIGNAL,
+    HOOK_FINISH, HOOK_REACHED_WAIT, HOOK_CLEAR, HOOK_SYNC_CLEARED,
+) = range(10)
+HOOK_COUNTS = 10
+HOOK_COUNTS_AFTER = HOOK_COUNTS + HOOK_COUNT_WORDS
+
+
+@_needs_arm64_darwin
+def test_blocking_waits_run_between_the_context_wait_hooks(tmp_path):
+    # Three calls block: a synchronous dispatch, a wait for a value the GPU
+    # cannot reach while a host gate holds it, and finishing that command.
+    # A wait for a value already reached does not block and runs no hook, and
+    # cleared hooks run no more.
+    count = 512
+    copy_counts = "".join(
+        f"    store_i64(hooks, (@AT@ + {word}) * 8, load_i64(counts, {word * 8}))\n"
+        for word in range(HOOK_COUNT_WORDS)
+    )
+    body = PIPELINE_STEP + BUFFER_STEP + '''
+    hooks = calloc(@HOOK_REPORT_WORDS@, 8)
+    counts = global_addr("pcc_test_wait_counts")
+    enter = raw_address(function_addr("pcc_test_wait_enter"))
+    leave = raw_address(function_addr("pcc_test_wait_leave"))
+    store_i64(hooks, @H_HALF@, set_wait_hooks(context, enter, null()))
+    store_i64(hooks, @H_SET@, set_wait_hooks(context, enter, leave))
+    store_i64(grid, 0, (count + width - 1) // width)
+    store_i64(threads, 0, width)
+    store_i64(hooks, @H_SYNC@, dispatch_sync(
+        context, pipeline, bindings, 3, grid, threads,
+    ))
+    gate_slot = stack_alloc(8)
+    done_slot = stack_alloc(8)
+    event_create(context, gate_slot)
+    event_create(context, done_slot)
+    gate = load_ptr(gate_slot, 0)
+    done = load_ptr(done_slot, 0)
+    if ptr_is_null(gate) or ptr_is_null(done):
+        emit(report, @REPORT_BYTES@)
+        emit(hooks, @HOOK_REPORT_BYTES@)
+        return 0
+    fence = calloc(1, @FENCE_BYTES@)
+    store_ptr(fence, @FENCE_WAIT_EVENT@, gate)
+    store_i64(fence, @FENCE_WAIT_VALUE@, 1)
+    store_ptr(fence, @FENCE_SIGNAL_EVENT@, done)
+    store_i64(fence, @FENCE_SIGNAL_VALUE@, 1)
+    command_slot = stack_alloc(8)
+    store_i64(hooks, @H_ASYNC@, dispatch_async(
+        context, pipeline, bindings, 3, grid, threads, fence, command_slot,
+    ))
+    store_i64(hooks, @H_EARLY_WAIT@, event_wait(context, done, 1, 50))
+    store_i64(hooks, @H_SIGNAL@, event_signal(context, gate, 1))
+    store_i64(hooks, @H_FINISH@, command_finish(
+        context, load_ptr(command_slot, 0),
+    ))
+    store_i64(hooks, @H_REACHED_WAIT@, event_wait(context, done, 1, 50))
+@COPY_BEFORE@
+    store_i64(hooks, @H_CLEAR@, set_wait_hooks(context, null(), null()))
+    store_i64(hooks, @H_SYNC_CLEARED@, dispatch_sync(
+        context, pipeline, bindings, 3, grid, threads,
+    ))
+@COPY_AFTER@
+    emit(report, @REPORT_BYTES@)
+    emit(hooks, @HOOK_REPORT_BYTES@)
+    emit(target_data, nbytes)
+    event_release(context, done)
+    event_release(context, gate)
+    buffer_release(context, target_buffer)
+    buffer_release(context, source_buffer)
+    pipeline_release(context, pipeline)
+    device_close(context)
+    return 0
+'''
+    names = {
+        "H_HALF": HOOK_HALF, "H_SET": HOOK_SET, "H_SYNC": HOOK_SYNC,
+        "H_ASYNC": HOOK_ASYNC, "H_EARLY_WAIT": HOOK_EARLY_WAIT,
+        "H_SIGNAL": HOOK_SIGNAL, "H_FINISH": HOOK_FINISH,
+        "H_REACHED_WAIT": HOOK_REACHED_WAIT, "H_CLEAR": HOOK_CLEAR,
+        "H_SYNC_CLEARED": HOOK_SYNC_CLEARED,
+    }
+    stdout = _run_driver(
+        tmp_path, body, SOURCE=repr(PROBE_SOURCE), FUNCTION=repr("pcc_probe"),
+        COUNT=str(count), FILL=RAMP_FILL, DRIVER_GLOBALS=WAIT_HOOKS,
+        COPY_BEFORE=copy_counts.replace("@AT@", str(HOOK_COUNTS)),
+        COPY_AFTER=copy_counts.replace("@AT@", str(HOOK_COUNTS_AFTER)),
+        HOOK_REPORT_WORDS=str(HOOK_REPORT_WORDS),
+        HOOK_REPORT_BYTES=str(HOOK_REPORT_BYTES),
+        **{key: str(value * 8) for key, value in names.items()},
+    )
+    report = _report(stdout)
+    if not _device_available(report):
+        return
+    assert report[REPORT_PIPELINE] == abi.STATUS_OK
+    assert len(stdout) >= REPORT_BYTES + HOOK_REPORT_BYTES, len(stdout)
+    hooks = struct.unpack_from("<%dq" % HOOK_REPORT_WORDS, stdout, REPORT_BYTES)
+    assert hooks[HOOK_HALF] == abi.STATUS_BAD_ARGUMENT
+    assert hooks[HOOK_SET] == abi.STATUS_OK
+    assert hooks[HOOK_SYNC] == abi.STATUS_OK
+    assert hooks[HOOK_ASYNC] == abi.STATUS_OK
+    assert hooks[HOOK_EARLY_WAIT] == abi.STATUS_EVENT_TIMEOUT
+    assert hooks[HOOK_SIGNAL] == abi.STATUS_OK
+    assert hooks[HOOK_FINISH] == abi.STATUS_OK
+    assert hooks[HOOK_REACHED_WAIT] == abi.STATUS_OK
+    assert hooks[HOOK_CLEAR] == abi.STATUS_OK
+    assert hooks[HOOK_SYNC_CLEARED] == abi.STATUS_OK
+    # enters, leaves, null frames, token sum, nesting faults, open depth
+    expected = (3, 3, 0, 3 * 77, 0, 0)
+    assert hooks[HOOK_COUNTS:HOOK_COUNTS + HOOK_COUNT_WORDS] == expected
+    assert hooks[HOOK_COUNTS_AFTER:HOOK_COUNTS_AFTER + HOOK_COUNT_WORDS] == expected
+    payload = stdout[REPORT_BYTES + HOOK_REPORT_BYTES:]
     oracle = tuple(((i * 7 + 5) * 3 + 1) & 0xFFFFFFFF for i in range(count))
     assert struct.unpack("<%dI" % count, payload) == oracle

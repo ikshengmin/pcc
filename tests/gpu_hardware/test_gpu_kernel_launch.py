@@ -2,7 +2,10 @@
 
 The host compiler is pcc0/self; the emitted executable runs on Darwin arm64.
 These gates require actual GPU readback, not an unavailable-device result.
-They do not certify pcc1 or asynchronous/five-GC resource lifetime.
+They do not certify pcc1 or asynchronous resource lifetime. One gate links the
+device runtime into a threaded program and proves that a collection does not
+wait for a thread blocked on the device once the context's wait hooks are the
+runtime's blocking enter/leave.
 
 Contract: pcc/gpu.py and docs/design/pcc-local-model-architecture.md, L0/L1.
 MSL semantics: Metal Shading Language specification, kernel functions and
@@ -277,3 +280,122 @@ def test_generated_float_packing_executes_binary32_rounding_in_native_code(
         pcc_runtime_archive,
     )
     _assert_all_collectors(binary, env, "\n".join(str(word) for word in expected))
+
+
+# One thread blocks on a shared event nobody has signaled yet; the main thread
+# then collects, which stops the world. With the runtime's blocking hooks the
+# collection completes while the wait is still pending, the main thread
+# signals and the wait succeeds. Without them the collection waits for the
+# blocked thread until its device wait times out (STATUS_EVENT_TIMEOUT), which
+# the second arm checks so that the first cannot pass vacuously.
+DEVICE_WAIT_GC = """
+import gc
+import sys
+import threading
+import time
+from pcc.extern import c_int64, c_rawptr, extern
+from pcc.unsafe import calloc, global_addr, int_to_ptr, load_ptr, ptr_to_int
+
+device_open = extern("pcc_metal_device_open", (c_rawptr,), c_int64)
+device_close = extern("pcc_metal_device_close", (c_rawptr,), c_int64)
+set_wait_hooks = extern(
+    "pcc_metal_device_set_wait_hooks", (c_rawptr, c_rawptr, c_rawptr), c_int64
+)
+event_create = extern("pcc_metal_device_event_create", (c_rawptr, c_rawptr), c_int64)
+event_release = extern("pcc_metal_device_event_release", (c_rawptr, c_rawptr), c_int64)
+event_wait = extern(
+    "pcc_metal_device_event_wait", (c_rawptr, c_rawptr, c_int64, c_int64), c_int64
+)
+event_signal = extern(
+    "pcc_metal_device_event_signal", (c_rawptr, c_rawptr, c_int64), c_int64
+)
+
+# [waiting, wait status]; -1 while the wait has not returned.
+state = [0, -1]
+
+
+def waiter(context_address: int, gate_address: int) -> None:
+    state[0] = 1
+    state[1] = event_wait(
+        int_to_ptr(context_address), int_to_ptr(gate_address), 1, 3000
+    )
+
+
+def main() -> None:
+    slot = calloc(1, 8)
+    status = device_open(slot)
+    if status != 0:
+        print("open", status)
+        return
+    context = load_ptr(slot, 0)
+    if sys.argv[1] == "hooks":
+        print("hooks", set_wait_hooks(
+            context,
+            global_addr("pcc_thread_blocking_enter"),
+            global_addr("pcc_thread_blocking_leave"),
+        ))
+    event_create(context, slot)
+    gate = load_ptr(slot, 0)
+    thread = threading.Thread(
+        target=waiter, args=(ptr_to_int(context), ptr_to_int(gate))
+    )
+    thread.start()
+    while state[0] == 0:
+        time.sleep(0.01)
+    time.sleep(0.3)
+    gc.collect()
+    print("collected-while-waiting", 1 if state[1] == -1 else 0)
+    print("signal", event_signal(context, gate, 1))
+    thread.join()
+    print("wait-status", state[1])
+    event_release(context, gate)
+    device_close(context)
+
+
+main()
+"""
+
+
+def test_collection_completes_while_a_thread_waits_on_the_device(
+    tmp_path, pcc_runtime_archive,
+):
+    from pcc.gpu_runtime import metal_device as abi
+    from pcc.gpu_runtime.metal_host import build_device_runtime_object
+
+    device = build_device_runtime_object(tmp_path / "device")
+    source = tmp_path / "device_wait_gc.py"
+    source.write_text(DEVICE_WAIT_GC + _GC_REPORT)
+    binary = tmp_path / "device_wait_gc"
+    env = dict(
+        os.environ,
+        PCC_NO_AUTO_PCC1="1",
+        PCC_RUNTIME_ARCHIVE=str(pcc_runtime_archive),
+    )
+    compiled = subprocess.run(
+        [sys.executable, "-m", "pcc", "--backend=self", str(source),
+         f"--link-arg={device}", "-o", str(binary)],
+        capture_output=True, text=True, timeout=180, env=env,
+    )
+    assert compiled.returncode == 0, compiled.stdout + compiled.stderr
+    libraries = linked_libraries(binary.read_bytes())
+    assert not any("libpython" in name.lower() or "llvm" in name.lower() for name in libraries)
+    arms = (
+        ("hooks", ["hooks 0", "collected-while-waiting 1", "signal 0", "wait-status 0"]),
+        ("none", [
+            "collected-while-waiting 0", "signal 0",
+            f"wait-status {abi.STATUS_EVENT_TIMEOUT}",
+        ]),
+    )
+    for arm, lines in arms:
+        ran = subprocess.run(
+            [str(binary), arm], capture_output=True, text=True, timeout=60, env=env,
+        )
+        detail = f"{arm}: " + ran.stdout + ran.stderr
+        assert ran.returncode == 0, detail
+        if ran.stdout.startswith("open "):
+            if os.environ.get("PCC_GPU_HARDWARE_STRICT") == "1":
+                pytest.fail("PCC_GPU_HARDWARE_STRICT=1 requires a Metal device; " + detail)
+            print("SKIPPED_WITH_REASON: " + detail)
+            return
+        assert ran.stderr == "", detail
+        assert ran.stdout == "\n".join(lines + ["GC 0"]) + "\n", detail
