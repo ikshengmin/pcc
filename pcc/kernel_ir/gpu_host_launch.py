@@ -23,7 +23,10 @@ reference and every launch or read that uses it holds another while it runs,
 so a release frees the buffer only once nothing that uses it is still
 running. A launch whose kernel can raise first copies every tensor it writes
 on the device and copies it back when a thread raises, so the tensors are left
-as they were, as buffers are by the copying launch.
+as they were, as buffers are by the copying launch. ``gpu.map_file`` maps a
+file read-only and covers it with no-copy device chunks; the registry owns the
+mapping, which the mapping object and each tensor made from it hold, and a
+tensor over the file binds its chunk at the tensor's offset in it.
 """
 
 from __future__ import annotations
@@ -469,6 +472,26 @@ __pcc_gpu_copy_sync = extern(
 __pcc_gpu_release_function = extern(
     "pcc_metal_device_external_release_function", (), c_rawptr
 )
+__pcc_gpu_page_bytes = extern("pcc_metal_device_page_bytes", (c_rawptr,), c_int64)
+__pcc_gpu_buffer_max_length = extern(
+    "pcc_metal_device_buffer_max_length", (c_rawptr,), c_int64
+)
+__pcc_gpu_mapping_create = extern(
+    "pcc_metal_device_mapping_create",
+    (c_rawptr, c_int64, c_int64, c_int64, c_int64, c_rawptr),
+    c_int64,
+)
+__pcc_gpu_mapping_locate = extern(
+    "pcc_metal_device_mapping_locate",
+    (c_rawptr, c_rawptr, c_int64, c_int64, c_rawptr),
+    c_int64,
+)
+__pcc_gpu_mapping_release = extern(
+    "pcc_metal_device_mapping_release", (c_rawptr, c_rawptr), c_int64
+)
+__pcc_gpu_mapping_release_function = extern(
+    "pcc_metal_device_external_release_mapping_function", (), c_rawptr
+)
 __pcc_gpu_resource_register = extern(
     "pcc_gc_external_resource_register",
     (c_int64, c_int64, c_rawptr, c_rawptr, c_rawptr),
@@ -494,17 +517,24 @@ __pcc_gpu_cell: int = ptr_to_int(calloc(1, @CELL_BYTES@))
 
 
 class _PccGpuTensor:
-    \"\"\"``count`` elements of ``dtype`` in a device buffer.
+    \"\"\"``count`` elements of ``dtype`` at byte ``offset`` of a device buffer.
 
-    The buffer belongs to the runtime's external-resource registry; the
-    tensor holds one reference to it until ``release()`` or collection.
+    The buffer belongs to the runtime's external-resource registry: a
+    tensor's own, or a chunk of a file mapping. The tensor holds one
+    reference to that resource until ``release()`` or collection. A tensor
+    over a file mapping is not writable.
     \"\"\"
 
-    def __init__(self, dtype: str, count: int, buffer: int, resource: int):
+    def __init__(
+        self, dtype: str, count: int, buffer: int, resource: int,
+        offset: int, writable: bool,
+    ):
         self.dtype = dtype
         self._count = count
         self._buffer = buffer
         self._resource = resource
+        self._offset = offset
+        self._writable = writable
         self._released = False
 
     def __len__(self) -> int:
@@ -606,7 +636,7 @@ def __pcc_gpu_new_tensor(dtype, count: int):
     if resource == 0:
         __pcc_gpu_buffer_release(int_to_ptr(context), int_to_ptr(buffer))
         raise MemoryError("pcc gpu: the tensor's buffer could not be registered")
-    return _PccGpuTensor(dtype, count, buffer, resource)
+    return _PccGpuTensor(dtype, count, buffer, resource, 0, True)
 
 
 def __pcc_gpu_tensor(dtype, data):
@@ -666,11 +696,133 @@ def _pcc_gpu_tensor_read(tensor):
     __pcc_gpu_hold(tensor, "gpu tensor is released")
     nbytes: int = tensor._count * 4
     data = __pcc_gpu_bytes_new(
-        __pcc_gpu_contents(__pcc_gpu_context(), tensor._buffer), nbytes
+        ptr_add(__pcc_gpu_contents(__pcc_gpu_context(), tensor._buffer), tensor._offset),
+        nbytes,
     )
     __pcc_gpu_copied(nbytes)
     __pcc_gpu_drop(tensor._resource)
     return data
+
+
+class _PccGpuMapping:
+    \"\"\"A file mapped read-only and shared, covered by no-copy device chunks.
+
+    The mapping belongs to the runtime's external-resource registry; the
+    object and every tensor made from it hold one reference each.
+    \"\"\"
+
+    def __init__(self, size: int, record: int, resource: int):
+        self._size = size
+        self._record = record
+        self._resource = resource
+        self._released = False
+
+    def __len__(self) -> int:
+        return self._size
+
+    def tensor(self, dtype, offset, count):
+        return _pcc_gpu_mapping_tensor(self, dtype, offset, count)
+
+    def release(self) -> None:
+        _pcc_gpu_mapping_release(self)
+
+    def __del__(self) -> None:
+        _pcc_gpu_mapping_release(self)
+
+
+def __pcc_gpu_map_file(path, chunk_bytes=None):
+    \"\"\"Map a whole file; ``chunk_bytes`` is the largest chunk buffer.\"\"\"
+    context: int = __pcc_gpu_context()
+    page: int = __pcc_gpu_page_bytes(int_to_ptr(context))
+    limit: int = __pcc_gpu_buffer_max_length(int_to_ptr(context))
+    limit = limit - limit % page
+    span: int = limit
+    if chunk_bytes is not None:
+        if not isinstance(chunk_bytes, int):
+            raise TypeError("gpu.map_file: chunk_bytes must be an integer")
+        if chunk_bytes < page or chunk_bytes % page != 0 or chunk_bytes > limit:
+            raise ValueError(
+                "gpu.map_file: chunk_bytes must be a multiple of the page size "
+                + str(page) + " from " + str(page) + " to " + str(limit)
+            )
+        span = chunk_bytes
+    # A range of at most half a chunk, in whole pages, lies in one chunk.
+    overlap: int = span // 2 - (span // 2) % page
+    # open() gives the path Python's meaning and exceptions; the mapping is
+    # made from the open descriptor, so it is of the file that was opened.
+    with open(path, "rb") as handle:
+        size: int = handle.seek(0, 2)
+        if size == 0:
+            raise ValueError("gpu.map_file: the file is empty")
+        slot = malloc(8)
+        if ptr_is_null(slot):
+            raise MemoryError("pcc gpu: allocation failed")
+        store_i64(slot, 0, 0)
+        status: int = __pcc_gpu_mapping_create(
+            int_to_ptr(context), handle.fileno(), size, span, overlap, slot,
+        )
+        record: int = ptr_to_int(load_ptr(slot, 0))
+        free(slot)
+    if status != 0 or record == 0:
+        raise OSError(
+            "gpu.map_file: the file could not be mapped (status " + str(status) + ")"
+        )
+    resource: int = __pcc_gpu_resource_register(
+        @RESOURCE_KIND_BUFFER@, record, __pcc_gpu_mapping_release_function(),
+        int_to_ptr(context), int_to_ptr(0),
+    )
+    if resource == 0:
+        __pcc_gpu_mapping_release(int_to_ptr(context), int_to_ptr(record))
+        raise MemoryError("pcc gpu: the mapping could not be registered")
+    return _PccGpuMapping(size, record, resource)
+
+
+def _pcc_gpu_mapping_tensor(mapping, dtype, offset, count):
+    __pcc_gpu_element_type(dtype, "gpu.map_file tensor")
+    if not isinstance(offset, int) or not isinstance(count, int):
+        raise TypeError("gpu.map_file tensor: offset and count must be integers")
+    if offset < 0 or offset % 4 != 0:
+        raise ValueError("gpu.map_file tensor: the offset must be a nonnegative multiple of 4")
+    if count < 1:
+        raise ValueError("gpu.map_file tensor: count must be at least 1")
+    nbytes: int = count * 4
+    if offset + nbytes > mapping._size:
+        raise ValueError(
+            "gpu.map_file tensor: " + str(nbytes) + " bytes at offset " + str(offset)
+            + " end past the file's " + str(mapping._size) + " bytes"
+        )
+    if mapping._released:
+        raise ValueError("gpu mapping is released")
+    context: int = __pcc_gpu_context()
+    location = malloc(@LOCATION_BYTES@)
+    if ptr_is_null(location):
+        raise MemoryError("pcc gpu: allocation failed")
+    status: int = __pcc_gpu_mapping_locate(
+        int_to_ptr(context), int_to_ptr(mapping._record), offset, nbytes, location,
+    )
+    chunk: int = load_i64(location, @LOCATION_CHUNK@)
+    inner: int = load_i64(location, @LOCATION_OFFSET@)
+    free(location)
+    if status != 0:
+        span: int = load_i64(int_to_ptr(mapping._record), @MAPPING_SPAN@)
+        raise ValueError(
+            "gpu.map_file tensor: " + str(nbytes) + " bytes at offset " + str(offset)
+            + " do not lie in one chunk of " + str(span) + " bytes; map the file"
+            + " with a larger chunk_bytes"
+        )
+    if __pcc_gpu_resource_retain(mapping._resource) < 0:
+        raise ValueError("gpu mapping is released")
+    buffer: int = ptr_to_int(
+        load_ptr(int_to_ptr(mapping._record), @MAPPING_BUFFERS@ + chunk * 8)
+    )
+    return _PccGpuTensor(dtype, count, buffer, mapping._resource, inner, False)
+
+
+def _pcc_gpu_mapping_release(mapping) -> None:
+    if mapping._released:
+        return
+    mapping._released = True
+    __pcc_gpu_drop(mapping._resource)
 
 
 def __pcc_gpu_buffer_value(value, dtype: str, name: str, kernel: str, written: int):
@@ -683,6 +835,11 @@ def __pcc_gpu_buffer_value(value, dtype: str, name: str, kernel: str, written: i
             )
         if value._released:
             raise ValueError("gpu.launch: tensor argument '" + name + "' is released")
+        if written == 1 and not value._writable:
+            raise TypeError(
+                "gpu.launch: kernel '" + kernel + "' writes buffer '" + name
+                + "'; a tensor mapped from a file is read-only"
+            )
         return value
     if written == 1 and not isinstance(value, bytearray):
         raise TypeError(
@@ -834,6 +991,8 @@ def __pcc_gpu_resident_run(
             if isinstance(value, _PccGpuTensor):
                 store_i64(record, @BINDING_KIND@, @BINDING_KIND_BUFFER@)
                 store_i64(record, @BINDING_POINTER@, value._buffer)
+                # A buffer binding's extent is its offset in the buffer.
+                store_i64(record, @BINDING_EXTENT@, value._offset)
             elif kinds[index] == @BINDING_KIND_BUFFER@:
                 size: int = len(value)
                 buffer: int = __pcc_gpu_temp_buffer(context, size)
@@ -986,6 +1145,11 @@ def _substituted(template: str, extra: dict | None = None) -> str:
     values["CELL_COPIED"] = CELL_COPIED
     values["CELL_PIPELINES"] = CELL_PIPELINES
     values["RESOURCE_KIND_BUFFER"] = RESOURCE_KIND_BUFFER
+    for name in (
+        "LOCATION_BYTES", "LOCATION_CHUNK", "LOCATION_OFFSET",
+        "MAPPING_SPAN", "MAPPING_BUFFERS",
+    ):
+        values[name] = getattr(abi, name)
     values.update(extra or {})
     for name in (
         "NO_FAULT", "FAULT_ZERO_DIVISION", "FAULT_INT_NAN",
@@ -1015,7 +1179,11 @@ CELL_PIPELINES = 24
 # pcc_gc_external_resource_register's kind of a GPU buffer.
 RESOURCE_KIND_BUFFER = 1
 # Host calls of the resident tensor API, rewritten to these helpers.
-TENSOR_CALLS = {"tensor": "__pcc_gpu_tensor", "zeros": "__pcc_gpu_zeros"}
+TENSOR_CALLS = {
+    "tensor": "__pcc_gpu_tensor",
+    "zeros": "__pcc_gpu_zeros",
+    "map_file": "__pcc_gpu_map_file",
+}
 # The status buffer: the fault key, no fault yet, and a fault's operand.
 _STATUS_BYTES = (0xFFFFFFFF).to_bytes(4, "little") + bytes(4)
 

@@ -347,7 +347,7 @@ def test_tensor_calls_select_the_resident_runtime_and_keep_their_lines(tmp_path)
     assert "    y = __pcc_gpu_zeros(\n        'u32', 4)\n" in tail
     assert "    print('i32', y.read())\n" in tail
     assert [node.name for node in module.body if isinstance(node, ast.ClassDef)] == [
-        "_PccGpuTensor",
+        "_PccGpuTensor", "_PccGpuMapping",
     ]
     for symbol in (
         "pcc_metal_device_copy_sync", "pcc_metal_device_dispatch_sync",
@@ -375,6 +375,54 @@ def test_tensor_calls_select_the_resident_runtime_and_keep_their_lines(tmp_path)
     assert "if __pcc_gpu_any_tensor(__pcc_values):" in launcher
     assert "__pcc_gpu_resident(0, __pcc_source, __pcc_entry," in launcher
     assert "__pcc_gpu_run(__pcc_source, __pcc_entry," in launcher
+
+
+MAPPED_HOST = """\
+from pcc import gpu
+
+{kernel}
+def main():
+    m = gpu.map_file(PATH,
+        chunk_bytes=32768)
+    w = m.tensor(gpu.f32, 12, 4)
+    gpu.launch(add, w, w, OUT, 4, count=4)
+
+main()
+"""
+
+
+def test_map_file_selects_the_resident_runtime_and_binds_views_at_their_offset(tmp_path):
+    # E2b: gpu.map_file alone selects the resident runtime. A mapped tensor
+    # binds its chunk at its offset in the chunk, a kernel that writes one is
+    # refused, and the mapping record and location words are the device
+    # runtime's layout.
+    source = MAPPED_HOST.format(kernel=ADD_KERNEL)
+    host, _ = prepare_gpu_kernels_for_source(
+        source, "host.py", backend="metal", artifact_dir=tmp_path / "gpu",
+    )
+    prelude, tail = host.split("# --- end of generated GPU host launch ---\n", 1)
+    removed = len(ADD_KERNEL.splitlines()) + 1
+    assert len(tail.splitlines()) == len(source.splitlines()) - removed
+    assert "    m = __pcc_gpu_map_file(PATH,\n        chunk_bytes=32768)\n" in tail
+    assert "    w = m.tensor('f32', 12, 4)\n" in tail
+    for symbol in (
+        "pcc_metal_device_page_bytes", "pcc_metal_device_buffer_max_length",
+        "pcc_metal_device_mapping_create", "pcc_metal_device_mapping_locate",
+        "pcc_metal_device_mapping_release",
+        "pcc_metal_device_external_release_mapping_function",
+    ):
+        assert f'"{symbol}"' in prelude, symbol
+    assert re.search(r"@[A-Z_]+@", prelude) is None
+    functions = _functions(host)
+    resident = ast.unparse(functions["__pcc_gpu_resident_run"])
+    assert f"store_i64(record, {abi.BINDING_EXTENT}, value._offset)" in resident
+    value = ast.unparse(functions["__pcc_gpu_buffer_value"])
+    assert "if written == 1 and (not value._writable):" in value
+    view = ast.unparse(functions["_pcc_gpu_mapping_tensor"])
+    assert f"load_i64(location, {abi.LOCATION_CHUNK})" in view
+    assert f"load_i64(location, {abi.LOCATION_OFFSET})" in view
+    assert f"{abi.MAPPING_BUFFERS} + chunk * 8" in view
+    assert "__pcc_gpu_resource_retain(mapping._resource)" in view
 
 
 def test_launches_without_tensors_get_no_resident_runtime():

@@ -167,6 +167,22 @@ in the two words of ``location_out``, and refuses a range no chunk holds.
 nothing is wrapped and the status is ``STATUS_BAD_ARGUMENT``. Record the chunks
 before their pages in a retire record. Residency is not managed here.
 
+A tensor over a file (E2b) uses a mapping record:
+
+  page_bytes(context) -> bytes per page
+  mapping_create(context, fd, nbytes, span, overlap, record_out) -> status
+  mapping_locate(context, record, offset, length, location_out) -> status
+  mapping_release(context, record) -> status
+
+``mapping_create`` maps the first ``nbytes`` of an open file as ``file_map``
+does (the caller keeps and closes the descriptor) and covers them with
+``buffer_wrap_chunks``. The record (``MAPPING_*``) owns the pages and the
+chunk buffers; ``mapping_locate`` is ``chunk_locate`` with the record's
+chunking. ``mapping_release`` releases every chunk buffer, then unmaps the
+pages, then frees the record; ``external_release_mapping(record, context)``,
+whose address ``external_release_mapping_function()`` returns, is the same
+for a record the external-resource registry owns.
+
 A launch is refused before anything is encoded when the packet is malformed or
 when the threadgroup is larger than the pipeline allows. Metal does not execute
 such a dispatch and reports no error, so accepting it would return stale
@@ -385,6 +401,15 @@ SEEK_END = 2
 LOCATION_CHUNK = 0
 LOCATION_OFFSET = 8
 LOCATION_BYTES = 16
+
+# A mapping record from mapping_create: the mapped pages and their length, the
+# chunking, and then one buffer word per chunk.
+MAPPING_PAGES = 0
+MAPPING_MAPPED = 8
+MAPPING_SPAN = 16
+MAPPING_OVERLAP = 24
+MAPPING_COUNT = 32
+MAPPING_BUFFERS = 40
 
 # Fence record for dispatch_async. Values are unsigned on the device and must
 # be positive here; 0 is a new event's value, so waiting for it orders nothing.
@@ -1698,6 +1723,36 @@ def pcc_metal_device_retire_wait(
     return status
 
 
+@c_abi_export("pcc_metal_device_map_descriptor")
+def _map_descriptor(context, fd: i64, offset: i64, nbytes: i64, pages_out, mapped_out) -> i64:
+    """Map ``nbytes`` of the open file ``fd`` from ``offset``, read-only."""
+    page_bytes: i64 = load_i64(context, CONTEXT_PAGE_BYTES)
+    if offset < 0 or nbytes <= 0 or offset % page_bytes != 0:
+        return STATUS_BAD_ARGUMENT
+    mmap = darwin_libsystem_symbol(cstr("mmap"))
+    if ptr_is_null(mmap):
+        return STATUS_SYMBOL_UNAVAILABLE
+    size: i64 = seek_file(fd, 0, SEEK_END)
+    if size < 0:
+        return STATUS_FILE_UNAVAILABLE
+    if nbytes > size - offset:
+        return STATUS_BAD_ARGUMENT
+    mapped: i64 = nbytes + page_bytes - 1
+    mapped = mapped - mapped % page_bytes
+    slot = stack_alloc(8)
+    call_c_abi(
+        mmap, "ptr", ("ptr", "i64", "i32", "i32", "i32", "i64"),
+        (null(), mapped, PROT_READ, MAP_SHARED, fd, offset),
+        slot,
+    )
+    pages = load_ptr(slot, 0)
+    if ptr_is_null(pages) or ptr_to_int(pages) == -1:
+        return STATUS_FILE_UNAVAILABLE
+    store_ptr(pages_out, 0, pages)
+    store_i64(mapped_out, 0, mapped)
+    return STATUS_OK
+
+
 @c_abi_export("pcc_metal_device_file_map")
 def pcc_metal_device_file_map(
     context, path, offset: i64, nbytes: i64, pages_out, mapped_out
@@ -1712,35 +1767,13 @@ def pcc_metal_device_file_map(
     page_bytes: i64 = load_i64(context, CONTEXT_PAGE_BYTES)
     if offset < 0 or nbytes <= 0 or offset % page_bytes != 0:
         return STATUS_BAD_ARGUMENT
-    mmap = darwin_libsystem_symbol(cstr("mmap"))
-    if ptr_is_null(mmap):
-        return STATUS_SYMBOL_UNAVAILABLE
     fd: i64 = open_readonly(path)
     if fd < 0:
         return STATUS_FILE_UNAVAILABLE
-    size: i64 = seek_file(fd, 0, SEEK_END)
-    if size < 0:
-        close(fd)
-        return STATUS_FILE_UNAVAILABLE
-    if nbytes > size - offset:
-        close(fd)
-        return STATUS_BAD_ARGUMENT
-    mapped: i64 = nbytes + page_bytes - 1
-    mapped = mapped - mapped % page_bytes
-    slot = stack_alloc(8)
-    call_c_abi(
-        mmap, "ptr", ("ptr", "i64", "i32", "i32", "i32", "i64"),
-        (null(), mapped, PROT_READ, MAP_SHARED, fd, offset),
-        slot,
-    )
+    status: i64 = _map_descriptor(context, fd, offset, nbytes, pages_out, mapped_out)
     # The mapping keeps the file; the descriptor is not needed any more.
     close(fd)
-    pages = load_ptr(slot, 0)
-    if ptr_is_null(pages) or ptr_to_int(pages) == -1:
-        return STATUS_FILE_UNAVAILABLE
-    store_ptr(pages_out, 0, pages)
-    store_i64(mapped_out, 0, mapped)
-    return STATUS_OK
+    return status
 
 
 @c_abi_export("pcc_metal_device_buffer_max_length")
@@ -1849,6 +1882,108 @@ def pcc_metal_device_chunk_locate(
     store_i64(location_out, LOCATION_CHUNK, index)
     store_i64(location_out, LOCATION_OFFSET, offset - start)
     return STATUS_OK
+
+
+@c_abi_export("pcc_metal_device_page_bytes")
+def pcc_metal_device_page_bytes(context) -> i64:
+    """The page size mappings and wrapped buffers use, or 0 without a context."""
+    if ptr_is_null(context):
+        return 0
+    return load_i64(context, CONTEXT_PAGE_BYTES)
+
+
+@c_abi_export("pcc_metal_device_mapping_create")
+def pcc_metal_device_mapping_create(
+    context, fd: i64, nbytes: i64, span: i64, overlap: i64, record_out
+) -> i64:
+    """Map the first ``nbytes`` of the open file ``fd`` and cover them with
+    no-copy chunks; the record owns the pages and the chunk buffers."""
+    if ptr_is_null(context) or ptr_is_null(record_out) or fd < 0:
+        return STATUS_BAD_ARGUMENT
+    store_ptr(record_out, 0, null())
+    pages_slot = stack_alloc(8)
+    mapped_slot = stack_alloc(8)
+    store_ptr(pages_slot, 0, null())
+    store_i64(mapped_slot, 0, 0)
+    status: i64 = _map_descriptor(context, fd, 0, nbytes, pages_slot, mapped_slot)
+    if status != STATUS_OK:
+        return status
+    pages = load_ptr(pages_slot, 0)
+    mapped: i64 = load_i64(mapped_slot, 0)
+    chunk: i64 = _chunk_span(context, mapped, span, overlap)
+    if chunk == 0:
+        page_free(pages, mapped)
+        return STATUS_BAD_ARGUMENT
+    count: i64 = _chunk_count(mapped, chunk, overlap)
+    record = calloc(1, MAPPING_BUFFERS + count * 8)
+    if ptr_is_null(record):
+        page_free(pages, mapped)
+        return STATUS_OUT_OF_MEMORY
+    made = stack_alloc(8)
+    status = pcc_metal_device_buffer_wrap_chunks(
+        context, pages, mapped, chunk, overlap,
+        ptr_add(record, MAPPING_BUFFERS), count, made,
+    )
+    if status != STATUS_OK:
+        free(record)
+        page_free(pages, mapped)
+        return status
+    store_ptr(record, MAPPING_PAGES, pages)
+    store_i64(record, MAPPING_MAPPED, mapped)
+    store_i64(record, MAPPING_SPAN, chunk)
+    store_i64(record, MAPPING_OVERLAP, overlap)
+    store_i64(record, MAPPING_COUNT, count)
+    store_ptr(record_out, 0, record)
+    return STATUS_OK
+
+
+@c_abi_export("pcc_metal_device_mapping_locate")
+def pcc_metal_device_mapping_locate(
+    context, record, offset: i64, length: i64, location_out
+) -> i64:
+    """The chunk of a mapping record holding ``length`` bytes at ``offset``."""
+    if ptr_is_null(record):
+        return STATUS_BAD_ARGUMENT
+    return pcc_metal_device_chunk_locate(
+        context, load_i64(record, MAPPING_MAPPED), load_i64(record, MAPPING_SPAN),
+        load_i64(record, MAPPING_OVERLAP), offset, length, location_out,
+    )
+
+
+@c_abi_export("pcc_metal_device_mapping_release")
+def pcc_metal_device_mapping_release(context, record) -> i64:
+    """Release a mapping record's chunk buffers, then unmap its pages, then
+    free the record."""
+    if ptr_is_null(context) or ptr_is_null(record):
+        return STATUS_BAD_ARGUMENT
+    status: i64 = STATUS_OK
+    count: i64 = load_i64(record, MAPPING_COUNT)
+    index: i64 = 0
+    while index < count:
+        buffer = load_ptr(record, MAPPING_BUFFERS + index * 8)
+        if ptr_is_null(buffer) == 0:
+            if pcc_metal_device_buffer_release(context, buffer) != STATUS_OK:
+                status = STATUS_RELEASE_FAILED
+        index = index + 1
+    pages = load_ptr(record, MAPPING_PAGES)
+    if ptr_is_null(pages) == 0:
+        if page_free(pages, load_i64(record, MAPPING_MAPPED)) != 0:
+            status = STATUS_RELEASE_FAILED
+    free(record)
+    return status
+
+
+@c_abi_export("pcc_metal_device_external_release_mapping")
+def pcc_metal_device_external_release_mapping(record: i64, context) -> i64:
+    """Release a mapping record the external-resource registry owns."""
+    if record == 0:
+        return STATUS_BAD_ARGUMENT
+    return pcc_metal_device_mapping_release(context, int_to_ptr(record))
+
+
+@c_abi_export("pcc_metal_device_external_release_mapping_function")
+def pcc_metal_device_external_release_mapping_function():
+    return function_addr("pcc_metal_device_external_release_mapping")
 
 
 @c_abi_export("pcc_metal_device_align8")

@@ -25,7 +25,10 @@ exponential overflowing binary32 raises OverflowError. The resident-tensor
 gates (E2a) run a chain of launches over device tensors against the kernels
 executed as Python, count the bytes copied between host and device, and check
 that a release during a launch on another thread waits for that launch and
-that a released tensor cannot be used.
+that a released tensor cannot be used. The mapped-file gates (E2b) run the
+same kind of chain over read-only tensors in a mapped file, with no host
+copies, and check that the mapping stays mapped until it and every tensor
+over it are released and no launch uses them.
 
 Contract: pcc/gpu.py and docs/design/pcc-local-model-architecture.md, L0/L1.
 MSL semantics: Metal Shading Language specification, kernel functions and
@@ -2305,6 +2308,314 @@ def test_cli_tensor_release_waits_for_the_launch_and_use_after_release_raises(
         "after 1 0 0",
         "result True",
         "launch gpu.launch: tensor argument 'x' is released",
+    ]
+    _assert_all_collectors(binary, env, "\n".join(lines))
+
+
+MAPPED_KERNELS = """\
+@gpu.kernel
+def scale(w: gpu.ptr_f32, x: gpu.ptr_f32, y: gpu.ptr_f32, n: gpu.u32):
+    i = gpu.thread_id_x()
+    if i < n:
+        y[i] = w[i] * x[i] + 1.0
+
+
+@gpu.kernel
+def gather(idx: gpu.ptr_i32, src: gpu.ptr_f32, out: gpu.ptr_f32, n: gpu.u32):
+    i = gpu.thread_id_x()
+    if i < n:
+        out[i] = src[idx[i]] - out[i]
+"""
+
+MAPPED = """\
+from pcc import gpu
+
+{kernel}
+
+def show(label, tensor):
+    print(label, tensor.read().hex())
+
+
+def main():
+    path = {path!r}
+    n = {n}
+    m = gpu.map_file(path, chunk_bytes={chunk})
+    print("size", len(m))
+    w0 = m.tensor(gpu.f32, {w0}, n)
+    w1 = m.tensor(gpu.f32, {w1}, n)
+    w2 = m.tensor(gpu.f32, {w2}, n)
+    idx = m.tensor(gpu.i32, {idx}, n)
+    print("views", len(w0), w0.dtype, len(idx), idx.dtype)
+    x = gpu.tensor(gpu.f32, {x!r})
+    y = gpu.zeros(gpu.f32, n)
+    out = gpu.zeros(gpu.f32, n)
+    before = __pcc_gpu_host_copy_bytes()
+    gpu.launch(scale, w1, x, y, n, count=n)
+    gpu.launch(scale, w2, y, y, n, count=n)
+    gpu.launch(gather, idx, y, out, n, count=n)
+    gpu.launch(scale, w0, out, out, n, count=n)
+    print("chain-copies", __pcc_gpu_host_copy_bytes() - before)
+    show("y", y)
+    show("out", out)
+    with open(path, "r+b") as handle:
+        handle.seek({w0})
+        original = handle.read(n * 4)
+        handle.seek({w0})
+        handle.write({w0_new!r})
+    show("w0-after-write", w0)
+    gpu.launch(scale, w0, x, y, n, count=n)
+    show("y-after-write", y)
+    with open(path, "r+b") as handle:
+        handle.seek({w0})
+        handle.write(original)
+    whole = gpu.map_file(path)
+    show("whole", whole.tensor(gpu.f32, {w1}, n))
+    try:
+        gpu.launch(scale, x, x, w0, n, count=n)
+    except TypeError as error:
+        print("written", error)
+    try:
+        gpu.launch(scale, idx, x, y, n, count=n)
+    except TypeError as error:
+        print("dtype", error)
+    try:
+        m.tensor(gpu.f32, {w0} + 2, 1)
+    except ValueError as error:
+        print("unaligned", error)
+    try:
+        m.tensor(gpu.f32, {past}, 10)
+    except ValueError as error:
+        print("past-end", error)
+    try:
+        m.tensor(gpu.f32, {straddle}, {straddle_count})
+    except ValueError as error:
+        print("no-chunk", error)
+    try:
+        gpu.map_file(path, chunk_bytes={chunk} + 4)
+    except ValueError as error:
+        head, limit = str(error).rsplit(" ", 1)
+        print("chunk-bytes", head, int(limit) >= {chunk} and int(limit) % {page} == 0)
+    try:
+        gpu.map_file({empty!r})
+    except ValueError as error:
+        print("empty", error)
+    try:
+        gpu.map_file({missing!r})
+    except FileNotFoundError as error:
+        print("missing", error)
+
+main()
+"""
+
+
+def test_cli_kernel_chain_over_mapped_file_tensors_matches_python(tmp_path, pcc_runtime_archive):
+    # E2b: tensors over a file mapped read-only and covered by no-copy device
+    # chunks. With 32 KiB chunks that share 16 KiB, one f32 tensor starts at
+    # byte 12 (not a multiple of 16), one crosses the start of the second
+    # chunk and lies in the first, one crosses the end of the first chunk and
+    # so lies only in the second, and an i32 tensor past 64 KiB indexes a
+    # gather. A chain of four launches copies nothing
+    # between host and device and equals the kernels executed as binary32
+    # Python over the file's values. A write to the file reaches the next
+    # read and launch. The default chunking maps the file whole. A kernel
+    # that writes a mapped tensor, a tensor of the wrong element type, an
+    # unaligned offset, a range past the end of the file, a range no chunk
+    # holds, a chunk size that is not whole pages and an empty file are
+    # refused; a missing file raises open()'s exception.
+    n, chunk, page = 64, 32768, 16384
+    w0, w1, w2, idx_at = 12, page - 4, chunk - 100, 2 * chunk + 100
+    size = idx_at + n * 4 + 37
+    past = idx_at + n * 4
+    # 30000 lies in the first two chunks, [0, 32768) and [16384, 49152); a
+    # range ending past 49152 lies in neither, and the third starts at 32768.
+    straddle = 30000
+    straddle_count = (chunk + page - straddle) // 4 + 1
+    generator = random.Random(20261205)
+    data = bytearray(generator.getrandbits(8) for _ in range(size))
+    values = {
+        offset: [_f32(generator.uniform(-2.0, 2.0)) for _ in range(n)]
+        for offset in (w0, w1, w2)
+    }
+    for offset, items in values.items():
+        data[offset:offset + n * 4] = _Array("f", items).tobytes()
+    indexes = [generator.randrange(n) for _ in range(n)]
+    data[idx_at:idx_at + n * 4] = _Array("i", indexes).tobytes()
+    weights = tmp_path / "weights.bin"
+    weights.write_bytes(bytes(data))
+    empty = tmp_path / "empty.bin"
+    empty.write_bytes(b"")
+    missing = tmp_path / "missing.bin"
+    with pytest.raises(FileNotFoundError) as caught:
+        open(missing, "rb")
+    x0 = [_f32(generator.uniform(-3.0, 3.0)) for _ in range(n)]
+    w0_new = [0.5 * index - 7.25 for index in range(n)]
+    namespace, python_gpu = _binary32_kernels(MAPPED_KERNELS)
+
+    def run(name, *args):
+        outcome = _run_python_launch(namespace, python_gpu, name, list(args), n)
+        assert not isinstance(outcome, tuple), outcome
+
+    w = {offset: _Array("f", items) for offset, items in values.items()}
+    x, y, out = _Array("f", x0), _Array("f", [0.0] * n), _Array("f", [0.0] * n)
+    run("scale", w[w1], x, y, n)
+    run("scale", w[w2], y, y, n)
+    run("gather", _Array("i", indexes), y, out, n)
+    run("scale", w[w0], out, out, n)
+    lines = [
+        f"size {size}", f"views {n} f32 {n} i32", "chain-copies 0",
+        "y " + y.tobytes().hex(), "out " + out.tobytes().hex(),
+    ]
+    run("scale", _Array("f", w0_new), x, y, n)
+    lines += [
+        "w0-after-write " + _Array("f", w0_new).tobytes().hex(),
+        "y-after-write " + y.tobytes().hex(),
+        "whole " + w[w1].tobytes().hex(),
+        "written gpu.launch: kernel 'scale' writes buffer 'y'; "
+        "a tensor mapped from a file is read-only",
+        "dtype gpu.launch: buffer 'w' takes gpu.f32 elements, not gpu.i32",
+        "unaligned gpu.map_file tensor: the offset must be a nonnegative multiple of 4",
+        f"past-end gpu.map_file tensor: 40 bytes at offset {past} "
+        f"end past the file's {size} bytes",
+        f"no-chunk gpu.map_file tensor: {straddle_count * 4} bytes at offset "
+        f"{straddle} do not lie in one chunk of {chunk} bytes; map the file with a "
+        "larger chunk_bytes",
+        "chunk-bytes gpu.map_file: chunk_bytes must be a multiple of the page size "
+        f"{page} from {page} to True",
+        "empty gpu.map_file: the file is empty",
+        f"missing {caught.value}",
+    ]
+    text = MAPPED.format(
+        kernel=MAPPED_KERNELS, path=str(weights), n=n, chunk=chunk, page=page, w0=w0,
+        w1=w1, w2=w2, idx=idx_at, x=_Array("f", x0).tobytes(),
+        w0_new=_Array("f", w0_new).tobytes(), past=past, straddle=straddle,
+        straddle_count=straddle_count, empty=str(empty), missing=str(missing),
+    )
+    binary, env = _compile_program(tmp_path, "mapped", text, pcc_runtime_archive)
+    _assert_all_collectors(binary, env, "\n".join(lines))
+    # Each run puts the file's bytes back after the write.
+    assert weights.read_bytes() == bytes(data)
+
+
+MAPPING_RELEASE = """\
+import threading
+import time
+
+from pcc import gpu
+from pcc.extern import c_int64, c_rawptr, extern
+from pcc.unsafe import int_to_ptr, load_ptr, ptr_to_int
+
+released = extern("pcc_gc_external_resource_release_count", (), c_int64)
+pending = extern("pcc_gc_external_resource_pending_count", (), c_int64)
+failures = extern("pcc_gc_external_resource_release_failure_count", (), c_int64)
+msync = extern("msync", (c_rawptr, c_int64, c_int64), c_int64)
+
+{kernel}
+
+# [launch started, launch returned]
+state = [0, 0]
+
+
+def worker(w, out, n, rounds):
+    state[0] = 1
+    gpu.launch(spin, w, out, n, rounds, count=n)
+    state[1] = 1
+
+
+def pages_of(mapping):
+    # The mapping record's first word is the address of the mapped pages.
+    return ptr_to_int(load_ptr(int_to_ptr(mapping._record), 0))
+
+
+def mapped(pages):
+    # msync (MS_ASYNC) of pages that are not mapped fails with ENOMEM.
+    return msync(int_to_ptr(pages), 16384, 1) == 0
+
+
+def dropped(path):
+    m = gpu.map_file(path)
+    t = m.tensor(gpu.f32, 0, 4)
+    return len(t)
+
+
+def main():
+    path = {path!r}
+    n = {count}
+    base = released()
+    m = gpu.map_file(path, chunk_bytes=32768)
+    pages = pages_of(m)
+    w = m.tensor(gpu.f32, 4, n)
+    m.release()
+    m.release()
+    print("mapping-released", released() - base, pending(), mapped(pages))
+    print("view", w.read() == {expected_view!r})
+    try:
+        m.tensor(gpu.f32, 0, 1)
+    except ValueError as error:
+        print("tensor", error)
+    w.release()
+    print("view-released", released() - base, pending(), mapped(pages))
+    try:
+        w.read()
+    except ValueError as error:
+        print("read", error)
+    print("dropped", dropped(path), released() - base)
+    m = gpu.map_file(path)
+    pages = pages_of(m)
+    w = m.tensor(gpu.f32, 4, n)
+    out = gpu.zeros(gpu.f32, n)
+    gpu.launch(spin, w, out, n, 1, count=n)
+    before = released()
+    thread = threading.Thread(target=worker, args=(w, out, n, {rounds}))
+    thread.start()
+    while state[0] == 0:
+        time.sleep(0.01)
+    time.sleep(0.2)
+    w.release()
+    m.release()
+    print("in-flight", state[1] == 0, released() - before, pending(), mapped(pages))
+    thread.join()
+    print("after", released() - before, pending(), failures(), mapped(pages))
+    print("result", out.read() == {expected!r})
+
+main()
+"""
+
+
+def test_cli_mapping_release_waits_for_its_tensors_and_launches(tmp_path, pcc_runtime_archive):
+    # E2b: a file mapping and every tensor made from it each hold the
+    # mapping in the external-resource registry. Releasing the mapping,
+    # twice, while a tensor over it is alive releases nothing, the file
+    # stays mapped and the tensor still reads; the mapping makes no more
+    # tensors. The tensor's release unmaps the file (msync of its pages
+    # fails). A mapping and a tensor dropped by their function are released.
+    # Releasing a tensor and its mapping while a launch on another thread
+    # uses the tensor releases nothing until the launch has returned; then
+    # the mapping is released once, without failure, and unmapped. The
+    # timing is the E2a release gate's.
+    count, rounds = 1024, 20_000_000
+    data = [float(index % 97) - 48.0 for index in range(count)]
+    view = _Array("f", data).tobytes()
+    weights = tmp_path / "weights.bin"
+    weights.write_bytes(struct.pack("<f", 9.0) + view + bytes(100))
+    namespace, python_gpu = _binary32_kernels(RELEASE_KERNEL)
+    out = _Array("f", [0.0] * count)
+    _run_python_launch(namespace, python_gpu, "spin", [_Array("f", data), out, count, 200], count)
+    assert set(out) == {2.0}
+    text = MAPPING_RELEASE.format(
+        kernel=RELEASE_KERNEL, path=str(weights), count=count, rounds=rounds,
+        expected_view=view, expected=out.tobytes(),
+    )
+    binary, env = _compile_program(tmp_path, "mapping_release", text, pcc_runtime_archive)
+    lines = [
+        "mapping-released 0 0 True",
+        "view True",
+        "tensor gpu mapping is released",
+        "view-released 1 0 False",
+        "read gpu tensor is released",
+        "dropped 4 2",
+        "in-flight True 0 0 True",
+        "after 1 0 0 False",
+        "result True",
     ]
     _assert_all_collectors(binary, env, "\n".join(lines))
 

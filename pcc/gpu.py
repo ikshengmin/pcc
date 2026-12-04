@@ -58,6 +58,27 @@ back once no launch or read that uses the tensor is still running; afterwards
 a launch or ``read()`` with it raises ``ValueError``. Collecting a tensor
 releases it the same way.
 
+Weights can stay in a file::
+
+    weights = gpu.map_file(path)                 # the whole file, no copy
+    w = weights.tensor(gpu.f32, offset, count)   # count elements at offset
+    gpu.launch(matvec, w, x, y, n, count=n)
+    weights.release()
+
+``gpu.map_file`` opens ``path`` as ``open(path, "rb")`` does, with its
+exceptions, and maps the whole file read-only and shared: the device reads
+the file's own pages, so a later write to the file is what the next launch or
+``read()`` sees. The file must not shrink while it is mapped. ``len()`` of the
+mapping is the file's size. A tensor over the file starts at a byte offset
+that is a multiple of 4 and is read-only: a launch whose kernel writes it
+raises ``TypeError``. The mapping is covered by device buffers of at most
+``chunk_bytes`` bytes (by default the device's largest buffer), consecutive
+ones sharing half of that, in whole pages; a tensor of at most that half
+always lies in one of them, and a larger one that does not raises
+``ValueError``. The mapping and every tensor made from it keep the file
+mapped: it is unmapped once all of them are released or collected and no
+launch or read that uses them is still running.
+
 A module that imports ``math`` may call ``math.sqrt(x)`` and ``math.exp(x)``
 in a kernel. The operand is converted to binary32. The square root is
 correctly rounded and raises ``ValueError`` naming a negative operand. The
@@ -108,6 +129,12 @@ def tensor(dtype, data):
 def zeros(dtype, count: int):
     raise RuntimeError(
         "pcc.gpu.zeros() must be lowered by pcc --gpu-backend=metal"
+    )
+
+
+def map_file(path, chunk_bytes=None):
+    raise RuntimeError(
+        "pcc.gpu.map_file() must be lowered by pcc --gpu-backend=metal"
     )
 
 

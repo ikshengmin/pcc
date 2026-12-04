@@ -14,7 +14,9 @@ it are released only after the fence that protects them, with the GPU held
 by a host-signaled event. The weights gate proves that a file region is
 mapped and bound as chunked no-copy buffers, that the device reads the file's
 page cache, not a copy, and that the chunks and the mapping are released only
-after their fence. The foreign-kernel gate runs Strata's RMSNorm, vendored
+after their fence. The mapping-record gate (E2b) proves the same for a record
+made from an open descriptor, which unmaps the file when it is released. The
+foreign-kernel gate runs Strata's RMSNorm, vendored
 unchanged with its license and hashes, through function-constant
 specialization and safe math, and checks it bit for bit against the CPU
 oracle of its reduction tree. The wait-hook gate proves that exactly the waits
@@ -243,6 +245,18 @@ _RUNTIME_CALLS = (
     (
         "chunk_locate", "chunk_locate", "i64",
         ("ptr", "i64", "i64", "i64", "i64", "i64", "ptr"),
+    ),
+    ("page_bytes", "page_bytes", "i64", ("ptr",)),
+    (
+        "mapping_create", "mapping_create", "i64",
+        ("ptr", "i64", "i64", "i64", "i64", "ptr"),
+    ),
+    ("mapping_locate", "mapping_locate", "i64", ("ptr", "ptr", "i64", "i64", "ptr")),
+    ("mapping_release", "mapping_release", "i64", ("ptr", "ptr")),
+    ("external_release_mapping", "external_release_mapping", "i64", ("i64", "ptr")),
+    (
+        "external_release_mapping_function", "external_release_mapping_function",
+        "ptr", (),
     ),
 )
 
@@ -626,6 +640,11 @@ def test_runtime_status_and_layout_constants_are_distinct():
     assert 0 not in (abi.RETIRE_KIND_OBJECT, abi.RETIRE_KIND_PAGES)
     assert (abi.LOCATION_CHUNK, abi.LOCATION_OFFSET) == (0, 8)
     assert abi.LOCATION_BYTES == 16
+    mapping = (
+        abi.MAPPING_PAGES, abi.MAPPING_MAPPED, abi.MAPPING_SPAN,
+        abi.MAPPING_OVERLAP, abi.MAPPING_COUNT, abi.MAPPING_BUFFERS,
+    )
+    assert mapping == (0, 8, 16, 24, 32, 40)
     constant = (abi.CONSTANT_INDEX, abi.CONSTANT_TYPE, abi.CONSTANT_VALUE)
     assert constant == (0, 8, 16)
     assert abi.CONSTANT_BYTES == 24
@@ -667,6 +686,9 @@ def test_runtime_object_binds_only_libsystem_symbols(tmp_path):
         "set_wait_hooks",
         "buffer_wrap", "retire_init", "release_after", "retire", "retire_wait",
         "file_map", "buffer_max_length", "buffer_wrap_chunks", "chunk_locate",
+        "map_descriptor", "page_bytes", "mapping_create", "mapping_locate",
+        "mapping_release", "external_release_mapping",
+        "external_release_mapping_function",
         "pipeline_create_constants", "set_math_mode",
         "packet_result_bytes", "launch_packet", "packet_main",
     ):
@@ -1692,6 +1714,207 @@ def test_file_weights_bind_as_chunked_no_copy_buffers_released_by_fence(tmp_path
     assert result[5] == _f32(a_new * 2.0 + weights[b_base + 5])
     assert result[7] == _f32(weights[a_base + 7] * 2.0 + b_new)
     assert result == oracle
+
+
+MAPPING_WORDS = (
+    "PAGE", "PAGE_NULL", "OPEN", "BAD_FD", "NULL_OUT", "PAST_END", "PAST_END_RECORD",
+    "BAD_SPAN", "BAD_SPAN_RECORD", "CREATE", "MAPPED", "SPAN", "OVERLAP", "COUNT",
+    "CHUNK0_AT", "CHUNK1_AT", "CHUNK1_LENGTH", "LOCATE_A", "A_CHUNK", "A_OFFSET",
+    "LOCATE_B", "B_CHUNK", "B_OFFSET", "LOCATE_WIDE", "LOCATE_NULL", "WORD_A",
+    "WORD_B", "WRITE", "WORD_WRITTEN", "CLOSE", "WORD_CLOSED", "SYNC_BEFORE",
+    "RELEASE", "SYNC_AFTER", "RELEASE_NULL", "MAX_LENGTH", "WHOLE", "WHOLE_COUNT",
+    "WHOLE_SPAN", "EXTERNAL_ZERO", "EXTERNAL", "WHOLE_SYNC_AFTER",
+)
+MAPPING = {name: index for index, name in enumerate(MAPPING_WORDS)}
+MAPPING_REPORT_BYTES = len(MAPPING_WORDS) * 8
+
+MAPPING_BAIL = '''
+        emit(report, @REPORT_BYTES@)
+        emit(mapping, @MAPPING_REPORT_BYTES@)
+        return 0
+'''
+
+
+@_needs_arm64_darwin
+def test_mapping_record_covers_an_open_file_and_releases_it(tmp_path):
+    # E2b: map_file tensors use a mapping record. mapping_create maps the
+    # first nbytes of an open descriptor and covers them with no-copy chunks
+    # (span four pages, overlap one); a bad descriptor, a missing output, a
+    # length past the end of the file and a span that is not whole pages are
+    # refused and leave no record. The record keeps the chunking, each chunk
+    # is the mapped pages at its start, and mapping_locate places a range as
+    # chunk_locate does. A write to the file reaches the chunks, which stay
+    # mapped after the descriptor is closed. mapping_release unmaps the
+    # pages (msync of them then fails). Span 0 is the device's largest
+    # buffer in whole pages, so the file is one chunk; the registry's
+    # release entry, reached through its address, releases that record.
+    page = os.sysconf("SC_PAGE_SIZE")
+    nbytes = 6 * page - 1000
+    slack = 600
+    a_at = 3 * page - 2048
+    b_at = 4 * page + 512
+    contents = bytes((index * 131 + 7) % 251 for index in range(nbytes + slack))
+    path = tmp_path / "weights.bin"
+    path.write_bytes(contents)
+    new_word = 0x0123456789ABCDEF - (1 << 63)
+    body = '''
+    mapping = calloc(@MAPPING_WORDS@, 8)
+    page: i64 = page_bytes(context)
+    store_i64(mapping, @M_PAGE@, page)
+    store_i64(mapping, @M_PAGE_NULL@, page_bytes(null()))
+    fd: i64 = open_file(cstr(@PATH@), 2, 0)
+    store_i64(mapping, @M_OPEN@, fd)
+    if fd < 0:
+@MAPPING_BAIL@
+    record_slot = stack_alloc(8)
+    store_i64(mapping, @M_BAD_FD@, mapping_create(
+        context, -1, @NBYTES@, 4 * page, page, record_slot,
+    ))
+    store_i64(mapping, @M_NULL_OUT@, mapping_create(
+        context, fd, @NBYTES@, 4 * page, page, null(),
+    ))
+    store_ptr(record_slot, 0, mapping)
+    store_i64(mapping, @M_PAST_END@, mapping_create(
+        context, fd, @NBYTES@ + @SLACK@ + 1, 4 * page, page, record_slot,
+    ))
+    store_i64(mapping, @M_PAST_END_RECORD@, ptr_to_int(load_ptr(record_slot, 0)))
+    store_ptr(record_slot, 0, mapping)
+    store_i64(mapping, @M_BAD_SPAN@, mapping_create(
+        context, fd, @NBYTES@, 4 * page + 4, page, record_slot,
+    ))
+    store_i64(mapping, @M_BAD_SPAN_RECORD@, ptr_to_int(load_ptr(record_slot, 0)))
+    store_i64(mapping, @M_CREATE@, mapping_create(
+        context, fd, @NBYTES@, 4 * page, page, record_slot,
+    ))
+    record = load_ptr(record_slot, 0)
+    if ptr_is_null(record):
+@MAPPING_BAIL@
+    pages = load_ptr(record, @MAPPING_PAGES@)
+    store_i64(mapping, @M_MAPPED@, load_i64(record, @MAPPING_MAPPED@))
+    store_i64(mapping, @M_SPAN@, load_i64(record, @MAPPING_SPAN@))
+    store_i64(mapping, @M_OVERLAP@, load_i64(record, @MAPPING_OVERLAP@))
+    store_i64(mapping, @M_COUNT@, load_i64(record, @MAPPING_COUNT@))
+    chunk0 = load_ptr(record, @MAPPING_BUFFERS@)
+    chunk1 = load_ptr(record, @MAPPING_BUFFERS@ + 8)
+    if ptr_is_null(chunk0) or ptr_is_null(chunk1):
+@MAPPING_BAIL@
+    store_i64(mapping, @M_CHUNK0_AT@, ptr_to_int(
+        buffer_contents(context, chunk0)) - ptr_to_int(pages))
+    store_i64(mapping, @M_CHUNK1_AT@, ptr_to_int(
+        buffer_contents(context, chunk1)) - ptr_to_int(pages))
+    store_i64(mapping, @M_CHUNK1_LENGTH@, buffer_length(context, chunk1))
+    place = stack_alloc(@LOCATION_BYTES@)
+    store_i64(mapping, @M_LOCATE_A@, mapping_locate(context, record, @A_AT@, 4096, place))
+    store_i64(mapping, @M_A_CHUNK@, load_i64(place, @LOCATION_CHUNK@))
+    a_offset: i64 = load_i64(place, @LOCATION_OFFSET@)
+    store_i64(mapping, @M_A_OFFSET@, a_offset)
+    store_i64(mapping, @M_LOCATE_B@, mapping_locate(context, record, @B_AT@, 4096, place))
+    store_i64(mapping, @M_B_CHUNK@, load_i64(place, @LOCATION_CHUNK@))
+    b_offset: i64 = load_i64(place, @LOCATION_OFFSET@)
+    store_i64(mapping, @M_B_OFFSET@, b_offset)
+    store_i64(mapping, @M_LOCATE_WIDE@, mapping_locate(
+        context, record, @A_AT@, 2 * page, place,
+    ))
+    store_i64(mapping, @M_LOCATE_NULL@, mapping_locate(context, null(), 0, 4, place))
+    a_data = ptr_add(buffer_contents(context, chunk0), a_offset)
+    b_data = ptr_add(buffer_contents(context, chunk1), b_offset)
+    store_i64(mapping, @M_WORD_A@, load_i64(a_data, 0))
+    store_i64(mapping, @M_WORD_B@, load_i64(b_data, 0))
+    value = stack_alloc(8)
+    store_i64(value, 0, @NEW_WORD@)
+    store_i64(mapping, @M_WRITE@, pwrite_file(fd, value, 8, @B_AT@))
+    store_i64(mapping, @M_WORD_WRITTEN@, load_i64(b_data, 0))
+    store_i64(mapping, @M_CLOSE@, close(fd))
+    store_i64(mapping, @M_WORD_CLOSED@, load_i64(a_data, 0))
+    msync = darwin_libsystem_symbol(cstr("msync"))
+    sync = stack_alloc(8)
+    call_c_abi(msync, "i32", ("ptr", "i64", "i32"), (pages, page, 1), sync)
+    store_i64(mapping, @M_SYNC_BEFORE@, load_i64(sync, 0) & 4294967295)
+    store_i64(mapping, @M_RELEASE@, mapping_release(context, record))
+    call_c_abi(msync, "i32", ("ptr", "i64", "i32"), (pages, page, 1), sync)
+    store_i64(mapping, @M_SYNC_AFTER@, load_i64(sync, 0) & 4294967295)
+    store_i64(mapping, @M_RELEASE_NULL@, mapping_release(context, null()))
+    store_i64(mapping, @M_MAX_LENGTH@, buffer_max_length(context))
+    fd = open_file(cstr(@PATH@), 0, 0)
+    store_i64(mapping, @M_WHOLE@, mapping_create(context, fd, @NBYTES@, 0, 0, record_slot))
+    close(fd)
+    whole = load_ptr(record_slot, 0)
+    if ptr_is_null(whole):
+@MAPPING_BAIL@
+    whole_pages = load_ptr(whole, @MAPPING_PAGES@)
+    store_i64(mapping, @M_WHOLE_COUNT@, load_i64(whole, @MAPPING_COUNT@))
+    store_i64(mapping, @M_WHOLE_SPAN@, load_i64(whole, @MAPPING_SPAN@))
+    store_i64(mapping, @M_EXTERNAL_ZERO@, external_release_mapping(0, context))
+    release = external_release_mapping_function()
+    released = stack_alloc(8)
+    call_c_abi(
+        release, "i64", ("i64", "ptr"), (ptr_to_int(whole), context), released,
+    )
+    store_i64(mapping, @M_EXTERNAL@, load_i64(released, 0))
+    call_c_abi(msync, "i32", ("ptr", "i64", "i32"), (whole_pages, page, 1), sync)
+    store_i64(mapping, @M_WHOLE_SYNC_AFTER@, load_i64(sync, 0) & 4294967295)
+    emit(report, @REPORT_BYTES@)
+    emit(mapping, @MAPPING_REPORT_BYTES@)
+    device_close(context)
+    return 0
+'''
+    extra = {"M_" + name: str(index * 8) for name, index in MAPPING.items()}
+    stdout = _run_driver(
+        tmp_path, body, MAPPING_BAIL=MAPPING_BAIL,
+        MAPPING_WORDS=str(len(MAPPING_WORDS)),
+        MAPPING_REPORT_BYTES=str(MAPPING_REPORT_BYTES),
+        NBYTES=str(nbytes), SLACK=str(slack), A_AT=str(a_at), B_AT=str(b_at),
+        NEW_WORD=str(new_word), PATH=repr(str(path)),
+        LOCATION_BYTES=str(abi.LOCATION_BYTES),
+        LOCATION_CHUNK=str(abi.LOCATION_CHUNK),
+        LOCATION_OFFSET=str(abi.LOCATION_OFFSET),
+        MAPPING_PAGES=str(abi.MAPPING_PAGES), MAPPING_MAPPED=str(abi.MAPPING_MAPPED),
+        MAPPING_SPAN=str(abi.MAPPING_SPAN), MAPPING_OVERLAP=str(abi.MAPPING_OVERLAP),
+        MAPPING_COUNT=str(abi.MAPPING_COUNT), MAPPING_BUFFERS=str(abi.MAPPING_BUFFERS),
+        **extra,
+    )
+    report = _report(stdout)
+    if not _device_available(report):
+        return
+    assert len(stdout) == REPORT_BYTES + MAPPING_REPORT_BYTES, len(stdout)
+    words = struct.unpack_from("<%dq" % len(MAPPING_WORDS), stdout, REPORT_BYTES)
+    got = dict(zip(MAPPING_WORDS, words))
+    assert (got["PAGE"], got["PAGE_NULL"]) == (page, 0)
+    assert got["OPEN"] >= 0
+    assert (got["BAD_FD"], got["NULL_OUT"]) == (abi.STATUS_BAD_ARGUMENT,) * 2
+    # A refused create clears the record word.
+    assert (got["PAST_END"], got["PAST_END_RECORD"]) == (abi.STATUS_BAD_ARGUMENT, 0)
+    assert (got["BAD_SPAN"], got["BAD_SPAN_RECORD"]) == (abi.STATUS_BAD_ARGUMENT, 0)
+    assert got["CREATE"] == abi.STATUS_OK
+    assert (got["MAPPED"], got["SPAN"], got["OVERLAP"], got["COUNT"]) == (
+        6 * page, 4 * page, page, 2,
+    )
+    assert (got["CHUNK0_AT"], got["CHUNK1_AT"], got["CHUNK1_LENGTH"]) == (
+        0, 3 * page, 3 * page,
+    )
+    assert (got["LOCATE_A"], got["A_CHUNK"], got["A_OFFSET"]) == (abi.STATUS_OK, 0, a_at)
+    assert (got["LOCATE_B"], got["B_CHUNK"], got["B_OFFSET"]) == (
+        abi.STATUS_OK, 1, b_at - 3 * page,
+    )
+    assert (got["LOCATE_WIDE"], got["LOCATE_NULL"]) == (abi.STATUS_BAD_ARGUMENT,) * 2
+
+    def word(at):
+        return struct.unpack_from("<q", contents, at)[0]
+
+    assert (got["WORD_A"], got["WORD_B"]) == (word(a_at), word(b_at))
+    assert (got["WRITE"], got["WORD_WRITTEN"]) == (8, new_word)
+    assert (got["CLOSE"], got["WORD_CLOSED"]) == (0, word(a_at))
+    # msync succeeds on mapped pages and fails once they are unmapped.
+    assert got["SYNC_BEFORE"] == 0
+    assert (got["RELEASE"], got["SYNC_AFTER"]) == (abi.STATUS_OK, 0xFFFFFFFF)
+    assert got["RELEASE_NULL"] == abi.STATUS_BAD_ARGUMENT
+    assert got["WHOLE"] == abi.STATUS_OK
+    limit = got["MAX_LENGTH"] - got["MAX_LENGTH"] % page
+    assert limit >= 6 * page
+    assert (got["WHOLE_COUNT"], got["WHOLE_SPAN"]) == (1, limit)
+    assert got["EXTERNAL_ZERO"] == abi.STATUS_BAD_ARGUMENT
+    assert (got["EXTERNAL"], got["WHOLE_SYNC_AFTER"]) == (abi.STATUS_OK, 0xFFFFFFFF)
+    assert path.read_bytes()[b_at:b_at + 8] == struct.pack("<q", new_word)
 
 
 # --- foreign kernel assets -----------------------------------------------------
