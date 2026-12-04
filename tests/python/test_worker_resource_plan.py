@@ -2396,13 +2396,17 @@ def test_trim_receipt_distinguishes_identical_lifo_actions_without_reordering(
     trace = tmp_path / "admission.tsv"
     observed = []
     pool.run_resource_worker_processes(commands, tasks, 3, budget, observed, str(trace))
-    assert [i for i, _, _ in state["starts"]] == [0,1,2,1,2,3]
+    # Tasks 2 and 1 were stopped within their forecasts, only to make room:
+    # each queues again with its forecast (test_worker_cancelled_peer_requeue),
+    # so 2 starts beside the grown task 0 and 1 once 0 has retired.
+    assert [i for i, _, _ in state["starts"]] == [0,1,2,2,1,3]
     assert [index_for(p) for p in state["stopped"]] == [2,1]
     assert len(observed) == 4 and len(set(t for _, _, t in state["starts"])) == 6
     original = [r.split("\t") for r in trace.read_text().splitlines()]
     assert [int(r[1]) for r in original if r[0] == "cancel"] == [2,1]
-    assert all(int(r[3]) == int(r[4]) == 512*MIB for r in original
-               if r[0]=="start" and int(r[2]) in [p for _,p,_ in state["starts"]][3:5])
+    retry_pids = [p for _, p, _ in state["starts"]][3:5]
+    assert [(int(r[1]), int(r[3]), int(r[4])) for r in original
+            if r[0] == "start" and int(r[2]) in retry_pids] == [(2, 138*MIB, 512*MIB), (1, 230*MIB, 512*MIB)]
     err = capsys.readouterr().err.splitlines()
     log = [dict((k,int(v)) for k,v in (s.split("=") for s in line.split()[3:]))
            for line in err if line.startswith("pcc worker trim ")]

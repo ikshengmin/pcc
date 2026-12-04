@@ -375,6 +375,10 @@ def run_resource_worker_processes(commands, tasks, width, tree_budget,
     active = []
     attempt_tokens = {}
     retries = [0 for _task in tasks]
+    # The forecast each live attempt was admitted with, and whether a task
+    # was already queued again after a stop that did not disprove it.
+    admitted = {}
+    requeued = [False for _task in tasks]
     completed = set()
     completed_tokens = {}
     handoff_slots = set()
@@ -599,10 +603,17 @@ def run_resource_worker_processes(commands, tasks, width, tree_budget,
                     require_task_fits(active[0][0], measured_demand, available, tree_budget)
             # Reservations can increase while peers are alive. Do not merely
             # stop launching and wait for the outer breaker to kill the tree:
-            # retire a restartable peer and queue it once for exclusive
-            # calibration. Its unfinished peak is only a lower bound, not a
-            # completed demand estimate. Drain peers before that retry and
-            # keep the process-tree cap and one-retry limit unchanged.
+            # retire the youngest restartable peer. If its charge never passed
+            # the forecast it was admitted with, it was stopped only to make
+            # room and nothing disproved that forecast: queue it again with
+            # it, once, to start when it fits beside the survivors. Otherwise,
+            # or when stopped a second time, queue it once for exclusive
+            # calibration: its unfinished peak is only a lower bound, not a
+            # completed demand estimate, so peers drain before that retry.
+            # The process-tree cap and one-retry limit are unchanged. Native
+            # Stage2 at 002aeff9d stopped a PCO worker at 247 MB of its
+            # 1836 MB forecast; its exclusive retry drained the pool and then
+            # ran alone on the whole budget, about 210 s of serial work.
             trim_position = 0
             while len(active) > 1 and sum(item[2] for item in active) > available:
                 index, pid, reservation, exclusive, observed_peak = active[-1]
@@ -614,14 +625,18 @@ def run_resource_worker_processes(commands, tasks, width, tree_budget,
                 _resource_event(trace_path, "cancel", index, pid, reservation, available, observed_peak)
                 _resource_diagnostic(tasks[index], "cancel", index, pid, reservation, available, observed_peak,
                                      bands[index] if bands else -1)
-                if retries[index] >= 1:
-                    raise WorkerMemoryError("worker peak estimate remains unstable after one bounded retry: task=" + str(index))
-                retries[index] += 1
+                forecast = admitted.pop(pid, 0)
+                if not exclusive and 0 < reservation <= forecast and not requeued[index]:
+                    requeued[index] = True
+                else:
+                    if retries[index] >= 1:
+                        raise WorkerMemoryError("worker peak estimate remains unstable after one bounded retry: task=" + str(index))
+                    retries[index] += 1
+                    tasks[index]["retry_calibration"] = True
                 # A cancelled attempt is not a completed forecast witness.
                 # Any instability disables lowering for the whole invocation.
                 host_completed_cover = None
                 indexed_cover = None
-                tasks[index]["retry_calibration"] = True
                 if observed_peak > 0:
                     tasks[index]["incomplete_peak_bytes"] = max(
                         int(tasks[index].get("incomplete_peak_bytes", 0)), observed_peak,
@@ -768,6 +783,7 @@ def run_resource_worker_processes(commands, tasks, width, tree_budget,
                 pending.remove(index)
                 attempt_tokens[pid] = token
                 active.append((index, pid, demand, exclusive, 0))
+                admitted[pid] = demand
                 # Keep the established retry launch event; exclusivity is
                 # the reservation and active state, not the event's name.
                 _resource_event(trace_path, "calibrate" if exclusive and retries[index] == 0 else "start",
