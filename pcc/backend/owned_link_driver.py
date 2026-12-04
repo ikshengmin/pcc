@@ -11,7 +11,7 @@ import sys
 from pcc.backend.arm64_asm_driver import assemble_file
 from pcc.backend.macho_exec import link_executable
 from pcc.backend.native_object import NativeObject, decode_packed_native_object
-from pcc.backend.macho_internal_inputs import read_internal_input_manifest
+from pcc.backend.macho_internal_inputs import load_ordered_link_inputs, read_internal_input_manifest
 
 
 def main(argv=None, *, _direct_source_view: bool = True) -> None:
@@ -75,14 +75,10 @@ def main(argv=None, *, _direct_source_view: bool = True) -> None:
     if manifest:
         if objects:
             raise ValueError("internal input manifest cannot be combined with direct inputs")
-        for kind, path in read_internal_input_manifest(manifest):
-            if kind == "PCO":
-                with open(path, "rb") as stream:
-                    objects.append(decode_packed_native_object(stream.read()))
-            else:
-                with open(path, "r") as stream:
-                    sections, undefined = assemble_file(stream.read())
-                objects.append(NativeObject.from_sections(sections, undefined=undefined))
+        loaded = load_ordered_link_inputs(read_internal_input_manifest(manifest))
+        for position in range(len(loaded)):
+            objects.append(loaded[position][0])
+            loaded[position] = None
     if not output or not objects:
         raise ValueError("native linker requires --out and object/assembly input")
     image = link_executable(

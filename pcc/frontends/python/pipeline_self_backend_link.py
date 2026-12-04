@@ -328,11 +328,9 @@ def _owned_macho_link_in_process(
     the host-Python link seam is the point: an installed native pcc1 has no
     interpreter to run ``scripts/pcc_link_macho.py``.
     """
-    from pcc.backend.arm64_asm_driver import assemble_file
     from pcc.backend.macho_exec import prepare_executable_object, link_prepared_executable
     from pcc.backend.macho_codesign import parse_signature, _build_signature_prefix
-    from pcc.backend.native_object import NativeObject, decode_packed_native_object
-    from pcc.backend.macho_internal_inputs import read_internal_input_manifest
+    from pcc.backend.macho_internal_inputs import load_ordered_link_inputs, read_internal_input_manifest
 
     pending = []
     link_failure = None
@@ -410,19 +408,20 @@ def _owned_macho_link_in_process(
             if execution_runtime.implementation.name == "cpython":
                 if phase_events is not None:
                     phase_events("reference_prepare_begin")
-            for kind, path in ordered:
-                item_started = time.monotonic()
-                if kind == "ASM":
-                    with open(path, "r", encoding="utf-8") as stream:
-                        sections, undefined = assemble_file(stream.read())
-                    objects.append(NativeObject.from_sections(sections, undefined=undefined))
+            # Phase times stay the sum of the inputs' own load times.
+            loaded = load_ordered_link_inputs(ordered)
+            for position in range(len(loaded)):
+                loaded_object, elapsed_ms = loaded[position]
+                loaded[position] = None
+                objects.append(loaded_object)
+                if ordered[position][0] == "ASM":
                     asm_count += 1
-                    phases["assemble_pool"] += (time.monotonic() - item_started) * 1000.0
+                    phases["assemble_pool"] += elapsed_ms
                 else:
-                    with open(path, "rb") as stream:
-                        objects.append(decode_packed_native_object(stream.read()))
                     native_count += 1
-                    phases["decode_pco"] += (time.monotonic() - item_started) * 1000.0
+                    phases["decode_pco"] += elapsed_ms
+            loaded = None
+            loaded_object = None
             before_extras = time.monotonic()
             for path in extra_link_inputs or ():
                 with open(path, "rb") as stream:

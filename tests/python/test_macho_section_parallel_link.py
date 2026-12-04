@@ -184,3 +184,51 @@ def test_gil_bound_host_keeps_cpu_bound_link_work_inline(monkeypatch):
     assert macho_parallel.cpu_bound_link_jobs() == 1
     monkeypatch.setattr(sys, "_is_gil_enabled", lambda: False, raising=False)
     assert macho_parallel.cpu_bound_link_jobs() is None
+
+
+def _write_inputs(tmp_path, packed_objects) -> list:
+    from pcc.backend.native_object import encode_native_object
+
+    ordered = []
+    for index, obj in enumerate(packed_objects):
+        path = tmp_path / f"input{index}.pco"
+        path.write_bytes(encode_native_object(obj))
+        ordered.append(("PCO", str(path)))
+    return ordered
+
+
+def test_ordered_link_inputs_load_on_workers_in_manifest_order(monkeypatch, tmp_path):
+    from pcc.backend import macho_internal_inputs
+
+    ordered = _write_inputs(tmp_path, _inputs(False))
+    monkeypatch.setenv(macho_parallel.PARALLEL_JOBS_ENV, "off")
+    serial = [(obj.encoded, obj.sections, obj.symbols) for obj, _ms in
+              macho_internal_inputs.load_ordered_link_inputs(ordered)]
+    assert [encoded for encoded, _sections, _symbols in serial] == [
+        open(path, "rb").read() for _kind, path in ordered
+    ]
+
+    monkeypatch.setenv(macho_parallel.PARALLEL_JOBS_ENV, "4")
+    monkeypatch.setattr(macho_parallel, "cpu_bound_link_jobs", lambda: None)
+    seen = _record_worker_threads(monkeypatch, native_object_module, "decode_packed_native_object")
+    loaded = macho_internal_inputs.load_ordered_link_inputs(ordered)
+    assert [(obj.encoded, obj.sections, obj.symbols) for obj, _ms in loaded] == serial
+    assert all(type(ms) is float and ms >= 0 for _obj, ms in loaded)
+    assert any(name.startswith(_WORKER_PREFIX) for name in seen), seen
+
+
+def test_ordered_link_inputs_report_the_earliest_failing_input(monkeypatch, tmp_path):
+    from pcc.backend import macho_internal_inputs
+
+    ordered = _write_inputs(tmp_path, _inputs(False))
+    (tmp_path / "input1.pco").write_bytes(b"not a native object")
+    ordered[3] = ("PCO", str(tmp_path / "missing.pco"))
+    monkeypatch.setenv(macho_parallel.PARALLEL_JOBS_ENV, "off")
+    with pytest.raises(NativeObjectError) as serial:
+        macho_internal_inputs.load_ordered_link_inputs(ordered)
+
+    monkeypatch.setenv(macho_parallel.PARALLEL_JOBS_ENV, "4")
+    monkeypatch.setattr(macho_parallel, "cpu_bound_link_jobs", lambda: None)
+    with pytest.raises(NativeObjectError) as parallel:
+        macho_internal_inputs.load_ordered_link_inputs(ordered)
+    assert str(parallel.value) == str(serial.value)

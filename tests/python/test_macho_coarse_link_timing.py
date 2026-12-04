@@ -160,8 +160,20 @@ def _owner(monkeypatch, timer, *, failure=None, error=None, host_owned=None,
           _build_signature_prefix=verify)
     _stub(monkeypatch, "pcc.backend.native_object", NativeObject=None,
           decode_packed_native_object=decode)
+
+    def load_ordered_link_inputs(ordered):
+        # The owner's input loader over this harness's open, decode and clock.
+        loaded = []
+        for kind, path in ordered:
+            assert kind == "PCO"
+            started = clock()
+            with open_file(path, "rb") as stream:
+                loaded.append((decode(stream.read()), (clock() - started) * 1000.0))
+        return loaded
+
     _stub(monkeypatch, "pcc.backend.macho_internal_inputs",
-          read_internal_input_manifest=lambda path: [("PCO", "object.pco")])
+          read_internal_input_manifest=lambda path: [("PCO", "object.pco")],
+          load_ordered_link_inputs=load_ordered_link_inputs)
     if host_owned is not None:
         def prepare_paths(paths, **kwargs):
             operation("prepare_paths")
