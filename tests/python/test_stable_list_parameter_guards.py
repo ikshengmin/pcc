@@ -90,7 +90,8 @@ def test_guard_storage_is_one_scalar_pair_per_parameter_activation(monkeypatch):
                          text, re.M | re.S).group(0)
         assert "list.parameter.guard.query" in body
         assert "@pcc_object_type_epoch acquire" in body
-        assert "@py_obj_getattr(" in body  # Each non-list call still loads the live method.
+        # Each non-list call still resolves the live method at the call.
+        assert "@py_obj_load_method(" in body
 
 
 def test_stable_list_guards_preserve_dynamic_semantics_five_gc(tmp_path, pcc_runtime_archive):

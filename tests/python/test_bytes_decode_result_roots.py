@@ -66,8 +66,16 @@ def test_bytes_decode_publishes_before_error_check_and_cleanup(case):
     assert 'dyn.decode.result' not in body
     assert re.search(r'@pcc_gc_store_root\(ptr %decode.receiver[^\n]*ptr null\)',body) is not None
     if dynamic:
-        assert re.search(r'@py_obj_call_slots\(ptr [^,]+, ptr [^,]+, ptr [^,]+, ptr '+re.escape(output)+r'\)',body) is not None
-        lookup=re.search(r'(%[-\w.]+) = call ptr[^\n]*@py_obj_getattr\([^\n]*\n([^\n]+)',body)
+        # The generic arm publishes into the same output root. A keyword
+        # call binds the attribute; a positional one loads the method.
+        if '=' in expression:
+            assert re.search(r'@py_obj_call_slots\(ptr [^,]+, ptr [^,]+, ptr [^,]+, ptr '+re.escape(output)+r'\)',body) is not None
+            lookup_name='py_obj_getattr'
+        else:
+            invoke=re.search(r'(%[-\w.]+) = call ptr[^\n]*@py_obj_call_loaded_method\([^\n]*\n([^\n]+)',body)
+            assert invoke is not None and 'store ptr '+invoke.group(1)+', ptr '+output in invoke.group(2)
+            lookup_name='py_obj_load_method'
+        lookup=re.search(r'(%[-\w.]+) = call ptr[^\n]*@'+lookup_name+r'\([^\n]*\n([^\n]+)',body)
         assert lookup is not None and 'store ptr '+lookup.group(1) in lookup.group(2)
 
 

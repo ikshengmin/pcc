@@ -36,9 +36,11 @@ def test_padding_result_and_arguments_have_owning_slots(method, annotation, site
     assert "strict.nolib.stub" not in text
     assert "@py_index_i64_checked_slots(" in text
     if not annotation:
+        # Any other receiver loads its method; nothing is bound for one call.
         assert "padding.generic" in text
-        assert "padding.invoke" in text
-        assert "@py_obj_getattr(" in text
+        assert "padding.method" in text
+        assert "@py_obj_load_method(" in text
+        _assert_immediate_publication(text, "py_obj_call_loaded_method")
 
 
 def test_archive_padding_retains_dynamic_encode_result():

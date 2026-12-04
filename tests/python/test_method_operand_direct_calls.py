@@ -173,8 +173,14 @@ def test_method_operand_calls_the_method_and_publishes_at_return(tmp_path: Path)
     assert not re.search(r"@py_obj_getattr\(", apply_body)
     assert not re.search(r"\bcall [^\n]*@py_obj_call_slots\(", apply_body)
     # The dot result in ``v.dot(acc) % 7`` is stored into its operand slot
-    # by the very next instruction after the call returns.
+    # by the very next instruction after the call returns. Inside the
+    # augmented assignment that slot is the ``%`` input's left operand.
     call = re.search(r"(%[\w.]+) = call [^\n]*@user_method_operands_Vec_dot\(ptr %v[^\n]*\n\s*([^\n]+)", body)
     assert call is not None
-    assert re.match(r"store ptr " + re.escape(call.group(1)) + r", ptr %binary\.object\.", call.group(2))
+    stored = re.match(r"store ptr " + re.escape(call.group(1)) + r", ptr (%augassign\.input\.left\.operand\.[\w.]+)$",
+                      call.group(2))
+    assert stored is not None
+    loaded = re.search(r"(%[\w.]+) = load ptr, ptr " + re.escape(stored.group(1)) + r"\n", body)
+    assert loaded is not None
+    assert re.search(r"@py_obj_mod\(ptr " + re.escape(loaded.group(1)) + r",", body)
 

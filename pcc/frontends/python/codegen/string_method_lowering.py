@@ -343,34 +343,11 @@ class StringMethodLoweringMixin:
                 self.builder.position_at_end(generic_block)
                 self._try_err_block = self._slot_call_cleanup_block(tuple(roots), target)
                 self._cpy_operand_cleanup_block = self._try_err_block
-                method = self._new_slot_call_root("decode.method")
-                branch_roots = list(roots) + [method]
-                self._try_err_block = self._slot_call_cleanup_block(tuple(branch_roots), target)
-                self._cpy_operand_cleanup_block = self._try_err_block
-                self._slot_call_runtime_call(
-                    "py_obj_getattr", (receiver,), result_slot=method,
-                    suffix_args=(self._attr_name_ptr("decode"),), span=expr.span,
-                )
-                current = self.builder.load(method, name=self._fresh("decode.callable"))
-                self._emit_attribute_error_if_null(current, "decode", expr.func.span)
                 positional, keywords = self._slot_call_split_operands(expr)
-                args = self._emit_slot_call_args_tuple(positional, "decode.args")
-                branch_roots.append(args)
-                self._try_err_block = self._slot_call_cleanup_block(tuple(branch_roots), target)
-                self._cpy_operand_cleanup_block = self._try_err_block
-                kwargs = self._emit_slot_call_kwargs_object(keywords, None, expr.span, "decode.kwargs", method)
-                branch_roots.append(kwargs)
-                self._try_err_block = self._slot_call_cleanup_block(tuple(branch_roots), target)
-                self._cpy_operand_cleanup_block = self._try_err_block
-                status = self.builder.call(
-                    self.runtime["py_obj_call_slots"],
-                    [self._as_gc_ptr(method), self._as_gc_ptr(args), self._as_gc_ptr(kwargs), self._as_gc_ptr(output)],
-                    name=self._fresh("decode.invoke"),
-                )
-                self._slot_call_note_published(output)
-                self._slot_call_check_status(status, "decode method call", expr.span)
-                self._emit_post_call_err_check(expr.span)
-                self._release_slot_call_roots(tuple(branch_roots[len(roots):]))
+                self._release_slot_call_roots(self._emit_slot_generic_method_call(
+                    receiver, "decode", expr.func.span, positional, keywords, output,
+                    roots, target, "decode", expr.span,
+                ))
                 self.builder.branch(done_block)
                 self.builder.position_at_end(done_block)
             self._try_err_block = self._slot_call_cleanup_block(tuple(roots), target)
@@ -720,34 +697,11 @@ class StringMethodLoweringMixin:
                 self.builder.position_at_end(generic_block)
                 self._try_err_block = self._slot_call_cleanup_block(tuple(roots), target)
                 self._cpy_operand_cleanup_block = self._try_err_block
-                method = self._new_slot_call_root("padding.method")
-                branch_roots = list(roots) + [method]
-                self._try_err_block = self._slot_call_cleanup_block(tuple(branch_roots), target)
-                self._cpy_operand_cleanup_block = self._try_err_block
-                self._slot_call_runtime_call(
-                    "py_obj_getattr", (receiver,), result_slot=method,
-                    suffix_args=(self._attr_name_ptr(attr.name),), span=expr.span,
-                )
-                current = self.builder.load(method, name=self._fresh("padding.callable"))
-                self._emit_attribute_error_if_null(current, attr.name, attr.span)
                 positional, keywords = self._slot_call_split_operands(expr)
-                args = self._emit_slot_call_args_tuple(positional, "padding.args")
-                branch_roots.append(args)
-                self._try_err_block = self._slot_call_cleanup_block(tuple(branch_roots), target)
-                self._cpy_operand_cleanup_block = self._try_err_block
-                kwargs = self._emit_slot_call_kwargs_object(keywords, None, expr.span, "padding.kwargs", method)
-                branch_roots.append(kwargs)
-                self._try_err_block = self._slot_call_cleanup_block(tuple(branch_roots), target)
-                self._cpy_operand_cleanup_block = self._try_err_block
-                status = self.builder.call(
-                    self.runtime["py_obj_call_slots"],
-                    [self._as_gc_ptr(method), self._as_gc_ptr(args), self._as_gc_ptr(kwargs), self._as_gc_ptr(output)],
-                    name=self._fresh("padding.invoke"),
-                )
-                self._slot_call_note_published(output)
-                self._slot_call_check_status(status, "padding method call", expr.span)
-                self._emit_post_call_err_check(expr.span)
-                self._release_slot_call_roots(tuple(branch_roots[len(roots):]))
+                self._release_slot_call_roots(self._emit_slot_generic_method_call(
+                    receiver, attr.name, attr.span, positional, keywords, output,
+                    roots, target, "padding", expr.span,
+                ))
                 self.builder.branch(done_block)
                 self.builder.position_at_end(done_block)
             self._try_err_block = self._slot_call_cleanup_block(tuple(roots), target)
@@ -874,34 +828,11 @@ class StringMethodLoweringMixin:
                 self.builder.position_at_end(generic_block)
                 self._try_err_block = self._slot_call_cleanup_block(tuple(roots), target)
                 self._cpy_operand_cleanup_block = self._try_err_block
-                method = self._new_slot_call_root("strip.method")
-                branch_roots = list(roots) + [method]
-                self._try_err_block = self._slot_call_cleanup_block(tuple(branch_roots), target)
-                self._cpy_operand_cleanup_block = self._try_err_block
-                self._slot_call_runtime_call(
-                    "py_obj_getattr", (receiver,), result_slot=method,
-                    suffix_args=(self._attr_name_ptr(attr.name),), span=expr.span,
-                )
-                current = self.builder.load(method, name=self._fresh("strip.callable"))
-                self._emit_attribute_error_if_null(current, attr.name, attr.span)
                 positional, keywords = self._slot_call_split_operands(expr)
-                args = self._emit_slot_call_args_tuple(positional, "strip.args")
-                branch_roots.append(args)
-                self._try_err_block = self._slot_call_cleanup_block(tuple(branch_roots), target)
-                self._cpy_operand_cleanup_block = self._try_err_block
-                kwargs = self._emit_slot_call_kwargs_object(keywords, None, expr.span, "strip.kwargs", method)
-                branch_roots.append(kwargs)
-                self._try_err_block = self._slot_call_cleanup_block(tuple(branch_roots), target)
-                self._cpy_operand_cleanup_block = self._try_err_block
-                status = self.builder.call(
-                    self.runtime["py_obj_call_slots"],
-                    [self._as_gc_ptr(method), self._as_gc_ptr(args), self._as_gc_ptr(kwargs), self._as_gc_ptr(output)],
-                    name=self._fresh("strip.invoke"),
-                )
-                self._slot_call_note_published(output)
-                self._slot_call_check_status(status, "strip method call", expr.span)
-                self._emit_post_call_err_check(expr.span)
-                self._release_slot_call_roots(tuple(branch_roots[len(roots):]))
+                self._release_slot_call_roots(self._emit_slot_generic_method_call(
+                    receiver, attr.name, attr.span, positional, keywords, output,
+                    roots, target, "strip", expr.span,
+                ))
                 self.builder.branch(done_block)
                 self.builder.position_at_end(done_block)
             self._try_err_block = self._slot_call_cleanup_block(tuple(roots), target)
@@ -1587,32 +1518,12 @@ class StringMethodLoweringMixin:
             bytes_exit = self.builder.block
 
             self.builder.position_at_end(object_bb)
-            callable_obj = self.builder.call(
-                self.runtime["py_obj_getattr"],
-                [recv, self._attr_name_ptr("decode")],
-                name=self._fresh("dyn.decode.callable"),
+            # Any other receiver takes the attribute protocol: a missing
+            # attribute raises AttributeError, and a plain class function is
+            # loaded with the receiver as its self rather than bound.
+            object_result = self._emit_generic_dyn_method_call_on_value(
+                recv, "decode", expr,
             )
-            kwdict_unpack = self._split_starstar_kwargs_unpack(expr.args)
-            arg_exprs = expr.args
-            kwargs_expr = None
-            if kwdict_unpack is not None:
-                arg_exprs, kwargs_expr = kwdict_unpack
-            args_tuple = self._emit_dynamic_call_args_tuple(arg_exprs)
-            kwargs_obj = self._emit_dynamic_call_kwargs_object(
-                expr.kwargs,
-                kwargs_expr,
-                expr.span,
-            )
-            object_result = self.builder.call(
-                self.runtime["py_obj_call"],
-                [callable_obj, args_tuple, kwargs_obj],
-                name=self._fresh("dyn.decode.call"),
-            )
-            self._gc_release(args_tuple)
-            if expr.kwargs:
-                self._gc_release(kwargs_obj)
-            self._gc_release(callable_obj)
-            self._emit_post_call_err_check(expr.span)
             self.builder.branch(end_bb)
             object_exit = self.builder.block
 

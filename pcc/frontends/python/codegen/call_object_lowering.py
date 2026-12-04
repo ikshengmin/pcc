@@ -2007,6 +2007,78 @@ class CallObjectLoweringMixin:
             self._cpy_operand_cleanup_block = saved_cpy
         return output
 
+    def _emit_slot_generic_method_call(
+        self, receiver, attr_name, attr_span, positional, keywords, output, roots, target, label, span,
+    ):
+        """``receiver.attr_name(...)`` in the generic arm of a native fast path.
+
+        The receiver is not the container or string the fast path serves, so
+        the call goes through the attribute protocol. Python resolves the
+        attribute before evaluating any argument. A positional call loads it
+        with ``py_obj_load_method``: a plain class function comes back with
+        the receiver as its ``self`` instead of a bound method allocated for
+        one call; any other attribute comes back as the ordinary value and is
+        called as it is. Keyword calls keep the bound callable and its binder.
+        ``roots`` are the caller's live roots; the result is published into
+        ``output``. Returns the roots this call added, in creation order, for
+        the caller to release."""
+        method = self._new_slot_call_root(label + ".method")
+        branch_roots = list(roots) + [method]
+        self._try_err_block = self._slot_call_cleanup_block(tuple(branch_roots), target)
+        self._cpy_operand_cleanup_block = self._try_err_block
+        has_self = None
+        if keywords:
+            self._slot_call_runtime_call(
+                "py_obj_getattr", (receiver,), result_slot=method,
+                suffix_args=(self._attr_name_ptr(attr_name),), span=span,
+            )
+        else:
+            # py_obj_load_method stores the receiver here when it loaded a
+            # plain class function; only whether it did is kept.
+            loaded_self = self._alloca_in_entry(
+                _CSTR, self._fresh(label + ".self"), init_null=True,
+            )
+            self._slot_call_runtime_call(
+                "py_obj_load_method", (receiver,), result_slot=method,
+                suffix_args=(self._attr_name_ptr(attr_name), loaded_self), span=span,
+            )
+            has_self = self.builder.zext(
+                self.builder.icmp_unsigned(
+                    "!=",
+                    self.builder.load(loaded_self, name=self._fresh(label + ".self.value")),
+                    ir.Constant(_CSTR, None),
+                    name=self._fresh(label + ".self.bound"),
+                ),
+                _I64,
+                name=self._fresh(label + ".self.flag"),
+            )
+        current = self.builder.load(method, name=self._fresh(label + ".callable"))
+        self._emit_attribute_error_if_null(current, attr_name, attr_span)
+        args = self._emit_slot_call_args_tuple(positional, label + ".args")
+        branch_roots.append(args)
+        self._try_err_block = self._slot_call_cleanup_block(tuple(branch_roots), target)
+        self._cpy_operand_cleanup_block = self._try_err_block
+        if has_self is not None:
+            self._slot_call_runtime_call(
+                "py_obj_call_loaded_method", (method, receiver, args),
+                result_slot=output, suffix_args=(has_self,), span=span,
+            )
+            return tuple(branch_roots[len(roots):])
+        kwargs = self._emit_slot_call_kwargs_object(keywords, None, span, label + ".kwargs", method)
+        branch_roots.append(kwargs)
+        self._try_err_block = self._slot_call_cleanup_block(tuple(branch_roots), target)
+        self._cpy_operand_cleanup_block = self._try_err_block
+        status = self.builder.call(
+            self.runtime["py_obj_call_slots"],
+            [self._as_gc_ptr(method), self._as_gc_ptr(args),
+             self._as_gc_ptr(kwargs), self._as_gc_ptr(output)],
+            name=self._fresh(label + ".invoke"),
+        )
+        self._slot_call_note_published(output)
+        self._slot_call_check_status(status, attr_name + " method call", span)
+        self._emit_post_call_err_check(span)
+        return tuple(branch_roots[len(roots):])
+
     def _emit_slot_call_args_tuple(self, args, label="call.args"):
         # Small fixed-arity calls need no mutable list and list-to-tuple copy.
         # Keep the streaming path for splats and wide calls: one cleanup

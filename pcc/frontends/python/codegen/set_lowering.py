@@ -121,6 +121,7 @@ class SetLoweringMixin:
             self._cpy_operand_cleanup_block = self._try_err_block
             is_set = None
             method_root = None
+            has_self = None
             if dynamic:
                 method_root = self._new_slot_call_root("set.call.generic.method")
                 roots.append(method_root)
@@ -132,18 +133,46 @@ class SetLoweringMixin:
                 is_set = self.builder.icmp_signed("==", tag, ir.Constant(_I64, PY_TYPE_SET))
                 lookup = self.current_function.append_basic_block(self._fresh("set.call.generic.lookup"))
                 ready = self.current_function.append_basic_block(self._fresh("set.call.lookup.ready"))
+                set_exit = self.builder.block
                 self.builder.cbranch(is_set, ready, lookup)
                 self.builder.position_at_end(lookup)
                 # Python resolves the method before evaluating any argument.
                 # A class merely sharing a set method's name stays generic.
-                self._slot_call_runtime_call(
-                    "py_obj_getattr", (receiver_root,), result_slot=method_root,
-                    suffix_args=(self._attr_name_ptr(attr.name),), span=expr.span,
-                )
+                # A positional call loads a plain class function with the
+                # receiver as its self instead of binding it for one call.
+                lookup_has_self = None
+                if keywords:
+                    self._slot_call_runtime_call(
+                        "py_obj_getattr", (receiver_root,), result_slot=method_root,
+                        suffix_args=(self._attr_name_ptr(attr.name),), span=expr.span,
+                    )
+                else:
+                    loaded_self = self._alloca_in_entry(
+                        _CSTR, self._fresh("set.call.generic.self"), init_null=True,
+                    )
+                    self._slot_call_runtime_call(
+                        "py_obj_load_method", (receiver_root,), result_slot=method_root,
+                        suffix_args=(self._attr_name_ptr(attr.name), loaded_self), span=expr.span,
+                    )
+                    lookup_has_self = self.builder.zext(
+                        self.builder.icmp_unsigned(
+                            "!=",
+                            self.builder.load(loaded_self, name=self._fresh("set.call.generic.self.value")),
+                            ir.Constant(_CSTR, None),
+                            name=self._fresh("set.call.generic.self.bound"),
+                        ),
+                        _I64,
+                        name=self._fresh("set.call.generic.self.flag"),
+                    )
                 method = self.builder.load(method_root, name=self._fresh("set.call.generic.method.present"))
                 self._emit_attribute_error_if_null(method, attr.name, attr.span)
+                lookup_exit = self.builder.block
                 self.builder.branch(ready)
                 self.builder.position_at_end(ready)
+                if lookup_has_self is not None:
+                    has_self = self.builder.phi(_I64, name=self._fresh("set.call.generic.has.self"))
+                    has_self.add_incoming(ir.Constant(_I64, 0), set_exit)
+                    has_self.add_incoming(lookup_has_self, lookup_exit)
             args_root = self._emit_slot_call_args_tuple(positional, "set.call.args")
             roots.append(args_root)
             self._try_err_block = self._slot_call_cleanup_block(tuple(roots), target)
@@ -161,13 +190,19 @@ class SetLoweringMixin:
                 done = self.current_function.append_basic_block(self._fresh("set.call.done"))
                 self.builder.cbranch(is_set, native, generic)
                 self.builder.position_at_end(generic)
-                status = self.builder.call(self.runtime["py_obj_call_slots"], [
-                    self._as_gc_ptr(method_root), self._as_gc_ptr(args_root),
-                    self._as_gc_ptr(kwargs_root), self._as_gc_ptr(result_root),
-                ], name=self._fresh("set.call.generic.status"))
-                self._slot_call_note_published(result_root)
-                self._emit_post_call_err_check(expr.span)
-                self._slot_call_check_status(status, "generic method call", expr.span)
+                if has_self is not None:
+                    self._slot_call_runtime_call(
+                        "py_obj_call_loaded_method", (method_root, receiver_root, args_root),
+                        result_slot=result_root, suffix_args=(has_self,), span=expr.span,
+                    )
+                else:
+                    status = self.builder.call(self.runtime["py_obj_call_slots"], [
+                        self._as_gc_ptr(method_root), self._as_gc_ptr(args_root),
+                        self._as_gc_ptr(kwargs_root), self._as_gc_ptr(result_root),
+                    ], name=self._fresh("set.call.generic.status"))
+                    self._slot_call_note_published(result_root)
+                    self._emit_post_call_err_check(expr.span)
+                    self._slot_call_check_status(status, "generic method call", expr.span)
                 self.builder.branch(done)
                 self.builder.position_at_end(native)
             method_id = (_SET_ALGEBRA_METHODS[attr.name] if algebra_method is None
@@ -477,7 +512,7 @@ class SetLoweringMixin:
                     self._emit_expr(attr.obj), attr.name, expr.args,
                     kwargs=expr.kwargs, operand_order=expr.operand_order,
                 )
-            return self._emit_slot_call_object(expr, label="set.pop")
+            return self._emit_slot_method_call(expr, "set.pop")
         # Name alone does not make the receiver a set: a user class with an
         # ``add``/``update``/``pop`` method reaching py_set_* silently did
         # nothing.  Test the runtime tag and send anything else to generic
