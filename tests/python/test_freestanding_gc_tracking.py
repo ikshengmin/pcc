@@ -106,6 +106,12 @@ RAW_GLOBAL_IMPORTS = {
     "py_gc_head",
     "py_gc_tracked_count",
 }
+# py_gc_track and py_gc_untrack skip the immutable empty-tuple image object
+# by address (it has no tracked heap cell); py_tuple defines it, so it is an
+# image import rather than a collector global.
+RAW_IMAGE_IMPORTS = {
+    "pcc_empty_tuple_storage",
+}
 
 
 def _exported_symbols(source: str) -> set[str]:
@@ -347,7 +353,7 @@ def test_gc_tracking_object_has_exact_raw_closure_and_atomic_lock(
         for line in undefined_result.stdout.splitlines()
         if line.strip()
     }
-    assert undefined == RAW_FUNCTION_IMPORTS | RAW_GLOBAL_IMPORTS
+    assert undefined == RAW_FUNCTION_IMPORTS | RAW_GLOBAL_IMPORTS | RAW_IMAGE_IMPORTS
 
     symbols_result = subprocess.run(
         ["nm", "-g", str(obj)], capture_output=True, text=True, timeout=30

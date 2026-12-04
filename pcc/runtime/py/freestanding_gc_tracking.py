@@ -486,9 +486,14 @@ def py_gc_track(obj: c_ptr) -> None:
 # newcomers, not the heap. An entry is only a hint: the reader keeps it when
 # the address is still a live object carrying both the tracked and young
 # flags, and node insertion drops duplicates. Chunks are published once on
-# pcc_gc_young_log_chunks and reused after every reset. Exhaustion marks
-# this log incomplete; the next already-requested young collection uses the
-# exact object flags instead. Saturation itself must never request a collection.
+# pcc_gc_young_log_chunks. A thread-local word names the owner's first
+# chunk, and the first chunk names the one being filled. Every reset keeps
+# only each live owner's first chunk: a thread that once logged a long
+# interval must not hold the chunks a thread started later needs, or the
+# log stays incomplete and every young collection walks the whole heap.
+# Exhaustion marks this log incomplete; the next already-requested young
+# collection uses the exact object flags instead. Saturation itself must
+# never request a collection.
 # Packed retired blocks from freestanding_gc_backend0_incremental.
 _HANDOVER_NEXT: i64 = 0
 _HANDOVER_COUNT: i64 = 8
@@ -498,9 +503,10 @@ _YOUNG_CHUNK_USED: i64 = 8
 _YOUNG_CHUNK_OWNER_NEXT: i64 = 16
 _YOUNG_CHUNK_OWNER_FIRST: i64 = 24
 _YOUNG_CHUNK_OWNER_RETIRED: i64 = 32
-_YOUNG_CHUNK_ITEMS: i64 = 40
+_YOUNG_CHUNK_OWNER_CURRENT: i64 = 40
+_YOUNG_CHUNK_ITEMS: i64 = 48
 _YOUNG_CHUNK_BYTES: i64 = 8192
-_YOUNG_CHUNK_CAPACITY: i64 = 1019
+_YOUNG_CHUNK_CAPACITY: i64 = 1018
 # Process-wide, including exited carriers awaiting the next reset: 1 MiB.
 _YOUNG_LOG_MAX_CHUNKS: i64 = 128
 define_thread_local_ptr_null("pcc_tls_young_log_chunk")
@@ -537,14 +543,12 @@ def _young_log_allocate() -> c_ptr:
 
 @c_abi_export("pcc_gc_young_log_note")
 def _young_log_note(obj: c_ptr) -> None:
-    chunk = global_load_ptr("pcc_tls_young_log_chunk")
-    if ptr_is_null(chunk) == 0:
+    first = global_load_ptr("pcc_tls_young_log_chunk")
+    chunk = first
+    if ptr_is_null(first) == 0:
+        # A reset points the first chunk back at itself, empty.
+        chunk = load_ptr(first, _YOUNG_CHUNK_OWNER_CURRENT)
         used: i64 = load_i64(chunk, _YOUNG_CHUNK_USED)
-        if used == 0:
-            # The previous collection reset the ring; start at its first chunk.
-            chunk = load_ptr(chunk, _YOUNG_CHUNK_OWNER_FIRST)
-            global_store_ptr("pcc_tls_young_log_chunk", chunk)
-            used = load_i64(chunk, _YOUNG_CHUNK_USED)
         if used < _YOUNG_CHUNK_CAPACITY:
             store_ptr(chunk, _YOUNG_CHUNK_ITEMS + used * 8, obj)
             store_i64(chunk, _YOUNG_CHUNK_USED, used + 1)
@@ -553,7 +557,7 @@ def _young_log_note(obj: c_ptr) -> None:
         following = load_ptr(chunk, _YOUNG_CHUNK_OWNER_NEXT)
         if ptr_is_null(following) == 0:
             # The thread fills its chain in order: the next chunk is empty.
-            global_store_ptr("pcc_tls_young_log_chunk", following)
+            store_ptr(first, _YOUNG_CHUNK_OWNER_CURRENT, following)
             store_ptr(following, _YOUNG_CHUNK_ITEMS, obj)
             store_i64(following, _YOUNG_CHUNK_USED, 1)
             return
@@ -577,11 +581,13 @@ def _young_log_note(obj: c_ptr) -> None:
     store_i64(fresh, _YOUNG_CHUNK_USED, 1)
     store_ptr(fresh, _YOUNG_CHUNK_OWNER_NEXT, null())
     store_i32(fresh, _YOUNG_CHUNK_OWNER_RETIRED, 0)
-    if ptr_is_null(chunk) == 0:
-        store_ptr(fresh, _YOUNG_CHUNK_OWNER_FIRST, load_ptr(chunk, _YOUNG_CHUNK_OWNER_FIRST))
+    if ptr_is_null(first) == 0:
+        store_ptr(fresh, _YOUNG_CHUNK_OWNER_FIRST, first)
         store_ptr(chunk, _YOUNG_CHUNK_OWNER_NEXT, fresh)
+        store_ptr(first, _YOUNG_CHUNK_OWNER_CURRENT, fresh)
     else:
         store_ptr(fresh, _YOUNG_CHUNK_OWNER_FIRST, fresh)
+        store_ptr(fresh, _YOUNG_CHUNK_OWNER_CURRENT, fresh)
     head_slot = global_addr("pcc_gc_young_log_chunks")
     head: i64 = atomic_load_i64(head_slot, 0, "acquire")
     published: i64 = 0
@@ -594,7 +600,8 @@ def _young_log_note(obj: c_ptr) -> None:
             published = 1
         else:
             head = observed
-    global_store_ptr("pcc_tls_young_log_chunk", fresh)
+    if ptr_is_null(first) != 0:
+        global_store_ptr("pcc_tls_young_log_chunk", fresh)
 
 
 @c_abi_export("pcc_gc_young_log_thread_exit")
@@ -682,12 +689,18 @@ def _young_log_reset() -> None:
         first = load_ptr(chunk, _YOUNG_CHUNK_OWNER_FIRST)
         # New chunks were pushed at the head. Every later chunk of a chain
         # is visited before its first chunk, which owns the retirement word.
-        if atomic_load_i32(first, _YOUNG_CHUNK_OWNER_RETIRED, "acquire") != 0:
+        # A retired carrier's chain goes, and of a live owner's chain every
+        # chunk after the first: the owner names only its first chunk, and
+        # takes fresh ones when that fills again.
+        if (atomic_load_i32(first, _YOUNG_CHUNK_OWNER_RETIRED, "acquire") != 0
+                or ptr_eq(chunk, first) == 0):
             store_ptr(link, 0, following)
             free(chunk)
             atomic_rmw_i32("sub", global_addr("pcc_gc_young_log_chunk_count"), 0, 1, "acq_rel")
         else:
             store_i64(chunk, _YOUNG_CHUNK_USED, 0)
+            store_ptr(chunk, _YOUNG_CHUNK_OWNER_NEXT, null())
+            store_ptr(chunk, _YOUNG_CHUNK_OWNER_CURRENT, chunk)
             link = ptr_add(chunk, _YOUNG_CHUNK_NEXT)
         chunk = following
     atomic_store_i32(global_addr("pcc_gc_young_log_lost"), 0, 0, "release")

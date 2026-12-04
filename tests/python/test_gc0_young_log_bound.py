@@ -7,7 +7,7 @@ import pytest
 from tests.owned_runtime_c_fixture import link_c_harness_bounded
 
 
-@pytest.mark.parametrize("scenario", ["churn", "thread-exit"])
+@pytest.mark.parametrize("scenario", ["churn", "thread-exit", "hoarded"])
 def test_young_log_remains_bounded_preserving_young_collection(
     tmp_path: Path, pcc_runtime_archive: Path, scenario: str,
 ) -> None:
