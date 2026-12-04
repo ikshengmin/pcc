@@ -652,7 +652,8 @@ def test_real_xdist_budget_contract(tmp_path, case, item_count, expected):
         divisor = max(1, int(expected))
     except ValueError:
         divisor = 1
-    assert {record["cpu_budget"] for record in observed} == {max(1, 12 // divisor)}
+    # parallel_cpu_budget caps the width at 10 (pipeline_pass_config).
+    assert {record["cpu_budget"] for record in observed} == {max(1, min(10, 12 // divisor))}
     assert all(
         not Path(record["proof"]).exists() for record in observed if record["proof"]
     )
