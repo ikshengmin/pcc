@@ -16,7 +16,6 @@ from pcc.unsafe import (
     load_i8,
     load_ptr,
     free,
-    malloc,
     null,
     ptr_add,
     ptr_eq,
@@ -192,14 +191,14 @@ def pcc_gc_visit_mapped_root_slots(
 
 @c_abi_export("pcc_gc_stackmap_roots_mode")
 def _pcc_stackmap_roots_mode() -> i64:
-    """1: the precise stack walk roots the mapped stack frames of every
-    mutator thread, for every collector, once the program published a valid
-    table; 2: the same with a per-visit report (PCC_GC_STACKMAP_ROOTS=report);
-    0: no table is published (yet), so mapped frames register like the
-    others. The walk is the only root source of a published table's frames:
-    there is no setting that turns it off, and a published table that fails
-    validation aborts instead of falling back to registration. Frames of
-    code without records use the plain entries and always register."""
+    """1: the program published a table whose header is admitted, so mapped
+    frames whose slots live on this thread's stack take no registry node
+    (pcc_gc_frame_slots_walked); 2: the same with
+    PCC_GC_STACKMAP_ROOTS=report; 0: no table is published (yet), so mapped
+    frames register like the others. No setting turns the answer off, and a
+    published table whose header is not admitted aborts instead of falling
+    back to registration. Frames of code without records use the plain
+    entries and always register."""
     setting: i64 = load_i32(global_addr("pcc_gc_stackmap_roots_setting"), 0)
     if setting < 0:
         setting = 1
@@ -207,7 +206,7 @@ def _pcc_stackmap_roots_mode() -> i64:
         if ptr_is_null(value) == 0 and load_i8(value, 0) == 114:  # "report"
             setting = 2
         store_i32(global_addr("pcc_gc_stackmap_roots_setting"), 0, setting)
-    if _pcc_stackmap_index_ready() == 0:
+    if _pcc_stackmap_table_ready() == 0:
         if load_i64(global_addr("pcc_gc_stackmap_index_count"), 0) < 0:
             _pcc_write_text(
                 cstr("pcc runtime: the published stack-map table is invalid\n"), 54
@@ -586,172 +585,64 @@ def pcc_gc_consume_precise_stackmap(
     return result
 
 
-@c_abi_export("pcc_gc_stackmap_payload_size")
-def _pcc_stackmap_payload_size(table) -> i64:
-    """Bytes of a linked table: each function header is followed by its records,
-    and the interned location table closes the payload."""
-    cursor: i64 = abi_constant("stackmap.header_size")
-    function_count: i64 = _pcc_stackmap_u32(table, 12)
-    index: i64 = 0
-    while index < function_count:
-        record_count: i64 = _pcc_stackmap_u32(ptr_add(table, cursor), 24)
-        cursor = (
-            cursor
-            + abi_constant("stackmap.function_size")
-            + record_count * abi_constant("stackmap.record_size")
-        )
-        index = index + 1
-    return cursor + _pcc_stackmap_u32(table, 16) * abi_constant(
-        "stackmap.location_size"
-    )
-
-
 @c_abi_export("pcc_gc_stack_diff_write_text")
 def _pcc_write_text(text, length: i64) -> None:
     write(2, text, length)
 
 
-@c_abi_export("pcc_gc_stackmap_index_swap")
-def _pcc_stackmap_index_swap(entries, left: i64, right: i64) -> None:
-    word: i64 = 0
-    while word < 3:
-        left_offset: i64 = left * 24 + word * 8
-        right_offset: i64 = right * 24 + word * 8
-        value: i64 = load_i64(entries, left_offset)
-        store_i64(entries, left_offset, load_i64(entries, right_offset))
-        store_i64(entries, right_offset, value)
-        word = word + 1
+@c_abi_export("pcc_gc_stackmap_header_valid")
+def _pcc_stackmap_header_valid(table) -> i64:
+    """Whether the header of a published table is one this runtime admits.
 
-
-@c_abi_export("pcc_gc_stackmap_index_sift")
-def _pcc_stackmap_index_sift(entries, start: i64, end: i64) -> None:
-    root: i64 = start
-    done: i64 = 0
-    while done == 0:
-        child: i64 = root * 2 + 1
-        if child >= end:
-            done = 1
-        else:
-            if child + 1 < end and load_i64(entries, (child + 1) * 24) > load_i64(entries, child * 24):
-                child = child + 1
-            if load_i64(entries, root * 24) < load_i64(entries, child * 24):
-                _pcc_stackmap_index_swap(entries, root, child)
-                root = child
-            else:
-                done = 1
-
-
-@c_abi_export("pcc_gc_stackmap_runtime_table_valid")
-def _pcc_stackmap_runtime_table_valid(table, arch: i64) -> i64:
-    """Check a version 3 runtime table once, before it is indexed.
-
-    Covers everything a frame visit reads: counts, function record ranges,
-    strictly increasing pcs inside the code, live-set bounds, and every slot a
-    record roots against its own function's frame size. Every collector reads
-    the table, as with ``pcc_gc_consume_precise_stackmap``.
+    Only the header is read, so admission costs the same for every
+    executable. No runtime code reads a function's records: the stack walk
+    that visited them was removed with collectors 1-4, and the owned Mach-O
+    and ELF links validate the whole payload before they publish it.
+    Checking every record again in every process cost pcc1 about 11e9
+    instructions, 86% of compiling a two-line program.
     """
     if load_i64(table, 0) != abi_constant("stackmap.magic_i64"):
         return 0
     version_arch_pointer: i64 = _pcc_stackmap_u32(table, 8)
-    if (
-        (version_arch_pointer & 65535) != 3
-        or ((version_arch_pointer >> 16) & 255) != arch
-        or (arch != 1 and arch != 2)
-        or ((version_arch_pointer >> 24) & 255) != 8
-    ):
+    version: i64 = version_arch_pointer & 65535
+    arch: i64 = (version_arch_pointer >> 16) & 255
+    if arch != 1 and arch != 2:
+        return 0
+    if ((version_arch_pointer >> 24) & 255) != 8:
         return 0
     function_count: i64 = _pcc_stackmap_u32(table, 12)
+    if function_count <= 0 or function_count > 1000000:
+        return 0
+    if version == 2:
+        # Version 2: the interned location count, then a reserved word.
+        if _pcc_stackmap_u32(table, 16) > 128000000:
+            return 0
+        if _pcc_stackmap_u32(table, 20) != 0:
+            return 0
+        return 1
+    if version != 3:
+        return 0
+    # Version 3: record, live-set, location and rare counts, then two
+    # reserved words.
     record_count: i64 = _pcc_stackmap_u32(table, 16)
-    live_set_count: i64 = _pcc_stackmap_u32(table, 20)
-    location_count: i64 = _pcc_stackmap_u32(table, 24)
-    rare_count: i64 = _pcc_stackmap_u32(table, 28)
-    if (
-        _pcc_stackmap_u32(table, 32) != 0
-        or _pcc_stackmap_u32(table, 36) != 0
-        or function_count > 1000000
-        or record_count > 128000000
-        or location_count > 128000000
-        or live_set_count > record_count
-        or rare_count > record_count
-    ):
+    if record_count > 128000000 or _pcc_stackmap_u32(table, 24) > 128000000:
         return 0
-    records_base: i64 = (
-        abi_constant("stackmap.runtime.header_size")
-        + function_count * abi_constant("stackmap.runtime.function_size")
-    )
-    live_sets_base: i64 = records_base + record_count * abi_constant("stackmap.runtime.record_size")
-    locations_base: i64 = live_sets_base + live_set_count * abi_constant("stackmap.runtime.live_set_size")
-    rare_base: i64 = locations_base + location_count * abi_constant("stackmap.runtime.location_size")
-    live_set: i64 = 0
-    while live_set < live_set_count:
-        entry: i64 = live_sets_base + live_set * abi_constant("stackmap.runtime.live_set_size")
-        if _pcc_stackmap_u32(table, entry) + _pcc_stackmap_u32(table, entry + 4) > location_count:
-            return 0
-        live_set = live_set + 1
-    next_record: i64 = 0
-    function_index: i64 = 0
-    while function_index < function_count:
-        function = ptr_add(
-            table,
-            abi_constant("stackmap.runtime.header_size")
-            + function_index * abi_constant("stackmap.runtime.function_size"),
-        )
-        code_size: i64 = _pcc_stackmap_u32(function, 16)
-        frame_size: i64 = _pcc_stackmap_u32(function, 20)
-        first_record: i64 = _pcc_stackmap_u32(function, 24)
-        function_records: i64 = _pcc_stackmap_u32(function, 28)
-        if (
-            load_i64(function, 8) == 0
-            or code_size <= 0
-            or (frame_size & 15) != 0
-            or first_record != next_record
-            or function_records > record_count - first_record
-        ):
-            return 0
-        previous_pc: i64 = -1
-        record_index: i64 = first_record
-        while record_index < first_record + function_records:
-            record: i64 = records_base + record_index * abi_constant("stackmap.runtime.record_size")
-            pc: i64 = _pcc_stackmap_u32(table, record)
-            record_live_set: i64 = _pcc_stackmap_u32(table, record + 4)
-            if pc <= previous_pc or pc >= code_size or record_live_set >= live_set_count:
-                return 0
-            previous_pc = pc
-            entry: i64 = live_sets_base + record_live_set * abi_constant("stackmap.runtime.live_set_size")
-            location: i64 = _pcc_stackmap_u32(table, entry)
-            location_end: i64 = location + _pcc_stackmap_u32(table, entry + 4)
-            while location < location_end:
-                word: i64 = load_i32(
-                    table, locations_base + location * abi_constant("stackmap.runtime.location_size")
-                )
-                offset: i64 = word - (word & 1)
-                if offset >= 0 or ((0 - offset) & 7) != 0 or 0 - offset > frame_size:
-                    return 0
-                location = location + 1
-            record_index = record_index + 1
-        next_record = first_record + function_records
-        function_index = function_index + 1
-    if next_record != record_count:
+    if _pcc_stackmap_u32(table, 20) > record_count:
         return 0
-    previous_rare: i64 = -1
-    rare_index: i64 = 0
-    while rare_index < rare_count:
-        rare: i64 = rare_base + rare_index * abi_constant("stackmap.runtime.rare_size")
-        rare_record: i64 = _pcc_stackmap_u32(table, rare)
-        if rare_record <= previous_rare or rare_record >= record_count or (_pcc_stackmap_u32(table, rare + 4) >> 16) != 0:
-            return 0
-        previous_rare = rare_record
-        rare_index = rare_index + 1
+    if _pcc_stackmap_u32(table, 28) > record_count:
+        return 0
+    if _pcc_stackmap_u32(table, 32) != 0 or _pcc_stackmap_u32(table, 36) != 0:
+        return 0
     return 1
 
 
-@c_abi_export("pcc_gc_stackmap_index_ready")
-def _pcc_stackmap_index_ready() -> i64:
-    """Validate the published table once and index its functions by address.
+@c_abi_export("pcc_gc_stackmap_table_ready")
+def _pcc_stackmap_table_ready() -> i64:
+    """Admit the published table once, by its header.
 
-    Each index entry is (code start, code end, payload offset of the function
-    header), sorted by start, so a return address finds its function by binary
-    search instead of a scan of every function and record.
+    pcc_gc_stackmap_index_count caches the answer: the admitted table's
+    function count, or -1 for a table whose header is not admitted (the
+    roots mode then aborts). 0: no table has been looked at yet.
     """
     count: i64 = load_i64(global_addr("pcc_gc_stackmap_index_count"), 0)
     if count != 0:
@@ -759,62 +650,12 @@ def _pcc_stackmap_index_ready() -> i64:
     table = global_load_ptr("pcc_gc_precise_stackmap_table")
     if ptr_is_null(table) != 0:
         return 0
-    runtime_table: i64 = 0
-    if (_pcc_stackmap_u32(table, 8) & 65535) == 3:
-        runtime_table = 1
-    arch: i64 = (_pcc_stackmap_u32(table, 8) >> 16) & 255
-    function_count: i64 = _pcc_stackmap_u32(table, 12)
-    valid: i64 = 0
-    if function_count > 0 and runtime_table != 0:
-        valid = _pcc_stackmap_runtime_table_valid(table, arch)
-    if function_count > 0 and runtime_table == 0:
-        # The consumer checks every function, record and location before it
-        # looks for a pc; no function starts at 0, so "no record" (-13) is a
-        # valid version 2 table.
-        size: i64 = _pcc_stackmap_payload_size(table)
-        if pcc_gc_consume_precise_stackmap(table, size, 0, table, arch, 1) == -13:
-            valid = 1
-            store_i64(
-                global_addr("pcc_gc_stackmap_location_base"),
-                0,
-                size - _pcc_stackmap_u32(table, 16) * abi_constant("stackmap.location_size"),
-            )
-    entries = null()
-    if valid != 0:
-        entries = malloc(function_count * 24)
-    if ptr_is_null(entries) != 0:
+    if _pcc_stackmap_header_valid(table) == 0:
         store_i64(global_addr("pcc_gc_stackmap_index_count"), 0, -1)
         return 0
-    cursor: i64 = abi_constant("stackmap.header_size")
-    if runtime_table != 0:
-        cursor = abi_constant("stackmap.runtime.header_size")
-    index: i64 = 0
-    while index < function_count:
-        function = ptr_add(table, cursor)
-        start: i64 = load_i64(function, 8)
-        store_i64(entries, index * 24, start)
-        store_i64(entries, index * 24 + 8, start + _pcc_stackmap_u32(function, 16))
-        store_i64(entries, index * 24 + 16, cursor)
-        if runtime_table != 0:
-            cursor = cursor + abi_constant("stackmap.runtime.function_size")
-        else:
-            cursor = (
-                cursor
-                + abi_constant("stackmap.function_size")
-                + _pcc_stackmap_u32(function, 24) * abi_constant("stackmap.record_size")
-            )
-        index = index + 1
-    heap_start: i64 = function_count // 2 - 1
-    while heap_start >= 0:
-        _pcc_stackmap_index_sift(entries, heap_start, function_count)
-        heap_start = heap_start - 1
-    heap_end: i64 = function_count - 1
-    while heap_end > 0:
-        _pcc_stackmap_index_swap(entries, 0, heap_end)
-        _pcc_stackmap_index_sift(entries, 0, heap_end)
-        heap_end = heap_end - 1
-    global_store_ptr("pcc_gc_stackmap_index", entries)
-    store_i64(global_addr("pcc_gc_stackmap_index_count"), 0, function_count)
+    store_i64(
+        global_addr("pcc_gc_stackmap_index_count"), 0, _pcc_stackmap_u32(table, 12)
+    )
     return 1
 
 

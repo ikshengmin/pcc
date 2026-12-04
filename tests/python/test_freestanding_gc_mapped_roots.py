@@ -58,13 +58,10 @@ STACKMAP_HELPER_SYMBOLS = {
     "pcc_gc_registered_roots_hold",
     "pcc_gc_stack_diff_note_mapped",
     "pcc_gc_stack_diff_write_text",
-    "pcc_gc_stackmap_index_ready",
-    "pcc_gc_stackmap_index_sift",
-    "pcc_gc_stackmap_index_swap",
-    "pcc_gc_stackmap_payload_size",
+    "pcc_gc_stackmap_header_valid",
     "pcc_gc_stackmap_range_fits",
     "pcc_gc_stackmap_roots_mode",
-    "pcc_gc_stackmap_runtime_table_valid",
+    "pcc_gc_stackmap_table_ready",
     "pcc_gc_stackmap_u32",
     "pcc_gc_stackmap_u64_strictly_after",
     "pcc_gc_stackmap_validate_location",
@@ -83,7 +80,6 @@ RAW_ONLY_CROSS_OBJECT_SYMBOLS = PROVIDER_SYMBOLS | INTERNAL_SYMBOLS | {
     "pcc_gc_root_slot_count_from_map",
 }
 RAW_FUNCTION_IMPORTS = {
-    "malloc",
     "pcc_gc_backend",
     "pcc_gc_backend0_mark_root_slot",
     "pcc_gc_generational_retain_closed_young",
@@ -114,9 +110,7 @@ RAW_GLOBAL_IMPORTS = {
     "pcc_gc_stack_diff_capacity",
     "pcc_gc_stack_diff_count",
     "pcc_gc_stack_diff_values",
-    "pcc_gc_stackmap_index",
     "pcc_gc_stackmap_index_count",
-    "pcc_gc_stackmap_location_base",
     "pcc_gc_stackmap_roots_setting",
     "pcc_gc_stackmap_walk_state",
 }
@@ -157,6 +151,9 @@ def test_mapped_roots_stackmap_constants_match_producer_abi():
         )
     source = MAPPED_SOURCE.read_text(encoding="utf-8")
     assert "_PCC_STACKMAP_" not in source
+    # The runtime admits a published table by its header alone (see
+    # test_published_table_admission_reads_only_the_header); the runtime
+    # record layout above is read only by the producer and the linkers.
     for name in (
         "stackmap.magic_i64",
         "stackmap.header_size",
@@ -167,12 +164,6 @@ def test_mapped_roots_stackmap_constants_match_producer_abi():
         "stackmap.location.stack_indirect",
         "stackmap.location.managed",
         "stackmap.location.owned",
-        "stackmap.runtime.header_size",
-        "stackmap.runtime.function_size",
-        "stackmap.runtime.record_size",
-        "stackmap.runtime.live_set_size",
-        "stackmap.runtime.location_size",
-        "stackmap.runtime.rare_size",
     ):
         assert f'abi_constant("{name}")' in source
 
@@ -412,6 +403,95 @@ int main(void) {{
     return 0;
 }}
 '''
+
+
+def _header_only_table_harness_source() -> str:
+    # A version 3 header that claims one function and 100 million records,
+    # placed so that its last byte ends a readable page and the next page is
+    # inaccessible: reading any function, record or location faults.
+    header = precise_stackmap._RUNTIME_HEADER.pack(
+        precise_stackmap.MAGIC,
+        precise_stackmap.RUNTIME_TABLE_VERSION,
+        ARCH_AARCH64,
+        8,
+        1,
+        100_000_000,
+        1,
+        1,
+        0,
+        0,
+        0,
+    )
+    assert len(header) == precise_stackmap.RUNTIME_HEADER_SIZE
+    byte_text = ", ".join(str(value) for value in header)
+    return rf'''
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+extern void pcc_gc_register_precise_stackmap_table(void *);
+extern int64_t pcc_gc_stackmap_roots_mode(void);
+extern int32_t pcc_gc_stackmap_walk_state;
+extern int64_t pcc_gc_stackmap_index_count;
+
+static const unsigned char HEADER[] = {{{byte_text}}};
+
+int main(int argc, char **argv) {{
+    long page = sysconf(_SC_PAGESIZE);
+    unsigned char *map = mmap(NULL, (size_t)(2 * page), PROT_READ | PROT_WRITE,
+                              MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (map == MAP_FAILED) return 3;
+    if (mprotect(map + page, (size_t)page, PROT_NONE) != 0) return 4;
+    unsigned char *table = map + page - sizeof(HEADER);
+    memcpy(table, HEADER, sizeof(HEADER));
+    if (argc > 1) table[8] = 4; /* a table version this runtime does not know */
+    pcc_gc_register_precise_stackmap_table(table);
+    long long mode = (long long)pcc_gc_stackmap_roots_mode();
+    printf("mode=%lld state=%d count=%lld\n", mode, pcc_gc_stackmap_walk_state,
+           (long long)pcc_gc_stackmap_index_count);
+    return 0;
+}}
+'''
+
+
+def test_published_table_admission_reads_only_the_header(
+    tmp_path: Path,
+    pcc_runtime_archive: Path,
+):
+    """Admitting the published table costs the same for every table size.
+
+    No runtime code reads a function's records: the stack walk that visited
+    them was removed with collectors 1-4, and the owned Mach-O and ELF links
+    validate the whole payload before they publish it. Admission at the first
+    mapped frame therefore checks the header alone. Revalidating every record
+    and sorting an index nothing read cost each pcc1 process about 11e9
+    instructions, 86% of compiling a two-line program. An unknown header
+    still fails closed.
+    """
+    implementation = _link_harness(
+        tmp_path,
+        "header_only_stackmap",
+        _header_only_table_harness_source(),
+        pcc_runtime_archive,
+    )
+    env = {**os.environ}
+    env.pop("PCC_GC_STACKMAP_ROOTS", None)
+    admitted = subprocess.run(
+        [str(implementation)], env=env, capture_output=True, text=True, timeout=30
+    )
+    assert (admitted.returncode, admitted.stderr) == (0, ""), admitted.stdout
+    assert admitted.stdout == "mode=1 state=1 count=1\n"
+    unknown = subprocess.run(
+        [str(implementation), "unknown-version"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert unknown.returncode != 0 and unknown.stdout == ""
+    assert "pcc runtime: the published stack-map table is invalid" in unknown.stderr
 
 
 def _link_harness(tmp_path: Path, name: str, source_text: str, archive: Path) -> Path:
