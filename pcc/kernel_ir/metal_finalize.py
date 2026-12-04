@@ -264,6 +264,15 @@ def _f32_literal(value: float) -> str:
 
 
 _CONVERSION_TYPES = {"f32": "float", "i32": "int", "i64": "long"}
+_MINMAX_TYPES = {"f32": "float", "i32": "int", "u32": "uint"}
+_CHECKED_BINARY_HELPERS = frozenset({
+    ("truediv", "f32"),
+    *(
+        (op, dtype)
+        for op in ("floordiv", "mod", "add", "sub", "mul")
+        for dtype in ("i32", "u32")
+    ),
+})
 _COMPARE_SYMBOLS = {"lt": "<", "le": "<=", "gt": ">", "ge": ">=", "eq": "==", "ne": "!="}
 # compare_exact helpers take the binary32 value first.
 _MIRRORED_COMPARE = {"lt": "gt", "le": "ge", "gt": "lt", "ge": "le", "eq": "eq", "ne": "ne"}
@@ -274,6 +283,8 @@ FAULT_ZERO_DIVISION = 1
 FAULT_INT_NAN = 2
 FAULT_INT_INFINITY = 3
 FAULT_INT_RANGE = 4
+FAULT_I32_RANGE = 5
+FAULT_U32_RANGE = 6
 NO_FAULT = 0xFFFFFFFF
 
 # Helpers for the Python meaning of @gpu.kernel arithmetic. An operation that
@@ -284,30 +295,56 @@ NO_FAULT = 0xFFFFFFFF
 PYTHON_RUNTIME_MSL = f"""#pragma METAL fp contract(off)
 namespace pcc_rt {{
 inline void fault_at(thread uint& fault, uint key) {{ fault = min(fault, key); }}
-inline float truediv_f32(float a, float b, uint key, thread uint& fault) {{
-    if (b == 0.0f) {{ fault_at(fault, key); return 0.0f; }}
+// An exact integer result in the operands' type, else OverflowError.
+inline int fit_i32(long r, uint site, thread uint& fault) {{
+    if (r < -2147483648L || r > 2147483647L) {{ fault_at(fault, site | {FAULT_I32_RANGE}u); return 0; }}
+    return (int)r;
+}}
+inline uint fit_u32(long r, uint site, thread uint& fault) {{
+    if (r < 0L || r > 4294967295L) {{ fault_at(fault, site | {FAULT_U32_RANGE}u); return 0u; }}
+    return (uint)r;
+}}
+inline int add_i32(int a, int b, uint site, thread uint& fault) {{ return fit_i32((long)a + (long)b, site, fault); }}
+inline int sub_i32(int a, int b, uint site, thread uint& fault) {{ return fit_i32((long)a - (long)b, site, fault); }}
+inline int mul_i32(int a, int b, uint site, thread uint& fault) {{ return fit_i32((long)a * (long)b, site, fault); }}
+inline uint add_u32(uint a, uint b, uint site, thread uint& fault) {{ return fit_u32((long)a + (long)b, site, fault); }}
+inline uint sub_u32(uint a, uint b, uint site, thread uint& fault) {{ return fit_u32((long)a - (long)b, site, fault); }}
+inline uint mul_u32(uint a, uint b, uint site, thread uint& fault) {{
+    ulong r = (ulong)a * (ulong)b;
+    if (r > 4294967295UL) {{ fault_at(fault, site | {FAULT_U32_RANGE}u); return 0u; }}
+    return (uint)r;
+}}
+inline int neg_i32(int a, uint site, thread uint& fault) {{ return fit_i32(-(long)a, site, fault); }}
+inline int abs_i32(int a, uint site, thread uint& fault) {{ return fit_i32(a < 0 ? -(long)a : (long)a, site, fault); }}
+inline float truediv_f32(float a, float b, uint site, thread uint& fault) {{
+    if (b == 0.0f) {{ fault_at(fault, site | {FAULT_ZERO_DIVISION}u); return 0.0f; }}
     return a / b;
 }}
-inline int floordiv_i32(int a, int b, uint key, thread uint& fault) {{
-    if (b == 0) {{ fault_at(fault, key); return 0; }}
+inline int floordiv_i32(int a, int b, uint site, thread uint& fault) {{
+    if (b == 0) {{ fault_at(fault, site | {FAULT_ZERO_DIVISION}u); return 0; }}
     long q = (long)a / (long)b;
     if ((long)a % (long)b != 0 && ((a < 0) != (b < 0))) {{ q -= 1; }}
-    return (int)q;
+    return fit_i32(q, site, fault);
 }}
-inline int mod_i32(int a, int b, uint key, thread uint& fault) {{
-    if (b == 0) {{ fault_at(fault, key); return 0; }}
+inline int mod_i32(int a, int b, uint site, thread uint& fault) {{
+    if (b == 0) {{ fault_at(fault, site | {FAULT_ZERO_DIVISION}u); return 0; }}
     long r = (long)a % (long)b;
     if (r != 0 && ((r < 0) != (b < 0))) {{ r += (long)b; }}
     return (int)r;
 }}
-inline uint floordiv_u32(uint a, uint b, uint key, thread uint& fault) {{
-    if (b == 0u) {{ fault_at(fault, key); return 0u; }}
+inline uint floordiv_u32(uint a, uint b, uint site, thread uint& fault) {{
+    if (b == 0u) {{ fault_at(fault, site | {FAULT_ZERO_DIVISION}u); return 0u; }}
     return a / b;
 }}
-inline uint mod_u32(uint a, uint b, uint key, thread uint& fault) {{
-    if (b == 0u) {{ fault_at(fault, key); return 0u; }}
+inline uint mod_u32(uint a, uint b, uint site, thread uint& fault) {{
+    if (b == 0u) {{ fault_at(fault, site | {FAULT_ZERO_DIVISION}u); return 0u; }}
     return a % b;
 }}
+// Python's min() and max() of two values: the later value replaces the
+// earlier one only if it compares less (greater), so the first of equal or
+// unordered (NaN) values is kept.
+template <typename T> inline T py_min(T a, T b) {{ return b < a ? b : a; }}
+template <typename T> inline T py_max(T a, T b) {{ return b > a ? b : a; }}
 inline int int_from_f32(float x, uint site, thread uint& fault) {{
     if (isnan(x)) {{ fault_at(fault, site | {FAULT_INT_NAN}u); return 0; }}
     if (isinf(x)) {{ fault_at(fault, site | {FAULT_INT_INFINITY}u); return 0; }}
@@ -395,16 +432,37 @@ def _indexed_expr_to_metal(expr: Any, fault: str | None = None) -> str:
         return f"(({ctype})({sub(expr.get('value'))}))"
     if kind == "checked_binary":
         op, dtype, site = expr.get("op"), expr.get("dtype"), expr.get("site")
-        if (op, dtype) not in {
-            ("truediv", "f32"), ("floordiv", "i32"), ("floordiv", "u32"),
-            ("mod", "i32"), ("mod", "u32"),
-        } or not isinstance(site, int):
+        if (op, dtype) not in _CHECKED_BINARY_HELPERS or not isinstance(site, int):
             raise MetalFinalizeError(f"unsupported checked binary record {expr!r}")
-        key = (site << 4) | FAULT_ZERO_DIVISION
         return (
             f"pcc_rt::{op}_{dtype}({sub(expr.get('left'))}, "
-            f"{sub(expr.get('right'))}, {key}u, {needs_fault()})"
+            f"{sub(expr.get('right'))}, {site << 4}u, {needs_fault()})"
         )
+    if kind == "checked_unary":
+        op, site = expr.get("op"), expr.get("site")
+        if op not in {"neg", "abs"} or expr.get("dtype") != "i32" or not isinstance(site, int):
+            raise MetalFinalizeError(f"unsupported checked unary record {expr!r}")
+        return f"pcc_rt::{op}_i32({sub(expr.get('value'))}, {site << 4}u, {needs_fault()})"
+    if kind == "unary":
+        op = expr.get("op")
+        if expr.get("dtype") != "f32" or op not in {"neg", "abs"}:
+            raise MetalFinalizeError(f"unsupported unary record {expr!r}")
+        if op == "neg":
+            return f"(-({sub(expr.get('value'))}))"
+        return f"fabs({sub(expr.get('value'))})"
+    if kind == "not":
+        return f"(!({sub(expr.get('value'))}))"
+    if kind == "logical":
+        symbol = {"and": "&&", "or": "||"}.get(expr.get("op"))
+        if symbol is None:
+            raise MetalFinalizeError(f"unsupported logical record {expr!r}")
+        # && and || evaluate the right operand only when Python's and/or do.
+        return f"({sub(expr.get('left'))} {symbol} {sub(expr.get('right'))})"
+    if kind == "minmax":
+        op, ctype = expr.get("op"), _MINMAX_TYPES.get(expr.get("dtype"))
+        if op not in {"min", "max"} or ctype is None:
+            raise MetalFinalizeError(f"unsupported minmax record {expr!r}")
+        return f"pcc_rt::py_{op}<{ctype}>({sub(expr.get('left'))}, {sub(expr.get('right'))})"
     if kind == "checked_convert":
         source, site = expr.get("from"), expr.get("site")
         if expr.get("to") != "i32" or source not in {"f32", "u32"} or not isinstance(site, int):
@@ -427,7 +485,7 @@ def _indexed_expr_to_metal(expr: Any, fault: str | None = None) -> str:
 def _expr_can_raise(expr: Any) -> bool:
     if not isinstance(expr, dict):
         return False
-    if expr.get("kind") in {"checked_binary", "checked_convert"}:
+    if expr.get("kind") in {"checked_binary", "checked_convert", "checked_unary"}:
         return True
     return any(_expr_can_raise(value) for value in expr.values() if isinstance(value, dict))
 

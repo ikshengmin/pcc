@@ -208,6 +208,10 @@ def __pcc_gpu_check_status(data) -> None:
         raise OverflowError("cannot convert float infinity to integer")
     if code == @FAULT_INT_RANGE@:
         raise OverflowError("int() result does not fit gpu.i32")
+    if code == @FAULT_I32_RANGE@:
+        raise OverflowError("integer result does not fit gpu.i32")
+    if code == @FAULT_U32_RANGE@:
+        raise OverflowError("integer result does not fit gpu.u32")
     raise RuntimeError("pcc gpu: unknown fault code " + str(code))
 
 
@@ -324,7 +328,8 @@ def _substituted(template: str) -> str:
     values["COUNT_LIMIT"] = COUNT_LIMIT
     for name in (
         "NO_FAULT", "FAULT_ZERO_DIVISION", "FAULT_INT_NAN",
-        "FAULT_INT_INFINITY", "FAULT_INT_RANGE",
+        "FAULT_INT_INFINITY", "FAULT_INT_RANGE", "FAULT_I32_RANGE",
+        "FAULT_U32_RANGE",
     ):
         values[name] = getattr(metal_finalize, name)
     for name in sorted(values, key=len, reverse=True):

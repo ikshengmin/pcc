@@ -23,8 +23,13 @@ must be a ``bytearray`` and is updated in place when the launch has completed.
 Passing the same buffer to multiple parameters is rejected if any of those
 parameters is written: the current copy-based launch packet cannot preserve
 writable aliases. Reusing a buffer for read-only parameters is allowed.
-Threads are launched in whole groups, so thread ids may exceed ``count``; a
-kernel must guard its accesses as ``add`` does.
+Exactly ``count`` threads run, with thread ids 0 to ``count - 1``.
+
+Arithmetic has Python's meaning, with binary32 floats and i32/u32 integers of
+a fixed type. An operation for which Python raises (a division by zero,
+``int()`` of NaN) raises the same exception from ``gpu.launch``, and an
+integer result outside its type raises ``OverflowError``. The exception of the
+lowest failing thread is raised, and the caller's buffers are left unchanged.
 """
 
 

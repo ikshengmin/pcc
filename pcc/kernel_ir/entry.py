@@ -416,6 +416,11 @@ _EVALUATED_FIELDS = {
     "convert": ("value",),
     "checked_convert": ("value",),
     "load": ("index",),
+    "unary": ("value",),
+    "checked_unary": ("value",),
+    "not": ("value",),
+    "logical": ("left", "right"),
+    "minmax": ("left", "right"),
 }
 
 
@@ -607,13 +612,48 @@ def _expr_record(
         and not isinstance(expr.operand.value, bool)
         and isinstance(expr.operand.value, (int, float))
     ):
-        # A negative literal; negating a value is not in the GPU subset.
+        # A negative literal is a literal, as the parser's constant folding
+        # would make it.
         return _expr_record(
             ast.Constant(-expr.operand.value),
             symbol_types=symbol_types,
             buffer_types=buffer_types,
             function_name=function_name,
         )
+    if isinstance(expr, ast.UnaryOp):
+        value, value_type, refs = _expr_record(
+            expr.operand,
+            symbol_types=symbol_types,
+            buffer_types=buffer_types,
+            function_name=function_name,
+        )
+        record, result_type = _unary_record(
+            expr.op, value, value_type, function_name=function_name
+        )
+        return record, result_type, refs
+    if isinstance(expr, ast.BoolOp):
+        # and/or of bool values, evaluated left to right and short-circuited.
+        op_name = "and" if isinstance(expr.op, ast.And) else "or"
+        record: dict | None = None
+        refs: set[str] = set()
+        for operand in expr.values:
+            value, value_type, value_refs = _expr_record(
+                operand,
+                symbol_types=symbol_types,
+                buffer_types=buffer_types,
+                function_name=function_name,
+            )
+            if value_type != ScalarType.BOOL:
+                raise GpuKernelError(
+                    f"{function_name}: GPU {op_name} takes bool values, got "
+                    f"{value_type.value}; compare the value explicitly"
+                )
+            refs |= value_refs
+            record = value if record is None else {
+                "kind": "logical", "op": op_name, "left": record, "right": value,
+            }
+        assert record is not None
+        return record, ScalarType.BOOL, refs
     if isinstance(expr, ast.Call) and _is_gpu_attr(expr.func, "thread_id_x"):
         if expr.args or expr.keywords:
             raise GpuKernelError("gpu.thread_id_x() takes no arguments")
@@ -672,14 +712,36 @@ def _expr_record(
                 dtype,
                 refs,
             )
+        op_name = _binary_op_name(expr.op)
+        if _binary_result_type(left_type, right_type) == ScalarType.F32:
+            # An integer operand is converted to binary32 first; the result is
+            # rounded once.
+            return (
+                {
+                    "kind": "binary",
+                    "op": op_name,
+                    "left": _convert(left, left_type, ScalarType.F32),
+                    "right": _convert(right, right_type, ScalarType.F32),
+                },
+                ScalarType.F32,
+                refs,
+            )
+        # Integer +, - and * are exact; a result outside the operands' type
+        # raises OverflowError.
+        dtype = _common_int_type(
+            left, left_type, right, right_type,
+            what=f"GPU {_BINARY_SYMBOLS[op_name]}", function_name=function_name,
+        )
         return (
             {
-                "kind": "binary",
-                "op": _binary_op_name(expr.op),
+                "kind": "checked_binary",
+                "op": op_name,
+                "dtype": dtype.value,
                 "left": left,
                 "right": right,
+                "site": 0,
             },
-            _binary_result_type(left_type, right_type),
+            dtype,
             refs,
         )
     if (
@@ -747,6 +809,61 @@ def _expr_record(
             ScalarType.I32,
             refs,
         )
+    if (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Name)
+        and expr.func.id in {"abs", "min", "max"}
+        and expr.func.id not in symbol_types
+        and expr.func.id not in buffer_types
+    ):
+        builtin = expr.func.id
+        if expr.keywords or any(isinstance(arg, ast.Starred) for arg in expr.args):
+            raise GpuKernelError(
+                f"{function_name}: GPU {builtin}() takes positional arguments only"
+            )
+        operands = [
+            _expr_record(
+                arg,
+                symbol_types=symbol_types,
+                buffer_types=buffer_types,
+                function_name=function_name,
+            )
+            for arg in expr.args
+        ]
+        refs = set().union(*(item[2] for item in operands))
+        if builtin == "abs":
+            if len(operands) != 1:
+                raise GpuKernelError(
+                    f"{function_name}: GPU abs() takes one positional argument"
+                )
+            value, value_type, _ = operands[0]
+            if value_type not in _NUMERIC_TYPES:
+                raise GpuKernelError(
+                    f"{function_name}: GPU abs() takes an i32/u32/f32 value, "
+                    f"got {value_type.value}"
+                )
+            if value_type == ScalarType.U32:
+                return value, value_type, refs
+            record, result_type = _unary_record(
+                ast.USub(), value, value_type, function_name=function_name, op_name="abs"
+            )
+            return record, result_type, refs
+        if len(operands) < 2:
+            raise GpuKernelError(
+                f"{function_name}: GPU {builtin}() takes two or more positional "
+                "arguments"
+            )
+        dtype, values = _minmax_operands(builtin, operands, function_name=function_name)
+        # min keeps the first of equal or unordered values, as Python's does:
+        # each later value replaces the current one only if it compares less
+        # (max: greater), so a NaN is kept only when it comes first.
+        record = values[0]
+        for value in values[1:]:
+            record = {
+                "kind": "minmax", "op": builtin, "dtype": dtype.value,
+                "left": record, "right": value,
+            }
+        return record, dtype, refs
     if isinstance(expr, ast.Subscript):
         if not isinstance(expr.value, ast.Name):
             raise GpuKernelError(
@@ -777,6 +894,104 @@ def _expr_record(
         f"{function_name}: unsupported GPU expression {expr.__class__.__name__}; "
         "no direct Metal fallback exists"
     )
+
+
+def _unary_record(
+    op: ast.unaryop,
+    value: dict,
+    value_type: ScalarType,
+    *,
+    function_name: str,
+    op_name: str | None = None,
+) -> tuple[dict, ScalarType]:
+    """``not``, unary ``+`` and ``-``, or (with ``op_name="abs"``) abs()."""
+    if isinstance(op, ast.Not):
+        if value_type != ScalarType.BOOL:
+            raise GpuKernelError(
+                f"{function_name}: GPU not takes a bool value, got "
+                f"{value_type.value}; compare the value explicitly"
+            )
+        return {"kind": "not", "value": value}, ScalarType.BOOL
+    if not isinstance(op, (ast.USub, ast.UAdd)):
+        raise GpuKernelError(
+            f"{function_name}: GPU unary operator {op.__class__.__name__} is not "
+            "supported"
+        )
+    if value_type not in _NUMERIC_TYPES:
+        raise GpuKernelError(
+            f"{function_name}: GPU unary {'+' if isinstance(op, ast.UAdd) else '-'} "
+            f"takes an i32/u32/f32 value, got {value_type.value}"
+        )
+    if isinstance(op, ast.UAdd):
+        return value, value_type
+    name = op_name or "neg"
+    if value_type == ScalarType.F32:
+        # Negation and abs() of a binary32 value are exact, NaN and -0.0
+        # included.
+        return {"kind": "unary", "op": name, "dtype": "f32", "value": value}, value_type
+    if value_type == ScalarType.U32:
+        raise GpuKernelError(
+            f"{function_name}: GPU negation of a u32 value is not supported; "
+            "convert it with int() first"
+        )
+    # -(-2**31) and abs(-2**31) do not fit i32 and raise OverflowError.
+    return (
+        {"kind": "checked_unary", "op": name, "dtype": "i32", "value": value, "site": 0},
+        value_type,
+    )
+
+
+def _minmax_operands(
+    builtin: str,
+    operands: list[tuple[dict, ScalarType, set[str]]],
+    *,
+    function_name: str,
+) -> tuple[ScalarType, list[dict]]:
+    """The one type of min()/max() operands and the operands in that type.
+
+    Python's result is one of the arguments, so its type would depend on the
+    values; a fixed-width kernel needs one type. An integer literal takes the
+    type of the other arguments when it holds the same value in it.
+    """
+    types = {value_type for _, value_type, _ in operands}
+    if not types <= _NUMERIC_TYPES:
+        raise GpuKernelError(
+            f"{function_name}: GPU {builtin}() takes i32/u32/f32 values"
+        )
+    typed = {
+        value_type for value, value_type, _ in operands if _literal_int(value) is None
+    }
+    if len(typed) > 1:
+        raise GpuKernelError(
+            f"{function_name}: GPU {builtin}() mixes "
+            f"{' and '.join(sorted(item.value for item in typed))} values; convert "
+            "them to one type"
+        )
+    if typed:
+        dtype = typed.pop()
+    else:
+        literals = [_literal_int(value) for value, _, _ in operands]
+        dtype = (
+            ScalarType.I32
+            if all(_fits(item, ScalarType.I32) for item in literals)
+            else ScalarType.U32
+        )
+    values = []
+    for value, value_type, _ in operands:
+        if value_type == dtype:
+            values.append(value)
+            continue
+        literal = _literal_int(value)
+        if dtype == ScalarType.F32 and literal is not None and _f32_exact(literal):
+            values.append({"kind": "literal", "value": float(literal)})
+        elif dtype in _INT_TYPES and literal is not None and _fits(literal, dtype):
+            values.append(value)
+        else:
+            raise GpuKernelError(
+                f"{function_name}: GPU {builtin}() argument {literal} does not fit "
+                f"{dtype.value}"
+            )
+    return dtype, values
 
 
 def _compare_record(
@@ -1270,6 +1485,9 @@ def _gpu_annotation_name(annotation: ast.AST | None) -> str:
     if isinstance(annotation, ast.Name) and annotation.id in _TYPE_MAP:
         return _TYPE_MAP[annotation.id]
     raise GpuKernelError("GPU kernel parameters require pcc.gpu annotations")
+
+
+_BINARY_SYMBOLS = {"add": "+", "sub": "-", "mul": "*"}
 
 
 def _binary_op_name(op: ast.operator) -> str:

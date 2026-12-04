@@ -12,7 +12,9 @@ while, break and continue against the same kernel executed as Python. The
 arithmetic gates run division, floor division, modulo, conversions and exact
 comparisons against the kernel executed as Python with every float operation
 rounded to binary32, and check that each raising operation reaches the caller
-as the exception Python raises, with the caller's buffers unchanged.
+as the exception Python raises, with the caller's buffers unchanged. The
+operator gates do the same for negation, and/or/not, abs(), min() and max(),
+and for integer results outside their type.
 
 Contract: pcc/gpu.py and docs/design/pcc-local-model-architecture.md, L0/L1.
 MSL semantics: Metal Shading Language specification, kernel functions and
@@ -157,7 +159,7 @@ def test_cli_kernel_executes_saxpy_and_writes_back(tmp_path, pcc_runtime_archive
 LOOP_KERNEL = """\
 @gpu.kernel
 def loops(m: gpu.ptr_f32, out: gpu.ptr_f32, rows: gpu.u32, cols: gpu.i32):
-    r = gpu.thread_id_x()
+    r = int(gpu.thread_id_x())
     if r < rows:
         acc = 0.0
         for k in range(cols):
@@ -280,24 +282,83 @@ _ARITHMETIC = {
 }
 
 
+class _Int(int):
+    """A kernel integer of one fixed type. Python's integer operations are
+    exact; a result outside the type raises OverflowError, as on the device."""
+
+    LOW = HIGH = 0
+    NAME = ""
+
+    @classmethod
+    def of(cls, value):
+        if not cls.LOW <= value <= cls.HIGH:
+            raise OverflowError(f"integer result does not fit gpu.{cls.NAME}")
+        return cls(value)
+
+
+class _I32(_Int):
+    LOW, HIGH, NAME = -(1 << 31), (1 << 31) - 1, "i32"
+
+
+class _U32(_Int):
+    LOW, HIGH, NAME = 0, (1 << 32) - 1, "u32"
+
+
+def _int_class(*values):
+    """The kernel type of an integer operation: the typed operand's, or for
+    literals alone i32 when every value fits it (the kernel's literal rule)."""
+    kinds = {type(value) for value in values if isinstance(value, _Int)}
+    assert len(kinds) <= 1, "the kernel refuses i32 and u32 operands together"
+    if kinds:
+        return kinds.pop()
+    return _I32 if all(_I32.LOW <= value <= _I32.HIGH for value in values) else _U32
+
+
 def _b32_binary(op: str, left, right):
     if op == "Div":
         # True division of the operands as binary32 values, rounded once.
         return _f32(_f32(float(left)) / _f32(float(right)))
-    if op == "FloorDiv":
-        return left // right
-    if op == "Mod":
-        return left % right
     if isinstance(left, float) or isinstance(right, float):
         return _f32(_ARITHMETIC[op](_f32(float(left)), _f32(float(right))))
-    return _ARITHMETIC[op](left, right)
+    kind = _int_class(left, right)
+    if op == "FloorDiv":
+        return kind.of(int(left) // int(right))
+    if op == "Mod":
+        return kind.of(int(left) % int(right))
+    return kind.of(_ARITHMETIC[op](int(left), int(right)))
+
+
+def _b32_unary(op: str, value):
+    if isinstance(value, float):
+        return -value if op == "USub" else value
+    return _int_class(value).of(-int(value) if op == "USub" else int(value))
+
+
+def _b32_abs(value):
+    if isinstance(value, float):
+        return abs(value)
+    return _int_class(value).of(abs(int(value)))
+
+
+def _b32_minmax(name: str, *values):
+    """Python's min()/max(); the result has the type the kernel gives it."""
+    result = (min if name == "min" else max)(values)
+    if any(isinstance(value, float) for value in values):
+        return float(result)
+    kinds = {type(value) for value in values if isinstance(value, _Int)}
+    return kinds.pop()(result) if kinds else result
 
 
 def _b32_int(value):
     result = int(value)
     if not -(1 << 31) <= result < (1 << 31):
         raise OverflowError("int() result does not fit gpu.i32")
-    return result
+    return _I32(result)
+
+
+class _TypedPythonGpu(_PythonGpu):
+    def thread_id_x(self):
+        return _U32(self.thread)
 
 
 class _Binary32Python(ast.NodeTransformer):
@@ -305,12 +366,45 @@ class _Binary32Python(ast.NodeTransformer):
 
     Integers stay Python integers; comparisons stay Python's exact ones."""
 
+    def visit_FunctionDef(self, node):
+        # A typed integer parameter enters the kernel as a typed integer.
+        self.generic_visit(node)
+        typed = [
+            ast.Assign(
+                [ast.Name(arg.arg, ast.Store())],
+                ast.Call(
+                    ast.Attribute(ast.Name(arg.annotation.id, ast.Load()), "of", ast.Load()),
+                    [ast.Name(arg.arg, ast.Load())], [],
+                ),
+            )
+            for arg in node.args.args
+            if isinstance(arg.annotation, ast.Name) and arg.annotation.id in {"_I32", "_U32"}
+        ]
+        node.body = typed + node.body
+        return node
+
     def visit_BinOp(self, node):
         self.generic_visit(node)
         return ast.Call(
             ast.Name("_b32_binary", ast.Load()),
             [ast.Constant(type(node.op).__name__), node.left, node.right], [],
         )
+
+    def visit_UnaryOp(self, node):
+        if (
+            isinstance(node.op, ast.USub)
+            and isinstance(node.operand, ast.Constant)
+            and type(node.operand.value) in {int, float}
+        ):
+            # A negative literal is a literal, as in the kernel.
+            return self.visit_Constant(ast.Constant(-node.operand.value))
+        self.generic_visit(node)
+        if isinstance(node.op, (ast.USub, ast.UAdd)):
+            return ast.Call(
+                ast.Name("_b32_unary", ast.Load()),
+                [ast.Constant(type(node.op).__name__), node.operand], [],
+            )
+        return node
 
     def visit_Constant(self, node):
         if isinstance(node.value, float):
@@ -322,18 +416,27 @@ class _Binary32Python(ast.NodeTransformer):
         if isinstance(node.func, ast.Name) and node.func.id in {"float", "int"}:
             name = "_b32_float" if node.func.id == "float" else "_b32_int"
             return ast.Call(ast.Name(name, ast.Load()), node.args, [])
+        if isinstance(node.func, ast.Name) and node.func.id == "abs":
+            return ast.Call(ast.Name("_b32_abs", ast.Load()), node.args, [])
+        if isinstance(node.func, ast.Name) and node.func.id in {"min", "max"}:
+            return ast.Call(
+                ast.Name("_b32_minmax", ast.Load()),
+                [ast.Constant(node.func.id), *node.args], [],
+            )
         return node
 
 
 def _binary32_kernels(source: str) -> tuple[dict, _PythonGpu]:
     tree = ast.fix_missing_locations(_Binary32Python().visit(ast.parse(
-        source.replace("gpu.ptr_f32", "object").replace("gpu.u32", "int")
-        .replace("gpu.i32", "int").replace("gpu.f32", "float")
+        source.replace("gpu.ptr_f32", "object").replace("gpu.u32", "_U32")
+        .replace("gpu.i32", "_I32").replace("gpu.f32", "float")
     )))
-    python_gpu = _PythonGpu()
+    python_gpu = _TypedPythonGpu()
     namespace = {
         "gpu": python_gpu, "_f32": _f32, "_b32_binary": _b32_binary,
         "_b32_float": lambda value: _f32(float(value)), "_b32_int": _b32_int,
+        "_b32_unary": _b32_unary, "_b32_abs": _b32_abs, "_b32_minmax": _b32_minmax,
+        "_I32": _I32, "_U32": _U32,
     }
     exec(compile(tree, "<binary32 kernel>", "exec"), namespace)
     return namespace, python_gpu
@@ -622,6 +725,209 @@ def test_cli_kernel_raises_python_exceptions_and_keeps_buffers(tmp_path, pcc_run
         nan_at_four=packed(nan_at_four),
     )
     binary, env = _compile_program(tmp_path, "raising", text, pcc_runtime_archive)
+    _assert_all_collectors(binary, env, "\n".join(lines))
+
+
+OPERATORS_KERNEL = """\
+@gpu.kernel
+def ops(a: gpu.ptr_f32, b: gpu.ptr_f32, out: gpu.ptr_f32, d: gpu.i32, m: gpu.u32):
+    r = gpu.thread_id_x()
+    x = a[r]
+    y = b[r]
+    s = int(r) - 150
+    base = int(r) * 10
+    out[base] = -x
+    out[base + 1] = abs(y)
+    out[base + 2] = -s * 3 + abs(s)
+    out[base + 3] = min(x, y)
+    out[base + 4] = max(y, x, 0)
+    out[base + 5] = min(s, d, 7)
+    t = 0
+    if s != 0 and 1000 // s > 20 or not s < 100:
+        t = 1
+    out[base + 6] = t
+    out[base + 7] = min(m - r, 200)
+    out[base + 8] = -abs(x)
+    out[base + 9] = +s * -3
+"""
+
+OPERATORS = """\
+from pcc import gpu
+
+{kernel}
+
+def main():
+    a = {a!r}
+    b = {b!r}
+    out = bytearray({initial!r})
+    gpu.launch(ops, a, b, out, -20, 400, count={count})
+    print(out.hex())
+
+main()
+"""
+
+
+def _f32_bits(value: float) -> int:
+    return struct.unpack("<I", struct.pack("<f", value))[0]
+
+
+def test_cli_kernel_operators_match_binary32_python(tmp_path, pcc_runtime_archive):
+    # Negation, abs(), min() and max() of binary32 values with NaN, +0.0 and
+    # -0.0 in either position, where Python keeps the first of equal or
+    # unordered values and Metal's min/max would not. Checked i32/u32
+    # arithmetic stays in range, and `and` short-circuits a floor division by
+    # zero at the row where s is 0.
+    count = 300
+    generator = random.Random(20261205)
+    a = [_f32(generator.uniform(-50.0, 50.0)) for _ in range(count)]
+    b = [_f32(generator.uniform(-50.0, 50.0)) for _ in range(count)]
+    for row in range(count):
+        if row % 17 == 3:
+            a[row] = math.nan
+        if row % 19 == 5:
+            b[row] = math.nan
+        if row % 23 == 0:
+            a[row], b[row] = 0.0, -0.0
+        if row % 29 == 1:
+            a[row], b[row] = -0.0, 0.0
+        if row % 31 == 2:
+            b[row] = a[row]
+    namespace, python_gpu = _binary32_kernels(OPERATORS_KERNEL)
+    expected = _run_python_launch(
+        namespace, python_gpu, "ops", [a, b, [0.0] * (count * 10), -20, 400], count,
+    )
+    out = expected[2]
+    minimum = [_f32_bits(value) for value in out[3::10]]
+    assert 0x00000000 in minimum and 0x80000000 in minimum
+    assert any(math.isnan(out[row * 10 + 3]) for row in range(count) if math.isnan(a[row]))
+    assert any(
+        not math.isnan(out[row * 10 + 3]) for row in range(count) if math.isnan(b[row])
+    )
+    assert set(out[6::10]) == {0.0, 1.0}
+    assert len(set(out[5::10])) > 2 and len(set(out[7::10])) > 2
+    canary = b"\xa5\x5a\xc3\x3c"
+    text = OPERATORS.format(
+        kernel=OPERATORS_KERNEL,
+        a=struct.pack(f"<{count}f", *a),
+        b=struct.pack(f"<{count}f", *b),
+        initial=bytes(count * 10 * 4) + canary,
+        count=count,
+    )
+    binary, env = _compile_program(tmp_path, "ops", text, pcc_runtime_archive)
+    source = (tmp_path / "ops.gpu" / "ops.metal").read_text()
+    assert "pcc_rt::py_min<float>(x, y)" in source
+    assert "pcc_rt::sub_u32(m, r, " in source
+    _assert_all_collectors(
+        binary, env, (struct.pack(f"<{count * 10}f", *out) + canary).hex(),
+    )
+
+
+OVERFLOW_KERNELS = """\
+@gpu.kernel
+def add_over(out: gpu.ptr_f32, d: gpu.i32):
+    j = int(gpu.thread_id_x())
+    out[j] = d + j
+
+
+@gpu.kernel
+def sub_under(out: gpu.ptr_f32, m: gpu.u32):
+    j = gpu.thread_id_x()
+    out[j] = m - j
+
+
+@gpu.kernel
+def negate(out: gpu.ptr_f32, d: gpu.i32):
+    j = int(gpu.thread_id_x())
+    out[j] = -(d + j)
+
+
+@gpu.kernel
+def absolute(out: gpu.ptr_f32, d: gpu.i32):
+    j = int(gpu.thread_id_x())
+    out[j] = abs(d + j)
+
+
+@gpu.kernel
+def floor_min(out: gpu.ptr_f32, d: gpu.i32):
+    j = int(gpu.thread_id_x())
+    out[j] = (d + j) // -1
+
+
+@gpu.kernel
+def mul_over(out: gpu.ptr_f32, d: gpu.i32):
+    j = int(gpu.thread_id_x())
+    out[j] = (d + j) * (d + j)
+
+
+@gpu.kernel
+def umul_over(out: gpu.ptr_f32, m: gpu.u32):
+    j = gpu.thread_id_x()
+    out[j] = m * (j + 1)
+
+
+@gpu.kernel
+def first_overflow(out: gpu.ptr_f32, d: gpu.i32):
+    j = int(gpu.thread_id_x())
+    out[j] = -(d - j) + 10 // (j - 3)
+"""
+
+# (label, kernel, scalar argument). Each raising case fails first at the
+# thread named in its comment, and only in the operation it names, so a
+# missing check is not hidden by a later thread failing elsewhere with the
+# same message. "fits" raises nowhere.
+OVERFLOW_CASES = [
+    ("add", "add_over", 2147483640),  # thread 8: 2**31
+    ("sub", "sub_under", 5),  # thread 6: -1 as u32
+    ("negate", "negate", -2147483648),  # thread 0: -(-2**31)
+    ("abs", "absolute", -2147483648),  # thread 0: abs(-2**31)
+    ("floor", "floor_min", -2147483648),  # thread 0: -2**31 // -1
+    ("mul", "mul_over", 46340),  # thread 1: 46341 ** 2
+    ("umul", "umul_over", 2147483648),  # thread 1: 2**32
+    # Thread 3 overflows in -(d - j) before it divides by zero; Python raises
+    # the overflow. Later threads overflow in d - j itself.
+    ("first", "first_overflow", -2147483645),
+    ("fits", "add_over", 0),
+]
+
+
+def test_cli_kernel_integer_results_outside_their_type_raise(tmp_path, pcc_runtime_archive):
+    count = 64
+    initial = [7.0] * count
+    namespace, python_gpu = _binary32_kernels(OVERFLOW_KERNELS)
+    lines = []
+    for label, kernel, argument in OVERFLOW_CASES:
+        outcome = _run_python_launch(
+            namespace, python_gpu, kernel, [list(initial), argument], count,
+        )
+        if isinstance(outcome, tuple):
+            lines.append(f"{label} {outcome[0]} {outcome[1]} True")
+        else:
+            lines.append(f"{label} " + struct.pack(f"<{count}f", *outcome[0]).hex())
+    assert lines[0] == "add OverflowError integer result does not fit gpu.i32 True"
+    assert lines[1] == "sub OverflowError integer result does not fit gpu.u32 True"
+    assert lines[6] == "umul OverflowError integer result does not fit gpu.u32 True"
+    assert lines[7] == "first OverflowError integer result does not fit gpu.i32 True"
+    assert all(line.endswith(" True") for line in lines[:-1])
+    program = [
+        "from pcc import gpu",
+        "",
+        OVERFLOW_KERNELS,
+        "def main():",
+        f"    initial = {struct.pack(f'<{count}f', *initial)!r}",
+    ]
+    for label, kernel, argument in OVERFLOW_CASES:
+        program += [
+            "    out = bytearray(initial)",
+            "    try:",
+            f"        gpu.launch({kernel}, out, {argument}, count={count})",
+            f"        print({label!r}, out.hex())",
+            "    except (OverflowError, ZeroDivisionError) as error:",
+            f"        print({label!r}, type(error).__name__, str(error), bytes(out) == initial)",
+        ]
+    program.append("main()")
+    binary, env = _compile_program(
+        tmp_path, "overflow", "\n".join(program) + "\n", pcc_runtime_archive,
+    )
     _assert_all_collectors(binary, env, "\n".join(lines))
 
 

@@ -96,7 +96,7 @@ def test_true_division_converts_integers_to_binary32_and_can_raise():
         ("pcc_count", ScalarType.U32), ("pcc_status", ScalarType.U32),
     ]
     metal = _metal("q = n / 2\nout[0] = q")
-    assert "float q = pcc_rt::truediv_f32(((float)(n)), 2.0f, 17u, pcc_fault);" in metal
+    assert "float q = pcc_rt::truediv_f32(((float)(n)), 2.0f, 16u, pcc_fault);" in metal
     assert (
         "if (pcc_fault != 0xFFFFFFFFu) { pcc_rt::report(pcc_status, gid, pcc_fault); "
         "return; }"
@@ -112,7 +112,7 @@ def test_floor_division_and_modulo_are_integer_operations():
     # A literal takes the other operand's type when its value fits.
     assert _int_value("out[0] = 7 // m")["dtype"] == "u32"
     metal = _metal("out[0] = n % -3")
-    assert "pcc_rt::mod_i32(n, -3, 17u, pcc_fault)" in metal
+    assert "pcc_rt::mod_i32(n, -3, 16u, pcc_fault)" in metal
     with pytest.raises(GpuKernelError, match=r"GPU // mixes i32 and u32"):
         _func("out[0] = n // m")
     with pytest.raises(GpuKernelError, match=r"GPU % mixes i32 and u32"):
@@ -234,20 +234,20 @@ def test_launch_supplied_names_avoid_kernel_names():
 def test_statements_that_can_raise_check_before_their_effect():
     store = _metal("out[int(x)] = y / x")
     assert (
-        "        const auto pcc_value = pcc_rt::truediv_f32(y, x, 17u, pcc_fault);\n"
+        "        const auto pcc_value = pcc_rt::truediv_f32(y, x, 16u, pcc_fault);\n"
         "        const auto pcc_index = pcc_rt::int_from_f32(x, 32u, pcc_fault);\n"
         "        if (pcc_fault != 0xFFFFFFFFu) { pcc_rt::report(pcc_status, gid, "
         "pcc_fault); return; }\n"
         "        out[pcc_index] = pcc_value;"
     ) in store
     branch = _metal("if n // 2 > 1:\n    out[0] = 1.0")
-    assert "const bool pcc_condition = (pcc_rt::floordiv_i32(n, 2, 17u, pcc_fault) > 1);" in branch
+    assert "const bool pcc_condition = (pcc_rt::floordiv_i32(n, 2, 16u, pcc_fault) > 1);" in branch
     assert "if (pcc_condition) {" in branch
     loop = _metal("j = 0\nwhile j < n // 2:\n    j = j + 1\nout[0] = j")
     assert "while (true) {" in loop
     assert "if (!pcc_condition) { break; }" in loop
     bounded = _metal("for i in range(n // 2):\n    out[i] = 1.0")
-    assert "const long pcc_for0_last = (long)(pcc_rt::floordiv_i32(n, 2, 17u, pcc_fault));" in bounded
+    assert "const long pcc_for0_last = (long)(pcc_rt::floordiv_i32(n, 2, 16u, pcc_fault));" in bounded
     assert (
         "for (long pcc_for0_at = (long)(pcc_for0_first), pcc_for0_stop = "
         "(long)(pcc_for0_last);"

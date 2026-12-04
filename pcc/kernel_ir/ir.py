@@ -383,8 +383,16 @@ _CHECKED_BINARY = {
     "truediv": frozenset({"f32"}),
     "floordiv": frozenset({"i32", "u32"}),
     "mod": frozenset({"i32", "u32"}),
+    "add": frozenset({"i32", "u32"}),
+    "sub": frozenset({"i32", "u32"}),
+    "mul": frozenset({"i32", "u32"}),
 }
 _CHECKED_CONVERSIONS = frozenset({("f32", "i32"), ("u32", "i32")})
+# Exact unary operations on binary32 values, and the i32 ones that can raise.
+_UNARY = {"neg": frozenset({"f32"}), "abs": frozenset({"f32"})}
+_CHECKED_UNARY = {"neg": frozenset({"i32"}), "abs": frozenset({"i32"})}
+_LOGICAL_OPS = frozenset({"and", "or"})
+_MINMAX_DTYPES = frozenset({"f32", "i32", "u32"})
 # A fault key is site << 4 | code in 32 bits.
 FAULT_SITE_LIMIT = 1 << 28
 
@@ -494,6 +502,46 @@ def _validate_indexed_expr(
                 f"{op!r} on {expr.get('dtype')!r}"
             )
         _validate_site(expr, func_name=func_name, faults=faults)
+        return _validate_indexed_expr(
+            expr.get("left"), func_name=func_name, faults=faults
+        ) | _validate_indexed_expr(expr.get("right"), func_name=func_name, faults=faults)
+    if kind in {"unary", "checked_unary"}:
+        checked = kind == "checked_unary"
+        fields = {"kind", "op", "dtype", "value"} | ({"site"} if checked else set())
+        if set(expr) != fields:
+            raise KernelIRError(
+                f"kernel {func_name!r}: {kind} expression has unexpected fields"
+            )
+        table = _CHECKED_UNARY if checked else _UNARY
+        if expr.get("dtype") not in table.get(expr.get("op"), ()):
+            raise KernelIRError(
+                f"kernel {func_name!r}: unsupported {kind} "
+                f"{expr.get('op')!r} on {expr.get('dtype')!r}"
+            )
+        if checked:
+            _validate_site(expr, func_name=func_name, faults=faults)
+        return _validate_indexed_expr(expr.get("value"), func_name=func_name, faults=faults)
+    if kind == "not":
+        if set(expr) != {"kind", "value"}:
+            raise KernelIRError(
+                f"kernel {func_name!r}: not expression has unexpected fields"
+            )
+        return _validate_indexed_expr(expr.get("value"), func_name=func_name, faults=faults)
+    if kind in {"logical", "minmax"}:
+        fields = {"kind", "op", "left", "right"} | ({"dtype"} if kind == "minmax" else set())
+        if set(expr) != fields:
+            raise KernelIRError(
+                f"kernel {func_name!r}: {kind} expression has unexpected fields"
+            )
+        ops = _LOGICAL_OPS if kind == "logical" else {"min", "max"}
+        if expr.get("op") not in ops:
+            raise KernelIRError(
+                f"kernel {func_name!r}: unsupported {kind} op {expr.get('op')!r}"
+            )
+        if kind == "minmax" and expr.get("dtype") not in _MINMAX_DTYPES:
+            raise KernelIRError(
+                f"kernel {func_name!r}: unsupported minmax dtype {expr.get('dtype')!r}"
+            )
         return _validate_indexed_expr(
             expr.get("left"), func_name=func_name, faults=faults
         ) | _validate_indexed_expr(expr.get("right"), func_name=func_name, faults=faults)

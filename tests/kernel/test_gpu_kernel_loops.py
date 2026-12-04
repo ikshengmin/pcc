@@ -44,10 +44,11 @@ def _kernel(body: str, params: str = "out: gpu.ptr_f32, n: gpu.i32, m: gpu.u32")
 
 
 def _ops(body: str) -> list[KernelOp]:
-    """The kernel's own ops, after the launch guard every kernel starts with."""
+    """The kernel's own ops, after the launch guard every kernel starts with
+    and the fault scope of a kernel that can raise."""
     ops = list(lower_function_to_kernel_ir(_kernel(body)).funcs[0].body)
     assert ops[0].op == "launch_guard"
-    return ops[1:]
+    return ops[2:] if ops[1].op == "fault_scope" else ops[1:]
 
 
 def test_for_range_lowers_to_a_bounded_loop_with_a_read_only_variable():
@@ -164,7 +165,7 @@ for i in range(n):
         ("break", "break outside a loop"),
         ("if n > 0:\n    continue", "continue outside a loop"),
         ("while n:\n    break", "while condition must be bool"),
-        ("x = -n", "unsupported GPU expression UnaryOp"),
+        ("x = ~n", "unary operator Invert is not supported"),
     ],
 )
 def test_loop_forms_outside_python_semantics_are_refused(body, message):

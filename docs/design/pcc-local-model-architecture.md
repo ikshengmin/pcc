@@ -191,9 +191,17 @@ computed step, assignment to the loop variable, its use after the loop, and
 again by the Kernel IR validator.
 
 Arithmetic has Python's meaning in binary32. `/` is true division, with
-integer operands converted to binary32 first. `//` and `%` floor, on i32
-(computed in 64 bits) and on u32. They are refused on f32 and on a mix of i32
-and u32, except for a literal that fits the other operand's type. `float()`
+integer operands converted to binary32 first; in `+`, `-` and `*` with a
+binary32 operand an integer operand is converted the same way. Integer `+`,
+`-`, `*`, `//` and `%` are exact, on i32 and on u32, and a result outside the
+operands' type raises `OverflowError` (`-2**31 // -1` and `0 - 1` on u32
+included). They are refused on a mix of i32 and u32, except for a literal that
+fits the other operand's type; `//` and `%` are also refused on f32. Unary `-`
+of a binary32 value and `abs()` of one are exact for NaN and -0.0; on i32 they
+raise `OverflowError` for -2**31, and negating a u32 value is refused.
+`and`, `or` and `not` take bool values and short-circuit as Python's do.
+`min()` and `max()` take two or more values of one type and keep the first of
+equal or unordered values, so a NaN is kept only when it comes first. `float()`
 converts. `int()` of an f32 truncates; it raises `ValueError` for NaN and
 `OverflowError` for an infinity or a result outside i32. `int()` of a u32
 above the i32 maximum raises `OverflowError`. A comparison compares the two
@@ -213,10 +221,9 @@ stores `(gid << 4) | code` into a hidden status word with an atomic minimum,
 so the lowest faulting thread wins. The host reads the status word before any
 copy-back. It raises `ZeroDivisionError`, `ValueError` or `OverflowError`
 with CPython's message, and the caller's buffers stay unchanged. The count is
-limited to 2**28 so that the key fits. Not covered yet: a result of `+`, `-`,
-`*` or `//` outside its integer type is not detected (`-2**31 // -1` wraps),
-buffer indexes are neither bounds-checked nor counted from the end when
-negative, and the rest of E1 is still to do.
+limited to 2**28 so that the key fits. Not covered yet: buffer indexes are
+neither bounds-checked nor counted from the end when negative, buffers hold
+only binary32 values, and there is no square root or exponential (E1c, E1d).
 
 The current pointer surface accepts `bytes` and `bytearray` containing f32
 values; writes require `bytearray`. A synchronous launch copies buffers into
@@ -237,7 +244,11 @@ kernel executed as Python. An arithmetic kernel covers true, floor and modulo
 division, truncation, exact comparisons from both sides and an unfused
 product. Its 300 rows equal the kernel executed as Python with every float
 operation rounded to binary32. Five raising kernels give Python's exception
-types and messages and leave the buffers unchanged. Each binary also verifies its actual
+types and messages and leave the buffers unchanged. An operator kernel covers
+negation, `abs()`, `min()` and `max()` with NaN and both zeros in either
+position, `and`/`or`/`not` with a short-circuited division by zero, and checked
+i32/u32 arithmetic; eight integer kernels overflow i32 or u32 in `+`, `-`, `*`,
+`//`, negation and `abs()`. Each binary also verifies its actual
 collector identity. This is host-pcc0/self evidence, not M2 lifetime or pcc1
 qualification. See [current status](../status.md) for the source identities,
 selected-directory results and explicitly unrun/blocked checks.
@@ -383,7 +394,7 @@ higher.
 |---|---|---|
 | M0 | Owned Metal device runtime, synchronous launch | `tests/gpu_hardware/test_metal_device_runtime.py` under `PCC_GPU_HARDWARE_STRICT=1`: real launches equal a CPU oracle, including the Kernel IR copy source. Host-pcc0, local Apple silicon. Done 2026-11-12. |
 | M1 | Launch packet and runner; Kernel IR kernels through the owned device | `tests/gpu_hardware/test_metal_device_packet.py` under `PCC_GPU_HARDWARE_STRICT=1`: the copy kernel, the imported scalar GEMM and two simdgroup GEMM shapes run from their validated launch plans with `device_owner=pcc-metal-device` and equal the CPU reference. Host-pcc0. Done 2026-11-12 for those kernels; the other Kernel IR shapes are not yet run on this path. |
-| M1a | Public `@gpu.kernel` / `gpu.launch` through the owned device | `tests/gpu_hardware/test_gpu_kernel_launch.py`: five executed gates, CPU/binary32 references and observed GC0–4 identities; embedded-source binaries run without inspection sidecars. Host-pcc0/self, local Darwin arm64, 2026-11-12. No external host compiler with a verified prebuilt runtime. Not pcc1 or asynchronous lifetime evidence. 2026-12-04 (host-pcc0, local Apple silicon): the loop gate executes in the same file and equals the kernel run as Python; mutants that re-evaluate the stop bound, ignore a negative step's direction or drop `continue` each fail. 2026-12-05 (host-pcc0, local Apple silicon): the arithmetic and raising gates equal the kernels executed as Python with binary32 rounding. Each of 22 mutants fails one of them: fast math, contraction, no count guard, floor or modulo without its adjustment, each of the six exact comparisons made naive, a dropped mirror, a 32-bit widening, floor in place of truncation, the highest site or thread kept, a dropped division, NaN or u32 range check, a zeroed status word, and a status read that is missing or comes after the copy-back. |
+| M1a | Public `@gpu.kernel` / `gpu.launch` through the owned device | `tests/gpu_hardware/test_gpu_kernel_launch.py`: five executed gates, CPU/binary32 references and observed GC0–4 identities; embedded-source binaries run without inspection sidecars. Host-pcc0/self, local Darwin arm64, 2026-11-12. No external host compiler with a verified prebuilt runtime. Not pcc1 or asynchronous lifetime evidence. 2026-12-04 (host-pcc0, local Apple silicon): the loop gate executes in the same file and equals the kernel run as Python; mutants that re-evaluate the stop bound, ignore a negative step's direction or drop `continue` each fail. 2026-12-05 (host-pcc0, local Apple silicon): the arithmetic and raising gates equal the kernels executed as Python with binary32 rounding. Each of 22 mutants fails one of them: fast math, contraction, no count guard, floor or modulo without its adjustment, each of the six exact comparisons made naive, a dropped mirror, a 32-bit widening, floor in place of truncation, the highest site or thread kept, a dropped division, NaN or u32 range check, a zeroed status word, and a status read that is missing or comes after the copy-back. The operator and overflow gates (E1b) equal the kernels executed as Python with typed, checked integers. Each of 15 mutants fails one of them: Metal's min in place of Python's, max keeping the wrong operand, swapped min/max operands, each i32, u32 and u32 multiply range check dropped, wrapping `//`, negation or abs(), an eager `and`, a dropped `not`, negation as subtraction from zero, abs() as a select, swapped overflow messages, and an unchecked `+`. |
 | M2 | pcc1-native and five-GC handle lifetime on the owned device | The workload from a pcc1-built program plus resource-handle lifetime checks under observed GC0–4; merely selecting a collector or running synchronous copies is insufficient. |
 | M3 | Harness local route to an external engine (S1) | One prompt and one tool call through the pcc1-built Harness against a running local server; stopped engine gives `model-unavailable`; no cloud request is made. |
 | M4 | Asynchronous fence, no-copy weights, foreign kernel assets (S4) | A fence-ordered release test; one foreign kernel equal to its CPU oracle. Prototype 2026-11-18 (`515280210`, host-pcc0): shared-event fences execute in `tests/gpu_hardware/test_metal_device_runtime.py`, including GPU-side ordering across two queues and an in-band host timeout. 2026-12-04 (host-pcc0, local Apple silicon): a fence-ordered release test executes there — with the GPU held by a host-signaled event, a retire record releases nothing and its bounded drain times out; after the signal it releases a no-copy buffer and unmaps its pages, and the readback equals the CPU oracle; a mutant that ignores the fence fails. The cross-queue ordering gate also runs on two queues of one context; a mutant that commits to the default queue times out. A threaded pcc program with the runtime's blocking hooks completes `gc.collect()` while another thread waits on an unsignaled event (`tests/gpu_hardware/test_gpu_kernel_launch.py`); without the hooks the collection waits until the device wait times out, and a mutant missing the enter hook fails. File-backed weights execute in the same file: a file region is mapped read-only and covered by two overlapping no-copy chunks, a tensor that straddles the chunk stride and one in the second chunk bind at their offsets in their chunks, values written to the file after the mapping reach the device, and the chunks and the mapping are released only after the fence; the readback equals the CPU oracle, and mutants that copy at map time, copy the chunks or ignore the overlap fail. A foreign kernel executes in the same file: Strata's RMSNorm, vendored unchanged and hash-checked, is compiled with safe math, refused unspecialized in band and specialized with and without its weight constant; its inputs come from a file through a no-copy buffer. The eight simdgroup partials of `hy4_flash_rms_part` equal the CPU oracle bit for bit, and every output of both specializations equals the oracle computed with one scale per row, which on this device is the correctly rounded reciprocal square root on every row (the gate allows a neighbouring binary32 value). A separate gate shows safe math reaching the compiler: its divisions are correctly rounded, while the default rounds 79 of 255 differently. Mutants that ignore the constants, drop the unspecialized refusal (the process aborts), ignore the math mode, or replace the oracle's butterfly with a sequential sum each fail. Both exit-evidence items have executed (host-pcc0, local Apple silicon, 2026-12-04); residency control and the tensor layout of a real weight format are M5 work ([#21](https://github.com/ikshengmin/pcc/issues/21)). |
