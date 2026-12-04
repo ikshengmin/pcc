@@ -172,7 +172,7 @@ def test_comparisons_compare_values_exactly():
         "kind": "compare_exact", "op": "gt", "left": wide_n, "right": _name("x"),
     }
     assert condition("x <= 3") == {
-        "kind": "compare", "op": "le", "left": _name("x"),
+        "kind": "compare", "op": "le", "dtype": "f32", "left": _name("x"),
         "right": {"kind": "literal", "value": 3.0},
     }
     assert condition("x == 16777217")["kind"] == "compare_exact"

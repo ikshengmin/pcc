@@ -372,6 +372,9 @@ def _classify_escape(value: Any) -> str:
 
 
 _INDEXED_BINARY_OPS = frozenset({"add", "sub", "mul", "div"})
+# A binary or compare record with dtype "f32" has Python's binary32 meaning,
+# subnormals included; one without a dtype is the device's own operation.
+_F32_BINARY_OPS = frozenset({"add", "sub", "mul"})
 _INDEXED_COMPARE_OPS = frozenset({"lt", "le", "gt", "ge", "eq", "ne"})
 # Conversions that cannot fail: (from, to).
 _CONVERSIONS = frozenset({
@@ -611,7 +614,7 @@ def _validate_indexed_expr(
             expr.get("left"), func_name=func_name, faults=faults
         ) | _validate_indexed_expr(expr.get("right"), func_name=func_name, faults=faults)
     if kind == "binary":
-        if set(expr) != {"kind", "op", "left", "right"}:
+        if set(expr) - {"dtype"} != {"kind", "op", "left", "right"}:
             raise KernelIRError(
                 f"kernel {func_name!r}: indexed binary expression has unexpected fields"
             )
@@ -620,11 +623,15 @@ def _validate_indexed_expr(
             raise KernelIRError(
                 f"kernel {func_name!r}: unsupported indexed binary op {op!r}"
             )
+        if "dtype" in expr and (expr["dtype"] != "f32" or op not in _F32_BINARY_OPS):
+            raise KernelIRError(
+                f"kernel {func_name!r}: unsupported binary {op!r} on {expr['dtype']!r}"
+            )
         return _validate_indexed_expr(
             expr.get("left"), func_name=func_name, faults=faults
         ) | _validate_indexed_expr(expr.get("right"), func_name=func_name, faults=faults)
     if kind == "compare":
-        if set(expr) != {"kind", "op", "left", "right"}:
+        if set(expr) - {"dtype"} != {"kind", "op", "left", "right"}:
             raise KernelIRError(
                 f"kernel {func_name!r}: indexed compare expression has unexpected fields"
             )
@@ -632,6 +639,10 @@ def _validate_indexed_expr(
         if op not in _INDEXED_COMPARE_OPS:
             raise KernelIRError(
                 f"kernel {func_name!r}: unsupported indexed compare op {op!r}"
+            )
+        if "dtype" in expr and expr["dtype"] != "f32":
+            raise KernelIRError(
+                f"kernel {func_name!r}: unsupported compare on {expr['dtype']!r}"
             )
         return _validate_indexed_expr(
             expr.get("left"), func_name=func_name, faults=faults

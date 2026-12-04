@@ -29,11 +29,13 @@ parameters is written: the current copy-based launch packet cannot preserve
 writable aliases. Reusing a buffer for read-only parameters is allowed.
 Exactly ``count`` threads run, with thread ids 0 to ``count - 1``.
 
-Arithmetic has Python's meaning, with binary32 floats and i32/u32 integers of
-a fixed type. An operation for which Python raises (a division by zero,
-``int()`` of NaN) raises the same exception from ``gpu.launch``, and an
-integer result outside its type raises ``OverflowError``. The exception of the
-lowest failing thread is raised, and the caller's buffers are left unchanged.
+Arithmetic has Python's meaning, with binary32 floats (subnormal values
+included, although the device's own float arithmetic flushes them) and
+i32/u32 integers of a fixed type. An operation for which Python raises (a
+division by zero, ``int()`` of NaN) raises the same exception from
+``gpu.launch``, and an integer result outside its type raises
+``OverflowError``. The exception of the lowest failing thread is raised, and
+the caller's buffers are left unchanged.
 
 A module that imports ``math`` may call ``math.sqrt(x)`` and ``math.exp(x)``
 in a kernel. The operand is converted to binary32. The square root is

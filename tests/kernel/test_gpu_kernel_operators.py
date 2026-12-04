@@ -104,12 +104,12 @@ def test_integer_add_sub_and_mul_are_checked_in_their_type():
 
 def test_float_arithmetic_converts_an_integer_operand_first():
     assert _stored("out[0] = x + n") == {
-        "kind": "binary", "op": "add",
+        "kind": "binary", "op": "add", "dtype": "f32",
         "left": _name("x"),
         "right": {"kind": "convert", "to": "f32", "from": "i32", "value": _name("n")},
     }
     assert _stored("out[0] = x * 2")["right"] == _literal(2.0)
-    assert "(x * 2.0f)" in _metal("out[0] = x * 2")
+    assert "pcc_rt::mul_f32(x, 2.0f)" in _metal("out[0] = x * 2")
 
 
 def test_negation_and_unary_plus():
@@ -144,7 +144,7 @@ def test_and_or_not_take_bool_values_and_short_circuit():
     chained = _condition("if n > 0 or m > 1 or x > y:\n    out[0] = 1.0")
     assert chained["op"] == "or" and chained["left"]["op"] == "or"
     assert chained["right"] == {
-        "kind": "compare", "op": "gt", "left": _name("x"), "right": _name("y"),
+        "kind": "compare", "op": "gt", "dtype": "f32", "left": _name("x"), "right": _name("y"),
     }
     assert _condition("if not n > 0:\n    out[0] = 1.0") == {
         "kind": "not",
@@ -176,7 +176,7 @@ def test_min_and_max_keep_the_first_of_equal_or_unordered_values():
         "kind": "minmax", "op": "min", "dtype": "f32",
         "left": _name("x"), "right": _name("y"),
     }
-    assert "pcc_rt::py_min<float>(x, y)" in _metal("out[0] = min(x, y)")
+    assert "pcc_rt::min_f32(x, y)" in _metal("out[0] = min(x, y)")
     # Three arguments fold from the left; a literal takes the others' type.
     assert _stored("out[0] = max(n, 0, 5)") == {
         "kind": "minmax", "op": "max", "dtype": "i32",
@@ -192,6 +192,8 @@ def test_min_and_max_keep_the_first_of_equal_or_unordered_values():
     runtime = metal_finalize.PYTHON_RUNTIME_MSL
     assert "inline T py_min(T a, T b) { return b < a ? b : a; }" in runtime
     assert "inline T py_max(T a, T b) { return b > a ? b : a; }" in runtime
+    assert "inline float min_f32(float a, float b) { return lt_f32(b, a) ? b : a; }" in runtime
+    assert "inline float max_f32(float a, float b) { return gt_f32(b, a) ? b : a; }" in runtime
 
 
 @pytest.mark.parametrize(

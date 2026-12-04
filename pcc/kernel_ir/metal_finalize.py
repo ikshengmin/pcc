@@ -261,6 +261,10 @@ def _f32_literal(value: float) -> str:
         raise MetalFinalizeError(f"literal {value!r} does not fit binary32") from None
     if not math.isfinite(single):
         raise MetalFinalizeError(f"literal {value!r} is not finite")
+    if 0.0 < abs(single) < 2.0 ** -126:
+        # A subnormal is written as its bits, which no compiler flushes.
+        bits = struct.unpack("<I", struct.pack("<f", single))[0]
+        return f"as_type<float>({bits:#010x}u)"
     return repr(single) + "f"
 
 
@@ -277,6 +281,8 @@ _CHECKED_BINARY_HELPERS = frozenset({
 _CHECKED_UNARY_HELPERS = frozenset({
     ("neg", "i32"), ("abs", "i32"), ("sqrt", "f32"), ("exp", "f32"),
 })
+# Python's +, - and * of binary32 values; / is checked_binary truediv.
+_F32_BINARY_HELPERS = frozenset({"add", "sub", "mul"})
 _COMPARE_SYMBOLS = {"lt": "<", "le": "<=", "gt": ">", "ge": ">=", "eq": "==", "ne": "!="}
 # compare_exact helpers take the binary32 value first.
 _MIRRORED_COMPARE = {"lt": "gt", "le": "ge", "gt": "lt", "ge": "le", "eq": "eq", "ne": "ne"}
@@ -337,9 +343,120 @@ inline uint mul_u32(uint a, uint b, uint site, thread uint& fault) {{
 }}
 inline int neg_i32(int a, uint site, thread uint& fault) {{ return fit_i32(-(long)a, site, fault); }}
 inline int abs_i32(int a, uint site, thread uint& fault) {{ return fit_i32(a < 0 ? -(long)a : (long)a, site, fault); }}
+// IEEE binary32 with subnormals. The device's float arithmetic and
+// comparisons read a subnormal operand as zero and flush a subnormal result
+// to zero, under every math mode (measured on Apple7 and Apple8). These
+// helpers use the device's own operation where no subnormal can be involved,
+// where it is correctly rounded, and otherwise work on the bits.
+inline bool f32_nan(uint b) {{ return (b & 0x7FFFFFFFu) > 0x7F800000u; }}
+// A binary32 that is not a NaN, as an integer in the same order; -0 and +0
+// are equal.
+inline int f32_order(uint b) {{
+    int m = int(b & 0x7FFFFFFFu);
+    return (b >> 31) != 0u ? -m : m;
+}}
+inline bool lt_f32(float a, float b) {{
+    uint x = as_type<uint>(a), y = as_type<uint>(b);
+    return !f32_nan(x) && !f32_nan(y) && f32_order(x) < f32_order(y);
+}}
+inline bool le_f32(float a, float b) {{
+    uint x = as_type<uint>(a), y = as_type<uint>(b);
+    return !f32_nan(x) && !f32_nan(y) && f32_order(x) <= f32_order(y);
+}}
+inline bool gt_f32(float a, float b) {{ return lt_f32(b, a); }}
+inline bool ge_f32(float a, float b) {{ return le_f32(b, a); }}
+inline bool eq_f32(float a, float b) {{
+    uint x = as_type<uint>(a), y = as_type<uint>(b);
+    return !f32_nan(x) && !f32_nan(y) && f32_order(x) == f32_order(y);
+}}
+inline bool ne_f32(float a, float b) {{ return !eq_f32(a, b); }}
+// A finite binary32 is m * 2**e with an integer 0 <= m < 2**24.
+inline uint f32_mant(uint b) {{
+    uint f = b & 0x7FFFFFu;
+    return (b & 0x7F800000u) == 0u ? f : f | 0x800000u;
+}}
+inline int f32_exp(uint b) {{
+    int k = int((b >> 23) & 0xFFu);
+    return k == 0 ? -149 : k - 150;
+}}
+// The magnitude bits of the binary32 nearest m * 2**e, ties to even, with
+// gradual underflow and overflow to infinity; 0 < m < 2**62. sticky says the
+// exact value is a little more than m * 2**e, less than one unit of m's
+// last bit more.
+inline uint f32_round(ulong m, int e, bool sticky) {{
+    uint hi = uint(m >> 32);
+    int top = hi != 0u ? 63 - int(clz(hi)) : 31 - int(clz(uint(m)));
+    int exponent = top + e;
+    if (exponent > 127) {{ return 0x7F800000u; }}
+    int biased = max(exponent, -126) + 126;
+    int shift = (biased - 149) - e;
+    if (shift <= 0) {{ return (uint(biased) << 23) + uint(m << uint(-shift)); }}
+    if (top < shift - 1) {{ return 0u; }}
+    ulong q = m >> uint(shift);
+    ulong rest = m & ((1ul << uint(shift)) - 1ul);
+    ulong mid = 1ul << uint(shift - 1);
+    if (rest > mid || (rest == mid && (sticky || (q & 1ul) != 0ul))) {{ q += 1ul; }}
+    // A carry to 2**24 moves into the exponent field, up to infinity.
+    return (uint(biased) << 23) + uint(q);
+}}
+inline float add_f32(float a, float b) {{
+    uint x = as_type<uint>(a), y = as_type<uint>(b);
+    // With an operand of magnitude 2**-100 or more, infinite or NaN, a
+    // subnormal addend is within half a step of it and a nonzero exact sum
+    // is normal: the device's sum is the IEEE one.
+    if (max(x & 0x7FFFFFFFu, y & 0x7FFFFFFFu) >= 0x0D800000u) {{ return a + b; }}
+    // Both are below 2**-100: exact as signed multiples of 2**-149.
+    long p = long(ulong(f32_mant(x)) << uint(f32_exp(x) + 149));
+    long q = long(ulong(f32_mant(y)) << uint(f32_exp(y) + 149));
+    long sum = ((x >> 31) != 0u ? -p : p) + ((y >> 31) != 0u ? -q : q);
+    // An exact zero sum is +0, unless both operands are -0.
+    if (sum == 0) {{ return as_type<float>(x & y & 0x80000000u); }}
+    uint sign = sum < 0 ? 0x80000000u : 0u;
+    return as_type<float>(sign | f32_round(ulong(sum < 0 ? -sum : sum), -149, false));
+}}
+inline float sub_f32(float a, float b) {{ return add_f32(a, as_type<float>(as_type<uint>(b) ^ 0x80000000u)); }}
+inline float mul_f32(float a, float b) {{
+    float p = a * b;
+    uint x = as_type<uint>(a), y = as_type<uint>(b);
+    uint ax = x & 0x7FFFFFFFu, ay = y & 0x7FFFFFFFu;
+    // Operands that are not zero or subnormal and a product of 2**-125 or
+    // more: the exact product is normal and the device rounds it as IEEE.
+    if (ax >= 0x800000u && ay >= 0x800000u && (as_type<uint>(p) & 0x7FFFFFFFu) >= 0x1000000u) {{
+        return p;
+    }}
+    if (f32_nan(x) || f32_nan(y)) {{ return p; }}
+    uint sign = (x ^ y) & 0x80000000u;
+    if (ax == 0x7F800000u || ay == 0x7F800000u) {{
+        // Infinity times zero is the device's NaN; times anything else,
+        // a subnormal included, infinity.
+        return ax == 0u || ay == 0u ? p : as_type<float>(sign | 0x7F800000u);
+    }}
+    if (ax == 0u || ay == 0u) {{ return as_type<float>(sign); }}
+    ulong m = ulong(f32_mant(x)) * ulong(f32_mant(y));
+    return as_type<float>(sign | f32_round(m, f32_exp(x) + f32_exp(y), false));
+}}
 inline float truediv_f32(float a, float b, uint site, thread uint& fault) {{
-    if (b == 0.0f) {{ fault_at(fault, site | {FAULT_ZERO_DIVISION}u); return 0.0f; }}
-    return a / b;
+    uint x = as_type<uint>(a), y = as_type<uint>(b);
+    uint ax = x & 0x7FFFFFFFu, ay = y & 0x7FFFFFFFu;
+    // Only a zero divisor raises; a subnormal one is not zero.
+    if (ay == 0u) {{ fault_at(fault, site | {FAULT_ZERO_DIVISION}u); return 0.0f; }}
+    float q = a / b;
+    if (ax >= 0x800000u && ay >= 0x800000u && (as_type<uint>(q) & 0x7FFFFFFFu) >= 0x1000000u) {{
+        return q;
+    }}
+    if (f32_nan(x) || f32_nan(y)) {{ return q; }}
+    uint sign = (x ^ y) & 0x80000000u;
+    if (ax == 0x7F800000u) {{ return ay == 0x7F800000u ? q : as_type<float>(sign | 0x7F800000u); }}
+    if (ay == 0x7F800000u || ax == 0u) {{ return as_type<float>(sign); }}
+    // Finite nonzero operands: the quotient of the significands, each
+    // normalized to 24 bits, to 40 more bits, with the remainder as sticky.
+    uint ma = f32_mant(x), mb = f32_mant(y);
+    int na = int(clz(ma)) - 8, nb = int(clz(mb)) - 8;
+    ulong n = ulong(ma << uint(na)) << 40;
+    ulong d = ulong(mb << uint(nb));
+    ulong r = n / d;
+    int e = (f32_exp(x) - na) - (f32_exp(y) - nb) - 40;
+    return as_type<float>(sign | f32_round(r, e, n - r * d != 0ul));
 }}
 inline int floordiv_i32(int a, int b, uint site, thread uint& fault) {{
     if (b == 0) {{ fault_at(fault, site | {FAULT_ZERO_DIVISION}u); return 0; }}
@@ -383,6 +500,8 @@ inline int narrow_i32(uint v, uint site, thread uint& fault) {{
 // unordered (NaN) values is kept.
 template <typename T> inline T py_min(T a, T b) {{ return b < a ? b : a; }}
 template <typename T> inline T py_max(T a, T b) {{ return b > a ? b : a; }}
+inline float min_f32(float a, float b) {{ return lt_f32(b, a) ? b : a; }}
+inline float max_f32(float a, float b) {{ return gt_f32(b, a) ? b : a; }}
 inline int int_from_f32(float x, uint site, thread uint& fault) {{
     if (isnan(x)) {{ fault_at(fault, site | {FAULT_INT_NAN}u); return 0; }}
     if (isinf(x)) {{ fault_at(fault, site | {FAULT_INT_INFINITY}u); return 0; }}
@@ -400,12 +519,12 @@ inline int int_from_u32(uint x, uint site, thread uint& fault) {{
 // A binary32 value f against an integer i, compared as numbers. When (float)i
 // differs from f, i lies on the same side of f as (float)i; when they are
 // equal, f is an integer and both are exact as long.
-inline bool cmp_lt(float f, long i) {{ float g = (float)i; return g != f ? f < g : (long)f < i; }}
-inline bool cmp_le(float f, long i) {{ float g = (float)i; return g != f ? f < g : (long)f <= i; }}
-inline bool cmp_gt(float f, long i) {{ float g = (float)i; return g != f ? f > g : (long)f > i; }}
-inline bool cmp_ge(float f, long i) {{ float g = (float)i; return g != f ? f > g : (long)f >= i; }}
-inline bool cmp_eq(float f, long i) {{ float g = (float)i; return g != f ? false : (long)f == i; }}
-inline bool cmp_ne(float f, long i) {{ float g = (float)i; return g != f ? true : (long)f != i; }}
+inline bool cmp_lt(float f, long i) {{ float g = (float)i; return ne_f32(g, f) ? lt_f32(f, g) : (long)f < i; }}
+inline bool cmp_le(float f, long i) {{ float g = (float)i; return ne_f32(g, f) ? lt_f32(f, g) : (long)f <= i; }}
+inline bool cmp_gt(float f, long i) {{ float g = (float)i; return ne_f32(g, f) ? gt_f32(f, g) : (long)f > i; }}
+inline bool cmp_ge(float f, long i) {{ float g = (float)i; return ne_f32(g, f) ? gt_f32(f, g) : (long)f >= i; }}
+inline bool cmp_eq(float f, long i) {{ float g = (float)i; return ne_f32(g, f) ? false : (long)f == i; }}
+inline bool cmp_ne(float f, long i) {{ float g = (float)i; return ne_f32(g, f) ? true : (long)f != i; }}
 // Which side of sqrt(x), correctly rounded, the positive normal binary32 r
 // lies on, for a positive normal x, decided exactly in integers: -1 below, 1
 // above, 0 when r is that root. With r = m * 2**e (24-bit m) and x = X * 2**f,
@@ -561,11 +680,20 @@ def _indexed_expr_to_metal(
         op = expr.get("op")
         if op not in symbols:
             raise MetalFinalizeError(f"unsupported indexed binary op {op!r}")
+        if "dtype" in expr:
+            # Python's binary32 arithmetic, subnormals included.
+            if expr["dtype"] != "f32" or op not in _F32_BINARY_HELPERS:
+                raise MetalFinalizeError(f"unsupported binary record {expr!r}")
+            return f"pcc_rt::{op}_f32({sub(expr.get('left'))}, {sub(expr.get('right'))})"
         return f"({sub(expr.get('left'))} {symbols[op]} {sub(expr.get('right'))})"
     if kind == "compare":
         op = expr.get("op")
         if op not in _COMPARE_SYMBOLS:
             raise MetalFinalizeError(f"unsupported indexed compare op {op!r}")
+        if "dtype" in expr:
+            if expr["dtype"] != "f32":
+                raise MetalFinalizeError(f"unsupported compare record {expr!r}")
+            return f"pcc_rt::{op}_f32({sub(expr.get('left'))}, {sub(expr.get('right'))})"
         return (
             f"({sub(expr.get('left'))} {_COMPARE_SYMBOLS[op]} "
             f"{sub(expr.get('right'))})"
@@ -626,6 +754,8 @@ def _indexed_expr_to_metal(
         op, ctype = expr.get("op"), _MINMAX_TYPES.get(expr.get("dtype"))
         if op not in {"min", "max"} or ctype is None:
             raise MetalFinalizeError(f"unsupported minmax record {expr!r}")
+        if expr.get("dtype") == "f32":
+            return f"pcc_rt::{op}_f32({sub(expr.get('left'))}, {sub(expr.get('right'))})"
         return f"pcc_rt::py_{op}<{ctype}>({sub(expr.get('left'))}, {sub(expr.get('right'))})"
     if kind == "checked_convert":
         source, site = expr.get("from"), expr.get("site")

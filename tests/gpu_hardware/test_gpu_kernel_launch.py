@@ -276,7 +276,9 @@ def test_cli_kernel_loops_match_python(tmp_path, pcc_runtime_archive):
 
 
 def _f32(value: float) -> float:
-    return struct.unpack("<f", struct.pack("<f", value))[0]
+    # binary32 rounding; a result beyond the largest binary32 value becomes
+    # an infinity, as Python's float arithmetic gives one without raising.
+    return binary32.f32(value)
 
 
 class _F32Buffer(list):
@@ -856,7 +858,7 @@ def test_cli_kernel_operators_match_binary32_python(tmp_path, pcc_runtime_archiv
     )
     binary, env = _compile_program(tmp_path, "ops", text, pcc_runtime_archive)
     source = (tmp_path / "ops.gpu" / "ops.metal").read_text()
-    assert "pcc_rt::py_min<float>(x, y)" in source
+    assert "pcc_rt::min_f32(x, y)" in source
     assert "pcc_rt::sub_u32(m, r, " in source
     _assert_all_collectors(
         binary, env, (struct.pack(f"<{count * 10}f", *out) + canary).hex(),
@@ -1839,6 +1841,162 @@ def test_kernel_program_with_stdlib_imports_launches_from_a_thread(
         for i in range(count)
     ]
     _assert_all_collectors(binary, env, struct.pack(f"<{count}f", *expected).hex())
+
+
+SUBNORMAL_KERNEL = """\
+@gpu.kernel
+def tiny(a: gpu.ptr_f32, b: gpu.ptr_f32, out: gpu.ptr_f32, flags: gpu.ptr_i32, k: gpu.i32):
+    r = gpu.thread_id_x()
+    x = a[r]
+    y = b[r]
+    base = int(r) * 8
+    out[base] = x + y
+    out[base + 1] = x - y
+    out[base + 2] = x * y
+    out[base + 3] = x / y
+    out[base + 4] = min(x, y, 1e-39)
+    out[base + 5] = max(x, y) * 1e-40
+    out[base + 6] = x
+    out[base + 7] = -x + 0
+    f = 0
+    if x < y:
+        f = f + 1
+    if x <= y:
+        f = f + 2
+    if x > 0:
+        f = f + 4
+    if x == 0:
+        f = f + 8
+    if y != 0.0:
+        f = f + 16
+    if x < k:
+        f = f + 32
+    if x >= k:
+        f = f + 64
+    flags[r] = f
+"""
+
+SUBNORMAL = """\
+from pcc import gpu
+
+{kernel}
+
+def main():
+    out = bytearray({out!r})
+    flags = bytearray({flags!r})
+    gpu.launch(tiny, {a!r}, {b!r}, out, flags, 0, count={count})
+    print(out.hex())
+    print(flags.hex())
+
+main()
+"""
+
+
+def _subnormal_operands(generator: random.Random, count: int) -> tuple[list, list]:
+    """Operand pairs among subnormals and the normals next to them, with a
+    few zeros and infinities in ``a``; ``b`` is never zero. There is no NaN:
+    the bits of a NaN result are the platform's, not Python's (the helpers'
+    NaN results are checked by test_metal_device_runtime.py).
+
+    One kind is directed at the division's rounding: ``a / b`` is
+    ``(m + 1/B) * 2**-150`` for an odd ``m`` of at least 2**18 and the odd
+    significand ``B`` of ``b``, just above the midpoint ``m * 2**-150`` of a
+    result below 2**-125. The quotient's 40 extra bits cannot tell it from
+    the midpoint; only the remainder rounds it up."""
+
+    def bits(sign, field, fraction):
+        return struct.unpack("<f", struct.pack("<I", sign << 31 | field << 23 | fraction))[0]
+
+    def tiny(top_field):
+        return bits(
+            generator.getrandbits(1), generator.randint(0, top_field),
+            generator.getrandbits(23),
+        )
+
+    def above_midpoint():
+        while True:
+            significand = generator.randrange(1 << 23, 1 << 24) | 1
+            m = -pow(significand, -1, 1 << 25) % (1 << 25)
+            if m >= 1 << 18:
+                break
+        # significand * m + 1 is a multiple of 2**25 by the choice of m.
+        exponent = generator.randint(-24, 30)
+        x = ((significand * m + 1) >> 25) * 2.0 ** (exponent - 125)
+        y = significand * 2.0 ** exponent
+        return (-x if generator.getrandbits(1) else x), (-y if generator.getrandbits(1) else y)
+
+    a, b = [], []
+    for r in range(count):
+        kind = r % 7
+        if kind == 0:
+            x, y = tiny(0), tiny(0)
+        elif kind == 1:
+            x, y = tiny(0), tiny(24)
+        elif kind == 2:
+            x = tiny(3)
+            y = -x if generator.getrandbits(1) else _f32(x * (1 + 2.0 ** -20))
+        elif kind == 3:
+            x = bits(generator.getrandbits(1), generator.randint(100, 160), generator.getrandbits(23))
+            y = tiny(0)
+        elif kind == 4:
+            field = generator.randint(1, 253)
+            x = bits(generator.getrandbits(1), field, generator.getrandbits(23))
+            y = bits(generator.getrandbits(1), max(1, min(254, 128 - field + generator.randint(-3, 3))),
+                     generator.getrandbits(23))
+        elif kind == 5:
+            x = (0.0, -0.0, math.inf, -math.inf, 2.0 ** -149, -(2.0 ** -126))[r // 7 % 6]
+            y = tiny(2)
+        else:
+            x, y = above_midpoint()
+        if y == 0.0:
+            y = 2.0 ** -149
+        a.append(x)
+        b.append(y)
+    return a, b
+
+
+def test_cli_kernel_subnormals_match_binary32_python(tmp_path, pcc_runtime_archive):
+    # The device's float arithmetic and comparisons read a subnormal as zero
+    # and flush a subnormal result to zero; the kernel's +, -, *, /, min(),
+    # max(), the comparisons with each other, with a literal and with an i32
+    # must keep subnormals as Python's binary32 does. A subnormal divisor does
+    # not raise, a quotient beyond binary32 is an infinity, a subnormal
+    # literal is kept, and a subnormal is stored and negated unchanged.
+    count = 600
+    a, b = _subnormal_operands(random.Random(20261207), count)
+    canary = b"\x5a\xa5\x5a\xa5" * 2
+    out = _Array("f")
+    out.frombytes(bytes(count * 8 * 4) + canary)
+    flags = _Array("i", [-1] * count)
+    namespace, python_gpu = _binary32_kernels(SUBNORMAL_KERNEL)
+    expected = _run_python_launch(
+        namespace, python_gpu, "tiny",
+        [_Array("f", a), _Array("f", b), out, flags, _I32(0)], count,
+    )
+    assert expected[2] is out
+    values = list(out)[: count * 8]
+    subnormal = [value for value in values if 0.0 < abs(value) < 2.0 ** -126]
+    assert len(subnormal) > count, len(subnormal)
+    assert math.inf in values and all(value == value for value in values)
+    # Each comparison but y != 0.0 is true for some thread and false for another.
+    assert all(0 < sum(1 for f in flags if f & bit) < count for bit in (1, 2, 4, 8, 32, 64))
+    text = SUBNORMAL.format(
+        kernel=SUBNORMAL_KERNEL,
+        a=struct.pack(f"<{count}f", *a),
+        b=struct.pack(f"<{count}f", *b),
+        out=bytes(count * 8 * 4) + canary,
+        flags=struct.pack(f"<{count}i", *([-1] * count)),
+        count=count,
+    )
+    binary, env = _compile_program(tmp_path, "tiny", text, pcc_runtime_archive)
+    metal = (tmp_path / "tiny.gpu" / "tiny.metal").read_text()
+    for helper in ("add_f32(", "sub_f32(", "mul_f32(", "truediv_f32(", "min_f32(",
+                   "max_f32(", "lt_f32(", "gt_f32(", "eq_f32(", "ne_f32(", "cmp_lt("):
+        assert "pcc_rt::" + helper in metal, helper
+    assert "as_type<float>(0x000116c2u)" in metal
+    _assert_all_collectors(
+        binary, env, "\n".join(buffer.tobytes().hex() for buffer in (out, flags)),
+    )
 
 
 def test_kernel_in_an_imported_module_is_refused_by_name(tmp_path):

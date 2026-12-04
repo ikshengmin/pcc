@@ -158,8 +158,9 @@ def test_gpu_kernel_vector_add_imports_to_kernel_ir_before_metal():
     assert "pcc route: Kernel IR -> TIRx -> Metal" in metal_source
     assert "kernel void add" in metal_source
     assert (
-        "const auto pcc_value = (a[pcc_rt::item((long)(i), pcc_len_a, 23u, pcc_fault)] "
-        "+ b[pcc_rt::item((long)(i), pcc_len_b, 39u, pcc_fault)]);"
+        "const auto pcc_value = pcc_rt::add_f32("
+        "a[pcc_rt::item((long)(i), pcc_len_a, 23u, pcc_fault)], "
+        "b[pcc_rt::item((long)(i), pcc_len_b, 39u, pcc_fault)]);"
     ) in metal_source
     assert "const auto pcc_index = pcc_rt::item((long)(i), pcc_len_out, 56u, pcc_fault);" in (
         metal_source
@@ -194,10 +195,12 @@ def test_gpu_kernel_structured_subset_has_no_direct_ast_to_metal_route():
     metal_source = lower_function_to_metal(kernel)
     assert "pcc route: Kernel IR -> TIRx -> Metal" in metal_source
     assert "uint i = gid;" in metal_source
-    assert "float value = ((a[pcc_rt::item((long)(i), pcc_len_a, " in metal_source
-    assert "* alpha) + b[pcc_rt::item((long)(i), pcc_len_b, " in metal_source
+    assert (
+        "float value = pcc_rt::add_f32(pcc_rt::mul_f32(a[pcc_rt::item((long)(i), pcc_len_a, "
+    ) in metal_source
+    assert "alpha), b[pcc_rt::item((long)(i), pcc_len_b, " in metal_source
     assert "out[pcc_index] = pcc_value;" in metal_source
-    assert "- alpha);" in metal_source
+    assert "pcc_rt::sub_f32(b[pcc_rt::item((long)(i), pcc_len_b, " in metal_source
 
 
 def test_gpu_kernel_unsupported_syntax_fails_closed_without_metal_fallback():

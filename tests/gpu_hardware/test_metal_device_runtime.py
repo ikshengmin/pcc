@@ -2006,6 +2006,257 @@ def test_kernel_sqrt_is_correctly_rounded_for_every_binary32(tmp_path):
           found["metal"], found["precise"])
 
 
+# Operand pairs for the binary32 helpers, by class gid % 8: both subnormal;
+# subnormal and small normal; two small normals; a product or quotient near
+# 2**-126; any finite values; a special value with a special value, a
+# subnormal or any finite value; near cancellation; exponent fields 0, 1 and
+# 2 only.
+BINARY32_SWEEP_KERNEL = """
+constant uint pcc_specials[10] = {
+    0x00000000u, 0x80000000u, 0x7F800000u, 0xFF800000u, 0x7FC00000u,
+    0x7F7FFFFFu, 0x00800000u, 0x00000001u, 0x80000001u, 0x3F800000u,
+};
+static uint pcc_mix(uint v) {
+    v ^= v >> 16; v *= 0x7FEB352Du; v ^= v >> 15; v *= 0x846CA68Bu; v ^= v >> 16;
+    return v;
+}
+static uint pcc_bits(uint sign, uint field, uint fraction) {
+    return (sign << 31) | (field << 23) | (fraction & 0x7FFFFFu);
+}
+static uint pcc_finite(uint bits) {
+    return (bits & 0x7F800000u) == 0x7F800000u ? bits ^ 0x40000000u : bits;
+}
+kernel void pcc_binary32_sweep(device uint *out [[buffer(0)]],
+                               uint gid [[thread_position_in_grid]]) {
+    uint h1 = pcc_mix(2u * gid + 1u);
+    uint h2 = pcc_mix(2u * gid + 2u);
+    uint h3 = pcc_mix(gid ^ 0x9E3779B9u);
+    uint s1 = h1 >> 31;
+    uint s2 = h2 >> 31;
+    uint kind = gid % 8u;
+    uint a;
+    uint b;
+    if (kind == 0u) {
+        a = pcc_bits(s1, 0u, h1); b = pcc_bits(s2, 0u, h2);
+    } else if (kind == 1u) {
+        a = pcc_bits(s1, 0u, h1); b = pcc_bits(s2, 1u + h3 % 30u, h2);
+    } else if (kind == 2u) {
+        a = pcc_bits(s1, 1u + h3 % 30u, h1); b = pcc_bits(s2, 1u + (h3 >> 8) % 30u, h2);
+    } else if (kind == 3u) {
+        int ea = 1 + int(h3 % 254u);
+        int skew = int((h3 >> 9) % 7u) - 3;
+        int eb = (h3 & 0x100u) != 0u ? 128 - ea + skew : ea + 126 + skew;
+        a = pcc_bits(s1, uint(ea), h1); b = pcc_bits(s2, uint(clamp(eb, 0, 254)), h2);
+    } else if (kind == 4u) {
+        a = pcc_finite(h1); b = pcc_finite(h2);
+    } else if (kind == 5u) {
+        a = pcc_specials[h1 % 10u];
+        b = (h3 & 2u) != 0u ? pcc_specials[h2 % 10u]
+            : (h3 & 1u) != 0u ? pcc_bits(s2, 0u, h2) : pcc_finite(h2);
+    } else if (kind == 6u) {
+        a = pcc_bits(s1, h3 % 28u, h1); b = (a ^ 0x80000000u) + (h2 % 5u) - 2u;
+    } else {
+        a = pcc_bits(s1, h3 % 3u, h1); b = pcc_bits(s2, (h3 >> 4) % 3u, h2);
+    }
+    float x = as_type<float>(a);
+    float y = as_type<float>(b);
+    long i = long(int(h3 % 5u) - 2);
+    uint fault = 0xFFFFFFFFu;
+    device uint *o = out + 11u * gid;
+    o[0] = as_type<uint>(pcc_rt::add_f32(x, y));
+    o[1] = as_type<uint>(pcc_rt::sub_f32(x, y));
+    o[2] = as_type<uint>(pcc_rt::mul_f32(x, y));
+    o[3] = as_type<uint>(pcc_rt::truediv_f32(x, y, 16u, fault));
+    uint flags = (pcc_rt::lt_f32(x, y) ? 1u : 0u) | (pcc_rt::le_f32(x, y) ? 2u : 0u)
+        | (pcc_rt::gt_f32(x, y) ? 4u : 0u) | (pcc_rt::ge_f32(x, y) ? 8u : 0u)
+        | (pcc_rt::eq_f32(x, y) ? 16u : 0u) | (pcc_rt::ne_f32(x, y) ? 32u : 0u)
+        | (pcc_rt::cmp_lt(x, i) ? 64u : 0u) | (pcc_rt::cmp_le(x, i) ? 128u : 0u)
+        | (pcc_rt::cmp_gt(x, i) ? 256u : 0u) | (pcc_rt::cmp_ge(x, i) ? 512u : 0u)
+        | (pcc_rt::cmp_eq(x, i) ? 1024u : 0u) | (pcc_rt::cmp_ne(x, i) ? 2048u : 0u)
+        | (fault != 0xFFFFFFFFu ? 4096u : 0u);
+    o[4] = flags;
+    o[5] = as_type<uint>(pcc_rt::min_f32(x, y));
+    o[6] = as_type<uint>(pcc_rt::max_f32(x, y));
+    // The device's own operations, for the evidence that the helpers are
+    // needed.
+    o[7] = as_type<uint>(x + y);
+    o[8] = as_type<uint>(x * y);
+    o[9] = (b & 0x7FFFFFFFu) != 0u ? as_type<uint>(x / y) : 0u;
+    o[10] = x < y ? 1u : 0u;
+}
+"""
+
+BINARY32_SWEEP_SOURCE = (
+    "#include <metal_stdlib>\nusing namespace metal;\n"
+    + metal_finalize.PYTHON_RUNTIME_MSL
+    + BINARY32_SWEEP_KERNEL
+)
+BINARY32_SWEEP_THREADS = 1 << 17
+BINARY32_SWEEP_WORDS = 11
+_SPECIALS = (
+    0x00000000, 0x80000000, 0x7F800000, 0xFF800000, 0x7FC00000,
+    0x7F7FFFFF, 0x00800000, 0x00000001, 0x80000001, 0x3F800000,
+)
+
+
+def _mix(v: int) -> int:
+    v ^= v >> 16
+    v = (v * 0x7FEB352D) & 0xFFFFFFFF
+    v ^= v >> 15
+    v = (v * 0x846CA68B) & 0xFFFFFFFF
+    return v ^ (v >> 16)
+
+
+def _pair_bits(sign: int, field: int, fraction: int) -> int:
+    return (sign << 31) | (field << 23) | (fraction & 0x7FFFFF)
+
+
+def _finite_bits(bits: int) -> int:
+    return bits ^ 0x40000000 if bits & 0x7F800000 == 0x7F800000 else bits
+
+
+def _sweep_operands(gid: int) -> tuple[int, int, int]:
+    """The kernel's operand bits and integer for thread ``gid``."""
+    h1 = _mix((2 * gid + 1) & 0xFFFFFFFF)
+    h2 = _mix((2 * gid + 2) & 0xFFFFFFFF)
+    h3 = _mix(gid ^ 0x9E3779B9)
+    s1, s2, kind = h1 >> 31, h2 >> 31, gid % 8
+    if kind == 0:
+        a, b = _pair_bits(s1, 0, h1), _pair_bits(s2, 0, h2)
+    elif kind == 1:
+        a, b = _pair_bits(s1, 0, h1), _pair_bits(s2, 1 + h3 % 30, h2)
+    elif kind == 2:
+        a, b = _pair_bits(s1, 1 + h3 % 30, h1), _pair_bits(s2, 1 + (h3 >> 8) % 30, h2)
+    elif kind == 3:
+        ea = 1 + h3 % 254
+        skew = (h3 >> 9) % 7 - 3
+        eb = 128 - ea + skew if h3 & 0x100 else ea + 126 + skew
+        a, b = _pair_bits(s1, ea, h1), _pair_bits(s2, min(max(eb, 0), 254), h2)
+    elif kind == 4:
+        a, b = _finite_bits(h1), _finite_bits(h2)
+    elif kind == 5:
+        a = _SPECIALS[h1 % 10]
+        b = _SPECIALS[h2 % 10] if h3 & 2 else _pair_bits(s2, 0, h2) if h3 & 1 else _finite_bits(h2)
+    elif kind == 6:
+        a = _pair_bits(s1, h3 % 28, h1)
+        b = ((a ^ 0x80000000) + h2 % 5 - 2) & 0xFFFFFFFF
+    else:
+        a, b = _pair_bits(s1, h3 % 3, h1), _pair_bits(s2, (h3 >> 4) % 3, h2)
+    return a, b, h3 % 5 - 2
+
+
+def _value(bits: int) -> float:
+    return struct.unpack("<f", struct.pack("<I", bits))[0]
+
+
+def _word(value: float) -> int:
+    """The binary32 nearest ``value``, ties to even, with gradual underflow
+    and overflow to infinity: IEEE binary32 of a binary64 result. Rounding
+    the binary64 sum, difference, product or quotient of two binary32 values
+    once more gives the correctly rounded binary32 one (53 >= 2 * 24 + 2)."""
+    try:
+        return struct.unpack("<I", struct.pack("<f", value))[0]
+    except OverflowError:
+        return 0xFF800000 if value < 0 else 0x7F800000
+
+
+def _same(got: int, want: int) -> bool:
+    nan = 0x7F800000
+    if (want & 0x7FFFFFFF) > nan:
+        return (got & 0x7FFFFFFF) > nan
+    return got == want
+
+
+def _expected_flags(x: float, y: float, i: int) -> int:
+    tests = (x < y, x <= y, x > y, x >= y, x == y, x != y,
+             x < i, x <= i, x > i, x >= i, x == i, x != i, y == 0.0)
+    return sum(1 << k for k, test in enumerate(tests) if test)
+
+
+@_needs_arm64_darwin
+def test_kernel_binary32_helpers_keep_subnormals(tmp_path):
+    # The device's float arithmetic and comparisons read a subnormal operand
+    # as zero and flush a subnormal result to zero, under every math mode.
+    # pcc_rt's helpers for kernel +, -, *, /, the comparisons, min() and
+    # max() must give IEEE binary32 results instead, ties to even, signed
+    # zeros, infinities and NaN included, and / raises only for a zero
+    # divisor. 131072 operand pairs concentrate on subnormals and the normal
+    # range next to them; the reference is Python's binary64 result rounded
+    # once more to binary32. The device's own operations on the same pairs
+    # must differ from IEEE somewhere, or the pairs would not test the
+    # helpers; their counts are printed.
+    body = "    store_i64(report, @R_EXTRA_A@, set_math_mode(context, @SAFE@))\n" + PIPELINE_STEP + """
+    out_slot = stack_alloc(8)
+    store_i64(report, @R_SOURCE_BUFFER@, buffer_create(context, @BYTES@, out_slot))
+    if ptr_is_null(load_ptr(out_slot, 0)):
+        emit(report, @REPORT_BYTES@)
+        return 0
+    bindings = calloc(1, @BINDING_BYTES@)
+    store_i64(bindings, @B0_KIND@, @KIND_BUFFER@)
+    store_i64(bindings, @B0_INDEX@, 0)
+    store_ptr(bindings, @B0_POINTER@, load_ptr(out_slot, 0))
+    store_i64(bindings, @B0_EXTENT@, 0)
+    grid = calloc(3, 8)
+    threads = calloc(3, 8)
+    store_i64(grid, 0, @GROUPS@)
+    store_i64(grid, 8, 1)
+    store_i64(grid, 16, 1)
+    store_i64(threads, 0, 32)
+    store_i64(threads, 8, 1)
+    store_i64(threads, 16, 1)
+    store_i64(report, @R_DISPATCH@, dispatch_sync(context, pipeline, bindings, 1, grid, threads))
+    emit(report, @REPORT_BYTES@)
+    emit(buffer_contents(context, load_ptr(out_slot, 0)), @BYTES@)
+    return 0
+"""
+    total = BINARY32_SWEEP_THREADS * BINARY32_SWEEP_WORDS
+    stdout = _run_driver(
+        tmp_path, body, SOURCE=repr(BINARY32_SWEEP_SOURCE),
+        FUNCTION=repr("pcc_binary32_sweep"), SAFE=str(abi.MATH_MODE_SAFE),
+        BYTES=str(total * 4), GROUPS=str(BINARY32_SWEEP_THREADS // 32),
+    )
+    report = _report(stdout)
+    if not _device_available(report):
+        return
+    assert report[REPORT_EXTRA_A] == abi.STATUS_OK
+    assert report[REPORT_PIPELINE] == abi.STATUS_OK, stdout[REPORT_BYTES:]
+    assert report[REPORT_DISPATCH] == abi.STATUS_OK, report
+    words = struct.unpack_from(f"<{total}I", stdout, REPORT_BYTES)
+    wrong: dict[str, list[int]] = {}
+    native = {"add": 0, "mul": 0, "div": 0, "lt": 0}
+    subnormal_results = 0
+    for gid in range(BINARY32_SWEEP_THREADS):
+        a, b, i = _sweep_operands(gid)
+        x, y = _value(a), _value(b)
+        o = words[gid * BINARY32_SWEEP_WORDS:(gid + 1) * BINARY32_SWEEP_WORDS]
+        add, sub, mul = _word(x + y), _word(x - y), _word(x * y)
+        div = 0 if y == 0.0 else _word(x / y)
+        checks = {
+            "add": _same(o[0], add), "sub": _same(o[1], sub), "mul": _same(o[2], mul),
+            "div": _same(o[3], div), "flags": o[4] == _expected_flags(x, y, i),
+            "min": o[5] == (b if y < x else a), "max": o[6] == (b if y > x else a),
+        }
+        for name, ok in checks.items():
+            if not ok:
+                wrong.setdefault(name, []).append(gid)
+        subnormal_results += sum(
+            1 for word in (add, sub, mul, div) if 0 < word & 0x7FFFFFFF < 0x800000
+        )
+        native["add"] += not _same(o[7], add)
+        native["mul"] += not _same(o[8], mul)
+        native["div"] += y != 0.0 and not _same(o[9], div)
+        native["lt"] += o[10] != (x < y)
+    examples = {
+        name: [(hex(_sweep_operands(gid)[0]), hex(_sweep_operands(gid)[1]))
+               for gid in gids[:3]]
+        for name, gids in wrong.items()
+    }
+    assert not wrong, ({name: len(gids) for name, gids in wrong.items()}, examples)
+    assert subnormal_results > BINARY32_SWEEP_THREADS // 4, subnormal_results
+    assert all(count > 0 for count in native.values()), native
+    print("device's own +, *, / and < differ from IEEE binary32 on:", native)
+
+
 FOREIGN_WORDS = (
     "MATH_BAD", "MATH", "LANGUAGE", "PLAIN", "BAD_TYPE", "BAD_BOOL",
     "DUPLICATE", "MISMATCH", "WEIGHTED", "UNWEIGHTED", "PART", "MAP",

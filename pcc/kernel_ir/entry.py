@@ -746,11 +746,12 @@ def _expr_record(
         op_name = _binary_op_name(expr.op)
         if _binary_result_type(left_type, right_type) == ScalarType.F32:
             # An integer operand is converted to binary32 first; the result is
-            # rounded once.
+            # rounded once, subnormals included.
             return (
                 {
                     "kind": "binary",
                     "op": op_name,
+                    "dtype": ScalarType.F32.value,
                     "left": _convert(left, left_type, ScalarType.F32),
                     "right": _convert(right, right_type, ScalarType.F32),
                 },
@@ -1083,6 +1084,9 @@ def _compare_record(
     """A comparison of the two values themselves, as Python compares them."""
     plain = {"kind": "compare", "op": op_name, "left": left, "right": right}
     if left_type == right_type:
+        if left_type == ScalarType.F32:
+            # Binary32 values compare exactly, a subnormal as itself.
+            return {**plain, "dtype": ScalarType.F32.value}
         return plain
     if ScalarType.BOOL in {left_type, right_type}:
         raise GpuKernelError(
@@ -1113,8 +1117,14 @@ def _compare_record(
     if literal is not None and _f32_exact(literal):
         converted = {"kind": "literal", "value": float(literal)}
         if left_type == ScalarType.F32:
-            return {"kind": "compare", "op": op_name, "left": left, "right": converted}
-        return {"kind": "compare", "op": op_name, "left": converted, "right": right}
+            return {
+                "kind": "compare", "op": op_name, "dtype": ScalarType.F32.value,
+                "left": left, "right": converted,
+            }
+        return {
+            "kind": "compare", "op": op_name, "dtype": ScalarType.F32.value,
+            "left": converted, "right": right,
+        }
     wide = _convert(int_side, int_type, ScalarType.I64)
     if left_type == ScalarType.F32:
         return {"kind": "compare_exact", "op": op_name, "left": float_side, "right": wide}
