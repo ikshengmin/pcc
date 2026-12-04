@@ -858,6 +858,22 @@ class AssignmentStatementLoweringMixin:
             self._try_err_block = previous
             self._cpy_operand_cleanup_block = saved_cpy
 
+    def _assignment_binds_only_once(self, ident: str) -> bool:
+        """Whether the assignment being lowered is the only statement of its
+        scope that binds ``ident``: only then is a compile-time alias of the
+        assigned value sound."""
+        from pcc.frontends.python.pipeline_exports import scope_binding_counts
+
+        current = self.current_func_def
+        if current is None or ident in self._current_global_names:
+            if hasattr(self, "class_lowering"):
+                counts = self.class_lowering.module_binding_counts()
+            else:
+                counts = scope_binding_counts(self.ast_module.body)
+            return counts.get(ident, 0) <= 1
+        params = [arg.name for arg in current.args]
+        return scope_binding_counts(current.body, params, False).get(ident, 0) <= 1
+
     def _emit_assign_unchecked(self, stmt: Assign) -> None:
         if len(stmt.targets) != 1:
             return self._emit_chained_assign(stmt)
@@ -1028,6 +1044,11 @@ class AssignmentStatementLoweringMixin:
         self._clear_native_builtin_module_alias(target.ident)
 
         builtin_alias_kind = self._native_builtin_value_kind_for_expr(stmt.value)
+        if builtin_alias_kind is not None and not self._assignment_binds_only_once(target.ident):
+            # Another binding (a second branch, an import, a handler's
+            # fallback) can hold a different value when a later read runs,
+            # so the name stays an ordinary variable.
+            builtin_alias_kind = None
         if builtin_alias_kind is not None:
             self._register_native_builtin_value_alias(
                 target.ident,

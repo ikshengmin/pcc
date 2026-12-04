@@ -433,6 +433,39 @@ class ImportLoweringMixin:
             filtered.append((attr_name, as_name))
         return filtered
 
+    def _bind_assigned_compile_time_import_values(self, stmt: ImportFrom, import_module: str) -> None:
+        """Store the value of an imported typing or abc name that the module
+        also assigns.
+
+        The import is resolved at compile time: a name it binds lowers to
+        the value it names at each use (class_lowering._typing_marker and
+        _abc_marker). A name that a module-level statement also binds
+        (``except ImportError: Protocol = None``) is a module global instead,
+        and CPython's import writes it before any later statement reads or
+        rebinds it. typing's Generic, Protocol and TypeVar (the owned
+        _typing module's objects), typing.TYPE_CHECKING (False) and abc.ABC
+        have run-time values; the other names stay unbound
+        (generation_lowering registers them for the module global's bound
+        check).
+        """
+        if self.current_func_def is not None:
+            return
+        for attr_name, as_name in stmt.names:
+            local_name = as_name or attr_name
+            qualified = import_module + "." + attr_name
+            if not self._import_stores_compile_time_value(qualified, local_name):
+                continue
+            target = Name(stmt.span, DynType(name="dyn"), local_name)
+            if qualified == "typing.TYPE_CHECKING":
+                self._emit_stmt(Assign(stmt.span, (target,), BoolLit(stmt.span, BoolType(name="bool"), False)))
+                continue
+            if import_module == "typing":
+                value = self._emit_typing_runtime_value(qualified, target)
+            else:
+                value = self._emit_abc_value(qualified, target)
+            self._ensure_module_global_name(local_name, DynType(name="dyn"))
+            self._store_unpack_target(target, value, DynType(name="dyn"), value_is_owned=True)
+
     def _register_typing_compile_time_aliases(self, stmt: ImportFrom) -> None:
         for attr_name, as_name in stmt.names:
             local_name = as_name or attr_name
@@ -1037,7 +1070,9 @@ class ImportLoweringMixin:
         if _import_from_binds_nothing_at_runtime(stmt):
             if import_module == "typing":
                 self._register_typing_compile_time_aliases(stmt)
-            # Consumed at parse / type-inference time; no runtime IR.
+            # Consumed at parse / type-inference time; only a name the
+            # module also assigns is stored.
+            self._bind_assigned_compile_time_import_values(stmt, import_module)
             return
         stmt_names = self._filter_runtime_import_from_names(stmt)
         if not stmt_names:

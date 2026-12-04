@@ -193,6 +193,23 @@ def _iter_module_handler_names(stmt: Stmt):
             pending.extend(getattr(current, field, ()))
 
 
+def _iter_module_import_froms(stmt: Stmt):
+    """``from M import ...`` statements of the module scope, in blocks too."""
+    pending = [stmt]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, (FuncDef, ClassDef)):
+            continue
+        if isinstance(current, ImportFrom):
+            yield current
+            continue
+        if isinstance(current, Try):
+            for handler in current.handlers:
+                pending.extend(handler.body)
+        for field in ("body", "else_body", "finally_body"):
+            pending.extend(getattr(current, field, ()))
+
+
 def _iter_module_for_target_names(stmt: Stmt):
     """Loop targets bind the module namespace, including unpacked leaves."""
     pending = [stmt]
@@ -697,6 +714,25 @@ class GenerationLoweringMixin:
                 if getattr(self, "_module_del_target_names", None) is None:
                     self._module_del_target_names = set()
                 self._module_del_target_names.add(binding_name)
+
+        # A typing or abc import stores a name that a module-level statement
+        # also assigns only when the name has a run-time value (import
+        # lowering); any other such name is unbound until a statement
+        # assigns it, so a read checks it instead of loading null.
+        for stmt in self.ast_module.body:
+            for import_stmt in _iter_module_import_froms(stmt):
+                if not _import_from_binds_nothing_at_runtime(import_stmt):
+                    continue
+                import_module = _import_from_module_or_empty(import_stmt)
+                for attr_name, as_name in import_stmt.names:
+                    local_name = as_name or attr_name
+                    if (attr_name == "*" or not self._compile_time_import_name_is_assigned(local_name)
+                            or self._import_stores_compile_time_value(import_module + "." + attr_name, local_name)):
+                        continue
+                    self._ensure_module_global_name(local_name, DynType(name="dyn"))
+                    if getattr(self, "_module_del_target_names", None) is None:
+                        self._module_del_target_names = set()
+                    self._module_del_target_names.add(local_name)
 
         stmt_index = 0
         for stmt in self.ast_module.body:

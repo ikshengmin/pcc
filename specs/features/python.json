@@ -91,6 +91,11 @@
       "id": "datamodel.instance-subclass-checks",
       "title": "Customizing instance and subclass checks",
       "url": "https://docs.python.org/3.15/reference/datamodel.html#customizing-instance-and-subclass-checks"
+    },
+    {
+      "id": "executionmodel.resolution-of-names",
+      "title": "Resolution of names",
+      "url": "https://docs.python.org/3.15/reference/executionmodel.html#resolution-of-names"
     }
   ],
   "features": [
@@ -158,7 +163,7 @@
       "scope": "PCC-specific native runtime API, not Python language-standard coverage. The new wait entry shares registration, cancellation, deadline and root ownership with the existing eager probe entry. Source implementation is present; full-feature/native-pcc1 acceptance is unrecorded, and no performance gain is claimed by this row.",
       "implementation": {
         "status": "supported",
-        "source_revision": "sha256:4040b35d6690e2ffcf7b4fc10bd0908cab1396cee4c27f7551cc24cf4f2c9d13",
+        "source_revision": "sha256:6b115fed0fa54eb9804eb79afc8d864bb1cf10a6891a3123dd329abcb8794a54",
         "sources": [
           {
             "path": "pcc/virtual_thread.py",
@@ -186,7 +191,7 @@
           },
           {
             "path": "pcc/frontends/python/codegen/native_modules.py",
-            "sha256": "5ade9eee21a70462bbac21f70e7145a262b92b9c4e443a6bc7d32fdddd5e28e3"
+            "sha256": "c095867a7f731322141aabf186e403c03a64a3d9e814101a1d50beb095f254c8"
           },
           {
             "path": "pcc/frontends/python/pipeline_import_policy.py",
@@ -229,11 +234,11 @@
       "scope": "A class whose base is the builtin list or set, compiled natively: instances hold their own container in a reserved hidden slot, inherit every method and operator from the builtin's native namespace, are unhashable, and inherited operations return plain list and set objects; user methods override and reach the builtin through super(). Source implementation and host-pcc0 native program differentials against CPython are present; full-feature and native-pcc1 acceptance are unrecorded.",
       "implementation": {
         "status": "supported",
-        "source_revision": "sha256:eee4564f53e3199ddecd5b03416309b2f084070aeb5376d7aba806aefcb5a119",
+        "source_revision": "sha256:e3a888d737e334041f1bb0eb67e7ea65690cc3364f9a7a0c930854cd285315ab",
         "sources": [
           {
             "path": "pcc/frontends/python/codegen/class_gen.py",
-            "sha256": "d52d52c5f6393095efb9119d281e60a44b0c2af4ed6caac79ff4a01a22e84152"
+            "sha256": "f982594dd15fbc35d544af555eff88c38579fd3864d30f8bbfec021d3b7a6006"
           },
           {
             "path": "pcc/runtime/py/py_class.py",
@@ -290,11 +295,11 @@
       "scope": "A class statement evaluates its bases when it runs. A base given by a call, or by a name that a module-level assignment, loop, with or except target binds and no class statement declares, has no compile-time class: the class is built from the base values by the run-time layout constructor, its MRO, inherited methods and super() follow those values, and a class deriving from such a class (in the same module or through a module export) also takes the run-time layout. Static method resolution stops at such a class, so a run-time base ahead of a compiled one keeps its methods. These bases were dropped from the native class. A base value that is not a class raises a run-time TypeError ('bases must be types'); collections.namedtuple still returns a non-class value. Host-pcc0 IR obligations and native programs (one module and three modules) matched with CPython are present; native-pcc1 acceptance is unrecorded.",
       "implementation": {
         "status": "supported",
-        "source_revision": "sha256:8809954c0ef3cbd990ea0b706143747446362d4f50ec480e792e239011bf7d47",
+        "source_revision": "sha256:518d0965598cc38f1a1f197abdb53ecfcf7a26e64766a98c83b2e1642e9dcc50",
         "sources": [
           {
             "path": "pcc/frontends/python/codegen/class_gen.py",
-            "sha256": "d52d52c5f6393095efb9119d281e60a44b0c2af4ed6caac79ff4a01a22e84152"
+            "sha256": "f982594dd15fbc35d544af555eff88c38579fd3864d30f8bbfec021d3b7a6006"
           },
           {
             "path": "pcc/frontends/python/codegen/class_model_lowering.py",
@@ -310,7 +315,7 @@
           },
           {
             "path": "pcc/frontends/python/pipeline_exports.py",
-            "sha256": "c8b67d864e357e355d2b88c611acb67d4ddaea321816b3b7bcd041b49848fd22"
+            "sha256": "56c74171545fceae06afe1287ff3da2e0f93d18c4ea6099c30133e5ce226ae77"
           }
         ]
       },
@@ -347,11 +352,11 @@
       "scope": "A class that lists typing.Protocol (by name, module alias or Protocol[T]) among its bases is a protocol (PEP 544). A parameter, return, variable or container element annotated with it accepts any object with the members, also across modules through the class export's protocol flag, and its receivers dispatch on the object instead of calling the protocol's own body. A class deriving from a protocol without listing Protocol stays nominal and inherits the protocol's default methods. typing.Protocol and typing.Generic, bare or qualified, are the owned _typing module's classes and join the class's bases (python.typing.generic-runtime), and abc.ABC is the runtime's class (python.classes.abstract-base-classes); another class of a compile-time-only provider as a base is PCC-PY-OWNED-MODULE-BASE-UNIMPLEMENTED. isinstance against a runtime_checkable protocol is still nominal. Host-pcc0 IR obligations and native programs (one module and two modules) matched with CPython are present; native-pcc1 acceptance is unrecorded.",
       "implementation": {
         "status": "supported",
-        "source_revision": "sha256:8f13045b18cda7a9f78d64f9cf0e719fb2fd80742daf020e9c55789e116da903",
+        "source_revision": "sha256:eaa1a55f1364c0ae70d83d9f8b4eac357c49f97dc6e6a40307406b71dcb98452",
         "sources": [
           {
             "path": "pcc/frontends/python/codegen/class_gen.py",
-            "sha256": "d52d52c5f6393095efb9119d281e60a44b0c2af4ed6caac79ff4a01a22e84152"
+            "sha256": "f982594dd15fbc35d544af555eff88c38579fd3864d30f8bbfec021d3b7a6006"
           },
           {
             "path": "pcc/frontends/python/pipeline_context.py",
@@ -359,7 +364,7 @@
           },
           {
             "path": "pcc/frontends/python/pipeline_exports.py",
-            "sha256": "c8b67d864e357e355d2b88c611acb67d4ddaea321816b3b7bcd041b49848fd22"
+            "sha256": "56c74171545fceae06afe1287ff3da2e0f93d18c4ea6099c30133e5ce226ae77"
           },
           {
             "path": "pcc/frontends/python/type_infer.py",
@@ -384,11 +389,11 @@
       "scope": "Native dataclass synthesis honours eq=False (identity equality and hashing), repr=False, unsafe_hash=True, frozen with eq adding __hash__, eq without frozen setting __hash__ to None, and a class-body __hash__ kept as written. init=False fields are not covered by this row. Host-pcc0 native program differential against CPython is present; full-feature and native-pcc1 acceptance are unrecorded.",
       "implementation": {
         "status": "supported",
-        "source_revision": "sha256:b5bf0848a7d6ff57eb360827ae9452ef075f043d5493c1a445b25ca54de3bf3b",
+        "source_revision": "sha256:7c6b42821466b7b110611be9565ab0fb16033a508af0a3d7f7b12d7545e63658",
         "sources": [
           {
             "path": "pcc/frontends/python/codegen/class_gen.py",
-            "sha256": "d52d52c5f6393095efb9119d281e60a44b0c2af4ed6caac79ff4a01a22e84152"
+            "sha256": "f982594dd15fbc35d544af555eff88c38579fd3864d30f8bbfec021d3b7a6006"
           }
         ]
       },
@@ -445,10 +450,10 @@
         "library.abc",
         "compound.class-definitions"
       ],
-      "scope": "abc.ABC (from abc import ABC [as X], or abc.ABC through import abc [as m]) is a real class in the MRO and a value: isinstance, issubclass, identity, attributes and repr match CPython. A class whose metaclass keyword is abc.ABCMeta, or one of whose bases is ABCMeta-managed, gets __abstractmethods__ as ABCMeta.__new__ computes it at run time: its own namespace values marked abstract (functions, classmethod, staticmethod and property accessors decorated with abstractmethod, which sets __isabstractmethod__) and each base's abstract names that still resolve to an abstract value, also across modules and for three-argument type() over a managed base. object.__new__ (a class call or object.__new__(C)) refuses an abstract class with CPython's TypeError message; builtin str, tuple, exception and container subclasses are exempt as in CPython. Assigning or deleting __abstractmethods__ updates abstractness, and a class abc does not manage has no __abstractmethods__. Gaps: __abstractmethods__ is a set because pcc's frozenset is not a distinct type; type(C) of a managed class is type, and ABCMeta.register, __subclasshook__ and ABCMeta as a value are python.abc.abcmeta-values; abstractclassmethod, abstractstaticmethod and abstractproperty make their names abstract but compile as plain methods; abstractmethod on a module-level function does not set __isabstractmethod__. Host-pcc0 IR obligations and native programs (one module and three modules) matched with CPython are present; native-pcc1 acceptance is unrecorded.",
+      "scope": "abc.ABC (from abc import ABC [as X], or abc.ABC through import abc [as m]) is a real class in the MRO and a value: isinstance, issubclass, identity, attributes and repr match CPython. An import of ABC stores it in a module global that a module-level statement also assigns (a try/except ImportError fallback), so that name holds abc.ABC until a statement rebinds it. The metaclass keyword ABCMeta through such a name (try: from abc import ABCMeta / except ImportError: ABCMeta = type) still makes the class ABCMeta-managed. A class whose metaclass keyword is abc.ABCMeta, or one of whose bases is ABCMeta-managed, gets __abstractmethods__ as ABCMeta.__new__ computes it at run time: its own namespace values marked abstract (functions, classmethod, staticmethod and property accessors decorated with abstractmethod, which sets __isabstractmethod__) and each base's abstract names that still resolve to an abstract value, also across modules and for three-argument type() over a managed base. object.__new__ (a class call or object.__new__(C)) refuses an abstract class with CPython's TypeError message; builtin str, tuple, exception and container subclasses are exempt as in CPython. Assigning or deleting __abstractmethods__ updates abstractness, and a class abc does not manage has no __abstractmethods__. Gaps: __abstractmethods__ is a set because pcc's frozenset is not a distinct type; type(C) of a managed class is type, and ABCMeta.register, __subclasshook__ and ABCMeta as a value are python.abc.abcmeta-values; abstractclassmethod, abstractstaticmethod and abstractproperty make their names abstract but compile as plain methods; abstractmethod on a module-level function does not set __isabstractmethod__; the metaclass keyword ABCMeta through such a name follows abc also after a handler rebinds the name. Host-pcc0 IR obligations and native programs (one module and three modules) matched with CPython are present; native-pcc1 acceptance is unrecorded.",
       "implementation": {
         "status": "supported",
-        "source_revision": "sha256:ef562b7234ccf22f2832ccd1c0f5a99eb528161e06b73625857fc55d0711fb40",
+        "source_revision": "sha256:1c3dfe2399d564f634c6bcb5860035b90d9f358f37c957b707ec3e1f3c15592a",
         "sources": [
           {
             "path": "pcc/frontends/python/codegen/attr_load_lowering.py",
@@ -456,7 +461,7 @@
           },
           {
             "path": "pcc/frontends/python/codegen/class_gen.py",
-            "sha256": "d52d52c5f6393095efb9119d281e60a44b0c2af4ed6caac79ff4a01a22e84152"
+            "sha256": "f982594dd15fbc35d544af555eff88c38579fd3864d30f8bbfec021d3b7a6006"
           },
           {
             "path": "pcc/frontends/python/codegen/class_model_lowering.py",
@@ -472,7 +477,7 @@
           },
           {
             "path": "pcc/frontends/python/codegen/native_modules.py",
-            "sha256": "5ade9eee21a70462bbac21f70e7145a262b92b9c4e443a6bc7d32fdddd5e28e3"
+            "sha256": "c095867a7f731322141aabf186e403c03a64a3d9e814101a1d50beb095f254c8"
           },
           {
             "path": "pcc/frontends/python/codegen/runtime_abi.py",
@@ -481,12 +486,17 @@
           {
             "path": "pcc/runtime/py/py_class.py",
             "sha256": "f6f1e0ed62f56f67f498c6f66d7f5c6523e9ab8011f1807ac12c86cd5e528010"
+          },
+          {
+            "path": "pcc/frontends/python/codegen/import_lowering.py",
+            "sha256": "a71f24f3e861d38c175cac135d18ac539d665698ad7a58d5beaa043cd4a47c90"
           }
         ]
       },
       "acceptance": [],
       "tests": [
-        "tests/python/test_abc_abstract_classes.py"
+        "tests/python/test_abc_abstract_classes.py",
+        "tests/python/test_compile_time_import_assigned_names.py"
       ],
       "diagnostics": [],
       "evidence": []
@@ -497,10 +507,11 @@
       "chapter_ids": [
         "library.abc"
       ],
-      "scope": "abc is a compile-time-only import. ABCMeta is honoured as a class statement's metaclass keyword and abstractmethod with its deprecated variants as method decorators; reading any of them as a value (type(C) is ABCMeta, ABCMeta.register, a subclass of ABCMeta, abstractmethod(f)) has no run-time object and is rejected explicitly. No runtime support is claimed.",
+      "scope": "abc is a compile-time-only import. ABCMeta is honoured as a class statement's metaclass keyword and abstractmethod with its deprecated variants as method decorators; reading any of them as a value (type(C) is ABCMeta, ABCMeta.register, a subclass of ABCMeta, abstractmethod(f)) has no run-time object and is rejected explicitly. A name that an abc import binds and the module also assigns is a module global the import leaves unbound for ABCMeta and the decorators: a read before an assignment raises NameError instead of the compile-time rejection. No runtime support is claimed.",
       "status": "explicitly_unimplemented",
       "tests": [
-        "tests/python/test_abc_abstract_classes.py::test_abcmeta_value_is_rejected"
+        "tests/python/test_abc_abstract_classes.py::test_abcmeta_value_is_rejected",
+        "tests/python/test_compile_time_import_assigned_names.py"
       ],
       "diagnostics": [
         "PCC-PY-ABC-VALUE-UNIMPLEMENTED"
@@ -518,11 +529,11 @@
       "scope": "A class base X[...] whose X names a class (a class statement of this module, a compiled class imported by name or reached as a module attribute, a run-time value, or a builtin generic type such as list, tuple, set, dict or type) contributes X itself, as the __mro_entries__ of typing's generic alias and of types.GenericAlias do: the class inherits X's methods and fields, super() and X.__init__(self, ...) reach X, X is in __mro__ and __bases__ and isinstance holds, also across modules. Generic[...] contributes typing.Generic unless the bases name Protocol or a later base is a typing alias, and Protocol[...] contributes typing.Protocol (python.typing.generic-runtime); other typing aliases are python.classes.owned-module-bases. A class with a subscripted base records __orig_bases__. C.__bases__ is the class's bases tuple, (object,) for a class without bases, and a namespace entry named __bases__ does not shadow it. Unlowered shapes are python.classes.subscripted-bases-unlowered. Host-pcc0 IR obligations and native programs (one module and three modules) matched with CPython are present; native-pcc1 acceptance is unrecorded.",
       "implementation": {
         "status": "supported",
-        "source_revision": "sha256:c81d7751771d3bee7457e70cd89a09e8d30e794bd8c8ec8ff6495b75db53b66a",
+        "source_revision": "sha256:3d883a855b531667f85765294879da02e475cb338d8ebf6551de5fc52e425a97",
         "sources": [
           {
             "path": "pcc/frontends/python/codegen/class_gen.py",
-            "sha256": "d52d52c5f6393095efb9119d281e60a44b0c2af4ed6caac79ff4a01a22e84152"
+            "sha256": "f982594dd15fbc35d544af555eff88c38579fd3864d30f8bbfec021d3b7a6006"
           },
           {
             "path": "pcc/runtime/py/py_class.py",
@@ -566,11 +577,11 @@
       "scope": "A class statement whose bases include a class (of this or another compiled module, or a run-time base) calls super(cls, cls).__init_subclass__() after __set_name__ and before abc's class-creation step and the class decorators; three-argument type() does the same. An exception from the hook propagates from the class statement and the class stays intact. C[key] on a class whose metaclass has no __getitem__ calls C.__class_getitem__(key), inherited through the MRO; without one it raises TypeError \"type 'C' is not subscriptable\". Both methods are implicitly class methods. Gaps: class keyword arguments other than metaclass (passed to __init_subclass__) are rejected at compile time; a plain function that a three-argument type() namespace installs under either name binds to the class when called but stays a function in C.__dict__. Host-pcc0 IR obligations and a native program matched with CPython are present; native-pcc1 acceptance is unrecorded.",
       "implementation": {
         "status": "supported",
-        "source_revision": "sha256:b3c382ec888652b5f7f379f2e6e9d61437767621203381cf1f450c822862a75c",
+        "source_revision": "sha256:27b8cc43e51d5f7db4ab786c1e0aead350f6c918a05da630132b6968c1dc5ffb",
         "sources": [
           {
             "path": "pcc/frontends/python/codegen/class_gen.py",
-            "sha256": "d52d52c5f6393095efb9119d281e60a44b0c2af4ed6caac79ff4a01a22e84152"
+            "sha256": "f982594dd15fbc35d544af555eff88c38579fd3864d30f8bbfec021d3b7a6006"
           },
           {
             "path": "pcc/frontends/python/method_decorators.py",
@@ -612,10 +623,10 @@
         "datamodel.instance-subclass-checks",
         "compound.class-definitions"
       ],
-      "scope": "typing is resolved at compile time; Generic, Protocol and TypeVar, bare or through the typing module, have run-time values from the owned _typing module (pcc/stdlib/_typing.py), which the dependency scan includes for a source that uses them and the runtime imports on first use. T = TypeVar('T', ...) binds a TypeVar with CPython's name, bound, constraints, variance and default checks and repr. Generic[...] and Protocol[...] follow typing's __mro_entries__ as bases: Generic and Protocol are in __mro__, a class with a subscripted base records __orig_bases__, and typing's __init_subclass__ sets __parameters__ and raises CPython's errors (plain Generic, Generic[...] twice, type variables missing from Generic[...]). C[args] returns a cached alias with __origin__, __args__ and __parameters__, substitutes type variables (Pair[int, T][str]), applies TypeVar defaults, converts None and strings (ForwardRef), sets __orig_class__ on the instance an alias creates, and raises CPython's TypeError for a class without type parameters (IntBox[str]) and for a wrong count. isinstance and issubclass call __instancecheck__ and __subclasscheck__ of a classinfo that is an instance, so an alias refuses class checks. A run-time TypeVar is a module global that other modules import by name. A typing import binds nothing at run time, also when it names other forms (from typing import Callable, TypeVar) or sits in an if or try statement. Gaps: a TypeVar whose bound or constraints name another typing form (bound=Callable) stays compile-time: it binds no value, and a class over it keeps the compile-time handling (no Generic base, no __orig_bases__); typing forms other than Generic, Protocol and TypeVar (Callable, Optional, Any, List, ...) and the typing module object itself (import typing; typing.Optional) have no native run-time value; TypeVar.__module__ is 'typing' rather than the defining module; a name that a typing import binds and the module also assigns (a try/except ImportError fallback such as Protocol = None) is not bound by the import: module-level reads see only that assignment, and Protocol[...] or Generic[...] through it keeps the compile-time handling (no typing base), as for abc's names; ParamSpec, TypeVarTuple and Unpack, the | of an alias, runtime_checkable protocol checks and refusing to instantiate a protocol are not provided; __orig_bases__ is assigned first in the class body, so it is visible there and a body assignment of the name wins; a class subscripting another typing form (List[int]) as a base records no __orig_bases__. Host-pcc0 IR obligations and native programs (one module with combined typing imports, and two modules sharing a TypeVar) matched with CPython are present; native-pcc1 acceptance is unrecorded.",
+      "scope": "typing is resolved at compile time; Generic, Protocol and TypeVar, bare or through the typing module, have run-time values from the owned _typing module (pcc/stdlib/_typing.py), which the dependency scan includes for a source that uses them and the runtime imports on first use. T = TypeVar('T', ...) binds a TypeVar with CPython's name, bound, constraints, variance and default checks and repr. Generic[...] and Protocol[...] follow typing's __mro_entries__ as bases: Generic and Protocol are in __mro__, a class with a subscripted base records __orig_bases__, and typing's __init_subclass__ sets __parameters__ and raises CPython's errors (plain Generic, Generic[...] twice, type variables missing from Generic[...]). C[args] returns a cached alias with __origin__, __args__ and __parameters__, substitutes type variables (Pair[int, T][str]), applies TypeVar defaults, converts None and strings (ForwardRef), sets __orig_class__ on the instance an alias creates, and raises CPython's TypeError for a class without type parameters (IntBox[str]) and for a wrong count. isinstance and issubclass call __instancecheck__ and __subclasscheck__ of a classinfo that is an instance, so an alias refuses class checks. A run-time TypeVar is a module global that other modules import by name. A typing import of names the module does not otherwise assign binds nothing at run time, also when it names other forms (from typing import Callable, TypeVar) or sits in an if or try statement. A name that a typing import binds and a module-level statement also assigns (a try/except ImportError fallback such as Protocol = None) is a module global that the import stores Generic, Protocol or TypeVar in, so reads in the module and its functions load it, a handler that runs rebinds it, a bare base of it is a run-time base and Protocol[...] or Generic[...] through it follows the typing class. typing.TYPE_CHECKING imported into such a name stores False; another typing form imported into such a name stores nothing, so the global is unbound until a statement assigns it and a read before then raises NameError where CPython reads the form. Gaps: a TypeVar whose bound or constraints name another typing form (bound=Callable) stays compile-time: it binds no value, and a class over it keeps the compile-time handling (no Generic base, no __orig_bases__); typing forms other than Generic, Protocol and TypeVar (Callable, Optional, Any, List, ...) and the typing module object itself (import typing; typing.Optional) have no native run-time value; TypeVar.__module__ is 'typing' rather than the defining module; ParamSpec, TypeVarTuple and Unpack, the | of an alias, runtime_checkable protocol checks and refusing to instantiate a protocol are not provided; __orig_bases__ is assigned first in the class body, so it is visible there and a body assignment of the name wins; a class subscripting another typing form (List[int]) as a base records no __orig_bases__. Host-pcc0 IR obligations and native programs (one module with combined typing imports, and two modules sharing a TypeVar) matched with CPython are present; native-pcc1 acceptance is unrecorded.",
       "implementation": {
         "status": "supported",
-        "source_revision": "sha256:c8e78c974fe0df503251d35d561e6cf9f5debfc0eee46de64adf5379b9b92ff5",
+        "source_revision": "sha256:b5a6ef42cd8af71fe7b7a7a7d244d1420aa00619aaa1e2bb6f814a1ea2154af2",
         "sources": [
           {
             "path": "pcc/stdlib/_typing.py",
@@ -623,11 +634,11 @@
           },
           {
             "path": "pcc/frontends/python/codegen/class_gen.py",
-            "sha256": "d52d52c5f6393095efb9119d281e60a44b0c2af4ed6caac79ff4a01a22e84152"
+            "sha256": "f982594dd15fbc35d544af555eff88c38579fd3864d30f8bbfec021d3b7a6006"
           },
           {
             "path": "pcc/frontends/python/codegen/typing_lowering.py",
-            "sha256": "a39c887a7402570ce0f76b23670e62b3ac4e768b96f668fb1bf0896839c19775"
+            "sha256": "84e3174f88a60bcc48f31d2995497a75a1003caa57c0548bff62290196d6a2d5"
           },
           {
             "path": "pcc/frontends/python/codegen/name_lowering.py",
@@ -639,7 +650,7 @@
           },
           {
             "path": "pcc/frontends/python/codegen/assignment_statement_lowering.py",
-            "sha256": "5b4e7675d622ff6164f8f705ca4bc08a426a7d9610e583fe476ca583379474ed"
+            "sha256": "31624a196b10b7dad08839a5a0ac04e4cee97db9eeb7c06de43e1fd3806d3c7f"
           },
           {
             "path": "pcc/frontends/python/pipeline_import_scan.py",
@@ -655,7 +666,7 @@
           },
           {
             "path": "pcc/frontends/python/pipeline_exports.py",
-            "sha256": "c8b67d864e357e355d2b88c611acb67d4ddaea321816b3b7bcd041b49848fd22"
+            "sha256": "56c74171545fceae06afe1287ff3da2e0f93d18c4ea6099c30133e5ce226ae77"
           },
           {
             "path": "pcc/frontends/python/pipeline_context.py",
@@ -667,7 +678,7 @@
           },
           {
             "path": "pcc/frontends/python/codegen/generation_lowering.py",
-            "sha256": "7830c284ee02e4b0f8400235bccf2ddf3958689cb3702187a706663e5a616550"
+            "sha256": "9b560d2df7b9d25895d8a295161e92c79bf94b663e642b1ab7d30e63c5363b1a"
           },
           {
             "path": "pcc/frontends/python/codegen/module_global_lowering.py",
@@ -676,12 +687,58 @@
           {
             "path": "pcc/stdlib/types.py",
             "sha256": "3e849c81095eda911c7a9d410ae292116662b22906fdde7c4c197154b27cfd5b"
+          },
+          {
+            "path": "pcc/frontends/python/codegen/import_lowering.py",
+            "sha256": "a71f24f3e861d38c175cac135d18ac539d665698ad7a58d5beaa043cd4a47c90"
           }
         ]
       },
       "acceptance": [],
       "tests": [
-        "tests/python/test_typing_generic_runtime.py"
+        "tests/python/test_typing_generic_runtime.py",
+        "tests/python/test_compile_time_import_assigned_names.py"
+      ],
+      "diagnostics": [],
+      "evidence": []
+    },
+    {
+      "id": "python.names.builtin-value-aliases",
+      "title": "Names bound to builtin values",
+      "chapter_ids": [
+        "executionmodel.resolution-of-names"
+      ],
+      "scope": "A name holds the value of the binding that ran last (Language Reference 4.2.2). An assignment of a builtin value (X = int, ABC = object, binary_type = bytes) makes the name a compile-time alias of that builtin, which later reads use, only when the assignment is the name's only binding in its scope (pipeline_exports.scope_binding_counts: parameters, imports, class and function statements, assignments, augmented assignments, for, with and except targets, del, and a nested function's global or nonlocal statement). A name with another binding (the other branch of an if, an import with an except ImportError fallback, a loop target) is an ordinary variable that reads load. Gaps: an assignment expression (:=) is not counted as a binding; a name assigned once at module scope and rebound through globals() or another module's attribute assignment keeps its alias.",
+      "implementation": {
+        "status": "supported",
+        "source_revision": "sha256:7e28dfbeb93948c6ff727721e01b1a13d700c4ae3f57551bd8ea7b675f976e13",
+        "sources": [
+          {
+            "path": "pcc/frontends/python/codegen/assignment_statement_lowering.py",
+            "sha256": "31624a196b10b7dad08839a5a0ac04e4cee97db9eeb7c06de43e1fd3806d3c7f"
+          },
+          {
+            "path": "pcc/frontends/python/pipeline_exports.py",
+            "sha256": "56c74171545fceae06afe1287ff3da2e0f93d18c4ea6099c30133e5ce226ae77"
+          },
+          {
+            "path": "pcc/frontends/python/codegen/class_gen.py",
+            "sha256": "f982594dd15fbc35d544af555eff88c38579fd3864d30f8bbfec021d3b7a6006"
+          },
+          {
+            "path": "pcc/frontends/python/codegen/native_modules.py",
+            "sha256": "c095867a7f731322141aabf186e403c03a64a3d9e814101a1d50beb095f254c8"
+          },
+          {
+            "path": "pcc/frontends/python/codegen/name_lowering.py",
+            "sha256": "d4e14528f75dfc32e9a008ba30fda530cabd0643f3d9da556161321b3479333c"
+          }
+        ]
+      },
+      "acceptance": [],
+      "tests": [
+        "tests/python/test_builtin_value_alias_single_binding.py",
+        "tests/python/test_native_package_conditional_import.py"
       ],
       "diagnostics": [],
       "evidence": []
@@ -712,7 +769,7 @@
         "feature_id": "python.classes.builtin-container-bases",
         "source": {
           "path": "pcc/frontends/python/codegen/class_gen.py",
-          "sha256": "d52d52c5f6393095efb9119d281e60a44b0c2af4ed6caac79ff4a01a22e84152"
+          "sha256": "f982594dd15fbc35d544af555eff88c38579fd3864d30f8bbfec021d3b7a6006"
         }
       },
       {
@@ -720,7 +777,7 @@
         "feature_id": "python.classes.owned-module-bases",
         "source": {
           "path": "pcc/frontends/python/codegen/class_gen.py",
-          "sha256": "d52d52c5f6393095efb9119d281e60a44b0c2af4ed6caac79ff4a01a22e84152"
+          "sha256": "f982594dd15fbc35d544af555eff88c38579fd3864d30f8bbfec021d3b7a6006"
         }
       },
       {
@@ -736,7 +793,7 @@
         "feature_id": "python.classes.subscripted-bases-unlowered",
         "source": {
           "path": "pcc/frontends/python/codegen/class_gen.py",
-          "sha256": "d52d52c5f6393095efb9119d281e60a44b0c2af4ed6caac79ff4a01a22e84152"
+          "sha256": "f982594dd15fbc35d544af555eff88c38579fd3864d30f8bbfec021d3b7a6006"
         }
       }
     ],

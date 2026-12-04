@@ -2259,6 +2259,7 @@ class ClassLowering:
         # Module-scope names bound by value statements; see
         # _module_runtime_base_flags.
         self._module_value_names = None
+        self._module_binding_counts = None
         self._module_import_origins = None
         # pipeline_exports.typing_compile_time_names of the module body.
         self._typing_compile_time = None
@@ -2280,16 +2281,9 @@ class ClassLowering:
         hoisting). Leaving such a base out of the native class dropped every
         inherited attribute.
         """
-        from pcc.frontends.python.pipeline_exports import (
-            module_value_binding_names,
-            runtime_base_flags,
-        )
+        from pcc.frontends.python.pipeline_exports import runtime_base_flags
 
-        names = self._module_value_names
-        if names is None:
-            names = module_value_binding_names(self.parent.ast_module.body)
-            self._module_value_names = names
-        flags = runtime_base_flags(bases, names, self.classes)
+        flags = runtime_base_flags(bases, self.module_value_names(), self.classes)
         any_runtime = False
         merged = []
         for index, runtime in enumerate(flags):
@@ -2300,6 +2294,28 @@ class ClassLowering:
         if not any_runtime:
             return ()
         return tuple(merged)
+
+    def module_value_names(self) -> set:
+        """Module-scope names bound by statements that compute a value
+        (pipeline_exports.module_value_binding_names), computed once."""
+        from pcc.frontends.python.pipeline_exports import module_value_binding_names
+
+        names = self._module_value_names
+        if names is None:
+            names = module_value_binding_names(self.parent.ast_module.body)
+            self._module_value_names = names
+        return names
+
+    def module_binding_counts(self) -> dict:
+        """Per module-scope name, how many statements bind it
+        (pipeline_exports.scope_binding_counts), computed once."""
+        from pcc.frontends.python.pipeline_exports import scope_binding_counts
+
+        counts = self._module_binding_counts
+        if counts is None:
+            counts = scope_binding_counts(self.parent.ast_module.body)
+            self._module_binding_counts = counts
+        return counts
 
     def _reject_owned_module_bases(self, cd: ClassDef, runtime_bases) -> None:
         """Reject a base naming a compiler-owned module's value that has no class.
@@ -2460,19 +2476,17 @@ class ClassLowering:
         abc is a compile-time-only import: its provider module never runs,
         so these names have no run-time binding to read. ``ABC`` lowers to
         the runtime's abc.ABC class and ``metaclass=ABCMeta`` makes the class
-        ABCMeta-managed. A local, a class statement or a module-level value
-        binding of the same name is that binding instead.
+        ABCMeta-managed. A local or a class statement of the same name is
+        that binding instead. A module global that a statement also assigns
+        (``except ImportError: ABCMeta = type``) holds the imported value
+        until a statement rebinds it: the import stores abc.ABC there
+        (import lowering), and a class statement's metaclass keyword or a
+        class base naming it still follows abc; reads load the global.
         """
-        from pcc.frontends.python.pipeline_exports import module_value_binding_names
-
         origins = self._module_import_origins
         if origins is None:
             origins = _classgen_module_import_origins(self.parent.ast_module.body)
             self._module_import_origins = origins
-        names = self._module_value_names
-        if names is None:
-            names = module_value_binding_names(self.parent.ast_module.body)
-            self._module_value_names = names
         ident = ""
         exported = ""
         if _is_ast_node(expr, Name):
@@ -2487,7 +2501,11 @@ class ClassLowering:
                 exported = expr.name
         if exported not in ("ABC", "ABCMeta"):
             return ""
-        if ident in self.classes or ident in names or ident in self.parent.env:
+        if ident in self.classes or ident in self.parent.env:
+            return ""
+        if ident in self.module_value_names() and not _is_ast_node(expr, Name):
+            # The import binds only its own names, not a module alias that
+            # ``abc.ABC`` reads through.
             return ""
         return "abc." + exported
 
@@ -2498,35 +2516,32 @@ class ClassLowering:
         typing is a compile-time-only import: its provider module never
         runs. These names have run-time values in the owned _typing module
         (py_typing_attr). A local, a class statement or a module-level value
-        binding of the same name is that binding instead.
+        binding of the same name is that binding instead; the import stores
+        the value in such a module global (import lowering).
         """
-        from pcc.frontends.python.pipeline_exports import module_value_binding_names
+        ident, exported = self._typing_import_export(expr)
+        if exported not in ("Generic", "Protocol", "TypeVar"):
+            return ""
+        if ident in self.classes or ident in self.module_value_names() or ident in self.parent.env:
+            return ""
+        return "typing." + exported
 
+    def _typing_import_export(self, expr) -> tuple:
+        """(local name, typing export) when a Name or ``typing.X`` names a
+        typing export through a typing import, else ("", "")."""
         origins = self._module_import_origins
         if origins is None:
             origins = _classgen_module_import_origins(self.parent.ast_module.body)
             self._module_import_origins = origins
-        names = self._module_value_names
-        if names is None:
-            names = module_value_binding_names(self.parent.ast_module.body)
-            self._module_value_names = names
-        ident = ""
-        exported = ""
         if _is_ast_node(expr, Name):
             origin = origins.get(expr.ident)
             if origin is not None and origin[0] == "typing":
-                ident = expr.ident
-                exported = origin[1]
+                return expr.ident, origin[1]
         elif _is_ast_node(expr, Attr) and _is_ast_node(expr.obj, Name):
             origin = origins.get(expr.obj.ident)
             if origin is not None and origin[0] == "typing" and not origin[1]:
-                ident = expr.obj.ident
-                exported = expr.name
-        if exported not in ("Generic", "Protocol", "TypeVar"):
-            return ""
-        if ident in self.classes or ident in names or ident in self.parent.env:
-            return ""
-        return "typing." + exported
+                return expr.obj.ident, expr.name
+        return "", ""
 
     def _typing_compile_time_names(self) -> tuple:
         from pcc.frontends.python.pipeline_exports import typing_compile_time_names
@@ -2558,11 +2573,24 @@ class ClassLowering:
         return False
 
     def _typing_base_marker(self, expr) -> str:
-        """The typing class a base expression names: Generic or Protocol."""
-        marker = self._typing_marker(expr)
-        if marker == "typing.Generic" or marker == "typing.Protocol":
-            return marker
-        return ""
+        """The typing class a base expression names: Generic or Protocol.
+
+        A module global that a statement also assigns (``except
+        ImportError: Protocol = None``) holds the class its import stored
+        until a statement rebinds it. As a bare base it is a run-time base
+        that reads the global; the class structure (Protocol[T] as a base,
+        __orig_bases__, subscription) follows the typing class.
+        """
+        ident, exported = self._typing_import_export(expr)
+        if exported != "Generic" and exported != "Protocol":
+            return ""
+        if ident in self.classes or ident in self.parent.env:
+            return ""
+        if ident in self.module_value_names() and not _is_ast_node(expr, Name):
+            # The import stores only a name it binds itself, not a module
+            # alias that ``typing.Generic`` reads through.
+            return ""
+        return "typing." + exported
 
     def _subscript_is_typing_alias(self, target) -> bool:
         """Whether ``target[...]`` makes a typing alias (typing._GenericAlias)

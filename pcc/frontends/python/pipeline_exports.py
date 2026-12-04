@@ -259,6 +259,104 @@ def _collect_value_binding_names(body, out: set) -> None:
             _collect_value_binding_names(_py_ast_field_value(stmt, "finally_body", ()), out)
 
 
+def scope_binding_counts(body, params=(), module_scope=True) -> dict:
+    """How many statements of a scope bind each name.
+
+    A compile-time alias of one binding's value is sound only for a name
+    that nothing else binds: another branch, an import or an exception
+    handler's fallback can leave a different value for a later read.
+    Counted: the scope's parameters, imports, class and function statements,
+    assignments with a value, augmented assignments, ``for``, ``with`` and
+    ``except`` targets and ``del``, in nested blocks but not in nested
+    function or class bodies; each ``global`` (at module scope) or
+    ``nonlocal`` (in a function) statement of a nested function counts once
+    for its names.
+    """
+    counts: dict = {}
+    for param in params:
+        counts[param] = counts.get(param, 0) + 1
+    _count_scope_bindings(body, counts, module_scope)
+    return counts
+
+
+def _count_scope_bindings(body, counts: dict, module_scope: bool) -> None:
+    from pcc.frontends.python.py_ast import (
+        Assign as _Assign,
+        AugAssign as _AugAssign,
+        ClassDef as _ClassDef,
+        Delete as _Delete,
+        For as _For,
+        FuncDef as _FuncDef,
+        If as _If,
+        Import as _Import,
+        ImportFrom as _ImportFrom,
+        Try as _Try,
+        While as _While,
+        With as _With,
+    )
+    for stmt in body:
+        names: set = set()
+        if _closed_world_is_node(stmt, _Assign):
+            if _py_ast_field_value(stmt, "has_value", True):
+                for target in _py_ast_field_value(stmt, "targets", ()):
+                    _value_binding_target_names(target, names)
+        elif _closed_world_is_node(stmt, _AugAssign):
+            _value_binding_target_names(_py_ast_field_value(stmt, "target", None), names)
+        elif _closed_world_is_node(stmt, _Delete):
+            for target in _py_ast_field_value(stmt, "targets", ()):
+                _value_binding_target_names(target, names)
+        elif _closed_world_is_node(stmt, _For):
+            _value_binding_target_names(_py_ast_field_value(stmt, "target", None), names)
+            _count_scope_bindings(_py_ast_field_value(stmt, "body", ()), counts, module_scope)
+            _count_scope_bindings(_py_ast_field_value(stmt, "else_body", ()), counts, module_scope)
+        elif _closed_world_is_node(stmt, (_If, _While)):
+            _count_scope_bindings(_py_ast_field_value(stmt, "body", ()), counts, module_scope)
+            _count_scope_bindings(_py_ast_field_value(stmt, "else_body", ()), counts, module_scope)
+        elif _closed_world_is_node(stmt, _With):
+            for item in _py_ast_field_value(stmt, "items", ()):
+                if item[1] is not None:
+                    _value_binding_target_names(item[1], names)
+            _count_scope_bindings(_py_ast_field_value(stmt, "body", ()), counts, module_scope)
+        elif _closed_world_is_node(stmt, _Try):
+            _count_scope_bindings(_py_ast_field_value(stmt, "body", ()), counts, module_scope)
+            for handler in _py_ast_field_value(stmt, "handlers", ()):
+                handler_name = _py_ast_field_value(handler, "name", None)
+                if handler_name:
+                    counts[handler_name] = counts.get(handler_name, 0) + 1
+                _count_scope_bindings(_py_ast_field_value(handler, "body", ()), counts, module_scope)
+            _count_scope_bindings(_py_ast_field_value(stmt, "else_body", ()), counts, module_scope)
+            _count_scope_bindings(_py_ast_field_value(stmt, "finally_body", ()), counts, module_scope)
+        elif _closed_world_is_node(stmt, _ImportFrom):
+            for imported, alias in _py_ast_field_value(stmt, "names", ()):
+                if imported != "*":
+                    names.add(alias or imported)
+        elif _closed_world_is_node(stmt, _Import):
+            for imported, alias in _py_ast_field_value(stmt, "names", ()):
+                names.add(alias or imported.split(".")[0])
+        elif _closed_world_is_node(stmt, (_FuncDef, _ClassDef)):
+            names.add(_py_ast_field_value(stmt, "name", ""))
+            _count_nested_declarations(_py_ast_field_value(stmt, "body", ()), counts, module_scope)
+        for name in names:
+            counts[name] = counts.get(name, 0) + 1
+
+
+def _count_nested_declarations(body, counts: dict, module_scope: bool) -> None:
+    """Count the ``global`` (module scope) or ``nonlocal`` statements of
+    nested functions and classes: each can rebind the enclosing name."""
+    from pcc.frontends.python.py_ast import Global as _Global, Nonlocal as _Nonlocal
+
+    declaration = _Global if module_scope else _Nonlocal
+    for stmt in body:
+        if _closed_world_is_node(stmt, declaration):
+            for name in _py_ast_field_value(stmt, "names", ()):
+                counts[name] = counts.get(name, 0) + 1
+            continue
+        for field in ("body", "else_body", "finally_body"):
+            _count_nested_declarations(_py_ast_field_value(stmt, field, ()), counts, module_scope)
+        for handler in _py_ast_field_value(stmt, "handlers", ()):
+            _count_nested_declarations(_py_ast_field_value(handler, "body", ()), counts, module_scope)
+
+
 def module_value_binding_names(body) -> set:
     """Module-scope names bound by statements that compute a value.
 

@@ -34,9 +34,6 @@ _TYPING_METADATA_ALIAS_VALUES = frozenset(
 )
 
 
-_TYPING_RUNTIME_VALUES = frozenset(("typing.Generic", "typing.Protocol", "typing.TypeVar"))
-
-
 class TypingProtocolMixin:
     def _emit_typing_runtime_value(self, qualified, expr):
         """typing.Generic, typing.Protocol or typing.TypeVar as a value: the

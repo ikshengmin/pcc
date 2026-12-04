@@ -283,7 +283,29 @@ class NativeModuleAliasMixin:
         local_name: str,
         value_kind: str,
     ) -> None:
+        if self._import_stores_compile_time_value(value_kind, local_name):
+            # A module global the import writes, which a later statement
+            # may rebind; reads load it instead of the aliased value.
+            return
         self._native_builtin_value_aliases[local_name] = value_kind
+
+    def _import_stores_compile_time_value(self, qualified: str, local_name: str) -> bool:
+        """Whether a typing or abc import stores ``qualified`` in ``local_name``.
+
+        typing's Generic, Protocol, TypeVar and TYPE_CHECKING and abc.ABC
+        have run-time values. When a module-level statement also binds the
+        name, it is a module global rather than a compile-time alias of the
+        value.
+        """
+        if qualified not in ("typing.Generic", "typing.Protocol", "typing.TypeVar", "typing.TYPE_CHECKING",
+                             "abc.ABC"):
+            return False
+        return self._compile_time_import_name_is_assigned(local_name)
+
+    def _compile_time_import_name_is_assigned(self, local_name: str) -> bool:
+        """Whether a module-level statement other than the typing or abc
+        import binds ``local_name`` with a computed value."""
+        return hasattr(self, "class_lowering") and local_name in self.class_lowering.module_value_names()
 
     def _clear_native_builtin_value_alias(self, local_name: str) -> None:
         aliases = self._native_builtin_value_aliases
