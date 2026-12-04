@@ -54,6 +54,9 @@ event_create / event_release / event_value(event, value_out)
 event_wait(event, value, timeout_ms)                event_signal(event, value)
 dispatch_async(pipeline, bindings, binding_count, grid, threads,
                fence, command_out)                  command_finish(command)
+queue_create(queue_out) / queue_release(queue)
+dispatch_async_queue(queue, pipeline, bindings, binding_count, grid,
+                     threads, fence, command_out)
 retire_init(retire, retire_bytes)
 release_after(retire, kind, handle, extent, event, value)
 retire(retire, released_out)                        never blocks
@@ -101,10 +104,12 @@ an object or a page range with the event value that protects it, `retire`
 releases the ready entries in insertion order without blocking, and
 `retire_wait` drains with an in-band timeout. `buffer_wrap` makes a no-copy
 shared buffer over page-aligned caller pages; the record releases the buffer
-before it unmaps the pages. Still missing at L0 and required by the layers
-above: more than one queue per context (the ordering gate opens two contexts
-on the same device instead), device identity fields (family, memory limits)
-for the fit decision, and a wait that the collectors see as blocked.
+before it unmaps the pages. A context has one default queue and can create
+more on its device (`queue_create`, `dispatch_async_queue`); commands on one
+queue run in commit order and shared events order work across queues. Still
+missing at L0 and required by the layers above: device identity fields
+(family, memory limits) for the fit decision, and a wait that the collectors
+see as blocked.
 
 ### L1 kernels
 
@@ -284,7 +289,7 @@ higher.
 | M1a | Public `@gpu.kernel` / `gpu.launch` through the owned device | `tests/gpu_hardware/test_gpu_kernel_launch.py`: five executed gates, CPU/binary32 references and observed GC0–4 identities; embedded-source binaries run without inspection sidecars. Host-pcc0/self, local Darwin arm64, 2026-11-12. No external host compiler with a verified prebuilt runtime. Not pcc1 or asynchronous lifetime evidence. |
 | M2 | pcc1-native and five-GC handle lifetime on the owned device | The workload from a pcc1-built program plus resource-handle lifetime checks under observed GC0–4; merely selecting a collector or running synchronous copies is insufficient. |
 | M3 | Harness local route to an external engine (S1) | One prompt and one tool call through the pcc1-built Harness against a running local server; stopped engine gives `model-unavailable`; no cloud request is made. |
-| M4 | Asynchronous fence, no-copy weights, foreign kernel assets (S4) | A fence-ordered release test; one foreign kernel equal to its CPU oracle. Prototype 2026-11-18 (`515280210`, host-pcc0): shared-event fences execute in `tests/gpu_hardware/test_metal_device_runtime.py`, including GPU-side ordering across two queues and an in-band host timeout. 2026-12-04 (host-pcc0, local Apple silicon): a fence-ordered release test executes there — with the GPU held by a host-signaled event, a retire record releases nothing and its bounded drain times out; after the signal it releases a no-copy buffer and unmaps its pages, and the readback equals the CPU oracle; a mutant that ignores the fence fails. File-backed weights, foreign kernels, more than one queue per context and collector-visible waits remain open ([#21](https://github.com/ikshengmin/pcc/issues/21)), so M4 is not done. |
+| M4 | Asynchronous fence, no-copy weights, foreign kernel assets (S4) | A fence-ordered release test; one foreign kernel equal to its CPU oracle. Prototype 2026-11-18 (`515280210`, host-pcc0): shared-event fences execute in `tests/gpu_hardware/test_metal_device_runtime.py`, including GPU-side ordering across two queues and an in-band host timeout. 2026-12-04 (host-pcc0, local Apple silicon): a fence-ordered release test executes there — with the GPU held by a host-signaled event, a retire record releases nothing and its bounded drain times out; after the signal it releases a no-copy buffer and unmaps its pages, and the readback equals the CPU oracle; a mutant that ignores the fence fails. The cross-queue ordering gate also runs on two queues of one context; a mutant that commits to the default queue times out. File-backed weights, foreign kernels and collector-visible waits remain open ([#21](https://github.com/ikshengmin/pcc/issues/21)), so M4 is not done. |
 | M5 | One small model in an engine process (topology C) | Token-exact against a CPU oracle; Harness uses it through the M3 client unchanged. |
 | M6 | A Strata-class model family (S3, S5) | Separate plan. |
 

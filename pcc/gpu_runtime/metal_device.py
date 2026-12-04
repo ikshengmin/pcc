@@ -41,9 +41,22 @@ Objective-C completion blocks:
   event_value(context, event, value_out) -> status
   event_wait(context, event, value, timeout_ms) -> status
   event_signal(context, event, value) -> status
+  queue_create(context, queue_out) -> status
+  queue_release(context, queue) -> status
   dispatch_async(context, pipeline, bindings, binding_count,
                  grid, threads, fence, command_out) -> status
+  dispatch_async_queue(context, queue, pipeline, bindings, binding_count,
+                       grid, threads, fence, command_out) -> status
   command_finish(context, command) -> status
+
+A context has one default queue; ``dispatch_async`` commits to it. A caller
+that needs independent streams of work creates more queues on the same device
+with ``queue_create``, commits to one with ``dispatch_async_queue`` and releases
+it with ``queue_release``. Command buffers on one queue execute in commit order,
+so work that must not wait behind another command goes to another queue, and
+shared events order work across queues. ``dispatch_async_queue`` refuses a
+queue of another device and ``queue_release`` refuses the default queue, both
+in band.
 
 ``fence`` is one ``FENCE_BYTES`` record. Before its dispatch the command buffer
 waits on the GPU until the wait event reaches the wait value (no wait when the
@@ -1006,6 +1019,40 @@ def pcc_metal_device_event_signal(context, event, value: i64) -> i64:
     return STATUS_OK
 
 
+@c_abi_export("pcc_metal_device_queue_create")
+def pcc_metal_device_queue_create(context, queue_out) -> i64:
+    """A further command queue on the context's device, owned by the caller."""
+    if ptr_is_null(context) or ptr_is_null(queue_out):
+        return STATUS_BAD_ARGUMENT
+    store_ptr(queue_out, 0, null())
+    queue = _send(
+        context, load_ptr(context, CONTEXT_DEVICE), cstr("newCommandQueue")
+    )
+    if ptr_is_null(queue):
+        return STATUS_QUEUE_UNAVAILABLE
+    store_ptr(queue_out, 0, queue)
+    return STATUS_OK
+
+
+@c_abi_export("pcc_metal_device_own_queue")
+def _own_queue(context, queue) -> i64:
+    """1 when ``queue`` is the context's default queue."""
+    if ptr_to_int(queue) == ptr_to_int(load_ptr(context, CONTEXT_QUEUE)):
+        return 1
+    return 0
+
+
+@c_abi_export("pcc_metal_device_queue_release")
+def pcc_metal_device_queue_release(context, queue) -> i64:
+    """Release a queue from queue_create; close() releases the default one."""
+    if ptr_is_null(context) or ptr_is_null(queue):
+        return STATUS_BAD_ARGUMENT
+    if _own_queue(context, queue) == 1:
+        return STATUS_BAD_ARGUMENT
+    _send_void(context, queue, cstr("release"))
+    return STATUS_OK
+
+
 @c_abi_export("pcc_metal_device_dispatch_async")
 def pcc_metal_device_dispatch_async(
     context,
@@ -1017,10 +1064,32 @@ def pcc_metal_device_dispatch_async(
     fence,
     command_out,
 ) -> i64:
+    """dispatch_async_queue on the context's default queue."""
+    queue = null()
+    if not ptr_is_null(context):
+        queue = load_ptr(context, CONTEXT_QUEUE)
+    return pcc_metal_device_dispatch_async_queue(
+        context, queue, pipeline, bindings, binding_count, grid, threads,
+        fence, command_out,
+    )
+
+
+@c_abi_export("pcc_metal_device_dispatch_async_queue")
+def pcc_metal_device_dispatch_async_queue(
+    context,
+    queue,
+    pipeline,
+    bindings,
+    binding_count: i64,
+    grid,
+    threads,
+    fence,
+    command_out,
+) -> i64:
     if ptr_is_null(command_out):
         return STATUS_BAD_ARGUMENT
     store_ptr(command_out, 0, null())
-    if ptr_is_null(fence):
+    if ptr_is_null(fence) or ptr_is_null(context) or ptr_is_null(queue):
         return STATUS_BAD_ARGUMENT
     wait_event = load_ptr(fence, FENCE_WAIT_EVENT)
     wait_value: i64 = load_i64(fence, FENCE_WAIT_VALUE)
@@ -1036,10 +1105,14 @@ def pcc_metal_device_dispatch_async(
     if checked != STATUS_OK:
         return checked
     pool = _pool_push(context)
+    if _own_queue(context, queue) == 0:
+        owner = _send(context, queue, cstr("device"))
+        if ptr_to_int(owner) != ptr_to_int(load_ptr(context, CONTEXT_DEVICE)):
+            _pool_pop(context, pool)
+            return STATUS_BAD_ARGUMENT
     # Unretained: the fence, not the command buffer, owns binding lifetimes.
     command_buffer = _send(
-        context, load_ptr(context, CONTEXT_QUEUE),
-        cstr("commandBufferWithUnretainedReferences"),
+        context, queue, cstr("commandBufferWithUnretainedReferences"),
     )
     if ptr_is_null(command_buffer):
         _pool_pop(context, pool)

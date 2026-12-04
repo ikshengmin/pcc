@@ -76,7 +76,7 @@ REPORT_EXTRA_A = 10
 REPORT_EXTRA_B = 11
 
 # A second report the shared-event gates emit right after the first one.
-EVENT_REPORT_WORDS = 16
+EVENT_REPORT_WORDS = 18
 EVENT_REPORT_BYTES = EVENT_REPORT_WORDS * 8
 EVENT_CREATE = 0
 EVENT_INITIAL = 1
@@ -93,6 +93,9 @@ EVENT_SECOND_FINISH = 11
 EVENT_EARLY_WAIT = 12
 EVENT_EARLY_VALUE = 13
 EVENT_COMMAND_CLEARED = 14
+EVENT_DISTINCT_QUEUE = 15
+EVENT_DEFAULT_RELEASE = 16
+EVENT_NULL_QUEUE = 17
 
 # A third report the retire gate emits after the first one.
 RETIRE_REPORT_WORDS = 24
@@ -193,6 +196,12 @@ _RUNTIME_CALLS = (
     ),
     ("command_finish", "command_finish", "i64", ("ptr", "ptr")),
     ("event_signal", "event_signal", "i64", ("ptr", "ptr", "i64")),
+    ("queue_create", "queue_create", "i64", ("ptr", "ptr")),
+    ("queue_release", "queue_release", "i64", ("ptr", "ptr")),
+    (
+        "dispatch_async_queue", "dispatch_async_queue", "i64",
+        ("ptr", "ptr", "ptr", "ptr", "i64", "ptr", "ptr", "ptr", "ptr"),
+    ),
     ("retire_init", "retire_init", "i64", ("ptr", "i64")),
     (
         "release_after", "release_after", "i64",
@@ -393,6 +402,9 @@ def _substitutions() -> dict[str, str]:
         "E_EARLY_WAIT": EVENT_EARLY_WAIT * 8,
         "E_EARLY_VALUE": EVENT_EARLY_VALUE * 8,
         "E_COMMAND_CLEARED": EVENT_COMMAND_CLEARED * 8,
+        "E_DISTINCT_QUEUE": EVENT_DISTINCT_QUEUE * 8,
+        "E_DEFAULT_RELEASE": EVENT_DEFAULT_RELEASE * 8,
+        "E_NULL_QUEUE": EVENT_NULL_QUEUE * 8,
         "RETIRE_REPORT_WORDS": RETIRE_REPORT_WORDS,
         "RETIRE_REPORT_BYTES": RETIRE_REPORT_BYTES,
         "RETIRE_HEADER_BYTES": abi.RETIRE_HEADER_BYTES,
@@ -406,6 +418,7 @@ def _substitutions() -> dict[str, str]:
         "FENCE_SIGNAL_EVENT": abi.FENCE_SIGNAL_EVENT,
         "FENCE_SIGNAL_VALUE": abi.FENCE_SIGNAL_VALUE,
         "CONTEXT_DEVICE": abi.CONTEXT_DEVICE,
+        "CONTEXT_QUEUE": abi.CONTEXT_QUEUE,
         "LIMITS_BYTES": abi.LIMITS_BYTES,
         "LIMIT_MAX_THREADS": abi.LIMIT_MAX_THREADS,
         "LIMIT_EXECUTION_WIDTH": abi.LIMIT_EXECUTION_WIDTH,
@@ -594,6 +607,7 @@ def test_runtime_object_binds_only_libsystem_symbols(tmp_path):
         "pipeline_limits", "pipeline_release", "dispatch_sync",
         "event_create", "event_release", "event_value", "event_wait",
         "event_signal", "dispatch_async", "command_finish",
+        "queue_create", "queue_release", "dispatch_async_queue",
         "buffer_wrap", "retire_init", "release_after", "retire", "retire_wait",
         "packet_result_bytes", "launch_packet", "packet_main",
     ):
@@ -910,15 +924,9 @@ def test_async_dispatch_signals_shared_event_and_matches_cpu_oracle(tmp_path):
     assert struct.unpack("<%dI" % count, payload) == oracle
 
 
-@_needs_arm64_darwin
-def test_shared_event_orders_two_queues_on_the_gpu(tmp_path):
-    # The consumer is committed first, on a second context's queue, and waits
-    # on the GPU for value 1. Until the producer is committed the host wait
-    # for value 2 must time out in band with the event still at 0. The
-    # consumer reads the producer's output, so a missing GPU-side wait would
-    # read zeros and give src + 7 = 7.
-    count = 777
-    body = PIPELINE_STEP + BUFFER_STEP + EVENT_STEP + '''
+# The consumer's queue comes from a second context on the same device, or from
+# queue_create on the one context.
+SECOND_CONTEXT_SETUP = '''
     second_slot = stack_alloc(8)
     status = device_open(second_slot)
     store_i64(report, @R_EXTRA_A@, status)
@@ -931,6 +939,59 @@ def test_shared_event_orders_two_queues_on_the_gpu(tmp_path):
     store_i64(events, @E_SAME_DEVICE@, same)
     if same == 0:
 @EVENT_BAIL@
+'''
+
+SECOND_QUEUE_SETUP = '''
+    queue_slot = stack_alloc(8)
+    status = queue_create(context, queue_slot)
+    store_i64(report, @R_EXTRA_A@, status)
+    if status != 0:
+@EVENT_BAIL@
+    queue = load_ptr(queue_slot, 0)
+    second = context
+    distinct: i64 = 0
+    if load_i64(context, @CONTEXT_QUEUE@) != load_i64(queue_slot, 0):
+        distinct = 1
+    store_i64(events, @E_DISTINCT_QUEUE@, distinct)
+    store_i64(events, @E_DEFAULT_RELEASE@, queue_release(
+        context, load_ptr(context, @CONTEXT_QUEUE@),
+    ))
+'''
+
+SECOND_CONTEXT_DISPATCH = '''
+    store_i64(events, @E_DISPATCH@, dispatch_async(
+        second, consumer, later, 3, grid, threads, fence, command_slot,
+    ))
+'''
+
+SECOND_QUEUE_DISPATCH = '''
+    store_i64(events, @E_NULL_QUEUE@, dispatch_async_queue(
+        context, null(), consumer, later, 3, grid, threads, fence, command_slot,
+    ))
+    store_i64(events, @E_DISPATCH@, dispatch_async_queue(
+        context, queue, consumer, later, 3, grid, threads, fence, command_slot,
+    ))
+'''
+
+
+@_needs_arm64_darwin
+@pytest.mark.parametrize("route", ["second-context", "second-queue"])
+def test_shared_event_orders_two_queues_on_the_gpu(tmp_path, route):
+    # The consumer is committed first, on a second queue, and waits on the GPU
+    # for value 1. Until the producer is committed to the default queue the
+    # host wait for value 2 must time out in band with the event still at 0.
+    # The consumer reads the producer's output, so a missing GPU-side wait
+    # would read zeros and give src + 7 = 7. Command buffers on one queue run
+    # in commit order, so a consumer that landed on the producer's queue would
+    # hold the producer back and the wait for value 2 would time out.
+    count = 777
+    if route == "second-context":
+        setup, dispatch = SECOND_CONTEXT_SETUP, SECOND_CONTEXT_DISPATCH
+        teardown = "    device_close(second)\n"
+    else:
+        setup, dispatch = SECOND_QUEUE_SETUP, SECOND_QUEUE_DISPATCH
+        teardown = "    queue_release(context, queue)\n"
+    body = PIPELINE_STEP + BUFFER_STEP + EVENT_STEP + setup + '''
     consumer_slot = stack_alloc(8)
     store_i64(report, @R_EXTRA_B@, pipeline_create(
         second, cstr(@SOURCE@), cstr("pcc_add7"), consumer_slot,
@@ -966,9 +1027,7 @@ def test_shared_event_orders_two_queues_on_the_gpu(tmp_path):
     store_i64(fence, @FENCE_WAIT_VALUE@, 1)
     store_ptr(fence, @FENCE_SIGNAL_EVENT@, event)
     store_i64(fence, @FENCE_SIGNAL_VALUE@, 2)
-    store_i64(events, @E_DISPATCH@, dispatch_async(
-        second, consumer, later, 3, grid, threads, fence, command_slot,
-    ))
+''' + dispatch + '''
     store_i64(events, @E_EARLY_WAIT@, event_wait(context, event, 2, 50))
     event_value(context, event, value_slot)
     store_i64(events, @E_EARLY_VALUE@, load_i64(value_slot, 0))
@@ -998,8 +1057,7 @@ def test_shared_event_orders_two_queues_on_the_gpu(tmp_path):
     buffer_release(context, source_buffer)
     pipeline_release(second, consumer)
     pipeline_release(context, pipeline)
-    device_close(second)
-    device_close(context)
+''' + teardown + '''    device_close(context)
     return 0
 '''
     stdout = _run_driver(
@@ -1013,7 +1071,14 @@ def test_shared_event_orders_two_queues_on_the_gpu(tmp_path):
     assert report[REPORT_PIPELINE] == abi.STATUS_OK
     assert events[EVENT_CREATE] == abi.STATUS_OK
     assert report[REPORT_EXTRA_A] == abi.STATUS_OK
-    assert events[EVENT_SAME_DEVICE] == 1
+    if route == "second-context":
+        assert events[EVENT_SAME_DEVICE] == 1
+    else:
+        assert events[EVENT_DISTINCT_QUEUE] == 1
+        # The default queue belongs to the context; the producer below runs on
+        # it after this refusal.
+        assert events[EVENT_DEFAULT_RELEASE] == abi.STATUS_BAD_ARGUMENT
+        assert events[EVENT_NULL_QUEUE] == abi.STATUS_BAD_ARGUMENT
     assert report[REPORT_EXTRA_B] == abi.STATUS_OK
     assert report[REPORT_NAME_LENGTH] == abi.STATUS_OK
     assert events[EVENT_DISPATCH] == abi.STATUS_OK
