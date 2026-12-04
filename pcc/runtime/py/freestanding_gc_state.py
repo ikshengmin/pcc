@@ -227,9 +227,13 @@ define_global_i32("pcc_gc_leases_inert", 0)
 # Configuration runs before the first managed allocation publishes a header.
 define_global_i32("pcc_gc_backend4_no_refcounts", 0)
 define_global_i32("pcc_gc_config_initialized", 0)
-# Conservative before configuration; moving work publishers enable before
-# exposing an edge/set entry and refresh after retirement under the graph lock.
-define_global_i32("pcc_gc_read_barrier_enabled", 1)
+# The one collector never moves an object, so no slot can name a forwarded
+# address and no read needs a barrier: the word is 0 for the whole process.
+# The AArch64 load short path and the dict, tuple and instance field readers
+# take their plain loads on 0. Nothing stores it since the moving collectors
+# and their refresh were removed; an initial 1 sent every compiled object
+# load through a pcc_gc_load_ptr call.
+define_global_i32("pcc_gc_read_barrier_enabled", 0)
 define_global_i32("pcc_gc_backend0_frame_roots_enabled", 0)
 # 1 while compiled frames register nothing: the configuration is parsed,
 # backend 0 is selected and its frame roots are off. Republished wherever
