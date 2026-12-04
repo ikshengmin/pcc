@@ -7,7 +7,8 @@ device runtime into a threaded program and proves that a collection does not
 wait for a thread blocked on the device once the context's wait hooks are the
 runtime's blocking enter/leave. Another compiles a kernel program that imports
 the standard library and a local module (a multi-module compile) and launches
-from a worker thread while the main thread collects.
+from a worker thread while the main thread collects. The loop gate runs for,
+while, break and continue against the same kernel executed as Python.
 
 Contract: pcc/gpu.py and docs/design/pcc-local-model-architecture.md, L0/L1.
 MSL semantics: Metal Shading Language specification, kernel functions and
@@ -142,6 +143,116 @@ def test_cli_kernel_executes_saxpy_and_writes_back(tmp_path, pcc_runtime_archive
     artifacts.rename(tmp_path / "hidden-build-artifacts")
     _assert_all_collectors(
         binary, env, (struct.pack(f"<{count}f", *expected) + canary).hex(),
+    )
+
+
+LOOP_KERNEL = """\
+@gpu.kernel
+def loops(m: gpu.ptr_f32, out: gpu.ptr_f32, rows: gpu.u32, cols: gpu.i32):
+    r = gpu.thread_id_x()
+    if r < rows:
+        acc = 0.0
+        for k in range(cols):
+            value = m[r * cols + k]
+            if value < 0.0:
+                continue
+            acc = acc + value
+        first = 0
+        while first < cols:
+            if m[r * cols + first] > 6.0:
+                break
+            first = first + 1
+        back = 0.0
+        for t in range(cols - 1, -1, -2):
+            back = back * 2.0 + m[r * cols + t]
+        limit = cols
+        count = 0
+        for q in range(limit):
+            limit = limit - 1
+            count = count + 1
+        wide = 0
+        for w in range(2147483640, 2147483647, 4):
+            wide = wide + 1
+        pairs = 0
+        for a in range(3):
+            for b in range(a, 3):
+                if b == 2:
+                    continue
+                pairs = pairs + 1
+        out[r * 6] = acc
+        out[r * 6 + 1] = first
+        out[r * 6 + 2] = back
+        out[r * 6 + 3] = count
+        out[r * 6 + 4] = wide
+        out[r * 6 + 5] = pairs
+"""
+
+LOOPS = """\
+from pcc import gpu
+
+{kernel}
+
+def main():
+    m = {matrix!r}
+    out = bytearray({initial!r})
+    gpu.launch(loops, m, out, {rows}, {cols}, count={rows})
+    print(out.hex())
+
+main()
+"""
+
+
+class _PythonGpu:
+    """The ``gpu`` names the loop kernel uses, for running it as Python."""
+
+    thread = 0
+
+    @staticmethod
+    def kernel(function):
+        return function
+
+    def thread_id_x(self):
+        return self.thread
+
+
+def test_cli_kernel_loops_match_python(tmp_path, pcc_runtime_archive):
+    # The kernel is also executed as ordinary Python, one call per thread:
+    # that is the oracle (every value is exact in binary32). It covers
+    # continue and break, a backward range with a negative literal stop, a
+    # stop evaluated once although the body lowers it, a range whose last
+    # step passes the i32 maximum, nested ranges starting at the outer
+    # variable, and a partial second 256-thread group with a tail canary.
+    rows, cols = 300, 9
+    matrix = [
+        float((row * 7 + col * 3) % 17 - 4) for row in range(rows) for col in range(cols)
+    ]
+    python_gpu = _PythonGpu()
+    namespace = {"gpu": python_gpu}
+    exec(
+        LOOP_KERNEL.replace("gpu.ptr_f32", "object")
+        .replace("gpu.u32", "int")
+        .replace("gpu.i32", "int"),
+        namespace,
+    )
+    expected = [0.0] * (rows * 6)
+    for thread in range(rows):
+        python_gpu.thread = thread
+        namespace["loops"](matrix, expected, rows, cols)
+    assert expected[3] == cols and expected[4] == 2 and expected[5] == 3
+    canary = b"\x5a\xa5\x5a\xa5" * 2
+    text = LOOPS.format(
+        kernel=LOOP_KERNEL,
+        matrix=struct.pack(f"<{rows * cols}f", *matrix),
+        initial=bytes(rows * 6 * 4) + canary,
+        rows=rows,
+        cols=cols,
+    )
+    binary, env = _compile_program(tmp_path, "loops", text, pcc_runtime_archive)
+    metal = (tmp_path / "loops.gpu" / "loops.metal").read_text()
+    assert metal.count("for (long ") == 6
+    assert "while (" in metal and "break;" in metal and "continue;" in metal
+    _assert_all_collectors(
+        binary, env, (struct.pack(f"<{rows * 6}f", *expected) + canary).hex(),
     )
 
 

@@ -322,6 +322,28 @@ def _func_threads(func: dict[str, Any]) -> int:
     return threads
 
 
+def _kernel_identifiers(func: dict[str, Any]) -> set[str]:
+    """Every name the kernel body can see, so generated names avoid them."""
+    names = {"gid", "tid", "tgid"}
+    for param in _func_param_dicts(func):
+        names.add(str(param.get("name")))
+    names.update(_local_records(func))
+    for op in func.get("ops", []):
+        attrs = op.get("attrs") or {}
+        for key in ("target", "var"):
+            if isinstance(attrs.get(key), str):
+                names.add(attrs[key])
+    return names
+
+
+def _fresh_identifier(base: str, taken: set[str]) -> str:
+    name = base
+    while name in taken:
+        name = "_" + name
+    taken.add(name)
+    return name
+
+
 def _local_records(func: dict[str, Any]) -> dict[str, dict[str, Any]]:
     records: dict[str, dict[str, Any]] = {}
     for local in func.get("locals", []):
@@ -2194,6 +2216,8 @@ def emit_metal_source(module: KernelModule | PlainTirModule) -> str:
         reduced_locals: set[str] = set()
         imported_reduction_attrs: dict[str, dict[str, Any]] = {}
         structured_depth = 1
+        taken_names = _kernel_identifiers(func)
+        loop_serial = 0
         for op in func.get("ops", []):
             tir_op = op.get("tir_op")
             args = list(op.get("args", []))
@@ -2314,10 +2338,48 @@ def emit_metal_source(module: KernelModule | PlainTirModule) -> str:
                 indent = "    " * structured_depth
                 body.append(f"{indent}}} else {{")
                 structured_depth += 1
-            elif tir_op == "tir.if_end":
+            elif tir_op in {"tir.if_end", "tir.for_end", "tir.while_end"}:
                 structured_depth -= 1
                 indent = "    " * structured_depth
                 body.append(f"{indent}}}")
+            elif tir_op == "tir.for_begin":
+                # Python's range: the bounds are evaluated once and the
+                # counter is 64-bit, so no bound and no step can overflow
+                # it; the loop variable is a read-only copy of the counter.
+                var = attrs.get("var")
+                dtype = attrs.get("dtype")
+                step = attrs.get("step")
+                if (
+                    not isinstance(var, str)
+                    or dtype not in {"i32", "u32"}
+                    or isinstance(step, bool)
+                    or not isinstance(step, int)
+                    or step == 0
+                ):
+                    raise MetalFinalizeError(f"{entry}: bad for_begin {attrs!r}")
+                counter = _fresh_identifier(f"pcc_for{loop_serial}_at", taken_names)
+                stop = _fresh_identifier(f"pcc_for{loop_serial}_stop", taken_names)
+                loop_serial += 1
+                indent = "    " * structured_depth
+                compare = "<" if step > 0 else ">"
+                body.append(
+                    f"{indent}for (long {counter} = (long)"
+                    f"({_indexed_expr_to_metal(attrs.get('start'))}), "
+                    f"{stop} = (long)({_indexed_expr_to_metal(attrs.get('stop'))}); "
+                    f"{counter} {compare} {stop}; {counter} += {step}) {{"
+                )
+                ctype = _metal_scalar_type(dtype)
+                body.append(f"{indent}    const {ctype} {var} = ({ctype}){counter};")
+                structured_depth += 1
+            elif tir_op == "tir.while_begin":
+                indent = "    " * structured_depth
+                body.append(
+                    f"{indent}while ({_indexed_expr_to_metal(attrs.get('condition'))}) {{"
+                )
+                structured_depth += 1
+            elif tir_op in {"tir.break", "tir.continue"}:
+                indent = "    " * structured_depth
+                body.append(f"{indent}{tir_op[len('tir.'):]};")
             elif tir_op in {"tir.fence", "tir.gemm_expand", "tir.gemm_sp_expand"}:
                 raise MetalFinalizeError(
                     f"{entry}: {tir_op} has no real Metal source lowering in "

@@ -213,6 +213,12 @@ _ACCEPTED_OPS = frozenset(
         "if_begin",
         "else",
         "if_end",
+        "for_begin",
+        "for_end",
+        "while_begin",
+        "while_end",
+        "break",
+        "continue",
         "swizzle",
         "layout_annotation",
     }
@@ -503,7 +509,47 @@ def _validate_indexed_op(
             )
         refs = _validate_indexed_expr(attrs.get("condition"), func_name=func_name)
         updated = set(visible)
-    elif op.op in {"else", "if_end"}:
+    elif op.op == "while_begin":
+        if set(attrs) != {"condition"}:
+            raise KernelIRError(
+                f"kernel {func_name!r}: while_begin has unexpected attrs"
+            )
+        refs = _validate_indexed_expr(attrs.get("condition"), func_name=func_name)
+        updated = set(visible)
+    elif op.op == "for_begin":
+        # for var in range(start, stop, step): start and stop are evaluated
+        # once, step is a nonzero integer literal, var is a fresh read-only
+        # name visible only in the body.
+        if set(attrs) != {"var", "dtype", "start", "stop", "step"}:
+            raise KernelIRError(
+                f"kernel {func_name!r}: for_begin has unexpected attrs"
+            )
+        var = attrs.get("var")
+        step = attrs.get("step")
+        if not isinstance(var, str) or not var:
+            raise KernelIRError(f"kernel {func_name!r}: for_begin has bad var")
+        if attrs.get("dtype") not in {ScalarType.I32.value, ScalarType.U32.value}:
+            raise KernelIRError(
+                f"kernel {func_name!r}: loop variable {var!r} must be i32 or u32"
+            )
+        if (
+            isinstance(step, bool)
+            or not isinstance(step, int)
+            or step == 0
+            or not -(1 << 31) <= step < (1 << 31)
+        ):
+            raise KernelIRError(
+                f"kernel {func_name!r}: loop step must be a nonzero i32 literal"
+            )
+        if var in visible:
+            raise KernelIRError(
+                f"kernel {func_name!r}: loop variable {var!r} is not a new name"
+            )
+        refs = _validate_indexed_expr(attrs.get("start"), func_name=func_name)
+        refs |= _validate_indexed_expr(attrs.get("stop"), func_name=func_name)
+        updated = set(visible)
+        updated.add(var)
+    elif op.op in {"else", "if_end", "for_end", "while_end", "break", "continue"}:
         if op.args or attrs:
             raise KernelIRError(
                 f"kernel {func_name!r}: {op.op} marker must carry no args/attrs"
@@ -521,7 +567,9 @@ def _validate_indexed_op(
             f"kernel {func_name!r}: op {op.op!r} args must exactly list expression "
             f"references; got {sorted(set(op.args))}, expected {sorted(refs)}"
         )
-    return updated, "if_begin" if op.op == "if_begin" else None
+    if op.op in {"if_begin", "for_begin", "while_begin"}:
+        return updated, op.op
+    return updated, None
 
 
 def validate_kernel(module: KernelModule) -> KernelModule:
@@ -560,8 +608,16 @@ def validate_kernel(module: KernelModule) -> KernelModule:
             seen.add(lname)
 
         visible = set(seen)
-        control_stack: list[tuple[set[str], bool]] = []
-        indexed_ops = {"scalar_assign", "indexed_store", "if_begin", "else", "if_end"}
+        # One frame per open block: its kind ("if", "for" or "while"), the
+        # names visible before it, whether an else was seen, and a for's
+        # read-only loop variable.
+        control_stack: list[tuple[str, set[str], bool, str | None]] = []
+        indexed_ops = {
+            "scalar_assign", "indexed_store", "if_begin", "else", "if_end",
+            "for_begin", "for_end", "while_begin", "while_end", "break",
+            "continue",
+        }
+        closers = {"if_end": "if", "for_end": "for", "while_end": "while"}
         for op in func.body:
             if not isinstance(op, KernelOp):
                 raise KernelIRError(
@@ -573,27 +629,46 @@ def validate_kernel(module: KernelModule) -> KernelModule:
                     f"primitive (accepted: {sorted(_ACCEPTED_OPS)})"
                 )
             if op.op in indexed_ops:
+                if op.op == "scalar_assign" and any(
+                    frame[3] == op.attrs.get("target") for frame in control_stack
+                ):
+                    raise KernelIRError(
+                        f"kernel {func.name!r}: assignment to loop variable "
+                        f"{op.attrs.get('target')!r}"
+                    )
                 updated, action = _validate_indexed_op(
                     op, func_name=func.name, visible=visible
                 )
-                if action == "if_begin":
-                    control_stack.append((set(visible), False))
+                if action in {"if_begin", "for_begin", "while_begin"}:
+                    kind = action[:-len("_begin")]
+                    var = op.attrs.get("var") if kind == "for" else None
+                    control_stack.append((kind, set(visible), False, var))
                     visible = updated
                 elif action == "else":
-                    if not control_stack or control_stack[-1][1]:
+                    if (
+                        not control_stack
+                        or control_stack[-1][0] != "if"
+                        or control_stack[-1][2]
+                    ):
                         raise KernelIRError(
                             f"kernel {func.name!r}: else without unmatched if_begin"
                         )
-                    base, _ = control_stack[-1]
-                    control_stack[-1] = (base, True)
+                    kind, base, _, var = control_stack[-1]
+                    control_stack[-1] = (kind, base, True, var)
                     visible = set(base)
-                elif action == "if_end":
-                    if not control_stack:
+                elif action in closers:
+                    opener = closers[action]
+                    if not control_stack or control_stack[-1][0] != opener:
                         raise KernelIRError(
-                            f"kernel {func.name!r}: if_end without if_begin"
+                            f"kernel {func.name!r}: {action} without {opener}_begin"
                         )
-                    base, _ = control_stack.pop()
+                    _, base, _, _ = control_stack.pop()
                     visible = set(base)
+                elif action in {"break", "continue"}:
+                    if not any(frame[0] in {"for", "while"} for frame in control_stack):
+                        raise KernelIRError(
+                            f"kernel {func.name!r}: {action} outside a loop"
+                        )
                 else:
                     visible = updated
                 continue
@@ -613,7 +688,7 @@ def validate_kernel(module: KernelModule) -> KernelModule:
                     )
         if control_stack:
             raise KernelIRError(
-                f"kernel {func.name!r}: unterminated if_begin marker"
+                f"kernel {func.name!r}: unterminated {control_stack[-1][0]}_begin marker"
             )
     return module
 

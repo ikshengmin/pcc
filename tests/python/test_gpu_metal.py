@@ -182,8 +182,8 @@ def test_gpu_kernel_unsupported_syntax_fails_closed_without_metal_fallback():
     module = ast.parse(
         "@gpu.kernel\n"
         "def bad(out: gpu.ptr_f32, n: gpu.u32):\n"
-        "    for i in range(n):\n"
-        "        out[i] = 0.0\n"
+        "    with n:\n"
+        "        out[0] = 0.0\n"
     )
     kernel = module.body[0]
     assert isinstance(kernel, ast.FunctionDef)

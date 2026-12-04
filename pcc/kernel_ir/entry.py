@@ -415,6 +415,20 @@ def _expr_record(
         raise GpuKernelError(
             f"{function_name}: GPU literal must be bool/int/finite float"
         )
+    if (
+        isinstance(expr, ast.UnaryOp)
+        and isinstance(expr.op, ast.USub)
+        and isinstance(expr.operand, ast.Constant)
+        and not isinstance(expr.operand.value, bool)
+        and isinstance(expr.operand.value, (int, float))
+    ):
+        # A negative literal; negating a value is not in the GPU subset.
+        return _expr_record(
+            ast.Constant(-expr.operand.value),
+            symbol_types=symbol_types,
+            buffer_types=buffer_types,
+            function_name=function_name,
+        )
     if isinstance(expr, ast.Call) and _is_gpu_attr(expr.func, "thread_id_x"):
         if expr.args or expr.keywords:
             raise GpuKernelError("gpu.thread_id_x() takes no arguments")
@@ -534,6 +548,31 @@ def _store_target_record(
     return buffer, index, refs
 
 
+def _range_step(node: ast.AST, function_name: str) -> int:
+    """The literal step of ``range(start, stop, step)``."""
+    value: object = None
+    if isinstance(node, ast.Constant):
+        value = node.value
+    elif (
+        isinstance(node, ast.UnaryOp)
+        and isinstance(node.op, ast.USub)
+        and isinstance(node.operand, ast.Constant)
+        and isinstance(node.operand.value, int)
+        and not isinstance(node.operand.value, bool)
+    ):
+        value = -node.operand.value
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or value == 0
+        or not -(1 << 31) <= value < (1 << 31)
+    ):
+        raise GpuKernelError(
+            f"{function_name}: GPU range() step must be a nonzero integer literal"
+        )
+    return value
+
+
 def _lower_structured_statements(
     statements: list[ast.stmt],
     *,
@@ -541,6 +580,8 @@ def _lower_structured_statements(
     buffer_types: dict[str, ScalarType],
     parameter_names: set[str],
     function_name: str,
+    loop_names: frozenset[str] = frozenset(),
+    in_loop: bool = False,
 ) -> list[KernelOp]:
     ops: list[KernelOp] = []
     for stmt in statements:
@@ -562,6 +603,11 @@ def _lower_structured_statements(
                     raise GpuKernelError(
                         f"{function_name}: assignment to GPU parameter {name!r} "
                         "is not supported"
+                    )
+                if name in loop_names:
+                    raise GpuKernelError(
+                        f"{function_name}: assignment to loop variable {name!r} "
+                        "is not supported; it would not change the iteration"
                     )
                 declare = name not in symbol_types
                 if declare:
@@ -634,6 +680,8 @@ def _lower_structured_statements(
                     buffer_types=buffer_types,
                     parameter_names=parameter_names,
                     function_name=function_name,
+                    loop_names=loop_names,
+                    in_loop=in_loop,
                 )
             )
             if stmt.orelse:
@@ -645,9 +693,64 @@ def _lower_structured_statements(
                         buffer_types=buffer_types,
                         parameter_names=parameter_names,
                         function_name=function_name,
+                        loop_names=loop_names,
+                        in_loop=in_loop,
                     )
                 )
             ops.append(KernelOp("if_end"))
+            continue
+        if isinstance(stmt, ast.For):
+            ops.extend(
+                _lower_for(
+                    stmt,
+                    symbol_types=symbol_types,
+                    buffer_types=buffer_types,
+                    parameter_names=parameter_names,
+                    function_name=function_name,
+                    loop_names=loop_names,
+                )
+            )
+            continue
+        if isinstance(stmt, ast.While):
+            if stmt.orelse:
+                raise GpuKernelError(
+                    f"{function_name}: GPU while-else is not supported"
+                )
+            condition, condition_type, condition_refs = _expr_record(
+                stmt.test,
+                symbol_types=symbol_types,
+                buffer_types=buffer_types,
+                function_name=function_name,
+            )
+            if condition_type != ScalarType.BOOL:
+                raise GpuKernelError(
+                    f"{function_name}: GPU while condition must be bool"
+                )
+            ops.append(
+                KernelOp(
+                    "while_begin",
+                    tuple(sorted(condition_refs)),
+                    {"condition": condition},
+                )
+            )
+            ops.extend(
+                _lower_structured_statements(
+                    stmt.body,
+                    symbol_types=dict(symbol_types),
+                    buffer_types=buffer_types,
+                    parameter_names=parameter_names,
+                    function_name=function_name,
+                    loop_names=loop_names,
+                    in_loop=True,
+                )
+            )
+            ops.append(KernelOp("while_end"))
+            continue
+        if isinstance(stmt, (ast.Break, ast.Continue)):
+            word = "break" if isinstance(stmt, ast.Break) else "continue"
+            if not in_loop:
+                raise GpuKernelError(f"{function_name}: GPU {word} outside a loop")
+            ops.append(KernelOp(word))
             continue
         if isinstance(stmt, ast.Pass):
             continue
@@ -656,6 +759,101 @@ def _lower_structured_statements(
             "no direct Metal fallback exists"
         )
     return ops
+
+
+def _lower_for(
+    stmt: ast.For,
+    *,
+    symbol_types: dict[str, ScalarType],
+    buffer_types: dict[str, ScalarType],
+    parameter_names: set[str],
+    function_name: str,
+    loop_names: frozenset[str],
+) -> list[KernelOp]:
+    """``for name in range(...)`` with Python's iteration: the bounds are
+    evaluated once and the name takes each value of the range in turn."""
+    if stmt.orelse:
+        raise GpuKernelError(f"{function_name}: GPU for-else is not supported")
+    if not isinstance(stmt.target, ast.Name):
+        raise GpuKernelError(f"{function_name}: GPU for target must be one name")
+    call = stmt.iter
+    if not (
+        isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Name)
+        and call.func.id == "range"
+    ):
+        raise GpuKernelError(
+            f"{function_name}: GPU for loops iterate over range(...) only"
+        )
+    if (
+        call.keywords
+        or not 1 <= len(call.args) <= 3
+        or any(isinstance(arg, ast.Starred) for arg in call.args)
+    ):
+        raise GpuKernelError(
+            f"{function_name}: GPU range() takes 1 to 3 positional arguments"
+        )
+    if len(call.args) == 1:
+        start_node: ast.AST = ast.Constant(0)
+        stop_node = call.args[0]
+    else:
+        start_node, stop_node = call.args[0], call.args[1]
+    step = _range_step(call.args[2], function_name) if len(call.args) == 3 else 1
+    bounds = []
+    refs: set[str] = set()
+    for node in (start_node, stop_node):
+        record, bound_type, bound_refs = _expr_record(
+            node,
+            symbol_types=symbol_types,
+            buffer_types=buffer_types,
+            function_name=function_name,
+        )
+        if bound_type not in {ScalarType.I32, ScalarType.U32}:
+            raise GpuKernelError(
+                f"{function_name}: GPU range() bounds must be i32/u32, "
+                f"not {bound_type.value}"
+            )
+        bounds.append((record, bound_type))
+        refs |= bound_refs
+    (start, start_type), (stop, stop_type) = bounds
+    dtype = (
+        ScalarType.U32 if ScalarType.U32 in {start_type, stop_type}
+        else ScalarType.I32
+    )
+    var = _sanitize_name(stmt.target.id)
+    if var in parameter_names:
+        raise GpuKernelError(
+            f"{function_name}: loop variable {var!r} is a GPU parameter"
+        )
+    if var in symbol_types:
+        raise GpuKernelError(
+            f"{function_name}: loop variable {var!r} must be a new name"
+        )
+    body_symbols = dict(symbol_types)
+    body_symbols[var] = dtype
+    return [
+        KernelOp(
+            "for_begin",
+            tuple(sorted(refs)),
+            {
+                "var": var,
+                "dtype": dtype.value,
+                "start": start,
+                "stop": stop,
+                "step": step,
+            },
+        ),
+        *_lower_structured_statements(
+            stmt.body,
+            symbol_types=body_symbols,
+            buffer_types=buffer_types,
+            parameter_names=parameter_names,
+            function_name=function_name,
+            loop_names=loop_names | {var},
+            in_loop=True,
+        ),
+        KernelOp("for_end"),
+    ]
 
 
 def _kernel_ir_thread_index_name(stmt: ast.stmt) -> str:
