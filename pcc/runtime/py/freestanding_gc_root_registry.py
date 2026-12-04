@@ -83,6 +83,17 @@ define_global_ptr_null("pcc_py_gc_scheduler_root_stack_handle")
 # GC4's relocation and remap) and introspection holds this word. Otherwise
 # writers hold the graph lock around it, for GC3's incremental scan cursor.
 define_global_i32("pcc_py_gc_continuation_root_spin", 0)
+# A thread whose exit unregisters it (pcc_thread_start) keeps up to 64 of its
+# unregistered continuation nodes linked and emptied (null frame map and
+# slots, no roots), chained through [56], and reuses the first one whose
+# capacity [36] fits the next registration, as it does scheduler nodes.
+# py_obj_call_slots registers one node per call: the list word it took twice
+# per call was what eight threads constructing objects waited on most. Every
+# walker skips an emptied node, and only container-mode writers, which hold
+# the list word alone, cache. pcc_gc_continuation_root_tls_cache_drain
+# unlinks and frees them at exit.
+define_thread_local_ptr_null("pcc_gc_continuation_root_tls_cache")
+define_thread_local_i32("pcc_gc_continuation_root_tls_cache_count", 0)
 
 
 @c_abi_export("pcc_gc_continuation_root_list_acquire")
@@ -405,13 +416,16 @@ def pcc_gc_scheduler_root_unregister(slot) -> None:
 
 # PccGcContinuationRootNode layout:
 #   [0] frame_map   [8] slots        [16] next   [24] root_count
-#   [32] borrowed   [40] stable_values -> [56]   [48] prev
+#   [32] borrowed (i32)   [36] capacity (i32)   [40] stable_values -> [64]
+#   [48] prev       [56] this thread's cache link
 # ``prev`` exists so a caller holding the node can unlink in O(1).  Every
 # other reader reaches the slot storage through [40], never by recomputing an
-# offset, so growing the header from 48 to 56 is contained to this function.
-# The 56 is written literally at both use sites: a module-scope constant is
+# offset, so growing the header from 56 to 64 is contained to this function.
+# The 64 is written literally at both use sites: a module-scope constant is
 # rejected here (freestanding modules take no executable module statements)
 # and pcc-Python module-level ints read back as zero in stripped .o builds.
+# ``capacity`` is the root count the node was allocated for; a reused node
+# keeps it while ``root_count`` is that of its current registration.
 
 
 @c_abi_export("pcc_gc_register_continuation_root_node")
@@ -431,7 +445,31 @@ def pcc_gc_register_continuation_root_node(frame_map, slots):
     root_count: i64 = pcc_gc_root_slot_count_from_map(frame_map)
     if root_count <= 0:
         return null()
-    node_size: i64 = 56 + root_count * 8
+    graph: i64 = _continuation_writers_need_graph()
+    if graph == 0:
+        cached = global_load_ptr("pcc_gc_continuation_root_tls_cache")
+        if ptr_is_null(cached) == 0 and load_i32(cached, 36) >= root_count:
+            # Still linked and emptied: filling it registers it, without the
+            # list word. The collector walks the list only with the world
+            # stopped, and no poll separates the pop from these stores.
+            # Introspection, under the list word, reads the slots and count
+            # words alone and tolerates a stale value; an unregistration by
+            # slots never matches another thread's slots.
+            global_store_ptr(
+                "pcc_gc_continuation_root_tls_cache", load_ptr(cached, 56)
+            )
+            store_i32(
+                global_addr("pcc_gc_continuation_root_tls_cache_count"), 0,
+                load_i32(global_addr("pcc_gc_continuation_root_tls_cache_count"), 0) - 1,
+            )
+            store_ptr(cached, 56, null())
+            store_ptr(cached, 8, slots)
+            store_i64(cached, 24, root_count)
+            store_i32(cached, 32, pcc_gc_root_map_is_borrowed(frame_map))
+            store_ptr(cached, 0, frame_map)
+            pcc_gc_cycle_requested_store_release(1)
+            return cached
+    node_size: i64 = 64 + root_count * 8
     node = malloc(node_size)
     if ptr_is_null(node) != 0:
         # Unchecked wrappers can otherwise hide a missing persistent root.
@@ -441,9 +479,9 @@ def pcc_gc_register_continuation_root_node(frame_map, slots):
     store_ptr(node, 8, slots)
     store_i64(node, 24, root_count)
     store_i32(node, 32, pcc_gc_root_map_is_borrowed(frame_map))
-    store_ptr(node, 40, ptr_add(node, 56))
+    store_i32(node, 36, root_count)
+    store_ptr(node, 40, ptr_add(node, 64))
     store_ptr(node, 48, null())
-    graph: i64 = _continuation_writers_need_graph()
     if graph != 0:
         pcc_py_gc_minor_graph_lock()
     _continuation_root_spin_acquire()
@@ -510,6 +548,25 @@ def pcc_gc_unregister_continuation_root_node(node) -> None:
     if ptr_is_null(node) != 0:
         return
     graph: i64 = _continuation_writers_need_graph()
+    if graph == 0:
+        cache_count: i64 = load_i32(
+            global_addr("pcc_gc_continuation_root_tls_cache_count"), 0
+        )
+        if cache_count < 64 and pcc_thread_exit_unregisters() != 0:
+            # Empty the node and keep it linked for this thread's next
+            # registration (see pcc_gc_continuation_root_tls_cache); the
+            # collector skips a node without a frame map.
+            store_ptr(node, 0, null())
+            store_ptr(node, 8, null())
+            store_i64(node, 24, 0)
+            store_ptr(node, 56, global_load_ptr("pcc_gc_continuation_root_tls_cache"))
+            global_store_ptr("pcc_gc_continuation_root_tls_cache", node)
+            store_i32(
+                global_addr("pcc_gc_continuation_root_tls_cache_count"), 0,
+                cache_count + 1,
+            )
+            pcc_gc_cycle_requested_store_release(1)
+            return
     if graph != 0:
         pcc_py_gc_minor_graph_lock()
     _continuation_root_spin_acquire()
@@ -518,6 +575,24 @@ def pcc_gc_unregister_continuation_root_node(node) -> None:
     if graph != 0:
         pcc_py_gc_minor_graph_unlock()
     free(node)
+
+
+@c_abi_export("pcc_gc_continuation_root_tls_cache_drain")
+def pcc_gc_continuation_root_tls_cache_drain() -> None:
+    """Unlink and free this thread's cached empty nodes; called as it exits."""
+    node = global_load_ptr("pcc_gc_continuation_root_tls_cache")
+    if ptr_is_null(node) != 0:
+        return
+    global_store_ptr("pcc_gc_continuation_root_tls_cache", null())
+    store_i32(global_addr("pcc_gc_continuation_root_tls_cache_count"), 0, 0)
+    while ptr_is_null(node) == 0:
+        following = load_ptr(node, 56)
+        # Only container-mode writers cache, and they hold the word alone.
+        _continuation_root_spin_acquire()
+        pcc_gc_continuation_root_unlink_locked(node)
+        _continuation_root_spin_release()
+        free(node)
+        node = following
 
 
 @c_abi_export("pcc_gc_unregister_continuation_root")

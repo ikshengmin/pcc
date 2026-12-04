@@ -1900,6 +1900,8 @@ FREESTANDING_GC_THREAD_LOCAL_GLOBALS: frozenset[str] = frozenset(
         'pcc_gc_tls_alloc_pushes',
         'pcc_gc_scheduler_root_tls_cache',
         'pcc_gc_scheduler_root_tls_cache_count',
+        'pcc_gc_continuation_root_tls_cache',
+        'pcc_gc_continuation_root_tls_cache_count',
     }
 )
 

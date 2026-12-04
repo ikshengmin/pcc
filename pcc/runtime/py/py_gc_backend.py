@@ -382,6 +382,11 @@ pcc_gc_scheduler_root_tls_cache_drain = extern(
     (),
     c_void,
 )
+pcc_gc_continuation_root_tls_cache_drain = extern(
+    "pcc_gc_continuation_root_tls_cache_drain",
+    (),
+    c_void,
+)
 pcc_gc_zpage_owner_index_find = extern(
     "pcc_gc_zpage_owner_index_find",
     (c_ptr,),
@@ -1399,6 +1404,7 @@ def pcc_gc_thread_unregister_buffers() -> None:
     pcc_gc_frame_node_tls_pool_drain()
     # After the exception root is retired: its node may be among them.
     pcc_gc_scheduler_root_tls_cache_drain()
+    pcc_gc_continuation_root_tls_cache_drain()
     pcc_gc_gray_worklist_unregister()
     pcc_gc_alloc_stage_thread_exit()
     pcc_gc_tracked_count_flush()

@@ -123,8 +123,6 @@ pcc_gc_retain_plan_finish = extern("pcc_gc_retain_plan_finish", (c_ptr,), c_void
 
 
 
-pcc_gc_resolve_root_slot_unlocked = extern("pcc_gc_resolve_root_slot_unlocked", (c_ptr, c_int64), c_ptr)
-pcc_gc_note_store = extern("pcc_gc_note_store", (), c_void)
 pcc_gc_frame_enter = extern("pcc_gc_frame_enter", (c_ptr, c_ptr), c_void)
 pcc_gc_frame_leave = extern("pcc_gc_frame_leave", (c_ptr,), c_void)
 py_tls_exc_swap_slot = extern("py_tls_exc_swap_slot", (c_ptr,), c_void)
@@ -287,36 +285,23 @@ def py_tuple_from_owned_roots(sources, count: i64, output) -> i64:
         return _tuple_owned_construction_failed(output)
     stride: i64 = i64(C_POINTER_SIZE)
     items_offset: i64 = i64(PYTUPLEOBJECT_ITEMS_OFFSET)
-    backend: i64 = i64(pcc_gc_backend())
     needs_track: i64 = 0
-    index: i64 = 0
-    while index < count:
-        # Bound the graph transaction independently of caller arity.
-        limit: i64 = index + 8
-        if limit > count:
-            limit = count
-        pcc_py_gc_minor_graph_lock()
-        while index < limit:
-            owner = load_ptr(output, 0)
-            source = load_ptr(sources, index * stride)
-            if backend == 0 and load_i32(global_addr("pcc_gc_read_barrier_enabled"), 0) == 0:
-                # Match the existing pcc_gc_load_ptr disabled-barrier path.
-                # The source is an owning registered root; the output slot
-                # owns the tuple. No header/type trust is inferred.
-                value = load_ptr(source, 0)
-            else:
-                value = pcc_gc_resolve_root_slot_unlocked(source, 0)
-            destination = ptr_add(owner, items_offset + index * stride)
-            if backend != 0:
-                pcc_gc_note_store()
-            if needs_track == 0 and _tuple_item_can_participate_in_cycle(value) != 0:
-                needs_track = 1
-            # Both root and field views change under the graph transaction.
-            store_ptr(destination, 0, value)
-            store_ptr(source, 0, null())
-            index += 1
-        pcc_py_gc_minor_graph_unlock()
     owner = load_ptr(output, 0)
+    index: i64 = 0
+    # Plain loads and stores, without the process-wide graph lock. The one
+    # collector never moves an object, so a root or item word is the
+    # address itself. Nothing observes the move half done: the tuple is
+    # untracked (no collector node reaches it) until it is complete, the
+    # roots are scanned only in a stop, and no call below has a safepoint.
+    # Eight threads building tuples spent most of their time on that lock.
+    while index < count:
+        source = load_ptr(sources, index * stride)
+        value = load_ptr(source, 0)
+        if needs_track == 0 and _tuple_item_can_participate_in_cycle(value) != 0:
+            needs_track = 1
+        store_ptr(ptr_add(owner, items_offset + index * stride), 0, value)
+        store_ptr(source, 0, null())
+        index += 1
     if needs_track != 0:
         py_gc_track(owner)
     return 0

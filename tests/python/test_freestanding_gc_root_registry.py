@@ -45,6 +45,7 @@ INTERNAL_SYMBOLS = {
     "pcc_gc_scheduler_root_node_give",
     "pcc_gc_scheduler_root_node_take",
     "pcc_gc_scheduler_root_tls_cache_drain",
+    "pcc_gc_continuation_root_tls_cache_drain",
     "pcc_gc_scheduler_root_unlink_held",
     "pcc_gc_scheduler_root_unlink_locked",
 }
@@ -58,6 +59,9 @@ OWNED_GLOBALS = {
     # This thread's emptied scheduler-root nodes, still linked, for reuse.
     "pcc_gc_scheduler_root_tls_cache",
     "pcc_gc_scheduler_root_tls_cache_count",
+    # This thread's emptied continuation-root nodes, still linked, for reuse.
+    "pcc_gc_continuation_root_tls_cache",
+    "pcc_gc_continuation_root_tls_cache_count",
 }
 RAW_FUNCTION_IMPORTS = {
     "free",

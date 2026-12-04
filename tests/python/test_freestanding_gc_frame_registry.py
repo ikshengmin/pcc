@@ -82,6 +82,12 @@ OTHER_GC_TLS_STORAGE = {
     "pcc_gc_scheduler_root_tls_cache_count": (
         "freestanding_gc_root_registry", "define_thread_local_i32", (0,),
     ),
+    "pcc_gc_continuation_root_tls_cache": (
+        "freestanding_gc_root_registry", "define_thread_local_ptr_null", (),
+    ),
+    "pcc_gc_continuation_root_tls_cache_count": (
+        "freestanding_gc_root_registry", "define_thread_local_i32", (0,),
+    ),
     "pcc_gc_tls_live_bytes_delta": (
         "freestanding_gc_object_nodes", "define_thread_local_i32", (0,),
     ),
@@ -129,7 +135,8 @@ def _assert_thread_exit_drains(unregister):
     functions = [stmt for stmt in ast.parse(unregister).body
                  if isinstance(stmt, ast.FunctionDef) and stmt.name == "pcc_gc_thread_unregister_buffers"]
     assert len(functions) == 1
-    required = ("pcc_gc_frame_node_tls_pool_drain", "pcc_gc_scheduler_root_tls_cache_drain", "_live_bytes_flush")
+    required = ("pcc_gc_frame_node_tls_pool_drain", "pcc_gc_scheduler_root_tls_cache_drain",
+                "pcc_gc_continuation_root_tls_cache_drain", "_live_bytes_flush")
     # Keep all three in the entry's unconditional call block. Comments,
     # conditionals, calls after a return and unevaluated expressions do not run.
     entry = []
@@ -323,6 +330,8 @@ def test_other_gc_tls_storage_rejects_wrong_definitions(change):
     rows = [
         ("freestanding_gc_root_registry", 'define_thread_local_ptr_null("pcc_gc_scheduler_root_tls_cache")'),
         ("freestanding_gc_root_registry", 'define_thread_local_i32("pcc_gc_scheduler_root_tls_cache_count", 0)'),
+        ("freestanding_gc_root_registry", 'define_thread_local_ptr_null("pcc_gc_continuation_root_tls_cache")'),
+        ("freestanding_gc_root_registry", 'define_thread_local_i32("pcc_gc_continuation_root_tls_cache_count", 0)'),
         ("freestanding_process_main", 'define_thread_local_ptr_null("pcc_process_main_anchor")'),
         ("freestanding_gc_tracking", 'define_thread_local_i32("pcc_tls_young_log_unbuffered", 0)'),
         ("freestanding_gc_object_nodes", 'define_thread_local_i32("pcc_gc_tls_live_bytes_delta", 0)'),
@@ -360,7 +369,8 @@ def test_other_gc_tls_storage_rejects_wrong_definitions(change):
 def test_thread_exit_drain_contract_rejects_ineffective_cleanup(change):
     prefix = ("def pcc_gc_thread_unregister_buffers():\n"
               "    pcc_gc_frame_node_tls_pool_drain()\n"
-              "    pcc_gc_scheduler_root_tls_cache_drain()\n    ")
+              "    pcc_gc_scheduler_root_tls_cache_drain()\n"
+              "    pcc_gc_continuation_root_tls_cache_drain()\n    ")
     _assert_thread_exit_drains(prefix + "_live_bytes_flush()\n")
     with pytest.raises(AssertionError):
         _assert_thread_exit_drains(prefix + change + "\n")
