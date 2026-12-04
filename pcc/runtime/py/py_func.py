@@ -1742,12 +1742,34 @@ def _bind_signature(sig, args_tuple, kwargs, fn):
         _cleanup_signature_parts(names, kinds, has_defaults, defaults)
         return null()
 
-    remaining = py_call_merge_kwargs(null(), kwargs)
+    # Only a **kwargs formal keeps the keywords no other formal took; it
+    # receives a copy with those removed. Without one, binding reads the
+    # call's own mapping and counts the keywords it took: a count short of
+    # the mapping's size is an unexpected keyword. Copying, deleting from
+    # and freeing a dict was about a third of a keyword method call. A
+    # dataclass default factory runs application code in the middle of
+    # binding, so that signature also binds from a private copy.
+    copy_kwargs: int = 0
+    scan: int = 0
+    while scan < nformals:
+        scan_kind = _tuple_borrow_known(kinds, scan)
+        if ptr_is_null(scan_kind) == 0 and py_int_value_i64(scan_kind) == 4:
+            copy_kwargs = 1
+        scan_default = _tuple_borrow_known(has_defaults, scan)
+        if ptr_is_null(scan_default) == 0 and py_int_value_i64(scan_default) == 2:
+            copy_kwargs = 1
+        scan = scan + 1
+    if copy_kwargs != 0:
+        remaining = py_call_merge_kwargs(null(), kwargs)
+    else:
+        remaining = kwargs
+        py_incref(remaining)
     if ptr_is_null(remaining):
         if made_args != 0:
             py_decref(args)
         _cleanup_signature_parts(names, kinds, has_defaults, defaults)
         return null()
+    taken: int = 0
 
     bound = py_tuple_new(nformals)
     if ptr_is_null(bound):
@@ -1861,7 +1883,10 @@ def _bind_signature(sig, args_tuple, kwargs, fn):
 
         if kind != 1 and py_dict_contains(remaining, name) != 0:
             item2 = py_dict_get(remaining, name)
-            py_dict_del(remaining, name)
+            if copy_kwargs != 0:
+                py_dict_del(remaining, name)
+            else:
+                taken = taken + 1
             if ptr_is_null(item2):
                 py_decref(name)
                 py_decref(kind_obj)
@@ -1926,7 +1951,7 @@ def _bind_signature(sig, args_tuple, kwargs, fn):
         _cleanup_signature_parts(names, kinds, has_defaults, defaults)
         return _signature_error(fn, sig, nargs, kwargs)
 
-    if saw_varkw == 0 and py_dict_len(remaining) != 0:
+    if saw_varkw == 0 and py_dict_len(remaining) != taken:
         py_decref(bound)
         py_decref(remaining)
         if made_args != 0:
