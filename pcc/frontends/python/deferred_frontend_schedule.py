@@ -22,7 +22,13 @@ from pcc.frontends.python.worker_process_pool import (
 _GIB = 1073741824
 _DRIVER_RESERVE = _GIB
 _FRONTEND_BASE = 3 * _GIB // 4
-_FRONTEND_GC0_PER_AST_MB = _GIB // 10
+# GC0 without the export closure: 896 MiB plus 0.26 GiB per AST MB. The
+# 0.1 GiB rate fit an older compiler's 392 workers; native Stage2 at
+# 002aeff9d ran 50 of its 766 frontend workers above it (worst 1.56x,
+# tests/data/frontend_native_stage2_002aeff9d_peaks.json), as did the v48
+# boundary samples.
+_FRONTEND_GC0_BASE = 7 * _GIB // 8
+_FRONTEND_GC0_PER_AST_MB = 26 * _GIB // 100
 _FRONTEND_LEGACY_PER_AST_MB = 19 * _GIB // 100
 # GC0 with the module's export-dependency closure known.  A worker loads the
 # exports of that closure, so small modules with deep imports carry the high
@@ -54,22 +60,22 @@ def _call_node_score(payload: bytes) -> int:
 
 
 def indexed_frontend_floor_bytes(ast_bytes, gc_backend=0, closure_bytes=-1):
-    # GC0: all 392 frozen compiler workers, measured with system-reported RSS
-    # and footprint high watermarks. Reserve 25% plus 128 MiB over the larger
-    # observed peak. Other collectors retain the uncalibrated legacy floor.
-    # With the export-dependency closure size the same envelope holds at a
-    # 482 MiB base (tests/data/frontend_gc0_worker_closures.json).
+    # GC0: reserve 25% plus 128 MiB over the larger of the system-reported
+    # RSS and footprint high watermarks of every measured worker: the 392
+    # frozen compiler workers, the v48 boundary samples and the 766 native
+    # Stage2 workers at 002aeff9d. Other collectors retain the uncalibrated
+    # legacy floor. With the export-dependency closure size the 392-worker
+    # envelope holds at a 482 MiB base
+    # (tests/data/frontend_gc0_worker_closures.json).
     if gc_backend == 0 and int(closure_bytes) >= 0:
         return (
             _FRONTEND_GC0_CLOSURE_BASE
             + max(0, int(ast_bytes)) * _FRONTEND_GC0_CLOSURE_PER_AST_MB // 1000000
             + int(closure_bytes) * _FRONTEND_GC0_PER_CLOSURE_MB // 1000000
         )
-    per_mb = (
-        _FRONTEND_GC0_PER_AST_MB if gc_backend == 0
-        else _FRONTEND_LEGACY_PER_AST_MB
-    )
-    return _FRONTEND_BASE + max(0, int(ast_bytes)) * per_mb // 1000000
+    if gc_backend == 0:
+        return _FRONTEND_GC0_BASE + max(0, int(ast_bytes)) * _FRONTEND_GC0_PER_AST_MB // 1000000
+    return _FRONTEND_BASE + max(0, int(ast_bytes)) * _FRONTEND_LEGACY_PER_AST_MB // 1000000
 
 
 def export_closure_bytes(exports_path, module_names):
@@ -234,6 +240,7 @@ def _pco_resource_tasks(sidecars, primary_count=0):
             "class": os.path.dirname(path) + "|native-pco|" + raw_gc,
             "inputs": [0], "estimate_bytes": 0,
             "input_path": path, "input_cost": cost, "input_ready": False,
+            "startup_prior_model": "input-cost-v1",
             "report_path": path + ".pco-rss", "restartable": True,
             "depends_on": index if primary_count else -1,
         })

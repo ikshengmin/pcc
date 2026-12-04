@@ -1193,8 +1193,10 @@ def resource_tasks_for_commands(commands):
             tasks[-1]["startup_prior_model"] = "host-" + manifest["job_kind"] + "-v1"
             if manifest["job_kind"] == "codegen" and len(indices) > 1:
                 tasks[-1]["class"] += "|host-codegen-batch:" + str(len(indices))
-            elif (manifest["job_kind"] == "codegen" and exports_path
-                  and sys.implementation.name == "cpython"):
-                # A CPython worker for one module; native workers keep v1.
+            elif manifest["job_kind"] == "codegen" and exports_path:
+                # A worker for one module, CPython or native pcc. Native
+                # Stage2 at 002aeff9d (766 workers, 48 MB exports): v1 held
+                # 2960 MB on average against 290 MB peaks; this model's
+                # worst padded peak was 1.24x, absorbed by completed samples.
                 tasks[-1]["startup_prior_model"] = "host-codegen-module-v1"
     return tasks

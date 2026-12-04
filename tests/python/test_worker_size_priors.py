@@ -512,6 +512,93 @@ def test_retry_still_drains_and_precedes_larger_priors():
     assert policy.choose_task([0, 1], tasks, [], [], 3, available, True) == (1, available, True)
 
 
+def pco_task(size, ready=True):
+    item = {
+        "class": "private-run|native-pco|0", "estimate_bytes": 0, "inputs": [0],
+        "input_path": "unused.pidx", "input_cost": [320 * MIB, 21 * MIB],
+        "input_ready": False, "startup_prior_model": "input-cost-v1",
+        "report_path": "unused.pco-rss", "restartable": True, "depends_on": -1,
+    }
+    if ready:
+        # As the pool records a ready input: its size and the declared cost.
+        item.update(inputs=[size], input_ready=True,
+                    estimate_bytes=320 * MIB + size * 21 * MIB // 1000000)
+    return item
+
+
+def test_input_cost_prior_is_the_declared_cost_once_the_input_exists():
+    waiting = pco_task(0, ready=False)
+    assert policy.task_startup_prior_bytes(waiting) == 0
+    with pytest.raises(policy.WorkerMemoryError, match="no startup prior"):
+        policy.completed_task_observation(waiting, MIB)
+    ready = pco_task(7 * 1000000)
+    assert policy.task_startup_prior_bytes(ready) == 320 * MIB + 7 * 21 * MIB == ready["estimate_bytes"]
+    assert policy.estimated_task_bytes(ready, []) == ready["estimate_bytes"]
+    assert policy.minimum_task_bytes(ready) == ready["estimate_bytes"]
+
+
+@pytest.mark.parametrize("bad", [
+    {"input_cost": [320 * MIB]}, {"input_cost": [320 * MIB, 21 * MIB, 1]},
+    {"input_cost": [-1, 21 * MIB]}, {"input_cost": [320 * MIB, True]},
+    {"inputs": [1, 2]}, {"inputs": [-1]}, {"inputs": [1.0]},
+])
+def test_input_cost_prior_rejects_a_malformed_cost_or_input(bad):
+    item = pco_task(MIB)
+    item.update(bad)
+    with pytest.raises(policy.WorkerMemoryError, match="input-cost prior"):
+        policy.task_startup_prior_bytes(item)
+
+
+def test_large_completed_input_cost_task_scales_small_inputs_instead_of_copying_its_peak():
+    # Native Stage2 at 002aeff9d: the 100 MB sidecar peaked at 1845 MB, and the
+    # legacy covering envelope charged that padded peak to every smaller one.
+    large = pco_task(100 * 1000000)
+    small = pco_task(5 * 1000000)
+    sample = policy.completed_task_observation(large, 1845 * 1000000)
+    assert sample[3] == ("input-cost-v1", policy.task_startup_prior_bytes(large))
+    prior = policy.task_startup_prior_bytes(small)
+    assert policy.estimated_task_bytes(small, [sample]) == prior == 425 * MIB
+    legacy = dict(small)
+    del legacy["startup_prior_model"]
+    assert policy.estimated_task_bytes(legacy, [sample[:3]]) == policy.peak_reservation(1845 * 1000000)
+
+
+def test_underestimated_input_cost_completion_raises_every_forecast_of_its_class():
+    measured = pco_task(1000000)
+    sample = policy.completed_task_observation(measured, 400 * MIB)
+    assert policy.peak_reservation(400 * MIB) > sample[3][1]
+    for size in (0, 1000000, 100 * 1000000):
+        item = pco_task(size)
+        prior = policy.task_startup_prior_bytes(item)
+        expected = (prior * policy.peak_reservation(400 * MIB) + sample[3][1] - 1) // sample[3][1]
+        assert policy.estimated_task_bytes(item, [sample]) == expected > prior
+    foreign = pco_task(1000000)
+    foreign["class"] = "other-run|native-pco|0"
+    assert policy.estimated_task_bytes(foreign, [sample]) == policy.task_startup_prior_bytes(foreign)
+
+
+@pytest.mark.parametrize("modeled,admitted", [(True, 9), (False, 1)])
+def test_small_input_cost_tasks_share_the_budget_after_a_large_completion(modeled, admitted):
+    sample = policy.completed_task_observation(pco_task(100 * 1000000), 1845 * 1000000)
+    tasks = [pco_task(5 * 1000000) for _ in range(12)]
+    if not modeled:
+        sample = sample[:3]
+        for item in tasks:
+            del item["startup_prior_model"]
+    pending = list(range(12))
+    reservations = []
+    while True:
+        index, demand, exclusive = policy.choose_task(
+            pending, tasks, [sample], reservations, 12, 4096 * MIB, True,
+        )
+        if index < 0:
+            break
+        assert not exclusive
+        pending.remove(index)
+        reservations.append(demand)
+    assert len(reservations) == admitted
+
+
 def test_newly_materialized_backend_size_is_ranked_after_readiness():
     frontend = task(source=1, ast=1, exports=1)
     backend = task("host-indexed-backend-v1")
@@ -562,12 +649,15 @@ def test_module_codegen_prior_covers_exactly_one_module():
 @pytest.mark.parametrize("owner,count,model", [
     ("host", 1, "host-codegen-module-v1"),
     ("host", 2, "host-codegen-v1"),
-    ("native", 1, "host-codegen-v1"),
+    ("native", 1, "host-codegen-module-v1"),
+    ("native", 2, "host-codegen-v1"),
 ])
-def test_single_module_cpython_codegen_with_exports_gets_the_module_prior(
+def test_single_module_codegen_with_exports_gets_the_module_prior(
         tmp_path, monkeypatch, owner, count, model):
-    """A CPython worker for one module reads its root's export closure; a
-    batch or a native pcc worker keeps the v1 model."""
+    """A worker for one module, CPython or native pcc, reads its root's
+    export closure; a batch keeps the v1 model. Native Stage2 at 002aeff9d
+    (766 single-module workers, 48 MB exports): v1 averaged 2960 MB against
+    290 MB peaks, so three workers ran under an 11 GB budget."""
     from pcc.frontends.python import pipeline_stage1_checkpoint as checkpoint
 
     manifest = dict(assigned_indices=list(range(count)), job_kind="codegen", ast_dir="",

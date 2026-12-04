@@ -175,6 +175,26 @@ def task_startup_prior_bytes(task) -> int:
             # all 632 padded completion peaks. This is a soft forecast.
             variable *= 6
         return peak_reservation(64 * mib + variable)
+    if model == "input-cost-v1":
+        # The task's declared [fixed, per input MB] cost, charged on the size
+        # of its one input once that input exists: the reservation the pool
+        # already records as estimate_bytes. Without a model, completed
+        # samples used the covering envelope, which charged the largest
+        # completed input's padded peak to every smaller one. Native Stage2
+        # PCO at 002aeff9d: the 100 MB sidecar's 2.44 GB to each later
+        # sidecar (median 14x its own peak), three workers in an 11 GB
+        # budget. The cost covered all 523 completed padded peaks within
+        # 1.07x; completed samples scale the rest.
+        if not task.get("input_ready", False):
+            return 0
+        cost = task.get("input_cost", [])
+        inputs = task["inputs"]
+        if (type(cost) is not list or len(cost) != 2 or len(inputs) != 1
+                or type(cost[0]) is not int or type(cost[1]) is not int
+                or type(inputs[0]) is not int
+                or cost[0] < 0 or cost[1] < 0 or inputs[0] < 0):
+            raise WorkerMemoryError("input-cost prior needs one measured input and a [fixed, per-MB] cost")
+        return cost[0] + inputs[0] * cost[1] // 1000000
     inputs = task["inputs"]
     if len(inputs) != 6 or any(type(value) is not int or value < 0 for value in inputs):
         raise WorkerMemoryError("host worker prior needs nonnegative source/AST/export bytes")
@@ -184,7 +204,7 @@ def task_startup_prior_bytes(task) -> int:
     elif model == "host-summary-v1":
         working_bytes = 192 * mib + 5 * (ast_bytes + export_bytes)
     elif model == "host-codegen-module-v1":
-        # One module on a CPython worker. Its export view is the root's
+        # One module on a CPython or native pcc worker. Its export view is the root's
         # dependency closure, not the whole graph that v1 charges at 43 B
         # per export byte. A macOS Stage1 (445 completed workers, 30.7 MB
         # exports file, which every worker then decoded in full): peaks

@@ -175,6 +175,44 @@ def verify_model(root):
         pass
     else:
         raise AssertionError("zero observation prior was accepted")
+    verify_input_cost_model()
+
+
+def input_cost_task(size, ready):
+    task = {
+        "class": "prior-input-cost", "estimate_bytes": 0, "inputs": [0],
+        "input_path": "unused.pidx", "input_cost": [320 * MIB, 21 * MIB],
+        "input_ready": False, "startup_prior_model": "input-cost-v1",
+        "report_path": "unused.pco-rss", "restartable": True, "depends_on": -1,
+    }
+    if ready:
+        task["inputs"] = [size]
+        task["input_ready"] = True
+    return task
+
+
+def verify_input_cost_model():
+    # Independent literals: 320 MiB + size * 21 MiB // 10**6 per input.
+    assert policy.task_startup_prior_bytes(input_cost_task(0, False)) == 0
+    large = input_cost_task(100000000, True)
+    small = input_cost_task(5000000, True)
+    assert policy.task_startup_prior_bytes(large) == 2537553920
+    assert policy.task_startup_prior_bytes(small) == 445644800
+    # A large completion within its prior leaves the small forecast unscaled.
+    observed = policy.completed_task_observation(large, 1845000000)
+    assert policy.estimated_task_bytes(small, [observed]) == 445644800
+    # An underestimated 1 MB completion (prior 357564416, padded 658505728)
+    # raises the large forecast to ceil(2537553920 * 658505728 / 357564416).
+    observed = policy.completed_task_observation(input_cost_task(1000000, True), 400 * MIB)
+    assert policy.estimated_task_bytes(large, [observed]) == 4673266457
+    malformed = input_cost_task(1000000, True)
+    malformed["input_cost"] = [320 * MIB]
+    try:
+        policy.task_startup_prior_bytes(malformed)
+    except policy.WorkerMemoryError:
+        pass
+    else:
+        raise AssertionError("a malformed input cost was accepted")
 
 
 def scope_pool(root, index, budget, observations=None):

@@ -78,8 +78,11 @@ def test_every_admitted_window_fits_the_budget(budget_gib, cpus, phase):
 
 
 def test_small_frontend_jobs_are_not_limited_by_combined_emit_estimates():
+    # 896 MiB + 0.1 MB x 0.26 GiB = 967441383 bytes per job; 7 GiB after the
+    # driver reserve holds seven, not the four a combined emit estimate allowed.
+    assert scheduler.indexed_frontend_floor_bytes(100000) == 967441383
     groups = scheduler.frontend_groups([100000] * 30, 8 * 1073741824, 12)
-    assert groups == [(list(range(30)), 9)]
+    assert groups == [(list(range(30)), 7)]
     assert scheduler.frontend_groups([100000] * 30, 8 * 1073741824, 2) == [(list(range(30)), 2)]
 
 
@@ -217,6 +220,8 @@ def test_auto_pco_describes_lazy_inputs_and_preserves_command_ownership(tmp_path
     assert all(task["report_path"] == path + ".pco-rss" for task, path in zip(tasks, sidecars))
     expected_cost = [scheduler._PCO_BASE, scheduler._PCO_PER_SIDECAR_MB]
     assert all(task["input_cost"] == expected_cost for task in tasks)
+    # The declared cost is each task's own prior; completed samples scale it.
+    assert all(task["startup_prior_model"] == "input-cost-v1" for task in tasks)
     assert all(task["class"].endswith("|0") for task in tasks)
     calls.clear()
     with pytest.raises(ValueError, match="inventory mismatch"):
@@ -266,6 +271,25 @@ def test_gc0_frontend_reservations_cover_all_392_system_peak_measurements():
         assert scheduler.indexed_frontend_floor_bytes(row["input_bytes"]) >= required, row["index"]
 
 
+def test_gc0_frontend_reservations_cover_the_current_native_stage2_workers():
+    # The 392-worker corpus is an older compiler. At 002aeff9d its 766 native
+    # frontend workers exceeded that calibration (0.1 GiB per AST MB) by up
+    # to 1.56x, with export closures driving 5 KB ASTs to 676 MB peaks.
+    import json
+    from pathlib import Path
+
+    corpus = json.loads(
+        (Path(__file__).parents[1] / "data/frontend_native_stage2_002aeff9d_peaks.json").read_text()
+    )
+    assert corpus["gc_backend"] == 0
+    assert len(corpus["workers"]) == 766
+    assert [row["index"] for row in corpus["workers"]] == list(range(766))
+    for row in corpus["workers"]:
+        assert row["peak_rss_bytes"] >= row["current_rss_bytes"] > 0
+        required = (row["peak_rss_bytes"] * 5 + 3) // 4 + 128 * 1048576
+        assert scheduler.indexed_frontend_floor_bytes(row["ast_bytes"]) >= required, row["module"]
+
+
 def test_gc0_closure_reservations_cover_all_392_system_peak_measurements():
     import json
     from pathlib import Path
@@ -282,7 +306,7 @@ def test_gc0_closure_reservations_cover_all_392_system_peak_measurements():
         )
         assert floor >= required, row["index"]
         # The closure term only ever tightens the AST-only reservation's
-        # 768 MiB base; it is not a second budget.
+        # 896 MiB base; it is not a second budget.
         assert floor <= scheduler.indexed_frontend_floor_bytes(row["input_bytes"]) * 2
 
 
@@ -405,6 +429,7 @@ def test_frontend_and_pco_admission_execute_natively_under_all_collectors(
     constants = "\n".join(
         name + " = " + repr(getattr(scheduler, name))
         for name in ("_GIB", "_MIB", "_DRIVER_RESERVE", "_FRONTEND_BASE",
+                     "_FRONTEND_GC0_BASE",
                      "_FRONTEND_GC0_PER_AST_MB", "_FRONTEND_LEGACY_PER_AST_MB",
                      "_FRONTEND_GC0_CLOSURE_BASE", "_FRONTEND_GC0_CLOSURE_PER_AST_MB",
                      "_FRONTEND_GC0_PER_CLOSURE_MB",
@@ -462,6 +487,7 @@ def test_budgeted_chain_keeps_each_pco_dependent_on_its_frontend(
     assert [task["depends_on"] for task in tasks[3:]] == [0, 1, 2]
     assert [task["input_path"] for task in tasks[3:]] == sidecars
     assert all(not task["input_ready"] for task in tasks[3:])
+    assert all(task["startup_prior_model"] == "input-cost-v1" for task in tasks[3:])
     assert all(task["class"].endswith("|0") for task in tasks[3:])
 
 
