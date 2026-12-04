@@ -11,7 +11,10 @@ pcc1-native or collector evidence. The shared-event gates prove GPU-side
 ordering, host waits with an in-band timeout and asynchronous completion of
 one launch. The retire gate proves that a no-copy buffer and the pages under
 it are released only after the fence that protects them, with the GPU held
-by a host-signaled event. The wait-hook gate proves that exactly the waits
+by a host-signaled event. The weights gate proves that a file region is
+mapped and bound as chunked no-copy buffers, that the device reads the file's
+page cache, not a copy, and that the chunks and the mapping are released only
+after their fence. The wait-hook gate proves that exactly the waits
 that block run between the context's hooks; that a collection then completes
 during such a wait is proven with the runtime in ``test_gpu_kernel_launch.py``.
 
@@ -147,6 +150,7 @@ _ALL_STATUSES = (
     abi.STATUS_EVENT_UNAVAILABLE,
     abi.STATUS_RETIRE_FULL,
     abi.STATUS_RELEASE_FAILED,
+    abi.STATUS_FILE_UNAVAILABLE,
 )
 _UNAVAILABLE_STATUSES = (
     abi.STATUS_OBJC_RUNTIME_UNAVAILABLE,
@@ -212,6 +216,19 @@ _RUNTIME_CALLS = (
     ),
     ("retire_sweep", "retire", "i64", ("ptr", "ptr", "ptr")),
     ("retire_wait", "retire_wait", "i64", ("ptr", "ptr", "i64", "ptr")),
+    (
+        "file_map", "file_map", "i64",
+        ("ptr", "ptr", "i64", "i64", "ptr", "ptr"),
+    ),
+    ("buffer_max_length", "buffer_max_length", "i64", ("ptr",)),
+    (
+        "buffer_wrap_chunks", "buffer_wrap_chunks", "i64",
+        ("ptr", "ptr", "i64", "i64", "i64", "ptr", "i64", "ptr"),
+    ),
+    (
+        "chunk_locate", "chunk_locate", "i64",
+        ("ptr", "i64", "i64", "i64", "i64", "i64", "ptr"),
+    ),
 )
 
 
@@ -246,6 +263,7 @@ from pcc.extern import c_abi_export
 from pcc.unsafe import (
     call_c_abi,
     calloc,
+    close,
     cstr,
     darwin_libsystem_symbol,
     global_addr,
@@ -254,9 +272,12 @@ from pcc.unsafe import (
     define_global_i64_array,
     function_addr,
     null,
+    open_file,
     page_alloc,
     ptr_add,
     ptr_is_null,
+    ptr_to_int,
+    pwrite_file,
     stack_alloc,
     store_i32,
     store_i64,
@@ -439,7 +460,7 @@ def _substitutions() -> dict[str, str]:
         "DRAIN_RELEASED", "DRAIN_PENDING", "DONE_VALUE", "FINISH",
     ):
         values["T_" + name] = globals()["RETIRE_" + name] * 8
-    for record in range(3):
+    for record in range(4):
         base = record * abi.BINDING_BYTES
         values[f"B{record}_KIND"] = base + abi.BINDING_KIND
         values[f"B{record}_INDEX"] = base + abi.BINDING_INDEX
@@ -587,6 +608,8 @@ def test_runtime_status_and_layout_constants_are_distinct():
     assert abi.RETIRE_ENTRY_BYTES == 40
     assert abi.RETIRE_KIND_OBJECT != abi.RETIRE_KIND_PAGES
     assert 0 not in (abi.RETIRE_KIND_OBJECT, abi.RETIRE_KIND_PAGES)
+    assert (abi.LOCATION_CHUNK, abi.LOCATION_OFFSET) == (0, 8)
+    assert abi.LOCATION_BYTES == 16
 
 
 def test_runtime_object_binds_only_libsystem_symbols(tmp_path):
@@ -595,12 +618,15 @@ def test_runtime_object_binds_only_libsystem_symbols(tmp_path):
     # Objective-C and Metal entry points are resolved through the dynamic
     # loader at run time; none may become a link-time dependency. What remains
     # is the loader, the allocator, byte copies, the unmap a retire record
-    # performs and the packet entry's two descriptor calls, all from libSystem.
+    # performs, the packet entry's two descriptor calls and the open, size and
+    # close of a mapped file, all from libSystem; ``mmap`` itself is resolved
+    # through the loader.
     assert undefined == {
         "_dlopen", "_dlsym", "_dlclose",
         "_calloc", "_realloc", "_free",
         "_memcpy", "_memset", "_munmap",
         "_read", "_write",
+        "_open", "_lseek", "_close", "___error",
     }
     defined = {
         symbol["name"] for symbol in parse_object(obj).symbols()
@@ -616,6 +642,7 @@ def test_runtime_object_binds_only_libsystem_symbols(tmp_path):
         "queue_create", "queue_release", "dispatch_async_queue",
         "set_wait_hooks",
         "buffer_wrap", "retire_init", "release_after", "retire", "retire_wait",
+        "file_map", "buffer_max_length", "buffer_wrap_chunks", "chunk_locate",
         "packet_result_bytes", "launch_packet", "packet_main",
     ):
         assert "_pcc_metal_device_" + name in defined
@@ -1278,6 +1305,331 @@ def test_fence_drives_release_of_wrapped_buffer_and_its_pages(tmp_path):
     payload = stdout[REPORT_BYTES + RETIRE_REPORT_BYTES:]
     oracle = tuple(((i * 7 + 5) * 3 + 1) & 0xFFFFFFFF for i in range(count))
     assert struct.unpack("<%dI" % count, payload) == oracle
+
+
+# --- file-backed weights -------------------------------------------------------
+
+WEIGHTS_SOURCE = """#include <metal_stdlib>
+using namespace metal;
+kernel void pcc_weights(const device float *wa [[buffer(0)]],
+                        const device float *wb [[buffer(1)]],
+                        device float *dst [[buffer(2)]],
+                        constant uint &count [[buffer(3)]],
+                        uint gid [[thread_position_in_grid]]) {
+    if (gid >= count) { return; }
+    dst[gid] = wa[gid] * 2.0f + wb[gid];
+}
+"""
+
+WEIGHT_WORDS = (
+    "MAX_LENGTH", "MAP_UNALIGNED", "MAP_PAST_END", "MAP_MISSING", "MAP",
+    "MAPPED", "SPAN_UNALIGNED", "OVERLAP_WIDE", "SPAN_TOO_LONG", "CAPACITY",
+    "CAPACITY_COUNT", "WHOLE", "WHOLE_COUNT", "WHOLE_AT", "CHUNKS",
+    "CHUNK_COUNT", "CHUNK0_AT", "CHUNK1_AT", "CHUNK0_LENGTH", "CHUNK1_LENGTH",
+    "LOCATE_A", "A_CHUNK", "A_OFFSET", "LOCATE_B", "B_CHUNK", "B_OFFSET",
+    "LOCATE_WIDE", "LOCATE_PAST", "WRITE_A", "WRITE_B", "DISPATCH",
+    "RECORD_CHUNK0", "RECORD_CHUNK1", "RECORD_PAGES", "EARLY_RELEASED",
+    "EARLY_PENDING", "SIGNAL", "DRAIN", "DRAIN_RELEASED", "DRAIN_PENDING",
+    "FINISH",
+)
+WEIGHT = {name: index for index, name in enumerate(WEIGHT_WORDS)}
+WEIGHT_REPORT_BYTES = len(WEIGHT_WORDS) * 8
+
+WEIGHTS_BAIL = '''
+        emit(report, @REPORT_BYTES@)
+        emit(weights, @WEIGHT_REPORT_BYTES@)
+        return 0
+'''
+
+
+def _f32(value: float) -> float:
+    return struct.unpack("<f", struct.pack("<f", value))[0]
+
+
+def _f32_word(value: float) -> int:
+    return struct.unpack("<i", struct.pack("<f", value))[0]
+
+
+@_needs_arm64_darwin
+def test_file_weights_bind_as_chunked_no_copy_buffers_released_by_fence(tmp_path):
+    # A weight region of a file is mapped and covered by two overlapping
+    # no-copy chunks (span four pages, overlap one). Tensor A straddles the
+    # chunk stride and still lies whole in chunk 0; tensor B lies in chunk 1.
+    # Each binds at its offset in its chunk. After the mapping, the driver
+    # writes one element of each tensor through the file: the device must read
+    # the new values, so it reads the page cache and not a copy. The chunks and
+    # then the mapping are released only after the fence, with the GPU held by
+    # a host-signaled gate first.
+    page = os.sysconf("SC_PAGE_SIZE")
+    header = page
+    nbytes = 6 * page - 1000
+    count = 1000
+    a_at = 3 * page - 2048
+    b_at = 4 * page + 512
+    weights = [((j * 37) % 1001) * 0.25 - 100.0 for j in range(nbytes // 4)]
+    path = tmp_path / "weights.bin"
+    path.write_bytes(b"\xab" * header + struct.pack("<%df" % len(weights), *weights))
+    a_new, b_new = 12345.5, -777.25
+    weights[a_at // 4 + 5] = a_new
+    weights[b_at // 4 + 7] = b_new
+    body = PIPELINE_STEP + '''
+    weights = calloc(@WEIGHT_WORDS@, 8)
+    page: i64 = @PAGE@
+    max_length: i64 = buffer_max_length(context)
+    store_i64(weights, @W_MAX_LENGTH@, max_length)
+    pages_slot = stack_alloc(8)
+    mapped_slot = stack_alloc(8)
+    store_i64(weights, @W_MAP_UNALIGNED@, file_map(
+        context, cstr(@PATH@), page + 4, @NBYTES@, pages_slot, mapped_slot,
+    ))
+    store_i64(weights, @W_MAP_PAST_END@, file_map(
+        context, cstr(@PATH@), page, @NBYTES@ + 1, pages_slot, mapped_slot,
+    ))
+    store_i64(weights, @W_MAP_MISSING@, file_map(
+        context, cstr(@MISSING@), page, 4, pages_slot, mapped_slot,
+    ))
+    store_i64(weights, @W_MAP@, file_map(
+        context, cstr(@PATH@), page, @NBYTES@, pages_slot, mapped_slot,
+    ))
+    pages = load_ptr(pages_slot, 0)
+    mapped: i64 = load_i64(mapped_slot, 0)
+    store_i64(weights, @W_MAPPED@, mapped)
+    if ptr_is_null(pages):
+@WEIGHTS_BAIL@
+    span: i64 = 4 * page
+    overlap: i64 = page
+    chunks = calloc(4, 8)
+    chunk_count = stack_alloc(8)
+    store_i64(weights, @W_SPAN_UNALIGNED@, buffer_wrap_chunks(
+        context, pages, mapped, span + 4, overlap, chunks, 4, chunk_count,
+    ))
+    store_i64(weights, @W_OVERLAP_WIDE@, buffer_wrap_chunks(
+        context, pages, mapped, span, span, chunks, 4, chunk_count,
+    ))
+    store_i64(weights, @W_SPAN_TOO_LONG@, buffer_wrap_chunks(
+        context, pages, mapped, max_length - max_length % page + page, 0,
+        chunks, 4, chunk_count,
+    ))
+    store_i64(weights, @W_CAPACITY@, buffer_wrap_chunks(
+        context, pages, mapped, span, overlap, chunks, 1, chunk_count,
+    ))
+    store_i64(weights, @W_CAPACITY_COUNT@, load_i64(chunk_count, 0))
+    store_i64(weights, @W_WHOLE@, buffer_wrap_chunks(
+        context, pages, mapped, 0, 0, chunks, 4, chunk_count,
+    ))
+    store_i64(weights, @W_WHOLE_COUNT@, load_i64(chunk_count, 0))
+    whole = load_ptr(chunks, 0)
+    if ptr_is_null(whole):
+@WEIGHTS_BAIL@
+    store_i64(weights, @W_WHOLE_AT@, ptr_to_int(
+        buffer_contents(context, whole)) - ptr_to_int(pages))
+    buffer_release(context, whole)
+    store_i64(weights, @W_CHUNKS@, buffer_wrap_chunks(
+        context, pages, mapped, span, overlap, chunks, 4, chunk_count,
+    ))
+    store_i64(weights, @W_CHUNK_COUNT@, load_i64(chunk_count, 0))
+    chunk0 = load_ptr(chunks, 0)
+    chunk1 = load_ptr(chunks, 8)
+    if ptr_is_null(chunk0) or ptr_is_null(chunk1):
+@WEIGHTS_BAIL@
+    store_i64(weights, @W_CHUNK0_AT@, ptr_to_int(
+        buffer_contents(context, chunk0)) - ptr_to_int(pages))
+    store_i64(weights, @W_CHUNK1_AT@, ptr_to_int(
+        buffer_contents(context, chunk1)) - ptr_to_int(pages))
+    store_i64(weights, @W_CHUNK0_LENGTH@, buffer_length(context, chunk0))
+    store_i64(weights, @W_CHUNK1_LENGTH@, buffer_length(context, chunk1))
+    count: i64 = @COUNT@
+    a_place = stack_alloc(@LOCATION_BYTES@)
+    b_place = stack_alloc(@LOCATION_BYTES@)
+    wide_place = stack_alloc(@LOCATION_BYTES@)
+    store_i64(weights, @W_LOCATE_A@, chunk_locate(
+        context, mapped, span, overlap, @A_AT@, count * 4, a_place,
+    ))
+    store_i64(weights, @W_A_CHUNK@, load_i64(a_place, @LOCATION_CHUNK@))
+    store_i64(weights, @W_A_OFFSET@, load_i64(a_place, @LOCATION_OFFSET@))
+    store_i64(weights, @W_LOCATE_B@, chunk_locate(
+        context, mapped, span, overlap, @B_AT@, count * 4, b_place,
+    ))
+    store_i64(weights, @W_B_CHUNK@, load_i64(b_place, @LOCATION_CHUNK@))
+    store_i64(weights, @W_B_OFFSET@, load_i64(b_place, @LOCATION_OFFSET@))
+    store_i64(weights, @W_LOCATE_WIDE@, chunk_locate(
+        context, mapped, span, overlap, 2 * page + 8192, 2 * page, wide_place,
+    ))
+    store_i64(weights, @W_LOCATE_PAST@, chunk_locate(
+        context, mapped, span, overlap, mapped - 8, 16, wide_place,
+    ))
+    fd: i64 = open_file(cstr(@PATH@), 1, 0)
+    if fd < 0:
+@WEIGHTS_BAIL@
+    value = stack_alloc(8)
+    store_i32(value, 0, @A_NEW@)
+    store_i64(weights, @W_WRITE_A@, pwrite_file(
+        fd, value, 4, page + @A_AT@ + 5 * 4,
+    ))
+    store_i32(value, 0, @B_NEW@)
+    store_i64(weights, @W_WRITE_B@, pwrite_file(
+        fd, value, 4, page + @B_AT@ + 7 * 4,
+    ))
+    close(fd)
+    target_slot = stack_alloc(8)
+    buffer_create(context, count * 4, target_slot)
+    target_buffer = load_ptr(target_slot, 0)
+    if ptr_is_null(target_buffer):
+@WEIGHTS_BAIL@
+    target_data = buffer_contents(context, target_buffer)
+    index: i64 = 0
+    while index < count:
+        store_i32(target_data, index * 4, 0)
+        index = index + 1
+    count_slot = stack_alloc(8)
+    store_i32(count_slot, 0, count)
+    bindings = calloc(4, @BINDING_BYTES@)
+    store_i64(bindings, @B0_KIND@, @KIND_BUFFER@)
+    store_i64(bindings, @B0_INDEX@, 0)
+    store_ptr(bindings, @B0_POINTER@, load_ptr(
+        chunks, load_i64(a_place, @LOCATION_CHUNK@) * 8,
+    ))
+    store_i64(bindings, @B0_EXTENT@, load_i64(a_place, @LOCATION_OFFSET@))
+    store_i64(bindings, @B1_KIND@, @KIND_BUFFER@)
+    store_i64(bindings, @B1_INDEX@, 1)
+    store_ptr(bindings, @B1_POINTER@, load_ptr(
+        chunks, load_i64(b_place, @LOCATION_CHUNK@) * 8,
+    ))
+    store_i64(bindings, @B1_EXTENT@, load_i64(b_place, @LOCATION_OFFSET@))
+    store_i64(bindings, @B2_KIND@, @KIND_BUFFER@)
+    store_i64(bindings, @B2_INDEX@, 2)
+    store_ptr(bindings, @B2_POINTER@, target_buffer)
+    store_i64(bindings, @B2_EXTENT@, 0)
+    store_i64(bindings, @B3_KIND@, @KIND_BYTES@)
+    store_i64(bindings, @B3_INDEX@, 3)
+    store_ptr(bindings, @B3_POINTER@, count_slot)
+    store_i64(bindings, @B3_EXTENT@, 4)
+    grid = calloc(3, 8)
+    threads = calloc(3, 8)
+    store_i64(grid, 0, (count + width - 1) // width)
+    store_i64(grid, 8, 1)
+    store_i64(grid, 16, 1)
+    store_i64(threads, 0, width)
+    store_i64(threads, 8, 1)
+    store_i64(threads, 16, 1)
+    gate_slot = stack_alloc(8)
+    done_slot = stack_alloc(8)
+    event_create(context, gate_slot)
+    event_create(context, done_slot)
+    gate = load_ptr(gate_slot, 0)
+    done = load_ptr(done_slot, 0)
+    if ptr_is_null(gate) or ptr_is_null(done):
+@WEIGHTS_BAIL@
+    fence = calloc(1, @FENCE_BYTES@)
+    store_ptr(fence, @FENCE_WAIT_EVENT@, gate)
+    store_i64(fence, @FENCE_WAIT_VALUE@, 1)
+    store_ptr(fence, @FENCE_SIGNAL_EVENT@, done)
+    store_i64(fence, @FENCE_SIGNAL_VALUE@, 1)
+    command_slot = stack_alloc(8)
+    store_i64(weights, @W_DISPATCH@, dispatch_async(
+        context, pipeline, bindings, 4, grid, threads, fence, command_slot,
+    ))
+    retire_bytes: i64 = @RETIRE_HEADER_BYTES@ + 3 * @RETIRE_ENTRY_BYTES@
+    retire = calloc(1, retire_bytes)
+    retire_init(retire, retire_bytes)
+    store_i64(weights, @W_RECORD_CHUNK0@, release_after(
+        context, retire, @KIND_OBJECT@, chunk0, 0, done, 1,
+    ))
+    store_i64(weights, @W_RECORD_CHUNK1@, release_after(
+        context, retire, @KIND_OBJECT@, chunk1, 0, done, 1,
+    ))
+    store_i64(weights, @W_RECORD_PAGES@, release_after(
+        context, retire, @KIND_PAGES@, pages, mapped, done, 1,
+    ))
+    released = stack_alloc(8)
+    retire_sweep(context, retire, released)
+    store_i64(weights, @W_EARLY_RELEASED@, load_i64(released, 0))
+    store_i64(weights, @W_EARLY_PENDING@, load_i64(retire, @RETIRE_COUNT@))
+    store_i64(weights, @W_SIGNAL@, event_signal(context, gate, 1))
+    store_i64(weights, @W_DRAIN@, retire_wait(context, retire, 10000, released))
+    store_i64(weights, @W_DRAIN_RELEASED@, load_i64(released, 0))
+    store_i64(weights, @W_DRAIN_PENDING@, load_i64(retire, @RETIRE_COUNT@))
+    store_i64(weights, @W_FINISH@, command_finish(
+        context, load_ptr(command_slot, 0),
+    ))
+    emit(report, @REPORT_BYTES@)
+    emit(weights, @WEIGHT_REPORT_BYTES@)
+    emit(target_data, count * 4)
+    event_release(context, done)
+    event_release(context, gate)
+    buffer_release(context, target_buffer)
+    pipeline_release(context, pipeline)
+    device_close(context)
+    return 0
+'''
+    extra = {"W_" + name: str(index * 8) for name, index in WEIGHT.items()}
+    stdout = _run_driver(
+        tmp_path, body, SOURCE=repr(WEIGHTS_SOURCE),
+        FUNCTION=repr("pcc_weights"), WEIGHTS_BAIL=WEIGHTS_BAIL,
+        WEIGHT_WORDS=str(len(WEIGHT_WORDS)),
+        WEIGHT_REPORT_BYTES=str(WEIGHT_REPORT_BYTES),
+        PAGE=str(page), NBYTES=str(nbytes), COUNT=str(count),
+        A_AT=str(a_at), B_AT=str(b_at),
+        A_NEW=str(_f32_word(a_new)), B_NEW=str(_f32_word(b_new)),
+        PATH=repr(str(path)), MISSING=repr(str(tmp_path / "missing.bin")),
+        LOCATION_BYTES=str(abi.LOCATION_BYTES),
+        LOCATION_CHUNK=str(abi.LOCATION_CHUNK),
+        LOCATION_OFFSET=str(abi.LOCATION_OFFSET),
+        **extra,
+    )
+    report = _report(stdout)
+    if not _device_available(report):
+        return
+    assert report[REPORT_PIPELINE] == abi.STATUS_OK
+    assert len(stdout) >= REPORT_BYTES + WEIGHT_REPORT_BYTES, len(stdout)
+    words = struct.unpack_from("<%dq" % len(WEIGHT_WORDS), stdout, REPORT_BYTES)
+    got = dict(zip(WEIGHT_WORDS, words))
+    assert got["MAX_LENGTH"] >= 6 * page
+    assert got["MAP_UNALIGNED"] == abi.STATUS_BAD_ARGUMENT
+    assert got["MAP_PAST_END"] == abi.STATUS_BAD_ARGUMENT
+    assert got["MAP_MISSING"] == abi.STATUS_FILE_UNAVAILABLE
+    assert got["MAP"] == abi.STATUS_OK
+    assert got["MAPPED"] == 6 * page
+    assert got["SPAN_UNALIGNED"] == abi.STATUS_BAD_ARGUMENT
+    assert got["OVERLAP_WIDE"] == abi.STATUS_BAD_ARGUMENT
+    assert got["SPAN_TOO_LONG"] == abi.STATUS_BAD_ARGUMENT
+    assert got["CAPACITY"] == abi.STATUS_BAD_ARGUMENT
+    assert got["CAPACITY_COUNT"] == 2
+    # Span 0 is the device maximum, which holds the whole mapping.
+    assert (got["WHOLE"], got["WHOLE_COUNT"], got["WHOLE_AT"]) == (abi.STATUS_OK, 1, 0)
+    # No copy: each chunk's contents are the mapped pages at its start.
+    assert (got["CHUNKS"], got["CHUNK_COUNT"]) == (abi.STATUS_OK, 2)
+    assert (got["CHUNK0_AT"], got["CHUNK1_AT"]) == (0, 3 * page)
+    assert (got["CHUNK0_LENGTH"], got["CHUNK1_LENGTH"]) == (4 * page, 3 * page)
+    assert (got["LOCATE_A"], got["A_CHUNK"], got["A_OFFSET"]) == (
+        abi.STATUS_OK, 0, a_at,
+    )
+    assert (got["LOCATE_B"], got["B_CHUNK"], got["B_OFFSET"]) == (
+        abi.STATUS_OK, 1, b_at - 3 * page,
+    )
+    assert got["LOCATE_WIDE"] == abi.STATUS_BAD_ARGUMENT
+    assert got["LOCATE_PAST"] == abi.STATUS_BAD_ARGUMENT
+    assert (got["WRITE_A"], got["WRITE_B"]) == (4, 4)
+    assert got["DISPATCH"] == abi.STATUS_OK
+    assert (got["RECORD_CHUNK0"], got["RECORD_CHUNK1"], got["RECORD_PAGES"]) == (
+        abi.STATUS_OK, abi.STATUS_OK, abi.STATUS_OK,
+    )
+    # The GPU is held at the gate: nothing may be released yet.
+    assert (got["EARLY_RELEASED"], got["EARLY_PENDING"]) == (0, 3)
+    assert got["SIGNAL"] == abi.STATUS_OK
+    assert (got["DRAIN"], got["DRAIN_RELEASED"], got["DRAIN_PENDING"]) == (
+        abi.STATUS_OK, 3, 0,
+    )
+    assert got["FINISH"] == abi.STATUS_OK
+    payload = stdout[REPORT_BYTES + WEIGHT_REPORT_BYTES:]
+    a_base, b_base = a_at // 4, b_at // 4
+    oracle = tuple(
+        _f32(weights[a_base + i] * 2.0 + weights[b_base + i]) for i in range(count)
+    )
+    result = struct.unpack("<%df" % count, payload)
+    assert result[5] == _f32(a_new * 2.0 + weights[b_base + 5])
+    assert result[7] == _f32(weights[a_base + 7] * 2.0 + b_new)
+    assert result == oracle
 
 
 # --- waits visible to the caller's runtime ------------------------------------

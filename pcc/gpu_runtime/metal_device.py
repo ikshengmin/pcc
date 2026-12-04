@@ -111,6 +111,33 @@ are unmapped.
 The address and the length must be multiples of the page size; anything else
 is refused in band. The pages stay the caller's and must outlive the buffer.
 
+Weights come from a file without a copy:
+
+  file_map(context, path, offset, nbytes, pages_out, mapped_out) -> status
+  buffer_max_length(context) -> bytes, the device's largest buffer
+  buffer_wrap_chunks(context, pages, mapped, span, overlap,
+                     buffers, capacity, count_out) -> status
+  chunk_locate(context, mapped, span, overlap,
+               offset, length, location_out) -> status
+
+``file_map`` maps ``nbytes`` of the file from a page-aligned ``offset``,
+read-only and shared, and closes the descriptor; the mapping is the page cache
+itself, so a later write to the file is what the device reads. ``mapped_out``
+receives the mapped length, ``nbytes`` rounded up to whole pages; past the end
+of the file those bytes read as zero. A range outside the file is refused in
+band and an unopenable file is ``STATUS_FILE_UNAVAILABLE``. The pages are
+unmapped as a ``RETIRE_KIND_PAGES`` entry with the mapped length.
+
+``buffer_wrap_chunks`` covers ``mapped`` bytes with no-copy buffers of at most
+``span`` bytes each (0 means the device's largest buffer, in whole pages),
+consecutive chunks sharing ``overlap`` bytes. Chunk ``k`` starts at
+``k * (span - overlap)``, so any range of at most ``overlap`` bytes lies whole
+in one chunk; ``chunk_locate`` names that chunk and the range's offset in it,
+in the two words of ``location_out``, and refuses a range no chunk holds.
+``count_out`` receives the number of chunks; when ``capacity`` is smaller,
+nothing is wrapped and the status is ``STATUS_BAD_ARGUMENT``. Record the chunks
+before their pages in a retire record. Residency is not managed here.
+
 A launch is refused before anything is encoded when the packet is malformed or
 when the threadgroup is larger than the pipeline allows. Metal does not execute
 such a dispatch and reports no error, so accepting it would return stale
@@ -136,6 +163,7 @@ from pcc.extern import c_abi_export
 from pcc.unsafe import (
     call_c_abi,
     calloc,
+    close,
     cstr,
     darwin_libsystem_symbol,
     dynamic_library_close,
@@ -150,12 +178,14 @@ from pcc.unsafe import (
     memcpy,
     memset,
     null,
+    open_readonly,
     page_free,
     ptr_add,
     ptr_is_null,
     ptr_to_int,
     read,
     realloc,
+    seek_file,
     stack_alloc,
     store_i8,
     store_i64,
@@ -182,6 +212,7 @@ STATUS_BUFFER_UNAVAILABLE = 30
 STATUS_EVENT_UNAVAILABLE = 31
 STATUS_RETIRE_FULL = 32
 STATUS_RELEASE_FAILED = 33
+STATUS_FILE_UNAVAILABLE = 34
 STATUS_BAD_BINDING = 40
 STATUS_DISPATCH_EXCEEDS_PIPELINE = 41
 STATUS_ENCODER_UNAVAILABLE = 42
@@ -288,6 +319,16 @@ DEFAULT_LANGUAGE_VERSION = 196608
 STORAGE_MODE_SHARED = 0
 # MTLCommandBufferStatusCompleted.
 COMMAND_BUFFER_COMPLETED = 4
+
+# mmap(2) and lseek(2) selectors on Darwin.
+PROT_READ = 1
+MAP_SHARED = 1
+SEEK_END = 2
+
+# chunk_locate result: the chunk index and the range's byte offset in it.
+LOCATION_CHUNK = 0
+LOCATION_OFFSET = 8
+LOCATION_BYTES = 16
 
 # Fence record for dispatch_async. Values are unsigned on the device and must
 # be positive here; 0 is a new event's value, so waiting for it orders nothing.
@@ -1338,6 +1379,159 @@ def pcc_metal_device_retire_wait(
                     done = 1
     store_i64(released_out, 0, total)
     return status
+
+
+@c_abi_export("pcc_metal_device_file_map")
+def pcc_metal_device_file_map(
+    context, path, offset: i64, nbytes: i64, pages_out, mapped_out
+) -> i64:
+    """Map ``nbytes`` of a file from page-aligned ``offset``, read-only."""
+    if ptr_is_null(context) or ptr_is_null(path):
+        return STATUS_BAD_ARGUMENT
+    if ptr_is_null(pages_out) or ptr_is_null(mapped_out):
+        return STATUS_BAD_ARGUMENT
+    store_ptr(pages_out, 0, null())
+    store_i64(mapped_out, 0, 0)
+    page_bytes: i64 = load_i64(context, CONTEXT_PAGE_BYTES)
+    if offset < 0 or nbytes <= 0 or offset % page_bytes != 0:
+        return STATUS_BAD_ARGUMENT
+    mmap = darwin_libsystem_symbol(cstr("mmap"))
+    if ptr_is_null(mmap):
+        return STATUS_SYMBOL_UNAVAILABLE
+    fd: i64 = open_readonly(path)
+    if fd < 0:
+        return STATUS_FILE_UNAVAILABLE
+    size: i64 = seek_file(fd, 0, SEEK_END)
+    if size < 0:
+        close(fd)
+        return STATUS_FILE_UNAVAILABLE
+    if nbytes > size - offset:
+        close(fd)
+        return STATUS_BAD_ARGUMENT
+    mapped: i64 = nbytes + page_bytes - 1
+    mapped = mapped - mapped % page_bytes
+    slot = stack_alloc(8)
+    call_c_abi(
+        mmap, "ptr", ("ptr", "i64", "i32", "i32", "i32", "i64"),
+        (null(), mapped, PROT_READ, MAP_SHARED, fd, offset),
+        slot,
+    )
+    # The mapping keeps the file; the descriptor is not needed any more.
+    close(fd)
+    pages = load_ptr(slot, 0)
+    if ptr_is_null(pages) or ptr_to_int(pages) == -1:
+        return STATUS_FILE_UNAVAILABLE
+    store_ptr(pages_out, 0, pages)
+    store_i64(mapped_out, 0, mapped)
+    return STATUS_OK
+
+
+@c_abi_export("pcc_metal_device_buffer_max_length")
+def pcc_metal_device_buffer_max_length(context) -> i64:
+    """The device's largest buffer in bytes, or 0 without a context."""
+    if ptr_is_null(context):
+        return 0
+    return _send_word(
+        context, load_ptr(context, CONTEXT_DEVICE), cstr("maxBufferLength")
+    )
+
+
+@c_abi_export("pcc_metal_device_chunk_span")
+def _chunk_span(context, mapped: i64, span: i64, overlap: i64) -> i64:
+    """The chunk span ``span`` selects, or 0 when the chunking is invalid."""
+    page_bytes: i64 = load_i64(context, CONTEXT_PAGE_BYTES)
+    limit: i64 = pcc_metal_device_buffer_max_length(context)
+    limit = limit - limit % page_bytes
+    chunk: i64 = span
+    if chunk == 0:
+        chunk = limit
+    if mapped <= 0 or mapped % page_bytes != 0:
+        return 0
+    if chunk <= 0 or chunk % page_bytes != 0 or chunk > limit:
+        return 0
+    if overlap < 0 or overlap % page_bytes != 0 or overlap >= chunk:
+        return 0
+    return chunk
+
+
+@c_abi_export("pcc_metal_device_chunk_count")
+def _chunk_count(mapped: i64, chunk: i64, overlap: i64) -> i64:
+    if mapped <= chunk:
+        return 1
+    stride: i64 = chunk - overlap
+    return 1 + (mapped - chunk + stride - 1) // stride
+
+
+@c_abi_export("pcc_metal_device_buffer_wrap_chunks")
+def pcc_metal_device_buffer_wrap_chunks(
+    context, pages, mapped: i64, span: i64, overlap: i64,
+    buffers, capacity: i64, count_out,
+) -> i64:
+    """Cover ``mapped`` page bytes with overlapping no-copy buffers."""
+    if ptr_is_null(context) or ptr_is_null(pages):
+        return STATUS_BAD_ARGUMENT
+    if ptr_is_null(buffers) or ptr_is_null(count_out):
+        return STATUS_BAD_ARGUMENT
+    store_i64(count_out, 0, 0)
+    chunk: i64 = _chunk_span(context, mapped, span, overlap)
+    if chunk == 0:
+        return STATUS_BAD_ARGUMENT
+    count: i64 = _chunk_count(mapped, chunk, overlap)
+    store_i64(count_out, 0, count)
+    if capacity < count:
+        return STATUS_BAD_ARGUMENT
+    stride: i64 = chunk - overlap
+    status: i64 = STATUS_OK
+    made: i64 = 0
+    while made < count and status == STATUS_OK:
+        start: i64 = made * stride
+        length: i64 = mapped - start
+        if length > chunk:
+            length = chunk
+        status = pcc_metal_device_buffer_wrap(
+            context, ptr_add(pages, start), length, ptr_add(buffers, made * 8)
+        )
+        if status == STATUS_OK:
+            made = made + 1
+    if status != STATUS_OK:
+        index: i64 = 0
+        while index < made:
+            _send_void(context, load_ptr(buffers, index * 8), cstr("release"))
+            store_ptr(buffers, index * 8, null())
+            index = index + 1
+        store_i64(count_out, 0, 0)
+    return status
+
+
+@c_abi_export("pcc_metal_device_chunk_locate")
+def pcc_metal_device_chunk_locate(
+    context, mapped: i64, span: i64, overlap: i64,
+    offset: i64, length: i64, location_out,
+) -> i64:
+    """The chunk holding ``length`` bytes at ``offset``, and the offset in it."""
+    if ptr_is_null(context) or ptr_is_null(location_out):
+        return STATUS_BAD_ARGUMENT
+    store_i64(location_out, LOCATION_CHUNK, 0)
+    store_i64(location_out, LOCATION_OFFSET, 0)
+    chunk: i64 = _chunk_span(context, mapped, span, overlap)
+    if chunk == 0:
+        return STATUS_BAD_ARGUMENT
+    if offset < 0 or length <= 0 or length > mapped - offset:
+        return STATUS_BAD_ARGUMENT
+    stride: i64 = chunk - overlap
+    index: i64 = offset // stride
+    last: i64 = _chunk_count(mapped, chunk, overlap) - 1
+    if index > last:
+        index = last
+    start: i64 = index * stride
+    end: i64 = start + chunk
+    if end > mapped:
+        end = mapped
+    if offset + length > end:
+        return STATUS_BAD_ARGUMENT
+    store_i64(location_out, LOCATION_CHUNK, index)
+    store_i64(location_out, LOCATION_OFFSET, offset - start)
+    return STATUS_OK
 
 
 @c_abi_export("pcc_metal_device_align8")

@@ -62,6 +62,10 @@ retire_init(retire, retire_bytes)
 release_after(retire, kind, handle, extent, event, value)
 retire(retire, released_out)                        never blocks
 retire_wait(retire, timeout_ms, released_out)
+file_map(path, offset, nbytes, pages_out, mapped_out)  read-only, shared
+buffer_max_length()                                 device's largest buffer
+buffer_wrap_chunks(pages, mapped, span, overlap, buffers, capacity, count_out)
+chunk_locate(mapped, span, overlap, offset, length, location_out)
 ```
 
 The asynchronous calls order work with shared events (`MTLSharedEvent`), the
@@ -113,8 +117,16 @@ and `dispatch_sync`) runs between the context's wait hooks; a pcc program
 installs `pcc_thread_blocking_enter`/`pcc_thread_blocking_leave`, so a stop of
 the world walks the waiting thread's stack instead of waiting for the device.
 The `@gpu.kernel` host helper runs its packet launch in the same blocked state.
+Weights come from a file without a copy. `file_map` maps a page-aligned file
+range read-only and shared, so the device reads the file's page cache, and the
+mapping is unmapped as a retire page entry. `buffer_wrap_chunks` covers the
+mapping with no-copy buffers of at most `span` bytes (0 is the device's
+`maxBufferLength` in whole pages) that overlap by `overlap` bytes, so a tensor
+of at most `overlap` bytes lies whole in one chunk; `chunk_locate` names that
+chunk and the tensor's offset in it, which is the buffer binding's offset.
 Still missing at L0 and required by the layers above: device identity fields
-(family, memory limits) for the fit decision.
+other than the largest buffer (family, memory limits) for the fit decision,
+and residency control of chunks.
 
 ### L1 kernels
 
@@ -169,7 +181,9 @@ selected-directory results and explicitly unrun/blocked checks.
   it.
 - Weights are file-backed pages wrapped as no-copy device buffers. The wrap
   needs page-aligned ranges, chunking above the device's maximum buffer
-  length, and a residency decision per chunk.
+  length, and a residency decision per chunk. The first two exist at L0
+  (`file_map`, `buffer_wrap_chunks`, `chunk_locate`); placing tensors of a
+  real weight format and residency are open.
 - Device-visible memory is never inside a managed heap. A relocating collector
   must not be able to move or scan it; this is already the Kernel IR boundary
   rule and it extends to weights.
@@ -304,7 +318,7 @@ higher.
 | M1a | Public `@gpu.kernel` / `gpu.launch` through the owned device | `tests/gpu_hardware/test_gpu_kernel_launch.py`: five executed gates, CPU/binary32 references and observed GC0–4 identities; embedded-source binaries run without inspection sidecars. Host-pcc0/self, local Darwin arm64, 2026-11-12. No external host compiler with a verified prebuilt runtime. Not pcc1 or asynchronous lifetime evidence. |
 | M2 | pcc1-native and five-GC handle lifetime on the owned device | The workload from a pcc1-built program plus resource-handle lifetime checks under observed GC0–4; merely selecting a collector or running synchronous copies is insufficient. |
 | M3 | Harness local route to an external engine (S1) | One prompt and one tool call through the pcc1-built Harness against a running local server; stopped engine gives `model-unavailable`; no cloud request is made. |
-| M4 | Asynchronous fence, no-copy weights, foreign kernel assets (S4) | A fence-ordered release test; one foreign kernel equal to its CPU oracle. Prototype 2026-11-18 (`515280210`, host-pcc0): shared-event fences execute in `tests/gpu_hardware/test_metal_device_runtime.py`, including GPU-side ordering across two queues and an in-band host timeout. 2026-12-04 (host-pcc0, local Apple silicon): a fence-ordered release test executes there — with the GPU held by a host-signaled event, a retire record releases nothing and its bounded drain times out; after the signal it releases a no-copy buffer and unmaps its pages, and the readback equals the CPU oracle; a mutant that ignores the fence fails. The cross-queue ordering gate also runs on two queues of one context; a mutant that commits to the default queue times out. A threaded pcc program with the runtime's blocking hooks completes `gc.collect()` while another thread waits on an unsignaled event (`tests/gpu_hardware/test_gpu_kernel_launch.py`); without the hooks the collection waits until the device wait times out, and a mutant missing the enter hook fails. File-backed weights and foreign kernels remain open ([#21](https://github.com/ikshengmin/pcc/issues/21)), so M4 is not done. |
+| M4 | Asynchronous fence, no-copy weights, foreign kernel assets (S4) | A fence-ordered release test; one foreign kernel equal to its CPU oracle. Prototype 2026-11-18 (`515280210`, host-pcc0): shared-event fences execute in `tests/gpu_hardware/test_metal_device_runtime.py`, including GPU-side ordering across two queues and an in-band host timeout. 2026-12-04 (host-pcc0, local Apple silicon): a fence-ordered release test executes there — with the GPU held by a host-signaled event, a retire record releases nothing and its bounded drain times out; after the signal it releases a no-copy buffer and unmaps its pages, and the readback equals the CPU oracle; a mutant that ignores the fence fails. The cross-queue ordering gate also runs on two queues of one context; a mutant that commits to the default queue times out. A threaded pcc program with the runtime's blocking hooks completes `gc.collect()` while another thread waits on an unsignaled event (`tests/gpu_hardware/test_gpu_kernel_launch.py`); without the hooks the collection waits until the device wait times out, and a mutant missing the enter hook fails. File-backed weights execute in the same file: a file region is mapped read-only and covered by two overlapping no-copy chunks, a tensor that straddles the chunk stride and one in the second chunk bind at their offsets in their chunks, values written to the file after the mapping reach the device, and the chunks and the mapping are released only after the fence; the readback equals the CPU oracle, and mutants that copy at map time, copy the chunks or ignore the overlap fail. Foreign kernels remain open ([#21](https://github.com/ikshengmin/pcc/issues/21)), so M4 is not done. |
 | M5 | One small model in an engine process (topology C) | Token-exact against a CPU oracle; Harness uses it through the M3 client unchanged. |
 | M6 | A Strata-class model family (S3, S5) | Separate plan. |
 
