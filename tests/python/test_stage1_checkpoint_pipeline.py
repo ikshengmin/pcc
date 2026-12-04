@@ -212,7 +212,9 @@ def test_link_boundary_rechecks_bytes_and_restored_metadata(tmp_path, monkeypatc
     elif change == "runtime":
         runtime.write_bytes(b"same path, changed runtime")
     name = "other.module" if change == "order" else "pkg.main"
-    args = ([(name, "PCO", str(artifact))], str(runtime), False, change != "metadata", 123)
+    # The link boundary lost its needs_libpython argument with the libpython
+    # route (15b7a2a31); the receipt field stays, as the checkpoint writes it.
+    args = ([(name, "PCO", str(artifact))], str(runtime), change != "metadata", 123)
     if change is None:
         pipeline._validate_stage1_checkpoint_link(*args)
     else:

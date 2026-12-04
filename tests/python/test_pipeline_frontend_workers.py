@@ -415,18 +415,26 @@ def test_summary_batches_split_before_one_batch_exceeds_available_bytes():
     assert workers._summary_memory_chunks([1] * 17, 0, 0, -1) == [list(range(8)), list(range(8, 16)), [16]]
 
 
-def test_summary_plan_uses_native_collector_projection_and_measured_driver(monkeypatch):
+def test_summary_plan_uses_the_one_collector_and_measured_driver(monkeypatch):
+    # pcc has one collector, 0: a stale PCC_GC_BACKEND selects nothing. The
+    # largest batch's GC0 sample (summary_worker_memory_samples.json) peaked
+    # at 677199872 bytes; collector 1's 1252589568 no longer applies.
     workers = pipeline_frontend_workers
     monkeypatch.setattr(workers, "_coordinator_rss_bytes", lambda: 4425498624)
-    monkeypatch.setenv("PCC_GC_BACKEND", "0")  # must not override the sampled selector
+    monkeypatch.setenv("PCC_GC_BACKEND", "1")
     monkeypatch.setenv("PCC_WORKER_TREE_BUDGET_BYTES", str(8 * 1024**3))
     batch = [3253019] * 7 + [3253021]
     chunks, jobs, receipt = workers.compiled_native_summary_plan(10, batch * 10, 2381604)
     assert chunks == [list(range(i, i + 8)) for i in range(0, 80, 8)]
-    assert jobs == 2
-    assert receipt["collector"] == 1
+    # Driver reserve: 4425498624 + 128 MiB = 4559716352 of 8 GiB leaves
+    # 4030218240. One batch: 128 MiB + 20 B per AST/export byte
+    # (26024154 + 2381604), plus 25% and 128 MiB, is 1012133838: three fit.
+    assert receipt["worker_peak_reservation_bytes"] == 1012133838
+    assert receipt["worker_peak_reservation_bytes"] >= (677199872 * 5 + 3) // 4 + 128 * 1024**2
+    assert jobs == 3
+    assert receipt["collector"] == 0 and receipt["worker_env"] == "PCC_GC_BACKEND=0"
     assert receipt["coordinator_rss_bytes"] == 4425498624
-    assert receipt["worker_peak_reservation_bytes"] >= (1252589568 * 5 + 3) // 4 + 128 * 1024**2
+    assert receipt["coordinator_reserve_bytes"] == 4559716352
     assert receipt["pool"] == "fixed-width"
 
 

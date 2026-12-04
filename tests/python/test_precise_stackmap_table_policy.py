@@ -196,15 +196,35 @@ def _without_section(text, directive):
     return "\n".join(kept)
 
 
-def test_default_executable_has_no_table_and_matches_cpython_on_five_collectors(
+def _host_publishes_tables(monkeypatch):
+    monkeypatch.delenv(PRECISE_STACKMAP_TABLES_ENV, raising=False)
+    return precise_stackmap_tables_enabled(None)
+
+
+def _linked_table_bytes(output):
+    for section in macho_spec.parse_object(output.read_bytes()).sections():
+        if (section["segname_str"], section["sectname_str"]) == ("__DATA", "__pcc_stackmaps"):
+            return section["size"]
+    return 0
+
+
+def test_executable_table_follows_the_policy_and_matches_cpython(
     tmp_path, monkeypatch, pcc_runtime_archive, python_program_compiler,
 ):
+    # 0 compiles the program without records and 1 with them; the default
+    # follows the host target's policy (Darwin publishes,
+    # test_policy_accepts_only_explicit_values). The runtime archive keeps
+    # the table its own build policy gave it: pcc_runtime_archive is built
+    # under the host default, so on Darwin even the 0 link carries the
+    # runtime's records, which main does not publish
+    # (test_table_enabled_main_publishes_the_table_to_the_runtime).
     source = tmp_path / "boxes.py"
     source.write_text(_PROGRAM, encoding="utf-8")
     expected = subprocess.run([sys.executable, str(source)], capture_output=True, text=True, timeout=60)
     assert expected.returncode == 0, expected.stderr
+    default_setting = "1" if _host_publishes_tables(monkeypatch) else "0"
     outputs = {}
-    for setting in ("", "1"):
+    for setting in ("", "0", "1"):
         if setting:
             monkeypatch.setenv(PRECISE_STACKMAP_TABLES_ENV, setting)
         else:
@@ -222,11 +242,9 @@ def test_default_executable_has_no_table_and_matches_cpython_on_five_collectors(
             )
             assert ran.returncode == 0, f"{setting!r} GC{gc}: {ran.stdout}{ran.stderr}"
             assert ran.stdout == expected.stdout, f"{setting!r} GC{gc}: {ran.stdout}"
-    default_bytes = outputs[""].read_bytes()
-    requested_bytes = outputs["1"].read_bytes()
-    assert MAGIC not in default_bytes
-    assert MAGIC in requested_bytes
-    assert len(default_bytes) < len(requested_bytes)
+    assert MAGIC in outputs["1"].read_bytes()
+    assert _linked_table_bytes(outputs["0"]) < _linked_table_bytes(outputs["1"])
+    assert _linked_table_bytes(outputs[""]) == _linked_table_bytes(outputs[default_setting])
 
 
 @pytest.mark.pcc_gate(probe=lambda: sys.platform == "darwin")
@@ -237,8 +255,9 @@ def test_macho_executable_names_its_table_for_the_runtime(
     # the final executable link defines it, at the merged section's start.
     source = tmp_path / "boxes.py"
     source.write_text(_PROGRAM, encoding="utf-8")
+    default_setting = "1" if _host_publishes_tables(monkeypatch) else "0"
     found = {}
-    for setting in ("", "1"):
+    for setting in ("", "0", "1"):
         if setting:
             monkeypatch.setenv(PRECISE_STACKMAP_TABLES_ENV, setting)
         else:
@@ -258,7 +277,12 @@ def test_macho_executable_names_its_table_for_the_runtime(
             sections.get(("__DATA", "__pcc_stackmaps")),
             symbols.get("_" + PRECISE_STACKMAP_TABLE_SYMBOL),
         )
-    assert found[""] == (None, None)
+    # Without program records the section, if any, is the runtime archive's
+    # (built under the host default), so it is smaller than the 1 link's.
+    assert found["0"][0] is None or found["0"][0]["size"] < found["1"][0]["size"]
+    assert (found[""][0] is None) is (found[default_setting][0] is None)
+    if found[""][0] is not None:
+        assert found[""][0]["size"] == found[default_setting][0]["size"]
     table, symbol = found["1"]
     assert table is not None and symbol is not None
     assert symbol["n_type"] & macho_spec.N_TYPE == macho_spec.N_SECT
@@ -287,8 +311,9 @@ def test_table_enabled_main_publishes_the_table_to_the_runtime(
 ):
     source = tmp_path / "probe.py"
     source.write_text(_TABLE_PROBE, encoding="utf-8")
-    expected = {"": "no table\n", "1": f"table {int.from_bytes(MAGIC, 'little')}\n"}
-    for setting in ("", "1"):
+    expected = {"0": "no table\n", "1": f"table {int.from_bytes(MAGIC, 'little')}\n"}
+    expected[""] = expected["1" if _host_publishes_tables(monkeypatch) else "0"]
+    for setting in ("", "0", "1"):
         if setting:
             monkeypatch.setenv(PRECISE_STACKMAP_TABLES_ENV, setting)
         else:
