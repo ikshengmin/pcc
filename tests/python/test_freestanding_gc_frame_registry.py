@@ -88,6 +88,9 @@ OTHER_GC_TLS_STORAGE = {
     "pcc_gc_continuation_root_tls_cache_count": (
         "freestanding_gc_root_registry", "define_thread_local_i32", (0,),
     ),
+    "pcc_gc_backend0_young_request": (
+        "freestanding_gc_tracking", "define_thread_local_i32", (0,),
+    ),
     "pcc_gc_tls_live_bytes_delta": (
         "freestanding_gc_object_nodes", "define_thread_local_i32", (0,),
     ),
@@ -332,6 +335,7 @@ def test_other_gc_tls_storage_rejects_wrong_definitions(change):
         ("freestanding_gc_root_registry", 'define_thread_local_i32("pcc_gc_scheduler_root_tls_cache_count", 0)'),
         ("freestanding_gc_root_registry", 'define_thread_local_ptr_null("pcc_gc_continuation_root_tls_cache")'),
         ("freestanding_gc_root_registry", 'define_thread_local_i32("pcc_gc_continuation_root_tls_cache_count", 0)'),
+        ("freestanding_gc_tracking", 'define_thread_local_i32("pcc_gc_backend0_young_request", 0)'),
         ("freestanding_process_main", 'define_thread_local_ptr_null("pcc_process_main_anchor")'),
         ("freestanding_gc_tracking", 'define_thread_local_i32("pcc_tls_young_log_unbuffered", 0)'),
         ("freestanding_gc_object_nodes", 'define_thread_local_i32("pcc_gc_tls_live_bytes_delta", 0)'),

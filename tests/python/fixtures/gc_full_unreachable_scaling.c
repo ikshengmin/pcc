@@ -8,7 +8,7 @@ extern int64_t pcc_gc_backend0_full_begin(void);
 extern int64_t pcc_gc_backend0_full_step(void);
 extern int64_t pcc_gc_backend0_full_counter(int64_t);
 extern int64_t pcc_gc_backend0_full_set_slice_us(int64_t);
-extern int32_t pcc_gc_backend0_young_request;
+extern void pcc_gc_young_request_set(int64_t);
 extern int32_t pcc_gc_young_log_lost;
 extern int32_t pcc_gc_full_slice_pending;
 extern int32_t pcc_gc_backend4_auto_step_pending;
@@ -153,9 +153,9 @@ int main(int argc, char **argv) {
                     return 13;
                 if (racing) {
                     /* A young request that raced admission must not see a partial cycle. */
-                    pcc_gc_backend0_young_request = 1;
+                    pcc_gc_young_request_set(1);
                     int64_t reclaim = py_gc_collect();
-                    pcc_gc_backend0_young_request = 0;
+                    pcc_gc_young_request_set(0);
                     return reclaim != n + 1 || py_gc_get_count(0) != 0
                         || pcc_gc_backend0_full_counter(3) != 0;
                 }
@@ -195,9 +195,9 @@ int main(int argc, char **argv) {
     const int64_t before_reclaim = py_gc_get_count(0);
     int64_t before = pcc_gc_telemetry(PCC_GC_COUNTER_COLLECTION_STW_SUM_US);
     int lost = pcc_gc_young_log_lost;
-    pcc_gc_backend0_young_request = 1;
+    pcc_gc_young_request_set(1);
     int64_t reclaimed = pcc_gc_collect(0);
-    pcc_gc_backend0_young_request = 0;
+    pcc_gc_young_request_set(0);
     int64_t confirmation = pcc_gc_telemetry(PCC_GC_COUNTER_COLLECTION_STW_SUM_US) - before;
     printf("handover %lld us young confirmation %lld us candidates %lld young log overflow %d reclaimed %lld remainder %lld\n",
         (long long)handover, (long long)confirmation, (long long)demoted, lost,

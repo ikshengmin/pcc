@@ -27,7 +27,7 @@ from pcc.frontends.python.pipeline import compile_python
 TARGET = "x86_64-unknown-linux-gnu"
 PY_OBJ = Path(__file__).resolve().parents[2] / "pcc/runtime/py/py_obj.py"
 EXPLICIT = "pcc_gc_collect"
-AUTOMATIC = "_gc_tracing_automatic_collect"
+AUTOMATIC = "_gc_maybe_auto_collect"
 
 
 def _compile_source(path, output):
@@ -74,6 +74,8 @@ def test_python_gc_collect_is_a_direct_call_to_an_external_declaration(tmp_path)
 
 
 def test_runtime_auto_calls_target_the_defined_module_symbol_not_the_python_name(tmp_path):
+    # The one collector has no private automatic entry: the automatic
+    # collection calls the exported pcc_gc_collect, defined in this module.
     module = _compile_source(PY_OBJ, tmp_path / "runtime.ll")
     defined = {f.name for f in module.functions}
     assert EXPLICIT in defined
@@ -84,24 +86,20 @@ def test_runtime_auto_calls_target_the_defined_module_symbol_not_the_python_name
     assert auto in defined and AUTOMATIC not in defined
     by_caller = {}
     for fn in module.functions:
-        if auto in get_indexed_function_kernel(fn).call_texts:
-            calls = _entry_calls(module, fn.name, auto)
+        if EXPLICIT in get_indexed_function_kernel(fn).call_texts:
+            calls = _entry_calls(module, fn.name, EXPLICIT)
             if calls:
                 by_caller[fn.name] = calls
     # Deliberate inventory of these direct edges in this module/target, not
-    # a global count: new adapters/callers must be reviewed and added. Two
-    # real emitted adapters are absent as direct calls in the Python source.
-    assert {name: len(calls) for name, calls in by_caller.items()} == {
-        prefix + "_gc_maybe_auto_collect": 1,
-        prefix + "_gc4_maybe_auto_step": 3,
-        auto + "_native_adapter": 1,
-        auto + "_native_adapter_vector": 1,
-    }
+    # a global count: new callers must be reviewed and added. The automatic
+    # collection calls it once without generations and once for a young
+    # collection.
+    assert {name: len(calls) for name, calls in by_caller.items()} == {auto: 2}
     actual = [call for calls in by_caller.values() for call in calls]
-    declaration = next(f for f in module.functions if f.name == auto)
+    declaration = next(f for f in module.functions if f.name == EXPLICIT)
     signature = (declaration.ret_type.describe(),
                  tuple(arg.type.describe() for arg in declaration.args))
-    assert signature == ("i64", ("i64",))
+    assert signature == ("i64", ("i32",))
     assert all((rt, args) == signature for rt, args, _ in actual)
     assert len({label for _, _, label in actual}) == len(actual)
 

@@ -58,7 +58,6 @@ define_global_i32("pcc_gc_tracking_materialized", 0)
 # the bit, which promotes the survivors.
 define_global_i32("pcc_gc_tracking_young_bit", 0)
 define_global_i32("pcc_gc_tracking_young_view", 0)
-define_global_i32("pcc_gc_backend0_young_request", 0)
 define_global_i32("pcc_gc_backend0_young_collections", 0)
 define_global_i64("pcc_gc_tracked_after_full", 0)
 define_global_i64("pcc_gc_young_log_chunks", 0)

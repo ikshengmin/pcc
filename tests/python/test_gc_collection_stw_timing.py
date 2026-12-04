@@ -171,6 +171,8 @@ class CollectionWindow:
             "pcc_gc_tracked_count_flush": lambda: None,
             "stack_alloc": lambda _: "stack", "store_ptr": lambda *args: None,
             "_gc_return_free_slabs": lambda: None,
+            # An explicit collection makes no young request.
+            "pcc_gc_young_requested": lambda: 0,
             "pcc_gc_default_drain_deferred_nodes": lambda: self.advance("deferred", 2),
             "_finish_subset": lambda: self.advance("subset_finish", 2),
             "_prepare_subset": lambda pairs, count: count,
@@ -387,7 +389,7 @@ def test_owned_strict_collection_timing_objects_have_exact_symbol_closure(tmp_pa
                            "pcc_gc_record_collection_stw_pause", "pcc_gc_note_alloc",
                            "pcc_gc_tls_alloc_debt", "pcc_gc_tls_alloc_pushes"},
                {"pcc_gc_metric_pause_sum_us","pcc_gc_metric_pause_hist0","pcc_gc_metric_pause_hist1","pcc_gc_metric_pause_hist2","pcc_gc_metric_pause_hist3","pcc_gc_metric_max_pause_us",
-                "pcc_gc_metric_pause_count", "pcc_gc_metric_shards","pcc_gc_metric_shard","pcc_gc_config_initialized",
+                "pcc_gc_metric_pause_count", "pcc_gc_config_initialized",
                 "pcc_gc_config_ensure", *METRICS}))
     with patch.object(subprocess, "Popen", side_effect=AssertionError("external build process")):
         for source, expected_definitions, expected_imports in owners:

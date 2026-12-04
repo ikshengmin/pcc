@@ -1658,7 +1658,6 @@ FREESTANDING_GC_I32_GLOBALS: frozenset[str] = frozenset(
         'pcc_gc_tracking_flag_mode',
         'pcc_gc_tracking_young_bit',
         'pcc_gc_tracking_young_view',
-        'pcc_gc_backend0_young_request',
         'pcc_gc_backend0_young_collections',
         'pcc_gc_young_log_chunk_count',
         'pcc_gc_young_log_lost',
@@ -1902,6 +1901,7 @@ FREESTANDING_GC_THREAD_LOCAL_GLOBALS: frozenset[str] = frozenset(
         'pcc_gc_scheduler_root_tls_cache_count',
         'pcc_gc_continuation_root_tls_cache',
         'pcc_gc_continuation_root_tls_cache_count',
+        'pcc_gc_backend0_young_request',
     }
 )
 

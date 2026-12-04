@@ -5,7 +5,7 @@ extern int64_t pcc_gc_backend0_full_begin(void);
 extern int64_t pcc_gc_backend0_full_step(void);
 extern int64_t pcc_gc_backend0_full_counter(int64_t);
 extern int64_t pcc_gc_backend0_full_set_slice_us(int64_t);
-extern int32_t pcc_gc_backend0_young_request;
+extern void pcc_gc_young_request_set(int64_t);
 
 static PyObject *self_cycle(void) {
     PyObject *list = py_list_new(0);
@@ -90,9 +90,9 @@ int main(int argc, char **argv) {
     if (pcc_gc_backend0_full_counter(0) != 1) return 14;
     if (subtract < fanout / 256 || mark < fanout / 256) return 15;
     if (!replacement) return 16;
-    pcc_gc_backend0_young_request = 1;
+    pcc_gc_young_request_set(1);
     int64_t collected = pcc_gc_collect(0);
-    pcc_gc_backend0_young_request = 0;
+    pcc_gc_young_request_set(0);
     if (collected != 1) return 17;
     PyObject *last = py_list_get(owner, fanout + 8191 - 1);
     if (last != replacement) return 18;

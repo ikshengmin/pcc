@@ -370,6 +370,8 @@ def _gc_forwarding_population() -> int:
 
 pcc_gc_tracked_count_flush = extern("pcc_gc_tracked_count_flush", (), c_void)
 pcc_gc_backend0_full_begin = extern("pcc_gc_backend0_full_begin", (), c_int64)
+pcc_gc_young_request_set = extern("pcc_gc_young_request_set", (c_int64,), c_void)
+pcc_gc_young_requested = extern("pcc_gc_young_requested", (), c_int64)
 pcc_gc_backend0_full_step = extern("pcc_gc_backend0_full_step", (), c_int64)
 pcc_gc_backend0_full_drain_releases = extern(
     "pcc_gc_backend0_full_drain_releases", (), c_int64
@@ -1853,9 +1855,9 @@ def _gc_maybe_auto_collect() -> None:
         # No generations: every collection is a stopped-world full one.
         pcc_gc_collect(0)
     else:
-        store_i32(global_addr("pcc_gc_backend0_young_request"), 0, 1)
+        pcc_gc_young_request_set(1)
         pcc_gc_collect(0)
-        store_i32(global_addr("pcc_gc_backend0_young_request"), 0, 0)
+        pcc_gc_young_request_set(0)
         if completed != 0:
             # That young collection completed the full one.
             _gc_return_free_slabs()
@@ -2046,7 +2048,7 @@ def pcc_gc_collect(reason: int) -> int:
     pause_t0: int = pcc_runtime_monotonic_us()
     collected = py_gc_collect()
     pcc_gc_record_explicit_pause(pause_t0, pcc_runtime_monotonic_us())
-    if load_i32(global_addr("pcc_gc_backend0_young_request"), 0) == 0:
+    if pcc_gc_young_requested() == 0:
         # A full collection, not an automatic young one.
         _gc_return_free_slabs()
     # Release callbacks run after the tracing world is resumed. The shared

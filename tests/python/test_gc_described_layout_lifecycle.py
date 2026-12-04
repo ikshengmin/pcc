@@ -118,7 +118,7 @@ extern int64_t pcc_gc_backend0_full_counter(int64_t);
 extern int64_t pcc_gc_backend0_full_begin(void);
 extern int64_t pcc_gc_backend0_full_step(void);
 extern int pcc_gc_full_phase;
-extern int pcc_gc_backend0_young_request;
+extern void pcc_gc_young_request_set(int64_t);
 extern int64_t pcc_allocator_live_requested_bytes(void);
 static const int64_t scalar_desc[]={1,32,1,0,0};
 static const int64_t fixed_desc[]={1,48,0,1,0,40};
@@ -196,9 +196,9 @@ int main(void) {
     /* Young reclamation uses the actual generation-aware materialization. */
     if(!pcc_gc_described_alloc_into_root(roots,fixed_desc,sizeof(fixed_desc),0))return 16;
     a=roots[0];pcc_gc_store_field_ptr(a,slot(a,40),a);clear(roots);
-    pcc_gc_backend0_young_request=1;
+    pcc_gc_young_request_set(1);
     if(py_gc_collect()!=1||pcc_gc_granule_is_object_start(a)!=-1)return 17;
-    pcc_gc_backend0_young_request=0;
+    pcc_gc_young_request_set(0);
     /* Acyclic terminal decref releases the exact child and never the scalar. */
     if(!pcc_gc_described_alloc_into_root(roots,fixed_desc,sizeof(fixed_desc),0))return 18;
     if(!pcc_gc_described_alloc_into_root(roots+1,scalar_desc,sizeof(scalar_desc),8))return 19;
@@ -237,9 +237,9 @@ int main(void) {
     if(!pcc_gc_backend0_full_begin())return 30;
     for(int i=0;i<10000&&pcc_gc_full_phase;i++)pcc_gc_backend0_full_step();
     if(pcc_gc_full_phase||pcc_gc_backend0_full_counter(0)!=completed+1||pcc_gc_backend0_full_counter(1)<=stops+1)return 31;
-    pcc_gc_backend0_young_request=1;
+    pcc_gc_young_request_set(1);
     if(py_gc_collect()!=1||pcc_gc_granule_is_object_start(a)!=-1)return 32;
-    pcc_gc_backend0_young_request=0;
+    pcc_gc_young_request_set(0);
     for(int i=0;i<3;i++)pcc_gc_scheduler_root_unregister_handle(handles[i]);
     if(pcc_gc_scheduler_root_count()!=registered)return 35;
     return 42;
@@ -322,7 +322,7 @@ extern int64_t pcc_gc_backend0_full_set_slice_us(int64_t);
 extern int64_t pcc_gc_backend0_full_set_concurrent(int64_t);
 extern int64_t pcc_gc_backend0_full_counter(int64_t);
 extern int pcc_gc_full_phase;
-extern int pcc_gc_backend0_young_request;
+extern void pcc_gc_young_request_set(int64_t);
 extern int64_t pcc_thread_start(void **,void *(*)(void *),void *);
 extern int64_t pcc_thread_join(void *,void **);
 static const int64_t scalar[]={1,32,1,0,0};
@@ -400,9 +400,9 @@ int main(void){
     if(count(a)!=2||count(b)!=2||py_gc_collect()!=2||!dead_raw(a)||!dead_raw(b)||pcc_gc_granule_is_object_start(small)!=-1||pcc_py_gc_managed_pointer_count!=keys)return 24;
     if(!pcc_gc_described_alloc_into_root(roots,fixed,sizeof(fixed),0))return 25;
     a=roots[0];pcc_gc_store_field_ptr(a,slot(a,19992),a);clear(roots);
-    pcc_gc_backend0_young_request=1;
+    pcc_gc_young_request_set(1);
     if(py_gc_collect()!=1||!dead_raw(a)||pcc_py_gc_managed_pointer_count!=keys)return 26;
-    pcc_gc_backend0_young_request=0;
+    pcc_gc_young_request_set(0);
     /* Allocate large owners on a real carrier while another collects. */
     if(!pcc_gc_described_alloc_into_root(roots,scalar,sizeof(scalar),8))return 27;
     small=roots[0];void *thread=0,*status=0;
@@ -421,9 +421,9 @@ int main(void){
     if(!pcc_gc_backend0_full_begin())return 32;
     for(int i=0;i<20000&&pcc_gc_full_phase;i++)pcc_gc_backend0_full_step();
     if(pcc_gc_full_phase||pcc_gc_backend0_full_counter(0)!=cycles+1||pcc_gc_backend0_full_counter(1)<=stops+1)return 33;
-    pcc_gc_backend0_young_request=1;
+    pcc_gc_young_request_set(1);
     if(py_gc_collect()!=1||!dead_raw(a)||pcc_py_gc_managed_pointer_count!=keys)return 34;
-    pcc_gc_backend0_young_request=0;
+    pcc_gc_young_request_set(0);
     for(int i=0;i<3;i++)pcc_gc_scheduler_root_unregister_handle(handles[i]);
     if(pcc_gc_scheduler_root_count()!=registered)return 35;
     return 42;

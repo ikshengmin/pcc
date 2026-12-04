@@ -511,10 +511,31 @@ _YOUNG_CHUNK_CAPACITY: i64 = 1018
 _YOUNG_LOG_MAX_CHUNKS: i64 = 128
 define_thread_local_ptr_null("pcc_tls_young_log_chunk")
 define_thread_local_i32("pcc_tls_young_log_unbuffered", 0)
+# Whether this thread's collection is an automatic young one:
+# _gc_maybe_auto_collect sets it around its pcc_gc_collect call, and the view
+# built under that thread's stop (pcc_gc_tracked_materialize) reads it. It
+# belongs to the requesting thread. As one process-wide word, a thread that
+# had finished its young collection cleared it while another thread, which
+# had set it too, still waited for its own stop; that collection then built
+# a full view of every tracked object, all in one stop (eight threads
+# allocating spent most of their time in about fifteen such stops, up to
+# 0.4 s each). Other objects use pcc_gc_young_request_set/_requested: a
+# direct reference to another object's thread-local symbol is not portable.
+define_thread_local_i32("pcc_gc_backend0_young_request", 0)
 _pcc_gc_granule_is_object_start = extern("pcc_gc_granule_is_object_start", (c_ptr,), c_int64)
 _pcc_gc_managed_pointer_index_contains = extern(
     "pcc_gc_managed_pointer_index_contains", (c_ptr,), c_int64
 )
+
+
+@c_abi_export("pcc_gc_young_request_set")
+def pcc_gc_young_request_set(value: i64) -> None:
+    store_i32(global_addr("pcc_gc_backend0_young_request"), 0, value)
+
+
+@c_abi_export("pcc_gc_young_requested")
+def pcc_gc_young_requested() -> i64:
+    return load_i32(global_addr("pcc_gc_backend0_young_request"), 0)
 
 
 @c_abi_export("pcc_gc_young_log_pace_full")

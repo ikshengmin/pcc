@@ -28,6 +28,10 @@ INTERNAL_SYMBOLS = {
     "pcc_gc_young_log_allocate",
     "pcc_gc_young_log_thread_exit",
     "pcc_gc_young_log_pace_full",
+    # This thread's young collection request (thread-local; see
+    # test_young_request_per_thread.py).
+    "pcc_gc_young_request_set",
+    "pcc_gc_young_requested",
     "pcc_gc_young_log_note",
     "pcc_gc_young_log_collect",
     "pcc_gc_collect_logged_items",
@@ -81,7 +85,6 @@ RAW_GLOBAL_IMPORTS = {
     # Generational collection: the young bit, the young view and its log.
     "pcc_gc_tracking_young_bit",
     "pcc_gc_tracking_young_view",
-    "pcc_gc_backend0_young_request",
     "pcc_gc_young_log_chunks",
     "pcc_gc_young_handover_blocks",
     "pcc_gc_young_log_lost",
@@ -367,6 +370,7 @@ def test_gc_tracking_object_has_exact_raw_closure_and_atomic_lock(
     # The object also defines its thread-local pending-count word.
     assert defined == PUBLIC_SYMBOLS | INTERNAL_SYMBOLS | {
         "pcc_tls_tracked_delta", "pcc_tls_young_log_chunk", "pcc_tls_young_log_unbuffered",
+        "pcc_gc_backend0_young_request",
     }
     assert "cmpxchg ptr" in ir_text
     assert "acq_rel acquire" in ir_text
