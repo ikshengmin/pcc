@@ -237,6 +237,8 @@ class NativeHost(LambdaHelperLoweringMixin, dispatch.ExprDispatchLoweringMixin):
         self.env_class_hint = {"kept": "Outer"}
         self.env_class_object_hint = {"kept": "OuterClass"}
         self._cpy_env_flags = {"kept": legacy}
+        # The enclosing receiver facts; a lambda body sees only its copied names.
+        self._ir_builder_env_flags = {"kept": "IRBuilder", "outer_only": "Function"}
         self._cpy_values, self._owned_cpy_values = {object()}, {object()}
         self.loop_stack = [object()]
         self._try_err_block, self._cpy_operand_cleanup_block = object(), object()
@@ -334,6 +336,7 @@ def test_actual_native_body_rejection_preserves_existing_restoration(legacy):
         "builder", "env", "env_class_hint", "env_class_object_hint",
         "current_function", "current_func_def", "loop_stack", "_current_entry_block",
         "_try_err_block", "_cpy_operand_cleanup_block", "_lambda_adapter_root_scope",
+        "_ir_builder_env_flags",
         *_PER_FUNCTION_OWNERSHIP_DICTS, *_PER_FUNCTION_OWNERSHIP_SETS,
     )}
     copied = {field: getattr(host, field).copy() for field in (
