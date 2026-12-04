@@ -44,9 +44,17 @@ def _model(tag, flags):
 def test_reserved_owner_is_in_full_and_bounded_slot_visitors(tag, flags):
     memory, obj, ns = _model(tag, flags)
     calls = []
-    ns["_visit_slot"] = lambda owner, offset, role, visitor, context: calls.append((offset, role))
+
+    # The visitor call itself is the boundary: the slice visits an instance's
+    # slots by a loop of its own, not through _visit_slot.
+    def visit(visitor, slot, role, context):
+        assert slot.block is obj
+        calls.append((slot.offset, role))
+
+    ns["call_void_ptr_i64_ptr"] = visit
     _functions("freestanding_gc_object_slots.py",
-               {"_visit_instance_slots", "_has_no_pointer_slots", "pcc_gc_visit_object_slots_slice"}, ns)
+               {"_visit_slot", "_visit_instance_slots", "_has_no_pointer_slots",
+                "pcc_gc_visit_object_slots_slice"}, ns)
     assert ns["_visit_instance_slots"](obj, object(), None) == 1
     expected = [(abi.PYINSTANCEOBJECT_CLS_OFFSET, 2),
                 (abi.PYINSTANCEOBJECT_FIELDS_OFFSET, 1),

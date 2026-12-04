@@ -37,9 +37,10 @@ OWNED_SYMBOLS = {
 RAW_FUNCTION_IMPORTS = {
     "pcc_capi_is_cext_type_tag",
     "pcc_capi_visit_cext_object_slots_i64",
-    "pcc_gc_load_ptr",
     "pcc_gc_described_visit_slots_slice",
 }
+# The memoryview helpers' pcc_gc_load_ptr calls are loads of their slot since
+# the fused protocol pass (887c56b7d): the object imports no such function.
 RAW_GLOBAL_IMPORTS = {"py_set_dummy"}
 
 
@@ -138,9 +139,12 @@ def test_object_slot_contract_has_one_production_graph_owner(
 
     assert _exported_symbols(strict) == OWNED_SYMBOLS
     assert "freestanding_gc_object_slots" in makefile
+    # py_obj_gc.py reaches the visitor through its export. py_gc_backend.py
+    # has visited no slots since the one collector (2498f19ff). Neither
+    # defines a visitor of its own.
+    assert "pcc_gc_visit_object_slots = extern(" in obj_gc
+    assert '"pcc_gc_visit_object_slots", (c_ptr, c_ptr, c_ptr), c_int64' in obj_gc
     for source in (backend, obj_gc):
-        assert "pcc_gc_visit_object_slots = extern(" in source
-        assert '"pcc_gc_visit_object_slots", (c_ptr, c_ptr, c_ptr), c_int64' in source
         assert "def _py_obj_visit_core_container_owner_slots" not in source
         assert "def _py_obj_gc_visit_core_container_owner_slots" not in source
         assert "def _py_obj_visit_class_slots" not in source

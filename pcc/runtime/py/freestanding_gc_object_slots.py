@@ -542,13 +542,14 @@ def pcc_gc_visit_object_slots_slice(
         return 0
     if tag == abi_constant("object.type.described_layout"):
         return pcc_gc_described_visit_slots_slice(o,cursor,limit,visitor,context,state_out)
-    if _has_no_pointer_slots(o) != 0:
-        return 1
-    if pcc_capi_is_cext_type_tag(tag) != 0:
-        return 0
 
     total: i64 = 0
     family: i64 = 0
+    # The common families come first, and each has a loop of its own below:
+    # deciding the family again for every slot cost more than visiting it.
+    # None of their tags is a pointer-free one, and only a tag in the user
+    # range can name a C-extension type, so the pointer-free and extension
+    # checks that follow decide nothing for them.
     if tag == abi_constant("object.type.list"):
         total = load_i64(o, abi_constant("object.list.length_offset"))
         family = 1
@@ -560,6 +561,37 @@ def pcc_gc_visit_object_slots_slice(
             o, abi_constant("object.dict.entries_used_offset")
         ) * 2
         family = 3
+    elif (
+        tag == abi_constant("object.type.instance")
+        or tag == abi_constant("object.type.valuebox")
+        or tag >= abi_constant("object.type.user_class_start")
+    ):
+        if (
+            tag >= abi_constant("object.type.user_class_start")
+            and pcc_capi_is_cext_type_tag(tag) != 0
+        ):
+            return 0
+        cls = load_ptr(o, abi_constant("object.instance.cls_offset"))
+        if ptr_is_null(cls) != 0:
+            return 1
+        if load_i32(
+            cls, abi_constant("object.header.type_tag_offset")
+        ) != abi_constant("object.type.class"):
+            return 1
+        n_fields: i64 = load_i32(
+            cls, abi_constant("object.class.n_fields_offset")
+        )
+        if n_fields < 0:
+            n_fields = 0
+        count: i64 = (load_i32(cls, abi_constant("object.class.instance_size_offset")) - abi_constant("object.instance.fields_offset")) // abi_constant("object.pointer.size")
+        if count < n_fields + 1:
+            count = n_fields + 1
+        total = 1 + count
+        family = 22
+    elif _has_no_pointer_slots(o) != 0:
+        return 1
+    elif pcc_capi_is_cext_type_tag(tag) != 0:
+        return 0
     elif tag == abi_constant("object.type.set"):
         total = load_i64(o, 24)
         family = 4
@@ -639,66 +671,62 @@ def pcc_gc_visit_object_slots_slice(
             n_methods = 0
         total = n_bases + n_mro + n_methods + 3
         family = 21
-    elif (
-        tag == abi_constant("object.type.instance")
-        or tag == abi_constant("object.type.valuebox")
-        or tag >= abi_constant("object.type.user_class_start")
-    ):
-        cls = load_ptr(o, abi_constant("object.instance.cls_offset"))
-        if ptr_is_null(cls) != 0:
-            return 1
-        if load_i32(
-            cls, abi_constant("object.header.type_tag_offset")
-        ) != abi_constant("object.type.class"):
-            return 1
-        n_fields: i64 = load_i32(
-            cls, abi_constant("object.class.n_fields_offset")
-        )
-        if n_fields < 0:
-            n_fields = 0
-        count: i64 = (load_i32(cls, abi_constant("object.class.instance_size_offset")) - abi_constant("object.instance.fields_offset")) // abi_constant("object.pointer.size")
-        if count < n_fields + 1:
-            count = n_fields + 1
-        total = 1 + count
-        family = 22
     else:
         return 0
     if total < 0:
         total = 0
 
     examined: i64 = 0
+    if family == 1:
+        while cursor < total and examined < limit:
+            # The items are read for every slot: a visitor that releases a
+            # reference may run code that grows the list.
+            items = load_ptr(o, abi_constant("object.list.items_offset"))
+            if ptr_is_null(items) == 0:
+                call_void_ptr_i64_ptr(visitor, ptr_add(items, cursor * 8), 1, context)
+            cursor = cursor + 1
+            examined = examined + 1
+    elif family == 2:
+        while cursor < total and examined < limit:
+            tuple_slot = ptr_add(o, abi_constant("object.tuple.items_offset") + cursor * 8)
+            call_void_ptr_i64_ptr(visitor, tuple_slot, 1, context)
+            cursor = cursor + 1
+            examined = examined + 1
+    elif family == 3:
+        # Two positions per entry, its key and its value; a deleted entry
+        # (no key) is counted and not visited.
+        while cursor < total and examined < limit:
+            entries = load_ptr(o, abi_constant("object.dict.entries_offset"))
+            entry_offset: i64 = (cursor >> 1) * abi_constant("object.dict_entry.size")
+            if ptr_is_null(entries) == 0 and ptr_is_null(
+                load_ptr(entries, entry_offset + abi_constant("object.dict_entry.key_offset"))
+            ) == 0:
+                if (cursor & 1) == 0:
+                    entry_offset = entry_offset + abi_constant("object.dict_entry.key_offset")
+                else:
+                    entry_offset = entry_offset + abi_constant("object.dict_entry.value_offset")
+                call_void_ptr_i64_ptr(visitor, ptr_add(entries, entry_offset), 1, context)
+            cursor = cursor + 1
+            examined = examined + 1
+    elif family == 22:
+        # The class (a counted reference), then the field slots.
+        if cursor == 0:
+            cls_slot = ptr_add(o, abi_constant("object.instance.cls_offset"))
+            call_void_ptr_i64_ptr(visitor, cls_slot, 2, context)
+            cursor = 1
+            examined = 1
+        while cursor < total and examined < limit:
+            field_offset: i64 = abi_constant("object.instance.fields_offset") + (cursor - 1) * abi_constant("object.pointer.size")
+            call_void_ptr_i64_ptr(visitor, ptr_add(o, field_offset), 1, context)
+            cursor = cursor + 1
+            examined = examined + 1
+    # Every loop above ends where this one's condition fails.
     while cursor < total and examined < limit:
         slot_base = o
         slot_offset: i64 = 0
         role: i64 = 1
         present: i64 = 1
-        if family == 1:
-            slot_base = load_ptr(o, abi_constant("object.list.items_offset"))
-            slot_offset = cursor * 8
-            if ptr_is_null(slot_base) != 0:
-                present = 0
-        elif family == 2:
-            slot_offset = abi_constant("object.tuple.items_offset") + cursor * 8
-        elif family == 3:
-            slot_base = load_ptr(o, abi_constant("object.dict.entries_offset"))
-            entry_index: i64 = cursor // 2
-            entry_offset: i64 = entry_index * abi_constant("object.dict_entry.size")
-            if ptr_is_null(slot_base) != 0 or ptr_is_null(
-                load_ptr(
-                    slot_base,
-                    entry_offset + abi_constant("object.dict_entry.key_offset"),
-                )
-            ) != 0:
-                present = 0
-            elif cursor % 2 == 0:
-                slot_offset = entry_offset + abi_constant(
-                    "object.dict_entry.key_offset"
-                )
-            else:
-                slot_offset = entry_offset + abi_constant(
-                    "object.dict_entry.value_offset"
-                )
-        elif family == 4:
+        if family == 4:
             slot_base = load_ptr(o, 40)
             slot_offset = cursor * 16 + 8
             if ptr_is_null(slot_base) != 0:
@@ -834,15 +862,6 @@ def pcc_gc_visit_object_slots_slice(
                 role = 1
             if ptr_is_null(slot_base) != 0:
                 present = 0
-        else:
-            if cursor == 0:
-                slot_offset = abi_constant("object.instance.cls_offset")
-                role = 2
-            else:
-                slot_offset = (
-                    abi_constant("object.instance.fields_offset")
-                    + (cursor - 1) * abi_constant("object.pointer.size")
-                )
         if present != 0:
             _visit_slot(slot_base, slot_offset, role, visitor, context)
         cursor = cursor + 1

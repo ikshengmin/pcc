@@ -2426,7 +2426,9 @@ def test_c_api_exception_singletons_are_distinct_data_symbols(
         fields = line.split()
         if len(fields) < 3 or not fields[0].endswith(":"):
             continue
-        kind = fields[2]
+        # An undefined symbol has no address column ("member.o: U _name"):
+        # the kind is the next-to-last field of every line.
+        kind = fields[-2]
         if kind in {"U", "u"}:
             continue
         defined.setdefault(fields[-1].lstrip("_"), kind)
