@@ -118,6 +118,30 @@ def _assert_scaffold_object_result_is_published_at_return(
 
 
 @pytest.mark.parametrize("contextual", [False, True])
+@pytest.mark.parametrize("expression,suffix,caller_sink,zero_arguments", [
+    # Each provider is a plain pcc.ir.ir function returning a NEW object.
+    # A raw call left the result borrowed: a local retained it once more and
+    # a slot-call operand (setattr(self, "module", ir.Module(...)) in
+    # generation_lowering) had no owner to publish.
+    ("ir.Module(name=operand or 'p')", "Module___init___named", True, False),
+    ("ir.Module(name='m')", "Module___init___named", False, True),
+    ("ir.Module()", "scaffold_Module___init__", True, True),
+    ("ir.VoidType()", "VoidType___init__", True, True),
+    ("[ir.DoubleType()]", "DoubleType___init__", True, True),
+    ("ir.PointerType(ir.IntType(8))", "scaffold_PointerType", True, False),
+    ("ir.GlobalVariable(operand, ir.IntType(8), name='g')", "GlobalVariable___init___named", True, False),
+    ("ir.IdentifiedStructType(operand, 'S')", "scaffold_IdentifiedStructType", True, True),
+])
+def test_constructor_publishes_its_fresh_owner(
+    tmp_path, monkeypatch, contextual, expression, suffix, caller_sink, zero_arguments,
+):
+    _assert_scaffold_object_result_is_published_at_return(
+        tmp_path, monkeypatch, expression, suffix, contextual,
+        caller_sink=caller_sink, zero_arguments=zero_arguments,
+    )
+
+
+@pytest.mark.parametrize("contextual", [False, True])
 @pytest.mark.parametrize("expression,caller_sink", [
     ("ir.Context()", True), ("[ir.Context()]", True), ("ir.Context()", False),
 ])

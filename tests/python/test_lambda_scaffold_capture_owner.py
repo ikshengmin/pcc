@@ -1,4 +1,5 @@
 """Lambda captures follow the non-emitting owner of provider attributes."""
+import re
 from dataclasses import fields, is_dataclass
 
 import pytest
@@ -150,6 +151,30 @@ def test_real_native_lambda_body_codegen_reaches_owned_provider(source):
     assert "__native_lambda_" in text
     assert "user_pcc_ir_ir_scaffold_Constant" in text
     assert not any("call " in line and "@py_cpy_" in line for line in text.splitlines())
+
+
+@pytest.mark.parametrize("expression", [
+    "lambda builder: builder.add(value, value)",
+    "lambda value, builder=None: builder.add(value, value)",
+    "lambda *builder: builder.add(value, value)",
+])
+def test_lambda_bound_receiver_does_not_inherit_an_enclosing_builder_kind(expression):
+    # The enclosing `builder` is an IRBuilder; a lambda parameter of the same
+    # spelling is whatever the caller passes. Calling the provider's
+    # IRBuilder.add on it would hand an arbitrary object to native code.
+    source = ("from pcc.ir.compat import ir\ndef probe(value):\n    builder = ir.IRBuilder()\n"
+              "    builder.add(value, value)\n    return " + expression + "\n")
+    module = infer_module(parse_and_lift(source, "capture_owner.py", "capture_owner"))
+    host = L1CodeGen(module, ir_scaffold_mode="on")
+    host._strict_no_libpython = True
+    host._prefer_native_callable_values = True
+    text = str(host.generate(module))
+    functions = {match[1]: match[0] for match in re.finditer(
+        r"^define [^\n]*@(user_capture_owner_[\w.]+)\([^\n]*\).*?^}", text, re.M | re.S)}
+    lambdas = [body for name, body in functions.items() if "__native_lambda_" in name]
+    assert len(lambdas) == 1
+    assert "@user_pcc_ir_ir_IRBuilder_add(" in functions["user_capture_owner_probe"]
+    assert "@user_pcc_ir_ir_IRBuilder_add(" not in lambdas[0]
 
 
 def test_metadata_only_local_import_still_shadows_module_provider():

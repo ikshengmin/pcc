@@ -81,10 +81,12 @@ def test_field_owner_uses_real_mro_name_and_source_module():
 def test_l1_and_c_codegen_builder_writes_stay_within_verified_facts():
     # The slot-based and legacy lambda adapters each restore the caller's
     # saved builder on rejection, in addition to the shared successful exit.
-    # The aggregate adapter also restores the saved builder in its finally block.
     # The outlined slot-call status reporter builds its own function and then
     # restores the caller's builder (02b9bc2d3; 9007dbd1d moved one restore).
-    expected_count = {"L1CodeGen": 37, "CCodeGenerator": 4}
+    # 35 writes since 0df9b0b6a (the bound self-method value adapter's two
+    # went with a1572a61d, the vector descriptor added two in 66b12b025);
+    # the pin said 37 and every write passed the source checks above.
+    expected_count = {"L1CodeGen": 35, "CCodeGenerator": 4}
     for root in (L1CodeGen, CCodeGenerator):
         writes = []
         for path, cls in _class_sources(root):
@@ -509,13 +511,33 @@ def test_classgen_explicit_binder_keeps_custom_host_order_and_errors(monkeypatch
     assert [item[0] for item in events] == ["fresh", "call", "marshal"]
 
 def test_classgen_proven_ir_receivers_keep_direct_calls():
-    from pcc.frontends.python.py_lift import parse_and_lift
+    from pcc.frontends.python.pipeline_context import build_closed_world_context
     from pcc.frontends.python.type_infer import infer_module
     from pcc.frontends.python.codegen.class_gen import ClassLowering
 
+    # Compile class_gen as the compiler build does: its pcc imports are
+    # native exports and libpython is unavailable. Compiled alone, every
+    # imported helper (module_symbol_suffix, ...) was a CPython value, and a
+    # dynamic call with one as an argument has no slot-call bridge.
     source = Path(inspect.getsourcefile(ClassLowering))
-    module = infer_module(parse_and_lift(source.read_text(encoding="utf-8"), str(source), "pcc.frontends.python.codegen.class_gen"))
-    text = str(L1CodeGen(module, emit_cpy_main_exitcode=False, ir_scaffold_mode="off").generate(module))
+    root = source.parents[4]
+    names, paths = [], []
+    for node in ast.parse(source.read_text(encoding="utf-8")).body:
+        if not (isinstance(node, ast.ImportFrom) and not node.level and node.module.startswith("pcc.")):
+            continue
+        stem = root / node.module.replace(".", "/")
+        for path in (stem.with_suffix(".py"), stem / "__init__.py"):
+            if node.module not in names and path.is_file():
+                names.append(node.module)
+                paths.append(str(path))
+    names.append("pcc.frontends.python.codegen.class_gen")
+    paths.append(str(source))
+    modules, exports, derived = build_closed_world_context(paths, names)
+    module = infer_module(modules[-1], external_exports=exports, derived_class_map=derived)
+    codegen = L1CodeGen(module, emit_cpy_main_exitcode=False, ir_scaffold_mode="off")
+    codegen._native_module_exports = exports
+    codegen._strict_no_libpython = True
+    text = str(codegen.generate(module))
 
     def body(symbol):
         match = re.search(r"(?ms)^define [^\n]*@" + re.escape(symbol) + r"\([^\n]*\) \{\n(.*?)^\}", text)

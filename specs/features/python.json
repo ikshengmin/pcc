@@ -352,7 +352,7 @@
       "scope": "A class that lists typing.Protocol (by name, module alias or Protocol[T]) among its bases is a protocol (PEP 544). A parameter, return, variable or container element annotated with it accepts any object with the members, also across modules through the class export's protocol flag, and its receivers dispatch on the object instead of calling the protocol's own body. A class deriving from a protocol without listing Protocol stays nominal and inherits the protocol's default methods. typing.Protocol and typing.Generic, bare or qualified, are the owned _typing module's classes and join the class's bases (python.typing.generic-runtime), and abc.ABC is the runtime's class (python.classes.abstract-base-classes); another class of a compile-time-only provider as a base is PCC-PY-OWNED-MODULE-BASE-UNIMPLEMENTED. isinstance against a runtime_checkable protocol is still nominal. Host-pcc0 IR obligations and native programs (one module and two modules) matched with CPython are present; native-pcc1 acceptance is unrecorded.",
       "implementation": {
         "status": "supported",
-        "source_revision": "sha256:eaa1a55f1364c0ae70d83d9f8b4eac357c49f97dc6e6a40307406b71dcb98452",
+        "source_revision": "sha256:aad82fc28abe2a3393baf7aeeba8ae206517e6366982c5be8eb0c57e1b11f86b",
         "sources": [
           {
             "path": "pcc/frontends/python/codegen/class_gen.py",
@@ -368,7 +368,7 @@
           },
           {
             "path": "pcc/frontends/python/type_infer.py",
-            "sha256": "864d7bdd27e310cec2ae99449197ae10830839a06071bd9f39c3dec1adcbd13b"
+            "sha256": "4cdef8093977e8ba3fe9d4cdffb4f96b34cf1662955343ebde8c4dfab2be3b27"
           }
         ]
       },

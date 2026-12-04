@@ -1971,16 +1971,13 @@ class IrScaffoldLoweringMixin:
             raise ScaffoldUnsupportedError(
                 "ir.PointerType scaffold expects one pointee arg"
             )
-        pointee = self._scaffold_to_handle(expr.args[0])
-        fn = self._declare_external_function(
+        # scaffold_PointerType returns a NEW PointerType.
+        return _scaffold_emit_declared_call(
+            self,
             f"{self._IR_TOPLEVEL_SYMBOL_PREFIX}scaffold_PointerType",
             _CSTR,
-            [_CSTR],
-        )
-        return self.builder.call(
-            fn,
-            [pointee],
-            name=self._fresh("scaffold.PointerType"),
+            expr.args,
+            call_expr=expr, owned_result=True,
         )
 
     def _emit_scaffold_array_type(self, expr: Call) -> ir.Value:
@@ -2232,17 +2229,14 @@ class IrScaffoldLoweringMixin:
             raise ScaffoldUnsupportedError(
                 "ir.IdentifiedStructType scaffold expects (context, name)"
             )
-        context = self._scaffold_to_handle(expr.args[0])
-        name = self._scaffold_to_handle(expr.args[1])
-        fn = self._declare_external_function(
+        # The provider returns a reference the caller owns (a NEW struct type
+        # or the context's existing one).
+        return _scaffold_emit_declared_call(
+            self,
             f"{self._IR_TOPLEVEL_SYMBOL_PREFIX}scaffold_IdentifiedStructType",
             _CSTR,
-            [_CSTR, _CSTR],
-        )
-        return self.builder.call(
-            fn,
-            [context, name],
-            name=self._fresh("scaffold.IdentifiedStructType"),
+            expr.args,
+            call_expr=expr, owned_result=True,
         )
 
     def _emit_scaffold_simple_symbol(
@@ -2285,33 +2279,22 @@ class IrScaffoldLoweringMixin:
             raise ScaffoldUnsupportedError(
                 "ir.GlobalVariable scaffold requires a name"
             )
-        lowered = [self._scaffold_to_handle(a) for a in pos_args]
         if name_arg is not None:
-            name_h = self._scaffold_to_handle(name_arg)
             extern_name = f"{self._IR_TOPLEVEL_SYMBOL_PREFIX}{symbol}___init___named"
-            param_tys = [_CSTR] * (arity + 1)
-            fn = self._declare_external_function(
-                extern_name,
-                _CSTR,
-                param_tys,
-            )
-            return self.builder.call(
-                fn,
-                lowered + [name_h],
-                name=self._fresh(f"scaffold.{symbol}"),
-            )
-        extern_name = f"{self._IR_TOPLEVEL_SYMBOL_PREFIX}{symbol}___init__"
-        if symbol == "Module":
-            # Module.__init__ is the instance initializer, not a factory.
-            # Its mangled symbol otherwise happens to satisfy this call with
-            # the wrong receiver/return ABI. The scaffold factory allocates.
-            extern_name = f"{self._IR_TOPLEVEL_SYMBOL_PREFIX}scaffold_Module___init__"
-        param_tys = [_CSTR] * arity
-        fn = self._declare_external_function(extern_name, _CSTR, param_tys)
-        return self.builder.call(
-            fn,
-            lowered,
-            name=self._fresh(f"scaffold.{symbol}"),
+            pos_args.append(name_arg)
+        else:
+            extern_name = f"{self._IR_TOPLEVEL_SYMBOL_PREFIX}{symbol}___init__"
+            if symbol == "Module":
+                # Module.__init__ is the instance initializer, not a factory.
+                # Its mangled symbol otherwise happens to satisfy this call with
+                # the wrong receiver/return ABI. The scaffold factory allocates.
+                extern_name = f"{self._IR_TOPLEVEL_SYMBOL_PREFIX}scaffold_Module___init__"
+        # Each provider is a plain pcc.ir.ir function returning a NEW object
+        # (pcc/ir/ir.py: VoidType___init__, Module___init___named, ...):
+        # publish that owner at the call, as IntType does, and release the
+        # argument owners the call consumed.
+        return _scaffold_emit_declared_call(
+            self, extern_name, _CSTR, tuple(pos_args), call_expr=expr, owned_result=True,
         )
 
     def _emit_scaffold_function_ctor(self, expr: Call) -> ir.Value:

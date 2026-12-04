@@ -344,8 +344,13 @@ def function_boxed_names(fd, requested):
     lambda_reads = []
     _names_read_in_lambdas(fd.body, (), False, lambda_reads)
     stable_params = stable_capture_parameters(fd.body, tuple(arg.name for arg in fd.args))
+    copied = None
     for name in lambda_reads:
-        if not name_in(stable_params, name):
+        if name_in(stable_params, name):
+            continue
+        if copied is None:
+            copied = definitely_bound_capture_locals(fd.body)
+        if not name_in(copied, name):
             append_name_once(needed, name)
     return tuple(name for name in needed if name_in(local, name))
 
@@ -1233,6 +1238,55 @@ def late_bound_lambda_captures(stmts):
                 if site_position > position or _shares_loop(loops, site_loops):
                     out.append(name)
                     break
+    return tuple(out)
+
+
+def _mentioned_names(node, out):
+    """Record in ``out`` every name ``node`` mentions, nested scopes included."""
+    pending = [node]
+    while pending:
+        item = pending.pop()
+        if item is None or _is_scalar(item):
+            continue
+        if isinstance(item, (tuple, list)):
+            pending.extend(item)
+            continue
+        if isinstance(item, Name):
+            out[item.ident] = True
+            continue
+        for field in _dataclass_field_names(item):
+            if field not in _CELL_SKIP_FIELDS:
+                pending.append(_dataclass_field_value(item, field, None))
+
+
+def definitely_bound_capture_locals(body):
+    """Locals a lambda may copy when it is created instead of reading a cell.
+
+    The copy equals CPython's cell read for a name bound exactly once in
+    this scope, by a top-level assignment of ``body`` that no earlier
+    statement and not its own value mentions. The assignment runs before
+    every later statement (a raise inside it leaves the function), so the
+    name is bound whenever a later lambda is created, and no binding or
+    deletion follows. A name a nested scope rebinds through ``nonlocal``
+    reaches function_boxed_names as a requested cell and keeps it.
+    """
+    scan = _LateBindingScan()
+    _scan_stmts(scan, body, ())
+    mentioned = {}
+    out = []
+    for stmt in body:
+        if isinstance(stmt, Assign) and stmt.value is not None:
+            in_value = {}
+            _mentioned_names(stmt.value, in_value)
+            names = []
+            for target in stmt.targets:
+                _target_names(target, names)
+            for name in names:
+                sites = scan.bindings.get(name)
+                if (sites is not None and len(sites) == 1
+                        and name not in mentioned and name not in in_value):
+                    append_name_once(out, name)
+        _mentioned_names(stmt, mentioned)
     return tuple(out)
 
 

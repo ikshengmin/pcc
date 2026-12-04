@@ -525,6 +525,16 @@ class LambdaHelperLoweringMixin:
         self.current_function = adapter
         self.current_func_def = None
         self.env = {}
+        # Receiver facts describe the enclosing locals at this point. The
+        # body keeps only those of the values it copies now; a parameter or
+        # a body-local name of the same spelling is a different value.
+        saved_ir_builder_flags = self._ir_builder_env_flags
+        lambda_ir_builder_flags = {}
+        for name in free_var_names:
+            fact = saved_ir_builder_flags.get(name)
+            if fact is not None:
+                lambda_ir_builder_flags[name] = fact
+        self._ir_builder_env_flags = lambda_ir_builder_flags
         self.env_class_hint = {}
         self.env_class_object_hint = {}
         self._cpy_env_flags = {}
@@ -642,6 +652,7 @@ class LambdaHelperLoweringMixin:
                 self._owned_cpy_values = saved_owned_cpy_values
                 self.current_function = saved_current_fn
                 self.current_func_def = saved_current_fd
+                self._ir_builder_env_flags = saved_ir_builder_flags
                 self.loop_stack = saved_loops
                 self._current_entry_block = saved_entry_block
                 self._try_err_block = saved_try_err_block
@@ -779,6 +790,7 @@ class LambdaHelperLoweringMixin:
                 self._owned_cpy_values = saved_owned_cpy_values
                 self.current_function = saved_current_fn
                 self.current_func_def = saved_current_fd
+                self._ir_builder_env_flags = saved_ir_builder_flags
                 self.loop_stack = saved_loops
                 self._current_entry_block = saved_entry_block
                 self._try_err_block = saved_try_err_block
@@ -796,6 +808,7 @@ class LambdaHelperLoweringMixin:
         self._owned_cpy_values = saved_owned_cpy_values
         self.current_function = saved_current_fn
         self.current_func_def = saved_current_fd
+        self._ir_builder_env_flags = saved_ir_builder_flags
         self.loop_stack = saved_loops
         self._current_entry_block = saved_entry_block
         self._try_err_block = saved_try_err_block
@@ -1215,6 +1228,10 @@ class LambdaHelperLoweringMixin:
         setattr(self, "current_function", fn_ir)
         setattr(self, "current_func_def", None)
         setattr(self, "env", {})
+        # Every value here is a CPython object; no enclosing receiver fact
+        # describes one.
+        saved_ir_builder_flags = self._ir_builder_env_flags
+        setattr(self, "_ir_builder_env_flags", {})
         setattr(self, "env_class_hint", {})
         setattr(self, "env_class_object_hint", {})
         setattr(self, "_cpy_env_flags", {})
@@ -1313,6 +1330,7 @@ class LambdaHelperLoweringMixin:
             setattr(self, "_owned_cpy_values", saved_owned_cpy_values)
             setattr(self, "current_function", saved_current_fn)
             setattr(self, "current_func_def", saved_current_fd)
+            setattr(self, "_ir_builder_env_flags", saved_ir_builder_flags)
             setattr(self, "loop_stack", saved_loops)
             setattr(self, "_current_entry_block", saved_entry_block)
             setattr(self, "_try_err_block", saved_try_err_block)
@@ -1333,6 +1351,7 @@ class LambdaHelperLoweringMixin:
         setattr(self, "_owned_cpy_values", saved_owned_cpy_values)
         setattr(self, "current_function", saved_current_fn)
         setattr(self, "current_func_def", saved_current_fd)
+        setattr(self, "_ir_builder_env_flags", saved_ir_builder_flags)
         setattr(self, "loop_stack", saved_loops)
         setattr(self, "_current_entry_block", saved_entry_block)
         setattr(self, "_try_err_block", saved_try_err_block)

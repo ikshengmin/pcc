@@ -1199,6 +1199,17 @@ class _InferCtx:
         # Unknown annotation payload — be defensive, don't crash.
         return TYPE_DYN
 
+    def annotation_bound_module(self, qualifier: str) -> str:
+        """The module path an annotation qualifier names through this module's
+        imports (``ir`` -> ``pcc.ir.ir``), or the qualifier itself."""
+        root, separator, suffix = qualifier.partition(".")
+        imported = self.annotation_module_bindings.get(root)
+        if imported is None:
+            return qualifier
+        if separator:
+            return imported + "." + suffix
+        return imported
+
     def is_protocol_class_type(self, ty: ClassType) -> bool:
         """``ty`` names a class that lists typing.Protocol among its bases."""
         module = _class_type_module(ty)
@@ -1285,6 +1296,7 @@ class _InferCtx:
                     return TYPE_SET
                 if ty.name == "frozenset":
                     return TYPE_FROZENSET
+            qualifier_bound = False
             if ty_module:
                 found = self.class_types.get(f"{ty_module}.{ty.name}")
                 if found is not None and (
@@ -1292,6 +1304,17 @@ class _InferCtx:
                     or ty_module.split(".", 1)[0] in self.annotation_module_bindings
                 ):
                     return found
+                # The qualifier is the local name of an import (ir for
+                # pcc.ir.ir, ma for pkg.m_a): the annotation names the module
+                # it binds, as an exported signature does
+                # (pipeline_exports._qualify_export_type_descriptor).
+                bound_module = self.annotation_bound_module(ty_module)
+                if bound_module != ty_module:
+                    found = self.class_types.get(f"{bound_module}.{ty.name}")
+                    if found is not None and _class_type_module(found) == bound_module:
+                        return found
+                    ty_module = bound_module
+                    qualifier_bound = True
             else:
                 # A qualified annotation identifies its owner. A missing
                 # module alias cannot be repaired by an unrelated local or
@@ -1311,7 +1334,7 @@ class _InferCtx:
                 (name, self.resolve_type_refs(field_ty)) for name, field_ty in ty_fields
             )
             bases = tuple(self.resolve_type_refs(base) for base in ty_bases)
-            if fields == ty_fields and bases == ty_bases:
+            if fields == ty_fields and bases == ty_bases and not qualifier_bound:
                 return ty
             return _make_class_type(ty.name, ty_module, fields, bases)
         if isinstance(ty, ListType):
