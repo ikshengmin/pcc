@@ -32,6 +32,17 @@ C ABI, all exported as ``pcc_metal_device_*``:
   pipeline_release(context, pipeline) -> status
   dispatch_sync(context, pipeline, bindings, binding_count,
                 grid, threads) -> status
+  copy_sync(context, source, source_offset, target, target_offset,
+            nbytes) -> status
+
+``copy_sync`` copies a byte range between two buffers with a blit command on
+the default queue and waits for it; the host does not touch the bytes.
+
+A buffer whose lifetime the runtime's external-resource registry owns
+(``pcc_gc_external_resource_register``) is released by
+``external_release(buffer, context)``, whose address
+``external_release_function()`` returns; the registry calls it once the
+buffer's fence is complete.
 
 A function that declares function constants must be specialized before Metal
 builds a pipeline from it; Metal aborts the process otherwise. ``pipeline_create``
@@ -189,6 +200,8 @@ from pcc.unsafe import (
     dynamic_library_symbol,
     frame_address,
     free,
+    function_addr,
+    int_to_ptr,
     load_i8,
     load_i64,
     load_ptr,
@@ -1263,6 +1276,84 @@ def pcc_metal_device_dispatch_sync(
     if state != COMMAND_BUFFER_COMPLETED:
         return STATUS_COMMAND_FAILED
     return STATUS_OK
+
+
+@c_abi_export("pcc_metal_device_copy_sync")
+def pcc_metal_device_copy_sync(
+    context,
+    source,
+    source_offset: i64,
+    target,
+    target_offset: i64,
+    nbytes: i64,
+) -> i64:
+    """Copy ``nbytes`` from ``source`` at ``source_offset`` to ``target`` at
+    ``target_offset`` on the device and wait for the copy.
+
+    Both ranges must lie inside their buffers. The blit command goes to the
+    default queue, so it runs after every command committed there before it.
+    """
+    if ptr_is_null(context) or ptr_is_null(source) or ptr_is_null(target):
+        return STATUS_BAD_ARGUMENT
+    if nbytes <= 0 or source_offset < 0 or target_offset < 0:
+        return STATUS_BAD_ARGUMENT
+    source_bytes: i64 = _send_word(context, source, cstr("length"))
+    target_bytes: i64 = _send_word(context, target, cstr("length"))
+    if nbytes > source_bytes or source_offset > source_bytes - nbytes:
+        return STATUS_BAD_ARGUMENT
+    if nbytes > target_bytes or target_offset > target_bytes - nbytes:
+        return STATUS_BAD_ARGUMENT
+    pool = _pool_push(context)
+    command_buffer = _send(
+        context, load_ptr(context, CONTEXT_QUEUE), cstr("commandBuffer")
+    )
+    if ptr_is_null(command_buffer):
+        _pool_pop(context, pool)
+        return STATUS_ENCODER_UNAVAILABLE
+    encoder = _send(context, command_buffer, cstr("blitCommandEncoder"))
+    if ptr_is_null(encoder):
+        _pool_pop(context, pool)
+        return STATUS_ENCODER_UNAVAILABLE
+    call_c_abi(
+        load_ptr(context, CONTEXT_SEND), "void",
+        ("ptr", "ptr", "ptr", "i64", "ptr", "i64", "i64"),
+        (
+            encoder,
+            _selector(
+                context,
+                cstr("copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:"),
+            ),
+            source, source_offset, target, target_offset, nbytes,
+        ),
+        None,
+    )
+    _send_void(context, encoder, cstr("endEncoding"))
+    _send_void(context, command_buffer, cstr("commit"))
+    token: i64 = _wait_enter(context, frame_address())
+    _send_void(context, command_buffer, cstr("waitUntilCompleted"))
+    _wait_leave(context, token)
+    state: i64 = _send_word(context, command_buffer, cstr("status"))
+    _pool_pop(context, pool)
+    if state != COMMAND_BUFFER_COMPLETED:
+        return STATUS_COMMAND_FAILED
+    return STATUS_OK
+
+
+@c_abi_export("pcc_metal_device_external_release")
+def pcc_metal_device_external_release(buffer: i64, context) -> i64:
+    """Release a buffer the external-resource registry owns.
+
+    ``pcc_gc_external_resource_poll`` calls this with the registered handle
+    and context once the buffer's fence is complete.
+    """
+    if buffer == 0:
+        return STATUS_BAD_ARGUMENT
+    return pcc_metal_device_buffer_release(context, int_to_ptr(buffer))
+
+
+@c_abi_export("pcc_metal_device_external_release_function")
+def pcc_metal_device_external_release_function():
+    return function_addr("pcc_metal_device_external_release")
 
 
 @c_abi_export("pcc_metal_device_event_create")

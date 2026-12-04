@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from pcc.kernel_ir.gpu_host_launch import (
+    TENSOR_CALLS,
     GpuHostLaunchError,
     GpuKernelLaunch,
     GpuLaunchBinding,
@@ -243,21 +244,43 @@ def _launch_call_edit(
     return start, end, launcher_name(name).encode("utf-8") + b"(" + newlines
 
 
+def _host_name_edit(
+    node: ast.Attribute, line_starts: list[int], replacement: str
+) -> tuple[int, int, bytes]:
+    """The byte span of ``gpu.<name>`` in host code and its replacement."""
+    if node.end_lineno != node.lineno:
+        raise GpuKernelError(f"gpu.{node.attr}: write it on one line")
+    start = line_starts[node.lineno - 1] + node.col_offset
+    end = line_starts[node.lineno - 1] + (node.end_col_offset or 0)
+    return start, end, replacement.encode("utf-8")
+
+
 def rewrite_gpu_host_launch_calls(
     source: str, kernels: Sequence[GpuKernelLaunch] = ()
 ) -> str:
     """Turn ``gpu.launch`` calls into generated launcher calls.
 
-    Source that launches nothing is returned unchanged. Otherwise the launch
-    helper and one launcher per kernel are prepended, so the result is still a
-    single module.
+    Source that launches nothing and creates no tensor is returned unchanged.
+    Otherwise the launch helper and one launcher per kernel are prepended, so
+    the result is still a single module. ``gpu.tensor`` and ``gpu.zeros``
+    become the resident runtime's helpers, which the prelude then includes,
+    and ``gpu.f32``, ``gpu.i32`` and ``gpu.u32`` in host code become their
+    names.
     """
     uses_demo = _DEMO_MARKER in source
+    tree = ast.parse(source)
     calls = [
-        node for node in ast.walk(ast.parse(source))
+        node for node in ast.walk(tree)
         if isinstance(node, ast.Call) and _is_gpu_attr(node.func, "launch")
     ]
-    if not calls and not uses_demo:
+    names = [
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name) and node.value.id == "gpu"
+        and (node.attr in TENSOR_CALLS or node.attr in ("f32", "i32", "u32"))
+    ]
+    resident = any(node.attr in TENSOR_CALLS for node in names)
+    if not calls and not uses_demo and not resident:
         return source
     by_name = {kernel.name: kernel for kernel in kernels}
     encoded = source.encode("utf-8")
@@ -265,16 +288,22 @@ def rewrite_gpu_host_launch_calls(
     for index, byte in enumerate(encoded):
         if byte == 10:
             line_starts.append(index + 1)
-    edits = sorted(
-        (_launch_call_edit(call, encoded, line_starts, by_name) for call in calls),
-        reverse=True,
-    )
+    edits = [_launch_call_edit(call, encoded, line_starts, by_name) for call in calls]
+    if resident:
+        edits += [
+            _host_name_edit(
+                node, line_starts,
+                TENSOR_CALLS[node.attr] if node.attr in TENSOR_CALLS else repr(node.attr),
+            )
+            for node in names
+        ]
+    edits.sort(reverse=True)
     for start, end, replacement in edits:
         encoded = encoded[:start] + replacement + encoded[end:]
     rewritten = encoded.decode("utf-8")
     if uses_demo:
         rewritten = rewritten.replace(_DEMO_MARKER, "__pcc_gpu_run_add_f32_demo()")
-    return render_launch_prelude(kernels, add_demo=uses_demo) + rewritten
+    return render_launch_prelude(kernels, add_demo=uses_demo, resident=resident) + rewritten
 
 
 def lower_function_to_metal(fn: ast.FunctionDef) -> str:

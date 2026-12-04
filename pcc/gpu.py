@@ -37,6 +37,27 @@ division by zero, ``int()`` of NaN) raises the same exception from
 ``OverflowError``. The exception of the lowest failing thread is raised, and
 the caller's buffers are left unchanged.
 
+A tensor keeps its elements on the device between launches::
+
+    x = gpu.tensor(gpu.f32, data)     # a copy of bytes-like data
+    y = gpu.zeros(gpu.f32, n)         # n zero elements
+    gpu.launch(scale, x, y, n, count=n)
+    gpu.launch(shift, y, y, n, count=n)
+    result = y.read()                 # bytes, copied from the device
+    x.release()
+
+A launch binds a tensor's own device buffer, so nothing is copied between
+the host and the device for it, and the same tensor may be passed for more
+than one parameter, written ones included; a thread that reads an element
+another thread of the same launch writes may see either value. ``len()`` of
+a tensor is its number of elements, and a tensor of one element type cannot
+be passed for a buffer of another. Buffers and tensors may be mixed in one
+launch. When a thread raises, the tensors the kernel writes are left as they
+were before the launch, as buffers are. ``release()`` gives the device memory
+back once no launch or read that uses the tensor is still running; afterwards
+a launch or ``read()`` with it raises ``ValueError``. Collecting a tensor
+releases it the same way.
+
 A module that imports ``math`` may call ``math.sqrt(x)`` and ``math.exp(x)``
 in a kernel. The operand is converted to binary32. The square root is
 correctly rounded and raises ``ValueError`` naming a negative operand. The
@@ -75,6 +96,18 @@ def thread_id_x() -> int:
 def launch(kernel, *args, count: int) -> None:
     raise RuntimeError(
         "pcc.gpu.launch() must be lowered by pcc --gpu-backend=metal"
+    )
+
+
+def tensor(dtype, data):
+    raise RuntimeError(
+        "pcc.gpu.tensor() must be lowered by pcc --gpu-backend=metal"
+    )
+
+
+def zeros(dtype, count: int):
+    raise RuntimeError(
+        "pcc.gpu.zeros() must be lowered by pcc --gpu-backend=metal"
     )
 
 

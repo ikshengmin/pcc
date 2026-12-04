@@ -305,3 +305,91 @@ def test_compiler_reports_a_malformed_launch_before_linking(tmp_path):
             str(source), str(tmp_path / "bad_launch.ll"), emit_llvm_only=True,
             gpu_backend="metal",
         )
+
+
+TENSOR_HOST = """\
+from pcc import gpu
+
+{kernel}
+def main():
+    x = gpu.tensor(gpu.f32, A)
+    y = gpu.zeros(
+        gpu.u32, 4)
+    gpu.launch(add, x, x, x, 4, count=4)
+    print(gpu.i32, y.read())
+
+main()
+"""
+
+
+def _functions(source: str) -> dict[str, ast.FunctionDef]:
+    return {
+        node.name: node for node in ast.parse(source).body
+        if isinstance(node, ast.FunctionDef)
+    }
+
+
+def test_tensor_calls_select_the_resident_runtime_and_keep_their_lines(tmp_path):
+    # E2: gpu.tensor and gpu.zeros become the resident runtime's helpers and
+    # the element types their names; every host line keeps its number.
+    source = TENSOR_HOST.format(kernel=ADD_KERNEL)
+    host, _ = prepare_gpu_kernels_for_source(
+        source, "host.py", backend="metal", artifact_dir=tmp_path / "gpu",
+    )
+    module = ast.parse(host)
+    assert not any(
+        isinstance(node, ast.Name) and node.id == "gpu" for node in ast.walk(module)
+    )
+    prelude, tail = host.split("# --- end of generated GPU host launch ---\n", 1)
+    removed = len(ADD_KERNEL.splitlines()) + 1
+    assert len(tail.splitlines()) == len(source.splitlines()) - removed
+    assert "    x = __pcc_gpu_tensor('f32', A)\n" in tail
+    assert "    y = __pcc_gpu_zeros(\n        'u32', 4)\n" in tail
+    assert "    print('i32', y.read())\n" in tail
+    assert [node.name for node in module.body if isinstance(node, ast.ClassDef)] == [
+        "_PccGpuTensor",
+    ]
+    for symbol in (
+        "pcc_metal_device_copy_sync", "pcc_metal_device_dispatch_sync",
+        "pcc_metal_device_external_release_function",
+        "pcc_gc_external_resource_register", "pcc_gc_external_resource_retain",
+        "pcc_gc_external_resource_release_after_fence",
+        "pcc_gc_external_resource_mark_fence_complete", "pcc_gc_external_resource_poll",
+    ):
+        assert f'"{symbol}"' in prelude, symbol
+    assert re.search(r"@[A-Z_]+@", prelude) is None
+    # The device state: context, lock word, copy counter and one pipeline.
+    assert "ptr_to_int(calloc(1, 32))" in prelude
+    launcher = ast.unparse(_functions(host)["__pcc_gpu_launch_add"])
+    # A tensor may be passed for a written buffer and aliased; bytes-like
+    # arguments keep the copying launch's checks.
+    assert "isinstance(__pcc_a2, bytearray)" not in launcher
+    assert "__pcc_gpu_buffer_value(__pcc_a2, 'f32', 'out', 'add', 1)" in launcher
+    assert "__pcc_gpu_length(__pcc_a0, 4)" in launcher
+    assert (
+        "if __pcc_a0 is __pcc_a2 and (not isinstance(__pcc_a0, _PccGpuTensor)):"
+        in launcher
+    )
+    # With a tensor among the arguments the launch binds it in place;
+    # otherwise it is the copying launch, as without tensors.
+    assert "if __pcc_gpu_any_tensor(__pcc_values):" in launcher
+    assert "__pcc_gpu_resident(0, __pcc_source, __pcc_entry," in launcher
+    assert "__pcc_gpu_run(__pcc_source, __pcc_entry," in launcher
+
+
+def test_launches_without_tensors_get_no_resident_runtime():
+    kernels = [_launch(ADD_KERNEL), _launch(SAXPY_KERNEL)]
+    plain = render_launch_prelude(kernels)
+    for word in ("_PccGpuTensor", "pcc_gc_external_resource", "copy_sync", "calloc"):
+        assert word not in plain, word
+    plain_add = ast.unparse(_functions(plain)["__pcc_gpu_launch_add"])
+    assert "isinstance(__pcc_a2, bytearray)" in plain_add
+    assert "__pcc_gpu_any_tensor" not in plain_add
+    resident = render_launch_prelude(kernels, resident=True)
+    ast.parse(resident)
+    # Each kernel has its own pipeline slot in the device state.
+    assert "ptr_to_int(calloc(1, 40))" in resident
+    saxpy = ast.unparse(_functions(resident)["__pcc_gpu_launch_saxpy"])
+    assert "__pcc_gpu_resident(1, __pcc_source, __pcc_entry," in saxpy
+    host = "def main():\n    print(gpu.f32)\n"
+    assert rewrite_gpu_host_launch_calls(host, kernels) == host

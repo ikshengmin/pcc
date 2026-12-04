@@ -190,6 +190,7 @@ _RUNTIME_CALLS = (
     ("buffer_contents", "buffer_contents", "ptr", ("ptr", "ptr")),
     ("buffer_length", "buffer_length", "i64", ("ptr", "ptr")),
     ("buffer_release", "buffer_release", "i64", ("ptr", "ptr")),
+    ("copy_sync", "copy_sync", "i64", ("ptr", "ptr", "i64", "ptr", "i64", "i64")),
     (
         "pipeline_create", "pipeline_create", "i64",
         ("ptr", "ptr", "ptr", "ptr", "ptr", "i64"),
@@ -718,6 +719,43 @@ def test_device_runs_kernel_and_matches_cpu_oracle(tmp_path):
     assert len(payload) == count * 4
     oracle = tuple(((i * 7 + 5) * 3 + 1) & 0xFFFFFFFF for i in range(count))
     assert struct.unpack("<%dI" % count, payload) == oracle
+
+
+@_needs_arm64_darwin
+def test_device_copy_moves_bytes_between_buffers_and_checks_ranges(tmp_path):
+    # Resident tensors (E2) are backed up and restored with copy_sync, a blit
+    # on the default queue that the call waits for. Both ranges must lie in
+    # their buffers; a range that does not, or an empty one, is refused and
+    # changes nothing.
+    count = 1000
+    body = BUFFER_STEP + '''
+    store_i64(report, @R_DISPATCH@, copy_sync(
+        context, source_buffer, 8, target_buffer, 4, nbytes - 12,
+    ))
+    store_i64(report, @R_EXTRA_A@, copy_sync(context, source_buffer, 4, target_buffer, 0, nbytes))
+    store_i64(report, @R_EXTRA_B@, copy_sync(
+        context, source_buffer, 0, target_buffer, 8, nbytes - 4,
+    ))
+    store_i64(report, @R_NAME_LENGTH@, copy_sync(context, source_buffer, 0, target_buffer, 0, 0))
+    emit(report, @REPORT_BYTES@)
+    emit(target_data, nbytes)
+    buffer_release(context, target_buffer)
+    buffer_release(context, source_buffer)
+    device_close(context)
+    return 0
+'''
+    stdout = _run_driver(tmp_path, body, COUNT=str(count), FILL=RAMP_FILL)
+    report = _report(stdout)
+    if not _device_available(report):
+        return
+    assert report[REPORT_DISPATCH] == abi.STATUS_OK
+    assert report[REPORT_EXTRA_A] == abi.STATUS_BAD_ARGUMENT
+    assert report[REPORT_EXTRA_B] == abi.STATUS_BAD_ARGUMENT
+    assert report[REPORT_NAME_LENGTH] == abi.STATUS_BAD_ARGUMENT
+    ramp = [index * 7 + 5 for index in range(count)]
+    # Elements 2 .. count - 2 of the source land at 1 .. count - 3.
+    expected = [0] + ramp[2:count - 1] + [0, 0]
+    assert struct.unpack("<%dI" % count, stdout[REPORT_BYTES:]) == tuple(expected)
 
 
 @_needs_arm64_darwin

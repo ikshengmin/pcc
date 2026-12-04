@@ -21,7 +21,11 @@ IndexError/OverflowError with CPython's messages. The math gates run
 math.sqrt and math.exp against the kernel executed as Python with
 pcc/kernel_ir/binary32.py, bit for bit, and check that a negative square root
 raises ValueError naming the first failing thread's operand and that an
-exponential overflowing binary32 raises OverflowError.
+exponential overflowing binary32 raises OverflowError. The resident-tensor
+gates (E2a) run a chain of launches over device tensors against the kernels
+executed as Python, count the bytes copied between host and device, and check
+that a release during a launch on another thread waits for that launch and
+that a released tensor cannot be used.
 
 Contract: pcc/gpu.py and docs/design/pcc-local-model-architecture.md, L0/L1.
 MSL semantics: Metal Shading Language specification, kernel functions and
@@ -1997,6 +2001,312 @@ def test_cli_kernel_subnormals_match_binary32_python(tmp_path, pcc_runtime_archi
     _assert_all_collectors(
         binary, env, "\n".join(buffer.tobytes().hex() for buffer in (out, flags)),
     )
+
+
+RESIDENT_KERNELS = """\
+@gpu.kernel
+def scale(x: gpu.ptr_f32, y: gpu.ptr_f32, n: gpu.u32, alpha: gpu.f32):
+    i = gpu.thread_id_x()
+    if i < n:
+        y[i] = x[i] * alpha + 0.25
+
+
+@gpu.kernel
+def mix(a: gpu.ptr_f32, out: gpu.ptr_f32, b: gpu.ptr_f32, n: gpu.u32):
+    i = gpu.thread_id_x()
+    if i < n:
+        out[i] = out[i] * 0.5 + a[i] - b[n - 1 - i]
+
+
+@gpu.kernel
+def divide(a: gpu.ptr_f32, b: gpu.ptr_f32, out: gpu.ptr_f32):
+    j = gpu.thread_id_x()
+    out[j] = out[j] + a[j] / b[j]
+
+
+@gpu.kernel
+def settle(y: gpu.ptr_f32, out: gpu.ptr_f32):
+    j = gpu.thread_id_x()
+    y[j] = y[j] - 10.0
+    out[j] = math.sqrt(y[j])
+
+
+@gpu.kernel
+def tally(c: gpu.ptr_i32, n: gpu.u32):
+    i = gpu.thread_id_x()
+    if i < n:
+        c[i] = c[i] * 3 - int(i)
+"""
+
+RESIDENT = """\
+import math
+
+from pcc import gpu
+
+{kernel}
+
+def show(label, tensor):
+    print(label, tensor.read().hex())
+
+
+def main():
+    n = 64
+    x = gpu.tensor(gpu.f32, {x!r})
+    y = gpu.zeros(gpu.f32, n)
+    print("tensors", len(x), x.dtype, len(y), y.dtype, __pcc_gpu_host_copy_bytes())
+    before = __pcc_gpu_host_copy_bytes()
+    gpu.launch(scale, x, y, n, 1.5, count=n)
+    gpu.launch(mix, y, y, x, n, count=n)
+    gpu.launch(scale, y, x, n, -0.75, count=n)
+    gpu.launch(mix, x, y, x, n, count=n)
+    print("chain-copies", __pcc_gpu_host_copy_bytes() - before)
+    show("x", x)
+    show("y", y)
+    out = bytearray({out!r})
+    before = __pcc_gpu_host_copy_bytes()
+    gpu.launch(mix, x, out, {w!r}, n, count=n)
+    print("mixed", out.hex(), __pcc_gpu_host_copy_bytes() - before)
+    d = gpu.tensor(gpu.f32, {d!r})
+    kept = y.read()
+    try:
+        gpu.launch(divide, x, d, y, count=n)
+        show("divide", y)
+    except ZeroDivisionError as error:
+        print("divide", type(error).__name__, str(error), y.read() == kept)
+    s = gpu.tensor(gpu.f32, {s!r})
+    sbytes = s.read()
+    out = bytearray({out!r})
+    try:
+        gpu.launch(settle, s, out, count=n)
+        show("settle", s)
+    except ValueError as error:
+        print("settle", type(error).__name__, str(error), s.read() == sbytes,
+              bytes(out) == {out!r})
+    try:
+        gpu.launch(settle, x, x, count=n)
+        show("settle-alias", x)
+    except ValueError as error:
+        print("settle-alias", type(error).__name__, str(error))
+    c = gpu.tensor(gpu.i32, {c!r})
+    gpu.launch(tally, c, n, count=n)
+    show("tally", c)
+    try:
+        gpu.launch(tally, x, n, count=n)
+    except TypeError as error:
+        print("dtype", str(error))
+    try:
+        gpu.launch(scale, c, y, n, 1.0, count=n)
+    except TypeError as error:
+        print("dtype", str(error))
+    show("x", x)
+    show("y", y)
+
+main()
+"""
+
+
+def _resident_run(namespace, python_gpu, name, args, count):
+    """One launch as Python: on an exception every buffer is put back."""
+    saved = {id(arg): arg.tobytes() for arg in args if isinstance(arg, _Array)}
+    outcome = _run_python_launch(namespace, python_gpu, name, args, count)
+    if isinstance(outcome, tuple):
+        for arg in args:
+            if isinstance(arg, _Array):
+                arg[:] = _Array(arg.typecode, saved[id(arg)])
+    return outcome
+
+
+def test_cli_kernel_chain_over_resident_tensors_matches_python(tmp_path, pcc_runtime_archive):
+    # E2: tensors stay on the device between launches. A chain of four
+    # launches over tensors, one of them reading and writing the same tensor
+    # through two parameters, copies nothing between host and device; the
+    # result equals the kernels executed as binary32 Python over persistent
+    # array.array buffers. A launch mixing a tensor with bytes and a
+    # bytearray copies only those. A raising kernel leaves its tensors as
+    # they were; a square root fault repeated up to the lowest failing thread
+    # names that thread's operand from the restored tensor, so the stores
+    # before the fault are undone in between. An element type mismatch is a
+    # TypeError.
+    n = 64
+    x0 = [float(index % 13) - 6.5 for index in range(n)]
+    w = [0.5 * index - 3.0 for index in range(n)]
+    out0 = [7.0] * n
+    d = [float(index + 1) for index in range(n)]
+    d[7] = -0.0
+    s = [20.0 + index for index in range(5)] + [5.0 - index for index in range(5, n)]
+    c = [index * 5 - 100 for index in range(n)]
+    namespace, python_gpu = _binary32_kernels(RESIDENT_KERNELS)
+
+    def run(name, *args, count=n):
+        return _resident_run(namespace, python_gpu, name, list(args), count)
+
+    x, y = _Array("f", x0), _Array("f", [0.0] * n)
+    lines = [f"tensors {n} f32 {n} f32 {n * 4}"]
+    run("scale", x, y, n, 1.5)
+    run("mix", y, y, x, n)
+    run("scale", y, x, n, -0.75)
+    run("mix", x, y, x, n)
+    lines += ["chain-copies 0", "x " + x.tobytes().hex(), "y " + y.tobytes().hex()]
+    out = _Array("f", out0)
+    run("mix", x, out, _Array("f", w), n)
+    lines.append(f"mixed {out.tobytes().hex()} {3 * n * 4}")
+    outcome = run("divide", x, _Array("f", d), y)
+    assert isinstance(outcome, tuple) and outcome[0] == "ZeroDivisionError"
+    lines.append(f"divide ZeroDivisionError {outcome[1]} True")
+    outcome = run("settle", _Array("f", s), _Array("f", out0))
+    assert outcome == ("ValueError", "expected a nonnegative input, got -10.0")
+    lines.append(f"settle ValueError {outcome[1]} True True")
+    alias = _Array("f", x)
+    outcome = run("settle", alias, alias)
+    assert isinstance(outcome, tuple) and outcome[0] == "ValueError"
+    lines.append(f"settle-alias ValueError {outcome[1]}")
+    counts = _Array("i", c)
+    run("tally", counts, n)
+    lines += [
+        "tally " + counts.tobytes().hex(),
+        "dtype gpu.launch: buffer 'c' takes gpu.i32 elements, not gpu.f32",
+        "dtype gpu.launch: buffer 'x' takes gpu.f32 elements, not gpu.i32",
+        "x " + x.tobytes().hex(),
+        "y " + y.tobytes().hex(),
+    ]
+
+    def packed(values, code="f"):
+        return _Array(code, values).tobytes()
+
+    text = RESIDENT.format(
+        kernel=RESIDENT_KERNELS, x=packed(x0), out=packed(out0), w=packed(w),
+        d=packed(d), s=packed(s), c=packed(c, "i"),
+    )
+    binary, env = _compile_program(tmp_path, "resident", text, pcc_runtime_archive)
+    host = (tmp_path / "resident.gpu" / "resident.py").read_text()
+    assert "pcc_metal_device_copy_sync" in host
+    assert "pcc_gc_external_resource_register" in host
+    _assert_all_collectors(binary, env, "\n".join(lines))
+
+
+RELEASE_KERNEL = """\
+@gpu.kernel
+def spin(x: gpu.ptr_f32, out: gpu.ptr_f32, n: gpu.u32, rounds: gpu.i32):
+    i = gpu.thread_id_x()
+    if i < n:
+        v = x[i]
+        k = 0
+        while k < rounds:
+            v = v * 0.5 + 1.0
+            k = k + 1
+        out[i] = v
+"""
+
+RELEASE = """\
+import threading
+import time
+
+from pcc import gpu
+from pcc.extern import c_int64, extern
+
+released = extern("pcc_gc_external_resource_release_count", (), c_int64)
+pending = extern("pcc_gc_external_resource_pending_count", (), c_int64)
+active = extern("pcc_gc_external_resource_active_count", (), c_int64)
+failures = extern("pcc_gc_external_resource_release_failure_count", (), c_int64)
+
+{kernel}
+
+# [launch started, launch returned]
+state = [0, 0]
+
+
+def worker(x, out, n, rounds):
+    state[0] = 1
+    gpu.launch(spin, x, out, n, rounds, count=n)
+    state[1] = 1
+
+
+def dropped(n):
+    t = gpu.zeros(gpu.f32, n)
+    return len(t)
+
+
+def main():
+    n = {count}
+    base = released()
+    base_active = active()
+    u = gpu.zeros(gpu.f32, 4)
+    v = gpu.zeros(gpu.f32, 4)
+    gpu.launch(spin, u, v, 4, 1, count=4)
+    print("warm", v.read().hex(), active() - base_active)
+    u.release()
+    u.release()
+    print("released", released() - base, pending(), active() - base_active)
+    try:
+        gpu.launch(spin, u, v, 4, 1, count=4)
+    except ValueError as error:
+        print("launch", error)
+    try:
+        u.read()
+    except ValueError as error:
+        print("read", error)
+    print("dropped", dropped(8), released() - base, active() - base_active)
+    x = gpu.tensor(gpu.f32, {data!r})
+    out = gpu.zeros(gpu.f32, n)
+    before = released()
+    thread = threading.Thread(target=worker, args=(x, out, n, {rounds}))
+    thread.start()
+    while state[0] == 0:
+        time.sleep(0.01)
+    time.sleep(0.2)
+    x.release()
+    x.release()
+    during = released() - before
+    print("in-flight", state[1] == 0, during, pending())
+    thread.join()
+    print("after", released() - before, pending(), failures())
+    print("result", out.read() == {expected!r})
+    try:
+        gpu.launch(spin, x, out, n, 1, count=n)
+    except ValueError as error:
+        print("launch", error)
+
+main()
+"""
+
+
+def test_cli_tensor_release_waits_for_the_launch_and_use_after_release_raises(
+    tmp_path, pcc_runtime_archive,
+):
+    # E2: release() and collection give a tensor's device buffer back
+    # through the runtime's external-resource registry, the seam
+    # pcc/gpu_gc/ uses. A release while a launch on another thread still
+    # uses the tensor leaves the buffer allocated (no release is counted and
+    # nothing is pending, since the launch holds a reference) until the
+    # launch has completed; then exactly one release runs, without failure.
+    # A launch or read() with a released tensor raises ValueError, and
+    # release() twice is one release, during a launch too.
+    # 20,000,000 rounds take about 1.4 s on Apple7 (0.28 s per 4,000,000);
+    # the release comes 0.2 s after the worker starts the launch.
+    count, rounds = 1024, 20_000_000
+    data = [float(index % 97) - 48.0 for index in range(count)]
+    namespace, python_gpu = _binary32_kernels(RELEASE_KERNEL)
+    out = _Array("f", [0.0] * count)
+    # Every element reaches the fixed point 2.0 well within 200 rounds.
+    _run_python_launch(namespace, python_gpu, "spin", [_Array("f", data), out, count, 200], count)
+    assert set(out) == {2.0}
+    text = RELEASE.format(
+        kernel=RELEASE_KERNEL, count=count, rounds=rounds,
+        data=_Array("f", data).tobytes(), expected=out.tobytes(),
+    )
+    binary, env = _compile_program(tmp_path, "release", text, pcc_runtime_archive)
+    lines = [
+        "warm " + _Array("f", [1.0] * 4).tobytes().hex() + " 2",
+        "released 1 0 1",
+        "launch gpu.launch: tensor argument 'x' is released",
+        "read gpu tensor is released",
+        "dropped 8 2 1",
+        "in-flight True 0 0",
+        "after 1 0 0",
+        "result True",
+        "launch gpu.launch: tensor argument 'x' is released",
+    ]
+    _assert_all_collectors(binary, env, "\n".join(lines))
 
 
 def test_kernel_in_an_imported_module_is_refused_by_name(tmp_path):
