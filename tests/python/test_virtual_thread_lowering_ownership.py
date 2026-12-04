@@ -272,6 +272,7 @@ def _assert_callback_exception_owner_path(
     incoming = object()
     tls = incoming
     saved, registered, drops, releases, trace = {}, [], [], [], []
+    borrowed = set()
     block, visited = by_name[start], set()
     while block.name not in visited:
         assert block.name != expected_target, "cleanup reached its error target before disposing every operand"
@@ -282,6 +283,7 @@ def _assert_callback_exception_owner_path(
                     "pcc_gc_frame_enter_lifo", "pcc_gc_frame_leave_lifo",
                     "py_tls_exc_swap_slot", "py_clear_exception", "py_err_occurred",
                     "pcc_gc_foreign_lease_release", "pcc_gc_store_root",
+                    "py_current_exception", "py_exc_append_frame_source",
                 )) or (ins.data[2] in reporters and not ins.data[3]), (
                     "unmodeled runtime call on protected cleanup path"
                 )
@@ -293,6 +295,18 @@ def _assert_callback_exception_owner_path(
                     "status report must precede every cleanup step"
                 )
                 trace.append((block.name, "report-selecting-exception", "TLS"))
+            elif called(ins, "py_current_exception") or called(ins, "py_exc_append_frame_source"):
+                # The error edge appends this frame to the selecting exception,
+                # borrowed from TLS, before any cleanup step saves or replaces it.
+                assert (tls is incoming and not saved and not registered
+                        and not drops and not releases), (
+                    "traceback frame must precede every cleanup step"
+                )
+                if called(ins, "py_current_exception"):
+                    borrowed.add(ins.data[0])
+                else:
+                    assert args(ins)[0] in borrowed, "traceback frame must use the borrowed TLS exception"
+                    trace.append((block.name, "append-traceback-frame", "TLS"))
             elif ins.kind == "store" and slot(ins.data[3]) in swap_slots:
                 owner = slot(ins.data[3])
                 assert saved.get(owner) is not incoming, "direct store destroys the selecting exception owner"
@@ -550,18 +564,14 @@ def _prepare_callback_slot_contract(module, mutate_cleanup=None):
     assert any(all(saved[root] == restored[root] for root in (callable_slot, *item_slots, args_slot))
                for saved in saved_groups)
 
-    # Independent counted leases protect both raw ABI operands. The exact
-    # result is published above before any release/error check can safepoint.
+    # The one collector never moves an object, so the raw ABI operands take
+    # no address lease; their registered roots protect them until the clears
+    # after the result move checked below. The exact result is published
+    # above before any release/error check can safepoint.
     success = straight_path(block, success=True)
-    releases = [(slot(args(ins)[0]), args(ins)[1]) for ins in success
-                if called(ins, "pcc_gc_foreign_lease_release")
-                and slot(args(ins)[0]) in (callable_slot, args_slot)]
-    assert [root for root, token in releases[:2]] == [args_slot, callable_slot]
-    for root, token in releases[:2]:
-        acquired = [ins for _, _, ins in rows
-                    if called(ins, "pcc_gc_foreign_lease_acquire")
-                    and ins.data[0] == token]
-        assert len(acquired) == 1 and slot(args(acquired[0])[0]) == root
+    assert not [ins for _, _, ins in rows
+                if called(ins, "pcc_gc_foreign_lease_acquire")
+                or called(ins, "pcc_gc_foreign_lease_release")]
     moves = [ins for ins in success if called(ins, "pcc_gc_root_move")
              and slot(args(ins)[1]) == result_slot]
     assert len(moves) == 1
@@ -598,12 +608,14 @@ def _prepare_callback_slot_contract(module, mutate_cleanup=None):
     # Identify the handler from its TLS capture and dispatch operations, not
     # from whichever destination the cleanup happened to branch to. This
     # fixture has either one ValueError handler or the generator error exit.
+    # The try's error entry captures TLS first, then pushes the handled
+    # context and dispatches on the handler class; a matched handler body
+    # pushes again but does not dispatch.
     handlers = [candidate for candidate in blocks
-                if len(candidate.instructions) == 1
+                if candidate.instructions
                 and called(candidate.instructions[0], "py_current_exception")
-                and candidate.terminator.kind == "br"
-                and any(called(ins, "py_handled_context_push")
-                        for ins in by_name[candidate.terminator.data[0]].instructions)]
+                and any(called(ins, "py_handled_context_push") for ins in candidate.instructions)
+                and any(called(ins, "py_exc_match_handler") for ins in candidate.instructions)]
     assert len(handlers) <= 1
     expected_target = handlers[0].name if handlers else "err.exit"
     if not handlers:
@@ -637,7 +649,9 @@ def _prepare_callback_slot_contract(module, mutate_cleanup=None):
     reporters = _status_reporters(module)
     def check_cleanup_paths():
         traces = [_assert_callback_exception_owner_path(
-            blocks, cleanup_start, tuple(reversed(roots)), (args_slot, callable_slot), expected_target, one_slot_maps,
+            # No address lease under the one collector: the cleanup only
+            # drops owners.
+            blocks, cleanup_start, tuple(reversed(roots)), (), expected_target, one_slot_maps,
             reporters,
         )]
         for start, expected in partial:
@@ -735,8 +749,12 @@ def test_callback_exception_owner_contract_rejects_wrong_cleanup(mutation, diagn
             instructions.insert(restore + 1, dropped)
         elif mutation == "wrong-restore-slot":
             restored = instructions[swaps[1]]
-            wrong = next(ins.data[4] for previous in path[:-1] for ins in previous.instructions
-                         if called(ins, "py_tls_exc_swap_slot"))
+            # Another cleanup's exception slot: an entry alloca, so valid SSA,
+            # but not the slot this cleanup registered.
+            wrong = next(ins.data[4] for other in copied if other is not disposal
+                         for ins in other.instructions
+                         if called(ins, "py_tls_exc_swap_slot")
+                         and slot(ins.data[4][0][1]) != slot(restored.data[4][0][1]))
             instructions[swaps[1]] = replace_instruction(restored, data=restored.data[:4] + (wrong,) + restored.data[5:])
         elif mutation == "missing-disposal-clear":
             clear = next(i for i, ins in enumerate(instructions) if called(ins, "py_clear_exception"))
