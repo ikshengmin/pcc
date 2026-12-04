@@ -31,12 +31,17 @@ _FRONTEND_GC0_BASE = 7 * _GIB // 8
 _FRONTEND_GC0_PER_AST_MB = 26 * _GIB // 100
 _FRONTEND_LEGACY_PER_AST_MB = 19 * _GIB // 100
 # GC0 with the module's export-dependency closure known.  A worker loads the
-# exports of that closure, so small modules with deep imports carry the high
-# peaks that forced the AST-only base up to 768 MiB for every module.
+# exports of that closure, so small modules with deep imports carry high
+# peaks the AST alone does not predict.  Fit over both measured corpora (the
+# 392 frozen workers and the 766 native Stage2 workers at 002aeff9d) for the
+# least total reservation of the current workers: 744 MiB + 344 MiB per AST
+# MB + 3 MiB per closure MB.  The older 482/125/17 fit left 28 current
+# workers uncovered (worst 1.61x); a 13 KB AST peaking at 508 MB sets the
+# base.
 _MIB = 1048576
-_FRONTEND_GC0_CLOSURE_BASE = 482 * _MIB
-_FRONTEND_GC0_CLOSURE_PER_AST_MB = 125 * _MIB
-_FRONTEND_GC0_PER_CLOSURE_MB = 17 * _MIB
+_FRONTEND_GC0_CLOSURE_BASE = 744 * _MIB
+_FRONTEND_GC0_CLOSURE_PER_AST_MB = 344 * _MIB
+_FRONTEND_GC0_PER_CLOSURE_MB = 3 * _MIB
 _PCO_BASE = 320 * 1048576
 _PCO_PER_SIDECAR_MB = 21 * 1048576
 _PCO_LEGACY_BASE = _GIB // 4
@@ -64,9 +69,9 @@ def indexed_frontend_floor_bytes(ast_bytes, gc_backend=0, closure_bytes=-1):
     # RSS and footprint high watermarks of every measured worker: the 392
     # frozen compiler workers, the v48 boundary samples and the 766 native
     # Stage2 workers at 002aeff9d. Other collectors retain the uncalibrated
-    # legacy floor. With the export-dependency closure size the 392-worker
-    # envelope holds at a 482 MiB base
-    # (tests/data/frontend_gc0_worker_closures.json).
+    # legacy floor. With the export-dependency closure size the same two
+    # corpora hold at a 744 MiB base
+    # (tests/data/frontend_gc0_worker_closures.json and the 002aeff9d rows).
     if gc_backend == 0 and int(closure_bytes) >= 0:
         return (
             _FRONTEND_GC0_CLOSURE_BASE

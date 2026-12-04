@@ -310,10 +310,29 @@ def test_gc0_closure_reservations_cover_all_392_system_peak_measurements():
         assert floor <= scheduler.indexed_frontend_floor_bytes(row["input_bytes"]) * 2
 
 
+def test_gc0_closure_reservations_cover_the_current_native_stage2_workers():
+    # At 002aeff9d the 482 MiB + 125 MiB/AST MB + 17 MiB/closure MB fit of
+    # the 392-worker corpus left 28 of 766 native workers uncovered (worst
+    # 1.61x): large ASTs with moderate closures, and a 13 KB AST peaking at
+    # 508 MB.
+    import json
+    from pathlib import Path
+
+    corpus = json.loads(
+        (Path(__file__).parents[1] / "data/frontend_native_stage2_002aeff9d_peaks.json").read_text()
+    )
+    for row in corpus["workers"]:
+        assert row["closure_bytes"] >= 0
+        required = (row["peak_rss_bytes"] * 5 + 3) // 4 + 128 * 1048576
+        floor = scheduler.indexed_frontend_floor_bytes(row["ast_bytes"], 0, row["closure_bytes"])
+        assert floor >= required, row["module"]
+
+
 def test_closure_floor_applies_to_gc0_only():
     assert scheduler.indexed_frontend_floor_bytes(1000000, 0, 0) == (
-        482 * 1048576 + 125 * 1048576
+        744 * 1048576 + 344 * 1048576
     )
+    assert scheduler.indexed_frontend_floor_bytes(0, 0, 1000000) == 744 * 1048576 + 3 * 1048576
     for gc_backend in (1, 2, 3, 4, -1):
         assert scheduler.indexed_frontend_floor_bytes(1000000, gc_backend, 0) == (
             scheduler.indexed_frontend_floor_bytes(1000000, gc_backend)
