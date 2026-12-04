@@ -24,10 +24,28 @@ C ABI, all exported as ``pcc_metal_device_*``:
   buffer_release(context, buffer) -> status
   pipeline_create(context, source, function, pipeline_out,
                   diagnostic, diagnostic_capacity) -> status
+  pipeline_create_constants(context, source, function, constants,
+                            constant_count, pipeline_out,
+                            diagnostic, diagnostic_capacity) -> status
+  set_math_mode(context, mode) -> status
   pipeline_limits(context, pipeline, limits_out) -> status
   pipeline_release(context, pipeline) -> status
   dispatch_sync(context, pipeline, bindings, binding_count,
                 grid, threads) -> status
+
+A function that declares function constants must be specialized before Metal
+builds a pipeline from it; Metal aborts the process otherwise. ``pipeline_create``
+refuses such a function in band (``STATUS_FUNCTION_NEEDS_CONSTANTS``) and
+``pipeline_create_constants`` specializes it with ``constant_count`` records of
+``CONSTANT_BYTES`` bytes (index, ``DATA_TYPE_*``, value in the low bytes of the
+value word; a float as its binary32 bits). Zero records specialize with every
+constant undefined. A malformed record is refused before anything is compiled;
+a record Metal rejects (an unknown index, a type that does not match) is
+``STATUS_CONSTANTS_REJECTED`` with Metal's text in the diagnostic.
+
+``set_math_mode`` selects ``MTLMathMode`` (``MATH_MODE_SAFE``, ``_RELAXED`` or
+``_FAST``) for later pipelines; ``MATH_MODE_DEFAULT`` leaves the compile
+options' own default, which is fast math.
 
 ``bindings`` is ``binding_count`` records of ``BINDING_BYTES`` bytes; ``grid``
 and ``threads`` are three i64 words each (x, y, z). ``dispatch_sync`` returns
@@ -208,6 +226,8 @@ STATUS_QUEUE_UNAVAILABLE = 14
 STATUS_SOURCE_REJECTED = 20
 STATUS_FUNCTION_NOT_FOUND = 21
 STATUS_PIPELINE_REJECTED = 22
+STATUS_FUNCTION_NEEDS_CONSTANTS = 23
+STATUS_CONSTANTS_REJECTED = 24
 STATUS_BUFFER_UNAVAILABLE = 30
 STATUS_EVENT_UNAVAILABLE = 31
 STATUS_RETIRE_FULL = 32
@@ -235,7 +255,27 @@ CONTEXT_PAGE_BYTES = 88
 # set_wait_hooks(): both null, or both C function addresses.
 CONTEXT_WAIT_ENTER = 96
 CONTEXT_WAIT_LEAVE = 104
-CONTEXT_BYTES = 112
+CONTEXT_CONSTANTS_CLASS = 112
+CONTEXT_MATH_MODE = 120
+CONTEXT_BYTES = 128
+
+# set_math_mode(): MTLMathMode values, or the compile options' own default.
+MATH_MODE_DEFAULT = -1
+MATH_MODE_SAFE = 0
+MATH_MODE_RELAXED = 1
+MATH_MODE_FAST = 2
+
+# One function constant for pipeline_create_constants.
+CONSTANT_INDEX = 0
+CONSTANT_TYPE = 8
+CONSTANT_VALUE = 16
+CONSTANT_BYTES = 24
+MAX_CONSTANT_INDEX = 65535
+# MTLDataType values a constant may have.
+DATA_TYPE_FLOAT = 3
+DATA_TYPE_INT = 29
+DATA_TYPE_UINT = 33
+DATA_TYPE_BOOL = 53
 
 # One launch binding. A zeroed record is invalid: both kinds are nonzero.
 BINDING_KIND = 0
@@ -469,7 +509,8 @@ def _send_void_ptr_word(context, target, name, pointer, value: i64) -> i64:
 
 @c_abi_export("pcc_metal_device_objc_send_bind")
 def _send_bind(context, encoder, name, pointer, extent: i64, slot: i64) -> i64:
-    """``setBuffer:offset:atIndex:`` and ``setBytes:length:atIndex:`` shape."""
+    """``setBuffer:offset:atIndex:``, ``setBytes:length:atIndex:`` and
+    ``setConstantValue:type:atIndex:`` shape."""
     call_c_abi(
         load_ptr(context, CONTEXT_SEND), "void",
         ("ptr", "ptr", "ptr", "i64", "i64"),
@@ -602,6 +643,14 @@ def pcc_metal_device_open(context_out) -> i64:
         return STATUS_SYMBOL_UNAVAILABLE
     store_ptr(context, CONTEXT_OPTIONS_CLASS, load_ptr(slot, 0))
     store_i64(context, CONTEXT_LANGUAGE_VERSION, DEFAULT_LANGUAGE_VERSION)
+    call_c_abi(
+        get_class, "ptr", ("ptr",), (cstr("MTLFunctionConstantValues"),), slot
+    )
+    if ptr_is_null(load_ptr(slot, 0)):
+        _dispose(context)
+        return STATUS_SYMBOL_UNAVAILABLE
+    store_ptr(context, CONTEXT_CONSTANTS_CLASS, load_ptr(slot, 0))
+    store_i64(context, CONTEXT_MATH_MODE, MATH_MODE_DEFAULT)
 
     page_size = darwin_libsystem_symbol(cstr("getpagesize"))
     if ptr_is_null(page_size):
@@ -644,6 +693,17 @@ def pcc_metal_device_set_language_version(context, version: i64) -> i64:
     if ptr_is_null(context) or version <= 0:
         return STATUS_BAD_ARGUMENT
     store_i64(context, CONTEXT_LANGUAGE_VERSION, version)
+    return STATUS_OK
+
+
+@c_abi_export("pcc_metal_device_set_math_mode")
+def pcc_metal_device_set_math_mode(context, mode: i64) -> i64:
+    """Select the math mode for later pipelines."""
+    if ptr_is_null(context):
+        return STATUS_BAD_ARGUMENT
+    if mode < MATH_MODE_DEFAULT or mode > MATH_MODE_FAST:
+        return STATUS_BAD_ARGUMENT
+    store_i64(context, CONTEXT_MATH_MODE, mode)
     return STATUS_OK
 
 
@@ -772,11 +832,97 @@ def pcc_metal_device_buffer_release(context, buffer) -> i64:
     return STATUS_OK
 
 
-@c_abi_export("pcc_metal_device_pipeline_create")
-def pcc_metal_device_pipeline_create(
+@c_abi_export("pcc_metal_device_check_constants")
+def _check_constants(constants, constant_count: i64) -> i64:
+    """Validate every constant record before anything is compiled."""
+    if constant_count < 0:
+        return STATUS_BAD_ARGUMENT
+    if constant_count > 0 and ptr_is_null(constants):
+        return STATUS_BAD_ARGUMENT
+    index: i64 = 0
+    while index < constant_count:
+        record = ptr_add(constants, index * CONSTANT_BYTES)
+        slot: i64 = load_i64(record, CONSTANT_INDEX)
+        kind: i64 = load_i64(record, CONSTANT_TYPE)
+        value: i64 = load_i64(record, CONSTANT_VALUE)
+        if slot < 0 or slot > MAX_CONSTANT_INDEX:
+            return STATUS_BAD_ARGUMENT
+        if kind == DATA_TYPE_BOOL:
+            if value != 0 and value != 1:
+                return STATUS_BAD_ARGUMENT
+        elif kind == DATA_TYPE_INT:
+            if value < -2147483648 or value > 2147483647:
+                return STATUS_BAD_ARGUMENT
+        elif kind == DATA_TYPE_UINT or kind == DATA_TYPE_FLOAT:
+            if value < 0 or value > 4294967295:
+                return STATUS_BAD_ARGUMENT
+        else:
+            return STATUS_BAD_ARGUMENT
+        earlier: i64 = 0
+        while earlier < index:
+            if load_i64(
+                ptr_add(constants, earlier * CONSTANT_BYTES), CONSTANT_INDEX
+            ) == slot:
+                return STATUS_BAD_ARGUMENT
+            earlier = earlier + 1
+        index = index + 1
+    return STATUS_OK
+
+
+@c_abi_export("pcc_metal_device_apply_math_mode")
+def _apply_math_mode(context, options) -> i64:
+    mode: i64 = load_i64(context, CONTEXT_MATH_MODE)
+    if mode == MATH_MODE_DEFAULT:
+        return STATUS_OK
+    responds: i64 = _send_word1(
+        context, options, cstr("respondsToSelector:"),
+        _selector(context, cstr("setMathMode:")),
+    )
+    if responds & 255 != 0:
+        _send_void_word(context, options, cstr("setMathMode:"), mode)
+        return STATUS_OK
+    # Before MTLMathMode there is only fast math on or off.
+    if mode == MATH_MODE_RELAXED:
+        return STATUS_SOURCE_REJECTED
+    fast: i64 = 0
+    if mode == MATH_MODE_FAST:
+        fast = 1
+    _send_void_word(context, options, cstr("setFastMathEnabled:"), fast)
+    return STATUS_OK
+
+
+@c_abi_export("pcc_metal_device_specialize")
+def _specialize(context, constants, constant_count: i64):
+    """New ``MTLFunctionConstantValues`` holding the records, or null."""
+    values = _send(
+        context,
+        _send(context, load_ptr(context, CONTEXT_CONSTANTS_CLASS), cstr("alloc")),
+        cstr("init"),
+    )
+    if ptr_is_null(values):
+        return null()
+    index: i64 = 0
+    while index < constant_count:
+        record = ptr_add(constants, index * CONSTANT_BYTES)
+        # The value word's low bytes are the constant, little-endian.
+        _send_bind(
+            context, values, cstr("setConstantValue:type:atIndex:"),
+            ptr_add(record, CONSTANT_VALUE),
+            load_i64(record, CONSTANT_TYPE),
+            load_i64(record, CONSTANT_INDEX),
+        )
+        index = index + 1
+    return values
+
+
+@c_abi_export("pcc_metal_device_pipeline_build")
+def _pipeline_build(
     context,
     source,
     function_name,
+    constants,
+    constant_count: i64,
+    specialize: i64,
     pipeline_out,
     diagnostic,
     diagnostic_capacity: i64,
@@ -786,6 +932,8 @@ def pcc_metal_device_pipeline_create(
         return STATUS_BAD_ARGUMENT
     store_ptr(pipeline_out, 0, null())
     if ptr_is_null(context) or ptr_is_null(source) or ptr_is_null(function_name):
+        return STATUS_BAD_ARGUMENT
+    if specialize != 0 and _check_constants(constants, constant_count) != STATUS_OK:
         return STATUS_BAD_ARGUMENT
     device = load_ptr(context, CONTEXT_DEVICE)
     pool = _pool_push(context)
@@ -801,6 +949,14 @@ def pcc_metal_device_pipeline_create(
         context, options, cstr("setLanguageVersion:"),
         load_i64(context, CONTEXT_LANGUAGE_VERSION),
     )
+    if _apply_math_mode(context, options) != STATUS_OK:
+        _copy_text(
+            cstr("this system has no relaxed math mode"),
+            diagnostic, diagnostic_capacity,
+        )
+        _send_void(context, options, cstr("release"))
+        _pool_pop(context, pool)
+        return STATUS_SOURCE_REJECTED
     error_slot = stack_alloc(8)
     store_ptr(error_slot, 0, null())
     library = _send3(
@@ -822,6 +978,40 @@ def pcc_metal_device_pipeline_create(
         _send_void(context, library, cstr("release"))
         _pool_pop(context, pool)
         return STATUS_FUNCTION_NOT_FOUND
+    if specialize == 0:
+        declared = _send(context, function, cstr("functionConstantsDictionary"))
+        if not ptr_is_null(declared) and _send_word(
+            context, declared, cstr("count")
+        ) > 0:
+            _copy_text(
+                cstr("the function declares function constants; "
+                     "specialize it with pipeline_create_constants"),
+                diagnostic, diagnostic_capacity,
+            )
+            _send_void(context, function, cstr("release"))
+            _send_void(context, library, cstr("release"))
+            _pool_pop(context, pool)
+            return STATUS_FUNCTION_NEEDS_CONSTANTS
+    else:
+        _send_void(context, function, cstr("release"))
+        values = _specialize(context, constants, constant_count)
+        if ptr_is_null(values):
+            _send_void(context, library, cstr("release"))
+            _pool_pop(context, pool)
+            return STATUS_OUT_OF_MEMORY
+        store_ptr(error_slot, 0, null())
+        function = _send3(
+            context, library, cstr("newFunctionWithName:constantValues:error:"),
+            _string(context, function_name), values, error_slot,
+        )
+        _send_void(context, values, cstr("release"))
+        if ptr_is_null(function):
+            _describe_error(
+                context, load_ptr(error_slot, 0), diagnostic, diagnostic_capacity
+            )
+            _send_void(context, library, cstr("release"))
+            _pool_pop(context, pool)
+            return STATUS_CONSTANTS_REJECTED
     store_ptr(error_slot, 0, null())
     pipeline = _send2(
         context, device, cstr("newComputePipelineStateWithFunction:error:"),
@@ -839,6 +1029,39 @@ def pcc_metal_device_pipeline_create(
     _send_void(context, library, cstr("release"))
     _pool_pop(context, pool)
     return status
+
+
+@c_abi_export("pcc_metal_device_pipeline_create")
+def pcc_metal_device_pipeline_create(
+    context,
+    source,
+    function_name,
+    pipeline_out,
+    diagnostic,
+    diagnostic_capacity: i64,
+) -> i64:
+    return _pipeline_build(
+        context, source, function_name, null(), 0, 0,
+        pipeline_out, diagnostic, diagnostic_capacity,
+    )
+
+
+@c_abi_export("pcc_metal_device_pipeline_create_constants")
+def pcc_metal_device_pipeline_create_constants(
+    context,
+    source,
+    function_name,
+    constants,
+    constant_count: i64,
+    pipeline_out,
+    diagnostic,
+    diagnostic_capacity: i64,
+) -> i64:
+    """A pipeline for ``function_name`` specialized with constant records."""
+    return _pipeline_build(
+        context, source, function_name, constants, constant_count, 1,
+        pipeline_out, diagnostic, diagnostic_capacity,
+    )
 
 
 @c_abi_export("pcc_metal_device_pipeline_limits")

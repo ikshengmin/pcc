@@ -1,8 +1,9 @@
 # Local-model mode: architecture for Harness, Strata compatibility and the device layer
 
 Status: proposed architecture, 2026-11-12. Layer 0, the Kernel IR packet path
-of M1, the public annotated-kernel CLI of M1a and, since 2026-11-18, the
-shared-event fence prototype of M4 execute on a real device with host pcc0.
+of M1, the public annotated-kernel CLI of M1a and the M4 evidence (fences,
+fence-driven release, file-backed no-copy weights and a foreign Strata kernel)
+execute on a real device with host pcc0.
 Layers 2–6 remain specifications, not implemented local-model modes.
 Maintainer direction of 2026-11-12, translated: Metal is the first GPU device,
 and the architecture for a local-model mode that supports Strata and Harness
@@ -48,6 +49,9 @@ open(context_out)                                   close(context)
 buffer_create / buffer_contents / buffer_length / buffer_release
 buffer_wrap(pages, nbytes, buffer_out)              no-copy, page-aligned
 pipeline_create(source, function, pipeline_out, diagnostic, capacity)
+pipeline_create_constants(source, function, constants, constant_count,
+                          pipeline_out, diagnostic, capacity)
+set_math_mode(mode)                                 safe / relaxed / fast
 pipeline_limits(pipeline, limits_out)               pipeline_release
 dispatch_sync(pipeline, bindings, binding_count, grid, threads)
 event_create / event_release / event_value(event, value_out)
@@ -124,6 +128,14 @@ mapping with no-copy buffers of at most `span` bytes (0 is the device's
 `maxBufferLength` in whole pages) that overlap by `overlap` bytes, so a tensor
 of at most `overlap` bytes lies whole in one chunk; `chunk_locate` names that
 chunk and the tensor's offset in it, which is the buffer binding's offset.
+A function that declares function constants is refused in band by
+`pipeline_create` (`STATUS_FUNCTION_NEEDS_CONSTANTS`); Metal's own validation
+aborts the process when a pipeline is built from it unspecialized.
+`pipeline_create_constants` specializes it from records of index,
+`MTLDataType` (bool, int, uint, float) and value; a record Metal rejects is
+`STATUS_CONSTANTS_REJECTED` with Metal's text. `set_math_mode` sets
+`MTLMathMode` for later pipelines; without it the compile options' default is
+fast math, whose division is not correctly rounded.
 Still missing at L0 and required by the layers above: device identity fields
 other than the largest buffer (family, memory limits) for the fit decision,
 and residency control of chunks.
@@ -140,6 +152,16 @@ Device code has two legal sources, and a result must say which one ran:
 Either way a kernel is admitted only as a record: source hash, entry function,
 binding signature (index, kind, element type, access), thread and grid policy,
 and a CPU oracle. No CPU oracle means no correctness claim, as today.
+
+`pcc/kernel_assets/` holds the foreign assets. The first is Strata's RMSNorm
+(`hy4_flash_common.metal` and `hy4_flash_norm.metal`, MIT, commit
+`781d7d55abe3`), vendored byte for byte with its license.
+`pcc/kernel_assets/strata_rmsnorm.py` is its record: the upstream paths and
+SHA-256 of each file, the library order behind pcc's prelude, language version
+3.0 and safe math, and for `hy4_flash_rmsnorm` and `hy4_flash_rms_part` the
+function constant, bindings, threads and grid. Its CPU oracle follows the
+kernel's fixed reduction tree in binary32. `library_source` refuses a file
+whose hash differs from the record.
 
 #### Public annotated-kernel entry (M1a)
 
@@ -318,7 +340,7 @@ higher.
 | M1a | Public `@gpu.kernel` / `gpu.launch` through the owned device | `tests/gpu_hardware/test_gpu_kernel_launch.py`: five executed gates, CPU/binary32 references and observed GC0–4 identities; embedded-source binaries run without inspection sidecars. Host-pcc0/self, local Darwin arm64, 2026-11-12. No external host compiler with a verified prebuilt runtime. Not pcc1 or asynchronous lifetime evidence. |
 | M2 | pcc1-native and five-GC handle lifetime on the owned device | The workload from a pcc1-built program plus resource-handle lifetime checks under observed GC0–4; merely selecting a collector or running synchronous copies is insufficient. |
 | M3 | Harness local route to an external engine (S1) | One prompt and one tool call through the pcc1-built Harness against a running local server; stopped engine gives `model-unavailable`; no cloud request is made. |
-| M4 | Asynchronous fence, no-copy weights, foreign kernel assets (S4) | A fence-ordered release test; one foreign kernel equal to its CPU oracle. Prototype 2026-11-18 (`515280210`, host-pcc0): shared-event fences execute in `tests/gpu_hardware/test_metal_device_runtime.py`, including GPU-side ordering across two queues and an in-band host timeout. 2026-12-04 (host-pcc0, local Apple silicon): a fence-ordered release test executes there — with the GPU held by a host-signaled event, a retire record releases nothing and its bounded drain times out; after the signal it releases a no-copy buffer and unmaps its pages, and the readback equals the CPU oracle; a mutant that ignores the fence fails. The cross-queue ordering gate also runs on two queues of one context; a mutant that commits to the default queue times out. A threaded pcc program with the runtime's blocking hooks completes `gc.collect()` while another thread waits on an unsignaled event (`tests/gpu_hardware/test_gpu_kernel_launch.py`); without the hooks the collection waits until the device wait times out, and a mutant missing the enter hook fails. File-backed weights execute in the same file: a file region is mapped read-only and covered by two overlapping no-copy chunks, a tensor that straddles the chunk stride and one in the second chunk bind at their offsets in their chunks, values written to the file after the mapping reach the device, and the chunks and the mapping are released only after the fence; the readback equals the CPU oracle, and mutants that copy at map time, copy the chunks or ignore the overlap fail. Foreign kernels remain open ([#21](https://github.com/ikshengmin/pcc/issues/21)), so M4 is not done. |
+| M4 | Asynchronous fence, no-copy weights, foreign kernel assets (S4) | A fence-ordered release test; one foreign kernel equal to its CPU oracle. Prototype 2026-11-18 (`515280210`, host-pcc0): shared-event fences execute in `tests/gpu_hardware/test_metal_device_runtime.py`, including GPU-side ordering across two queues and an in-band host timeout. 2026-12-04 (host-pcc0, local Apple silicon): a fence-ordered release test executes there — with the GPU held by a host-signaled event, a retire record releases nothing and its bounded drain times out; after the signal it releases a no-copy buffer and unmaps its pages, and the readback equals the CPU oracle; a mutant that ignores the fence fails. The cross-queue ordering gate also runs on two queues of one context; a mutant that commits to the default queue times out. A threaded pcc program with the runtime's blocking hooks completes `gc.collect()` while another thread waits on an unsignaled event (`tests/gpu_hardware/test_gpu_kernel_launch.py`); without the hooks the collection waits until the device wait times out, and a mutant missing the enter hook fails. File-backed weights execute in the same file: a file region is mapped read-only and covered by two overlapping no-copy chunks, a tensor that straddles the chunk stride and one in the second chunk bind at their offsets in their chunks, values written to the file after the mapping reach the device, and the chunks and the mapping are released only after the fence; the readback equals the CPU oracle, and mutants that copy at map time, copy the chunks or ignore the overlap fail. A foreign kernel executes in the same file: Strata's RMSNorm, vendored unchanged and hash-checked, is compiled with safe math, refused unspecialized in band and specialized with and without its weight constant; its inputs come from a file through a no-copy buffer. The eight simdgroup partials of `hy4_flash_rms_part` equal the CPU oracle bit for bit, and every output of both specializations equals the oracle computed with one scale per row, which on this device is the correctly rounded reciprocal square root on every row (the gate allows a neighbouring binary32 value). A separate gate shows safe math reaching the compiler: its divisions are correctly rounded, while the default rounds 79 of 255 differently. Mutants that ignore the constants, drop the unspecialized refusal (the process aborts), ignore the math mode, or replace the oracle's butterfly with a sequential sum each fail. Both exit-evidence items have executed (host-pcc0, local Apple silicon, 2026-12-04); residency control and the tensor layout of a real weight format are M5 work ([#21](https://github.com/ikshengmin/pcc/issues/21)). |
 | M5 | One small model in an engine process (topology C) | Token-exact against a CPU oracle; Harness uses it through the M3 client unchanged. |
 | M6 | A Strata-class model family (S3, S5) | Separate plan. |
 

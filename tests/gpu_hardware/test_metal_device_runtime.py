@@ -14,7 +14,10 @@ it are released only after the fence that protects them, with the GPU held
 by a host-signaled event. The weights gate proves that a file region is
 mapped and bound as chunked no-copy buffers, that the device reads the file's
 page cache, not a copy, and that the chunks and the mapping are released only
-after their fence. The wait-hook gate proves that exactly the waits
+after their fence. The foreign-kernel gate runs Strata's RMSNorm, vendored
+unchanged with its license and hashes, through function-constant
+specialization and safe math, and checks it bit for bit against the CPU
+oracle of its reduction tree. The wait-hook gate proves that exactly the waits
 that block run between the context's hooks; that a collection then completes
 during such a wait is proven with the runtime in ``test_gpu_kernel_launch.py``.
 
@@ -37,6 +40,8 @@ from pcc.backend.macho_spec import parse_object
 from pcc.backend.owned_object_emit import emit_owned_object
 from pcc.frontends.python import pipeline
 from pcc.gpu_runtime import metal_device as abi
+from pcc import kernel_assets
+from pcc.kernel_assets import strata_rmsnorm as strata
 from pcc.kernel_ir.ir import (
     BufferParam,
     KernelFunc,
@@ -151,6 +156,8 @@ _ALL_STATUSES = (
     abi.STATUS_RETIRE_FULL,
     abi.STATUS_RELEASE_FAILED,
     abi.STATUS_FILE_UNAVAILABLE,
+    abi.STATUS_FUNCTION_NEEDS_CONSTANTS,
+    abi.STATUS_CONSTANTS_REJECTED,
 )
 _UNAVAILABLE_STATUSES = (
     abi.STATUS_OBJC_RUNTIME_UNAVAILABLE,
@@ -186,6 +193,12 @@ _RUNTIME_CALLS = (
         "pipeline_create", "pipeline_create", "i64",
         ("ptr", "ptr", "ptr", "ptr", "ptr", "i64"),
     ),
+    (
+        "pipeline_create_constants", "pipeline_create_constants", "i64",
+        ("ptr", "ptr", "ptr", "ptr", "i64", "ptr", "ptr", "i64"),
+    ),
+    ("set_math_mode", "set_math_mode", "i64", ("ptr", "i64")),
+    ("set_language_version", "set_language_version", "i64", ("ptr", "i64")),
     ("pipeline_limits", "pipeline_limits", "i64", ("ptr", "ptr", "ptr")),
     ("pipeline_release", "pipeline_release", "i64", ("ptr", "ptr")),
     (
@@ -274,6 +287,7 @@ from pcc.unsafe import (
     null,
     open_file,
     page_alloc,
+    page_free,
     ptr_add,
     ptr_is_null,
     ptr_to_int,
@@ -610,6 +624,14 @@ def test_runtime_status_and_layout_constants_are_distinct():
     assert 0 not in (abi.RETIRE_KIND_OBJECT, abi.RETIRE_KIND_PAGES)
     assert (abi.LOCATION_CHUNK, abi.LOCATION_OFFSET) == (0, 8)
     assert abi.LOCATION_BYTES == 16
+    constant = (abi.CONSTANT_INDEX, abi.CONSTANT_TYPE, abi.CONSTANT_VALUE)
+    assert constant == (0, 8, 16)
+    assert abi.CONSTANT_BYTES == 24
+    # MTLDataType and MTLMathMode values.
+    assert (abi.DATA_TYPE_FLOAT, abi.DATA_TYPE_INT) == (3, 29)
+    assert (abi.DATA_TYPE_UINT, abi.DATA_TYPE_BOOL) == (33, 53)
+    assert (abi.MATH_MODE_SAFE, abi.MATH_MODE_RELAXED, abi.MATH_MODE_FAST) == (0, 1, 2)
+    assert abi.MATH_MODE_DEFAULT == -1
 
 
 def test_runtime_object_binds_only_libsystem_symbols(tmp_path):
@@ -643,6 +665,7 @@ def test_runtime_object_binds_only_libsystem_symbols(tmp_path):
         "set_wait_hooks",
         "buffer_wrap", "retire_init", "release_after", "retire", "retire_wait",
         "file_map", "buffer_max_length", "buffer_wrap_chunks", "chunk_locate",
+        "pipeline_create_constants", "set_math_mode",
         "packet_result_bytes", "launch_packet", "packet_main",
     ):
         assert "_pcc_metal_device_" + name in defined
@@ -1630,6 +1653,435 @@ def test_file_weights_bind_as_chunked_no_copy_buffers_released_by_fence(tmp_path
     assert result[5] == _f32(a_new * 2.0 + weights[b_base + 5])
     assert result[7] == _f32(weights[a_base + 7] * 2.0 + b_new)
     assert result == oracle
+
+
+# --- foreign kernel assets -----------------------------------------------------
+
+
+def test_foreign_asset_record_matches_its_vendored_files():
+    asset = strata.STRATA_RMSNORM
+    assert asset.kernel_source == "foreign-msl-asset"
+    assert asset.license_spdx == "MIT"
+    assert "Permission is hereby granted" in (
+        kernel_assets.ASSET_ROOT / asset.license.path
+    ).read_text()
+    kernel_assets.verify(asset)
+    source = kernel_assets.library_source(asset)
+    assert source.startswith(asset.prelude)
+    assert source.index("hy4_flash_tg_sum(float v") < source.index(
+        "kernel void hy4_flash_rmsnorm("
+    )
+    rmsnorm = asset.entry("hy4_flash_rmsnorm")
+    assert [b.index for b in rmsnorm.bindings] == [0, 1, 2, 3]
+    assert rmsnorm.constants[0].index == strata.NORM_WEIGHT_CONSTANT
+    assert f"function_constant({strata.NORM_WEIGHT_CONSTANT})" in source
+    assert f"#define HY4_FLASH_TG {strata.THREADS_PER_GROUP} " in source
+
+
+def test_foreign_asset_refuses_an_edited_copy(tmp_path, monkeypatch):
+    asset = strata.STRATA_RMSNORM
+    for item in (asset.license, *asset.files):
+        target = tmp_path / item.path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes((kernel_assets.ASSET_ROOT / item.path).read_bytes())
+    monkeypatch.setattr(kernel_assets, "ASSET_ROOT", tmp_path)
+    kernel_assets.verify(asset)
+    edited = tmp_path / asset.files[1].path
+    edited.write_text(edited.read_text().replace("* w[i]", "* 2.0f"))
+    with pytest.raises(kernel_assets.ForeignAssetError, match="SHA-256"):
+        kernel_assets.library_source(asset)
+
+
+def test_strata_rmsnorm_oracle_follows_its_reduction_tree():
+    assert strata.rsqrt_f32(4.0) == 0.5
+    assert strata.rsqrt_f32(2.0) == strata.f32(2.0 ** -0.5)
+    row = [strata.f32((index % 13) - 6.5) for index in range(1000)]
+    partials = strata.row_partials(row, 1000)
+    assert len(partials) == strata.SIMDGROUPS
+    assert abs(sum(partials) - sum(v * v for v in row)) < 1e-3
+    # Thread t sums elements t, t + 256, ...; simdgroup g holds threads
+    # 32 g .. 32 g + 31, so element 300 lands in simdgroup 1 (thread 44).
+    probe = [0.0] * 1000
+    probe[300] = 3.0
+    assert strata.row_partials(probe, 1000) == (0.0, 9.0) + (0.0,) * 6
+
+
+MATH_PROBE_SOURCE = """#include <metal_stdlib>
+using namespace metal;
+kernel void pcc_divide(device const float *pairs [[buffer(0)]],
+                       device float *quotients [[buffer(1)]],
+                       uint gid [[thread_position_in_grid]]) {
+    quotients[gid] = pairs[2 * gid] / pairs[2 * gid + 1];
+}
+"""
+
+
+@_needs_arm64_darwin
+def test_safe_math_mode_reaches_the_shader_compiler(tmp_path):
+    # Fast math, the compile options' default, divides through an approximate
+    # reciprocal; safe math divides correctly rounded. A pipeline built after
+    # set_math_mode(SAFE) must return every binary32 quotient exactly.
+    import random
+
+    generator = random.Random(7)
+    count = 256
+    pairs = []
+    for _ in range(count):
+        pairs.append(strata.f32(generator.uniform(-1000.0, 1000.0)))
+        pairs.append(strata.f32(generator.uniform(0.001, 1000.0)))
+    words = struct.unpack("<%di" % len(pairs), struct.pack("<%df" % len(pairs), *pairs))
+    fill = "".join(
+        f"    store_i32(pairs, {index * 4}, {word})\n"
+        for index, word in enumerate(words)
+    )
+    body = "    store_i64(report, @R_EXTRA_A@, set_math_mode(context, @SAFE@))\n" + PIPELINE_STEP + """
+    pairs_slot = stack_alloc(8)
+    quotients_slot = stack_alloc(8)
+    buffer_create(context, @PAIR_BYTES@, pairs_slot)
+    buffer_create(context, @QUOTIENT_BYTES@, quotients_slot)
+    if ptr_is_null(load_ptr(pairs_slot, 0)) or ptr_is_null(load_ptr(quotients_slot, 0)):
+        emit(report, @REPORT_BYTES@)
+        return 0
+    pairs = buffer_contents(context, load_ptr(pairs_slot, 0))
+@FILL@
+    bindings = calloc(2, @BINDING_BYTES@)
+    store_i64(bindings, @B0_KIND@, @KIND_BUFFER@)
+    store_i64(bindings, @B0_INDEX@, 0)
+    store_ptr(bindings, @B0_POINTER@, load_ptr(pairs_slot, 0))
+    store_i64(bindings, @B0_EXTENT@, 0)
+    store_i64(bindings, @B1_KIND@, @KIND_BUFFER@)
+    store_i64(bindings, @B1_INDEX@, 1)
+    store_ptr(bindings, @B1_POINTER@, load_ptr(quotients_slot, 0))
+    store_i64(bindings, @B1_EXTENT@, 0)
+    grid = calloc(3, 8)
+    threads = calloc(3, 8)
+    store_i64(grid, 0, @COUNT@ // 32)
+    store_i64(grid, 8, 1)
+    store_i64(grid, 16, 1)
+    store_i64(threads, 0, 32)
+    store_i64(threads, 8, 1)
+    store_i64(threads, 16, 1)
+    store_i64(report, @R_DISPATCH@, dispatch_sync(
+        context, pipeline, bindings, 2, grid, threads,
+    ))
+    emit(report, @REPORT_BYTES@)
+    emit(buffer_contents(context, load_ptr(quotients_slot, 0)), @QUOTIENT_BYTES@)
+    return 0
+"""
+    stdout = _run_driver(
+        tmp_path, body, SOURCE=repr(MATH_PROBE_SOURCE),
+        FUNCTION=repr("pcc_divide"), FILL=fill, COUNT=str(count),
+        SAFE=str(abi.MATH_MODE_SAFE), PAIR_BYTES=str(len(pairs) * 4),
+        QUOTIENT_BYTES=str(count * 4),
+    )
+    report = _report(stdout)
+    if not _device_available(report):
+        return
+    assert report[REPORT_EXTRA_A] == abi.STATUS_OK
+    assert report[REPORT_PIPELINE] == abi.STATUS_OK
+    assert report[REPORT_DISPATCH] == abi.STATUS_OK
+    quotients = struct.unpack_from("<%dI" % count, stdout, REPORT_BYTES)
+    wrong = [
+        index for index in range(count)
+        if quotients[index]
+        != strata.f32_bits(strata.f32(pairs[2 * index] / pairs[2 * index + 1]))
+    ]
+    assert wrong == []
+
+
+FOREIGN_WORDS = (
+    "MATH_BAD", "MATH", "LANGUAGE", "PLAIN", "BAD_TYPE", "BAD_BOOL",
+    "DUPLICATE", "MISMATCH", "WEIGHTED", "UNWEIGHTED", "PART", "MAP",
+    "WRAP", "RUN_WEIGHTED", "RUN_UNWEIGHTED", "RUN_PART",
+)
+FOREIGN = {name: index for index, name in enumerate(FOREIGN_WORDS)}
+FOREIGN_REPORT_BYTES = len(FOREIGN_WORDS) * 8
+FOREIGN_SENTINEL = 0x7FC0_0BAD
+
+FOREIGN_BAIL = """
+        emit(report, @REPORT_BYTES@)
+        emit(foreign, @FOREIGN_REPORT_BYTES@)
+        emit(diagnostic, @DIAGNOSTIC_BYTES@)
+        return 0
+"""
+
+FOREIGN_PIPELINE = """
+    store_ptr(slot, 0, null())
+    store_i64(foreign, @F_@WORD@@, pipeline_create_constants(
+        context, cstr(@SOURCE@), cstr(@FUNCTION@), @CONSTANTS@, @COUNT@,
+        slot, diagnostic, @DIAGNOSTIC_BYTES@,
+    ))
+"""
+
+
+def _foreign_pipeline(word: str, function: str, constants: str, count: int) -> str:
+    return (
+        FOREIGN_PIPELINE.replace("@WORD@", word)
+        .replace("@FUNCTION@", repr(function))
+        .replace("@CONSTANTS@", constants)
+        .replace("@COUNT@", str(count))
+    )
+
+
+@_needs_arm64_darwin
+def test_foreign_strata_rmsnorm_matches_its_cpu_oracle(tmp_path):
+    # Strata's RMSNorm, vendored unchanged, compiled as one library after the
+    # prelude with safe math. Its weight switch is function constant 40, so a
+    # plain pipeline is refused in band (Metal would abort the process), and
+    # the weighted and unweighted kernels are two specializations. The inputs
+    # come from a file through a no-copy buffer. Everything below the
+    # reciprocal square root is checked bit for bit: the eight simdgroup
+    # partials of hy4_flash_rms_part, and each row's outputs with one scale
+    # for both specializations, which must be the correctly rounded
+    # reciprocal square root or a neighbouring binary32 value.
+    asset = strata.STRATA_RMSNORM
+    source = kernel_assets.library_source(asset)
+    rows, n, x_stride, y_stride = 3, 1000, 1024, 1040
+    eps = strata.f32(1e-6)
+    x = []
+    for row in range(rows):
+        values = [
+            strata.f32(((index * 7919 + row * 104729) % 2003 - 1001) / 64.0 * 4.0 ** row)
+            for index in range(n)
+        ]
+        # Padding past n would overflow the sum if a thread read it.
+        x.append(values + [3.0e38] * (x_stride - n))
+    weight = [strata.f32(1.0 + (index * 31 % 97) / 128.0) for index in range(n)]
+    inputs = tmp_path / "inputs.bin"
+    inputs.write_bytes(
+        b"".join(struct.pack("<%df" % x_stride, *row) for row in x)
+        + struct.pack("<%df" % n, *weight)
+    )
+    x_bytes = rows * x_stride * 4
+    y_bytes = rows * y_stride * 4
+    part_bytes = rows * strata.SIMDGROUPS * 4
+    eps_bits = strata.f32_bits(eps)
+    constants = (
+        # (index, type, value) for each probe; 40 is HY4_FLASH_NORM_W.
+        ("BAD_TYPE", [(40, 7, 0)]),
+        ("BAD_BOOL", [(40, abi.DATA_TYPE_BOOL, 2)]),
+        ("DUPLICATE", [(40, abi.DATA_TYPE_BOOL, 0), (40, abi.DATA_TYPE_BOOL, 1)]),
+        ("MISMATCH", [(40, abi.DATA_TYPE_UINT, 1)]),
+        ("UNWEIGHTED", [(40, abi.DATA_TYPE_BOOL, 0)]),
+    )
+    records = ""
+    for word, items in constants:
+        records += f"    {word.lower()}_constants = calloc({len(items)}, @CONSTANT_BYTES@)\n"
+        for position, (index, kind, value) in enumerate(items):
+            base = position * abi.CONSTANT_BYTES
+            records += (
+                f"    store_i64({word.lower()}_constants, {base + abi.CONSTANT_INDEX}, {index})\n"
+                f"    store_i64({word.lower()}_constants, {base + abi.CONSTANT_TYPE}, {kind})\n"
+                f"    store_i64({word.lower()}_constants, {base + abi.CONSTANT_VALUE}, {value})\n"
+            )
+    probes = "".join(
+        _foreign_pipeline(word, "hy4_flash_rmsnorm", word.lower() + "_constants", len(items))
+        + (
+            "    if not ptr_is_null(load_ptr(slot, 0)):\n"
+            "        pipeline_release(context, load_ptr(slot, 0))\n"
+            if word != "UNWEIGHTED" else
+            "    unweighted = load_ptr(slot, 0)\n"
+        )
+        for word, items in constants
+    )
+    body = """
+    foreign = calloc(@FOREIGN_WORDS@, 8)
+    diagnostic = calloc(1, @DIAGNOSTIC_BYTES@)
+    slot = stack_alloc(8)
+    store_i64(foreign, @F_MATH_BAD@, set_math_mode(context, 3))
+    store_i64(foreign, @F_MATH@, set_math_mode(context, @MATH_SAFE@))
+    store_i64(foreign, @F_LANGUAGE@, set_language_version(context, @LANGUAGE@))
+    store_i64(foreign, @F_PLAIN@, pipeline_create(
+        context, cstr(@SOURCE@), cstr("hy4_flash_rmsnorm"), slot,
+        diagnostic, @DIAGNOSTIC_BYTES@,
+    ))
+    if not ptr_is_null(load_ptr(slot, 0)):
+        pipeline_release(context, load_ptr(slot, 0))
+@RECORDS@
+@PROBES@
+@WEIGHTED_PIPELINE@
+    weighted = load_ptr(slot, 0)
+    store_i64(foreign, @F_PART@, pipeline_create(
+        context, cstr(@SOURCE@), cstr("hy4_flash_rms_part"), slot,
+        diagnostic, @DIAGNOSTIC_BYTES@,
+    ))
+    part_pipeline = load_ptr(slot, 0)
+    if ptr_is_null(weighted) or ptr_is_null(unweighted) or ptr_is_null(part_pipeline):
+@FOREIGN_BAIL@
+    pages_slot = stack_alloc(8)
+    mapped_slot = stack_alloc(8)
+    store_i64(foreign, @F_MAP@, file_map(
+        context, cstr(@INPUTS@), 0, @INPUT_BYTES@, pages_slot, mapped_slot,
+    ))
+    pages = load_ptr(pages_slot, 0)
+    mapped: i64 = load_i64(mapped_slot, 0)
+    if ptr_is_null(pages):
+@FOREIGN_BAIL@
+    inputs_slot = stack_alloc(8)
+    chunk_count = stack_alloc(8)
+    store_i64(foreign, @F_WRAP@, buffer_wrap_chunks(
+        context, pages, mapped, 0, 0, inputs_slot, 1, chunk_count,
+    ))
+    inputs = load_ptr(inputs_slot, 0)
+    y_slot = stack_alloc(8)
+    buffer_create(context, @Y_BYTES@, y_slot)
+    y_weighted = load_ptr(y_slot, 0)
+    buffer_create(context, @Y_BYTES@, y_slot)
+    y_unweighted = load_ptr(y_slot, 0)
+    buffer_create(context, @PART_BYTES@, y_slot)
+    part = load_ptr(y_slot, 0)
+    if ptr_is_null(inputs) or ptr_is_null(y_weighted) or ptr_is_null(y_unweighted) or ptr_is_null(part):
+@FOREIGN_BAIL@
+    index: i64 = 0
+    while index < @Y_BYTES@:
+        store_i32(buffer_contents(context, y_weighted), index, @SENTINEL@)
+        store_i32(buffer_contents(context, y_unweighted), index, @SENTINEL@)
+        index = index + 4
+    index = 0
+    while index < @PART_BYTES@:
+        store_i32(buffer_contents(context, part), index, @SENTINEL@)
+        index = index + 4
+    args = stack_alloc(16)
+    store_i32(args, 0, @N@)
+    store_i32(args, 4, @X_STRIDE@)
+    store_i32(args, 8, @Y_STRIDE@)
+    store_i32(args, 12, @EPS_BITS@)
+    bindings = calloc(4, @BINDING_BYTES@)
+    store_i64(bindings, @B0_KIND@, @KIND_BUFFER@)
+    store_i64(bindings, @B0_INDEX@, 0)
+    store_ptr(bindings, @B0_POINTER@, inputs)
+    store_i64(bindings, @B0_EXTENT@, 0)
+    store_i64(bindings, @B1_KIND@, @KIND_BUFFER@)
+    store_i64(bindings, @B1_INDEX@, 1)
+    store_ptr(bindings, @B1_POINTER@, inputs)
+    store_i64(bindings, @B1_EXTENT@, @X_BYTES@)
+    store_i64(bindings, @B2_KIND@, @KIND_BUFFER@)
+    store_i64(bindings, @B2_INDEX@, 2)
+    store_ptr(bindings, @B2_POINTER@, y_weighted)
+    store_i64(bindings, @B2_EXTENT@, 0)
+    store_i64(bindings, @B3_KIND@, @KIND_BYTES@)
+    store_i64(bindings, @B3_INDEX@, 3)
+    store_ptr(bindings, @B3_POINTER@, args)
+    store_i64(bindings, @B3_EXTENT@, @ARGS_BYTES@)
+    grid = calloc(3, 8)
+    threads = calloc(3, 8)
+    store_i64(grid, 0, @ROWS@)
+    store_i64(grid, 8, 1)
+    store_i64(grid, 16, 1)
+    store_i64(threads, 0, @THREADS@)
+    store_i64(threads, 8, 1)
+    store_i64(threads, 16, 1)
+    store_i64(foreign, @F_RUN_WEIGHTED@, dispatch_sync(
+        context, weighted, bindings, 4, grid, threads,
+    ))
+    store_ptr(bindings, @B2_POINTER@, y_unweighted)
+    store_i64(foreign, @F_RUN_UNWEIGHTED@, dispatch_sync(
+        context, unweighted, bindings, 4, grid, threads,
+    ))
+    # hy4_flash_rms_part: x, part, args; grid (8, rows), 32 threads.
+    store_i64(bindings, @B1_KIND@, @KIND_BUFFER@)
+    store_i64(bindings, @B1_INDEX@, 1)
+    store_ptr(bindings, @B1_POINTER@, part)
+    store_i64(bindings, @B1_EXTENT@, 0)
+    store_i64(bindings, @B2_KIND@, @KIND_BYTES@)
+    store_i64(bindings, @B2_INDEX@, 2)
+    store_ptr(bindings, @B2_POINTER@, args)
+    store_i64(bindings, @B2_EXTENT@, @ARGS_BYTES@)
+    store_i64(grid, 0, @SIMDGROUPS@)
+    store_i64(grid, 8, @ROWS@)
+    store_i64(threads, 0, @LANES@)
+    store_i64(foreign, @F_RUN_PART@, dispatch_sync(
+        context, part_pipeline, bindings, 3, grid, threads,
+    ))
+    emit(report, @REPORT_BYTES@)
+    emit(foreign, @FOREIGN_REPORT_BYTES@)
+    emit(diagnostic, @DIAGNOSTIC_BYTES@)
+    emit(buffer_contents(context, y_weighted), @Y_BYTES@)
+    emit(buffer_contents(context, y_unweighted), @Y_BYTES@)
+    emit(buffer_contents(context, part), @PART_BYTES@)
+    buffer_release(context, inputs)
+    page_free(pages, mapped)
+    buffer_release(context, part)
+    buffer_release(context, y_unweighted)
+    buffer_release(context, y_weighted)
+    pipeline_release(context, part_pipeline)
+    pipeline_release(context, unweighted)
+    pipeline_release(context, weighted)
+    device_close(context)
+    return 0
+"""
+    extra = {"F_" + name: str(index * 8) for name, index in FOREIGN.items()}
+    stdout = _run_driver(
+        tmp_path, body,
+        RECORDS=records, PROBES=probes,
+        WEIGHTED_PIPELINE=_foreign_pipeline(
+            "WEIGHTED", "hy4_flash_rmsnorm", "null()", 0
+        ),
+        FOREIGN_BAIL=FOREIGN_BAIL, SOURCE=repr(source),
+        FOREIGN_WORDS=str(len(FOREIGN_WORDS)),
+        FOREIGN_REPORT_BYTES=str(FOREIGN_REPORT_BYTES),
+        CONSTANT_BYTES=str(abi.CONSTANT_BYTES),
+        MATH_SAFE=str(abi.MATH_MODE_SAFE), LANGUAGE=str(asset.language_version),
+        INPUTS=repr(str(inputs)), INPUT_BYTES=str(inputs.stat().st_size),
+        X_BYTES=str(x_bytes), Y_BYTES=str(y_bytes), PART_BYTES=str(part_bytes),
+        SENTINEL=str(FOREIGN_SENTINEL), N=str(n), X_STRIDE=str(x_stride),
+        Y_STRIDE=str(y_stride), EPS_BITS=str(eps_bits),
+        ARGS_BYTES=str(strata.ARGS_BYTES), ROWS=str(rows),
+        THREADS=str(strata.THREADS_PER_GROUP),
+        SIMDGROUPS=str(strata.SIMDGROUPS), LANES=str(strata.SIMDGROUP_LANES),
+        **extra,
+    )
+    report = _report(stdout)
+    if not _device_available(report):
+        return
+    words = struct.unpack_from("<%dq" % len(FOREIGN_WORDS), stdout, REPORT_BYTES)
+    got = dict(zip(FOREIGN_WORDS, words))
+    at = REPORT_BYTES + FOREIGN_REPORT_BYTES
+    diagnostic = stdout[at:at + DIAGNOSTIC_BYTES].split(b"\0")[0].decode()
+    at += DIAGNOSTIC_BYTES
+    assert got["MATH_BAD"] == abi.STATUS_BAD_ARGUMENT
+    assert (got["MATH"], got["LANGUAGE"]) == (abi.STATUS_OK, abi.STATUS_OK)
+    assert got["PLAIN"] == abi.STATUS_FUNCTION_NEEDS_CONSTANTS
+    assert got["BAD_TYPE"] == abi.STATUS_BAD_ARGUMENT
+    assert got["BAD_BOOL"] == abi.STATUS_BAD_ARGUMENT
+    assert got["DUPLICATE"] == abi.STATUS_BAD_ARGUMENT
+    assert got["MISMATCH"] == abi.STATUS_CONSTANTS_REJECTED
+    assert got["WEIGHTED"] == abi.STATUS_OK, diagnostic
+    assert got["UNWEIGHTED"] == abi.STATUS_OK, diagnostic
+    assert got["PART"] == abi.STATUS_OK, diagnostic
+    assert (got["MAP"], got["WRAP"]) == (abi.STATUS_OK, abi.STATUS_OK)
+    assert got["RUN_WEIGHTED"] == abi.STATUS_OK
+    assert got["RUN_UNWEIGHTED"] == abi.STATUS_OK
+    assert got["RUN_PART"] == abi.STATUS_OK
+    count = rows * y_stride
+    y_weighted = struct.unpack_from("<%df" % count, stdout, at)
+    y_unweighted = struct.unpack_from("<%df" % count, stdout, at + y_bytes)
+    words_weighted = struct.unpack_from("<%dI" % count, stdout, at)
+    words_unweighted = struct.unpack_from("<%dI" % count, stdout, at + y_bytes)
+    part = struct.unpack_from(
+        "<%df" % (rows * strata.SIMDGROUPS), stdout, at + 2 * y_bytes
+    )
+    reference = strata.rmsnorm_reference(x, weight, n, eps)
+    for row in range(rows):
+        assert part[row * 8:(row + 1) * 8] == reference.partials[row]
+        weighted = y_weighted[row * y_stride:(row + 1) * y_stride]
+        unweighted = y_unweighted[row * y_stride:(row + 1) * y_stride]
+        # Nothing past n is written.
+        for written in (words_weighted, words_unweighted):
+            tail = written[row * y_stride + n:(row + 1) * y_stride]
+            assert set(tail) == {FOREIGN_SENTINEL}
+        exact = strata.f32_bits(reference.scales[row])
+        matches = [
+            delta for delta in (0, -1, 1)
+            if weighted[:n] == strata.rmsnorm_outputs(
+                x[row], weight, n, strata.from_f32_bits(exact + delta), True,
+            )
+            and unweighted[:n] == strata.rmsnorm_outputs(
+                x[row], weight, n, strata.from_f32_bits(exact + delta), False,
+            )
+        ]
+        assert matches, (row, weighted[:4], reference.outputs[row][:4])
+        print(f"row {row}: device scale is the correctly rounded value {matches[0]:+d} ulp")
 
 
 # --- waits visible to the caller's runtime ------------------------------------
