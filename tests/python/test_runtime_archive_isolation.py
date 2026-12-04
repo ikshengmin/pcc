@@ -4,7 +4,6 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-from types import SimpleNamespace
 
 import pytest
 
@@ -18,7 +17,14 @@ def darwin_archive_policy(monkeypatch):
     """
     from pcc.frontends.python import pipeline_runtime_archive
 
-    monkeypatch.setattr(pipeline_runtime_archive, "sys", SimpleNamespace(platform="darwin"))
+    class DarwinSys:
+        # Only the platform differs; implementation, stderr, ... stay real.
+        platform = "darwin"
+
+        def __getattr__(self, name):
+            return getattr(sys, name)
+
+    monkeypatch.setattr(pipeline_runtime_archive, "sys", DarwinSys())
     # The owned in-process builder is the default; these cases exercise the
     # explicit Make reference path, so they select it.
     monkeypatch.setenv("PCC_RUNTIME_BUILD", "make")
@@ -112,6 +118,47 @@ def test_runtime_make_reclaims_dead_owner_lock(tmp_path: Path):
     )
 
     assert not lock.exists()
+
+
+def _live_owner_lock(tmp_path: Path) -> Path:
+    lock = tmp_path / ".pcc-runtime-build.lock"
+    lock.mkdir()
+    (lock / "owner").write_text(str(os.getpid()) + "\n", encoding="ascii")
+    return lock
+
+
+def test_runtime_build_lock_waits_for_a_live_owner_past_five_minutes(tmp_path: Path, monkeypatch):
+    """A cold runtime build under load can hold the lock for more than five
+    minutes; a second compile must wait for that live owner, not fail."""
+    from pcc.frontends.python import pipeline_runtime_archive as archive
+
+    lock = _live_owner_lock(tmp_path)
+    polls = []
+
+    def sleep(seconds):
+        polls.append(seconds)
+        if len(polls) == 4000:  # 400 s of 0.1 s polls: the owner finishes
+            archive._remove_runtime_build_lock(str(lock), str(lock / "owner"))
+
+    monkeypatch.setattr(archive.time, "sleep", sleep)
+    archive._acquire_runtime_build_lock(str(lock))
+    try:
+        assert len(polls) == 4000 and set(polls) == {0.1}
+        assert (lock / "owner").read_text(encoding="ascii").strip() == str(os.getpid())
+    finally:
+        archive._remove_runtime_build_lock(str(lock), str(lock / "owner"))
+
+
+def test_runtime_build_lock_wait_for_a_live_owner_is_bounded(tmp_path: Path, monkeypatch):
+    from pcc.frontends.python import pipeline_runtime_archive as archive
+
+    lock = _live_owner_lock(tmp_path)
+    polls = []
+    monkeypatch.setattr(archive.time, "sleep", polls.append)
+    with pytest.raises(archive.RuntimeArchiveError, match="timed out waiting for pcc runtime build lock"):
+        archive._acquire_runtime_build_lock(str(lock))
+    assert len(polls) * 0.1 == pytest.approx(30 * 60, abs=1)
+    assert lock.is_dir()
 
 
 def test_runtime_make_does_not_require_PATH_tools(tmp_path, monkeypatch, capfd):

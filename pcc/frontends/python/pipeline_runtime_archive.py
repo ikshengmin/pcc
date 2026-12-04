@@ -388,7 +388,10 @@ def _acquire_runtime_build_lock(lock_dir: str) -> None:
             else:
                 ownerless_waited = 0
             waited += 1
-            if waited >= 3000:
+            # A dead or missing owner is reclaimed above, so only a live
+            # owner is waited for here. A cold runtime build under load can
+            # hold the lock for more than five minutes; give up after 30.
+            if waited >= 18000:
                 raise RuntimeArchiveError(
                     "timed out waiting for pcc runtime build lock: " + lock_dir
                 )
