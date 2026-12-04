@@ -5,7 +5,9 @@ These gates require actual GPU readback, not an unavailable-device result.
 They do not certify pcc1 or asynchronous resource lifetime. One gate links the
 device runtime into a threaded program and proves that a collection does not
 wait for a thread blocked on the device once the context's wait hooks are the
-runtime's blocking enter/leave.
+runtime's blocking enter/leave. Another compiles a kernel program that imports
+the standard library and a local module (a multi-module compile) and launches
+from a worker thread while the main thread collects.
 
 Contract: pcc/gpu.py and docs/design/pcc-local-model-architecture.md, L0/L1.
 MSL semantics: Metal Shading Language specification, kernel functions and
@@ -399,3 +401,120 @@ def test_collection_completes_while_a_thread_waits_on_the_device(
             return
         assert ran.stderr == "", detail
         assert ran.stdout == "\n".join(lines + ["GC 0"]) + "\n", detail
+
+
+# A kernel program that imports the standard library and a local module is a
+# multi-module compile: the entry's kernels are lowered from its rewritten
+# source and the device runtime joins the link as an object input.
+THREADED_KERNEL_MAIN = """
+import gc
+import threading
+
+from pcc import gpu
+
+import scale_helper
+
+
+@gpu.kernel
+def scale(src: gpu.ptr_f32, out: gpu.ptr_f32, n: gpu.u32, factor: gpu.f32):
+    i = gpu.thread_id_x()
+    if i < n:
+        out[i] = src[i] * factor + 1.0
+
+
+# [readback, launch returned, launch started]
+results = [b"", 0, 0]
+
+
+def worker(source: bytes, count: int) -> None:
+    out = bytearray(count * 4)
+    results[2] = 1
+    gpu.launch(scale, source, out, count, scale_helper.FACTOR, count=count)
+    results[0] = bytes(out)
+    results[1] = 1
+
+
+def main() -> None:
+    count = {count}
+    source = scale_helper.ramp(count)
+    thread = threading.Thread(target=worker, args=(source, count))
+    thread.start()
+    while results[2] == 0:
+        pass
+    gc.collect()
+    while results[1] == 0:
+        gc.collect()
+    thread.join()
+    print(results[0].hex())
+
+
+main()
+"""
+
+SCALE_HELPER = """
+import struct
+
+FACTOR = 2.5
+
+
+def ramp(count: int) -> bytes:
+    return struct.pack("<%df" % count, *[float(i % 11) - 5.0 for i in range(count)])
+"""
+
+
+def test_kernel_program_with_stdlib_imports_launches_from_a_thread(
+    tmp_path, pcc_runtime_archive,
+):
+    # This proves the multi-module compile and a correct launch from a worker
+    # thread while the main thread keeps collecting. It does not prove that a
+    # collection completes during the native launch: the observable window
+    # also covers the helper's own Python work, where collections proceed
+    # either way.
+    count = 300
+    (tmp_path / "scale_helper.py").write_text(SCALE_HELPER)
+    binary, env = _compile_program(
+        tmp_path, "threaded_kernel", THREADED_KERNEL_MAIN.format(count=count),
+        pcc_runtime_archive,
+    )
+    artifacts = tmp_path / "threaded_kernel.gpu"
+    host = (artifacts / "threaded_kernel.py").read_text()
+    assert "\n@gpu.kernel\n" not in host
+    assert "\ndef scale(" not in host
+    assert "pcc_metal_device_launch_packet" in host
+    assert (artifacts / "scale.metal").is_file()
+    assert (artifacts / "metal_device.o").is_file()
+    assert not list(tmp_path.rglob("*.metallib"))
+    assert not list(tmp_path.rglob("*.air"))
+    assert not list(tmp_path.rglob("*.m"))
+    artifacts.rename(tmp_path / "hidden-build-artifacts")
+    expected = [
+        struct.unpack("<f", struct.pack("<f", float(i % 11) - 5.0))[0] * 2.5 + 1.0
+        for i in range(count)
+    ]
+    _assert_all_collectors(binary, env, struct.pack(f"<{count}f", *expected).hex())
+
+
+def test_kernel_in_an_imported_module_is_refused_by_name(tmp_path):
+    (tmp_path / "kernels_mod.py").write_text(
+        "from pcc import gpu\n\n\n"
+        "@gpu.kernel\n"
+        "def ones(out: gpu.ptr_f32, n: gpu.u32):\n"
+        "    i = gpu.thread_id_x()\n"
+        "    if i < n:\n"
+        "        out[i] = 1.0\n"
+    )
+    source = tmp_path / "main_prog.py"
+    source.write_text("import kernels_mod\n\nprint(kernels_mod.ones)\n")
+    compiled = subprocess.run(
+        [sys.executable, "-m", "pcc", "--backend=self", "--gpu-backend=metal",
+         str(source), "-o", str(tmp_path / "main_prog")],
+        capture_output=True, text=True, timeout=90,
+        env=dict(os.environ, PCC_NO_AUTO_PCC1="1"),
+    )
+    assert compiled.returncode != 0
+    detail = compiled.stdout + compiled.stderr
+    assert (
+        "--gpu-backend=metal lowers @gpu.kernel only in the entry module; "
+        "kernels_mod (" + str(tmp_path / "kernels_mod.py") + ") defines one"
+    ) in detail, detail
+    assert not (tmp_path / "main_prog").exists()

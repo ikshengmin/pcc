@@ -138,6 +138,12 @@ pipeline compiles those helpers and links the owned `metal_device.o`; MSL is
 embedded in the executable, while `.gpu/*.metal` remains inspectable evidence.
 No `.air`, `.metallib`, Objective-C bridge or external host compiler is used
 on this route. The CLI's inspection sidecars may be removed before execution.
+A program that imports other modules (the standard library or local ones) is
+a multi-module compile: the entry module's rewritten source is written to
+`<output>.gpu/` and compiled in place of the entry under the same module name,
+and `metal_device.o` joins the link as an object input. Kernels are lowered
+only in the entry module; a kernel in any other module is refused by name.
+The launch helper runs its device call in the runtime's blocked state.
 
 The current pointer surface accepts `bytes` and `bytearray` containing f32
 values; writes require `bytearray`. A synchronous launch copies buffers into
@@ -145,11 +151,14 @@ and out of Metal storage. The same buffer may be passed to multiple read-only
 bindings, but any writable alias is rejected: this packet does not yet contain
 an alias-preserving buffer table. These are not no-copy tensor handles.
 
-`tests/gpu_hardware/test_gpu_kernel_launch.py` executes five gates: public-CLI
+`tests/gpu_hardware/test_gpu_kernel_launch.py` executes these gates: public-CLI
 SAXPY/readback against a CPU oracle, writable-alias rejection, invalid arguments
-and read-only aliases, real compile/link with subprocess creation denied, and
-native f32 packing against `ctypes.c_float`. Each binary also verifies its
-actual GC0–4 identity. This is host-pcc0/self evidence, not M2 lifetime or pcc1
+and read-only aliases, real compile/link with subprocess creation denied,
+native f32 packing against `ctypes.c_float`, a kernel program importing
+`threading`, `gc` and a local module that launches from a worker thread while
+the main thread collects, the refusal of a kernel in an imported module, and
+a device wait during `gc.collect()`. Each binary also verifies its actual
+collector identity. This is host-pcc0/self evidence, not M2 lifetime or pcc1
 qualification. See [current status](../status.md) for the source identities,
 selected-directory results and explicitly unrun/blocked checks.
 
