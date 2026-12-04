@@ -92,7 +92,9 @@ class Heap:
         self.store(d, abi.PYDICTOBJECT_ITEM_COUNT_OFFSET, len(pairs))
         return d
 
-    def probe(self, d, key, kind, hash_value, insert_slot):
+    def probe(self, d, key, kind, hash_value, insert_slot, raw_length):
+        assert raw_length == 0, "object-key probes must not pass raw byte lengths"
+        assert kind in (1, 2), "object-key transaction must not use raw-byte mode"
         assert self.locked(), "probe outside the dict's transaction"
         self.store(insert_slot, 0, -1)
         if self.needs_eq:
