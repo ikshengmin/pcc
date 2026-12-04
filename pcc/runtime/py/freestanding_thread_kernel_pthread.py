@@ -100,12 +100,13 @@ define_thread_local_i32("pcc_tls_exit_unregisters_py", 0)
 define_thread_local_ptr_null("pcc_tls_parked_epoch_py")
 define_global_ptr_null("pcc_world_lock_py")
 define_global_ptr_null("pcc_world_cond_py")
-# Distinct owner readiness is used only for a multi-peer callback stop.
-# Both pointers are protected by the world lock; the allocation lives as
-# long as the existing world condition.
-define_global_ptr_null("pcc_world_callback_ready_cond_py")
+# A stop's owner waits on a condition of its own until every other mutator
+# is parked or exited; parked peers wait on the world condition, for the
+# resume alone. The active pointer names the owner's condition while a stop
+# is held. Both pointers are protected by the world lock; the ready
+# condition lives as long as the world condition.
+define_global_ptr_null("pcc_world_ready_cond_py")
 define_global_ptr_null("pcc_world_active_ready_cond_py")
-_THREAD_CALLBACK_MARK_WINDOW = 2  # freestanding_gc_tracing_sweep_collector.
 define_global_i32("pcc_world_init_state_py", 0)
 define_global_i64("pcc_next_thread_id_py", 1)
 define_global_i64("pcc_live_thread_count_py", 0)
@@ -303,15 +304,18 @@ def _world_init() -> int:
     if observed == 0:
         mutex = pcc_mutex_new()
         cond = pcc_cond_new()
-        if ptr_is_null(mutex) or ptr_is_null(cond):
+        ready = pcc_cond_new()
+        if ptr_is_null(mutex) or ptr_is_null(cond) or ptr_is_null(ready):
             pcc_mutex_free(mutex)
             pcc_cond_free(cond)
+            pcc_cond_free(ready)
             atomic_store_i32(
                 global_addr("pcc_world_init_state_py"), 0, 0, "release"
             )
             return -1
         global_store_ptr("pcc_world_lock_py", mutex)
         global_store_ptr("pcc_world_cond_py", cond)
+        global_store_ptr("pcc_world_ready_cond_py", ready)
         atomic_store_i32(
             global_addr("pcc_world_init_state_py"), 0, 2, "release"
         )
@@ -506,7 +510,7 @@ def pcc_cond_broadcast(cond) -> int:
     return 0
 
 
-def _signal_callback_owner_when_ready(ready) -> None:
+def _signal_stop_owner_when_ready(ready) -> None:
     # Under the world mutex, park and enter-exited only improve this
     # predicate. An exited peer cannot run again until final resume.
     # Unregistration tests it after updating both parked and live counts.
@@ -517,12 +521,13 @@ def _signal_callback_owner_when_ready(ready) -> None:
             pcc_platform_abort()
 
 
-def _notify_stop_owner_ready(world_cond) -> None:
+def _notify_stop_owner_ready() -> None:
+    # Only a stop's owner waits for arrivals, on its own ready condition,
+    # and is told once, when the last peer is in. Every thread waiting on
+    # the world condition waits for the resume, which no arrival brings.
     ready = global_load_ptr("pcc_world_active_ready_cond_py")
-    if ptr_is_null(ready):
-        pcc_cond_broadcast(world_cond)
-    else:
-        _signal_callback_owner_when_ready(ready)
+    if not ptr_is_null(ready):
+        _signal_stop_owner_when_ready(ready)
 
 
 pcc_allocator_thread_cache_enter = extern(
@@ -905,7 +910,7 @@ def _enter_exited(frame) -> int:
         global_addr("pcc_exited_thread_count_py"),
         _world_i64(global_addr("pcc_exited_thread_count_py")) + 1,
     )
-    _notify_stop_owner_ready(global_load_ptr("pcc_world_cond_py"))
+    _notify_stop_owner_ready()
     pthread_mutex_unlock(lock)
     return 1
 
@@ -1506,7 +1511,7 @@ def pcc_thread_safepoint() -> None:
                 global_addr("pcc_parked_thread_count_py"),
                 _world_i64(global_addr("pcc_parked_thread_count_py")) + 1,
             )
-            _notify_stop_owner_ready(cond)
+            _notify_stop_owner_ready()
         if trace_count <= 8:
             offset: int = (trace_count - 1) * 16 + 8
             store_i64(trace_records, offset, load_i64(trace_records, offset) + 1)
@@ -1606,7 +1611,7 @@ def pcc_stop_the_world() -> int:
                 global_addr("pcc_parked_thread_count_py"),
                 _world_i64(global_addr("pcc_parked_thread_count_py")) + 1,
             )
-            _notify_stop_owner_ready(cond)
+            _notify_stop_owner_ready()
         if trace_count <= 8:
             offset: int = (trace_count - 1) * 16 + 8
             store_i64(trace_records, offset, load_i64(trace_records, offset) + 1)
@@ -1643,20 +1648,15 @@ def pcc_stop_the_world() -> int:
         epoch = 1
     _world_store_i64(global_addr("pcc_stop_epoch_py"), epoch)
     _world_store_i64(global_addr("pcc_parked_thread_count_py"), 0)
-    ready = cond
-    if (_world_i64(global_addr("pcc_live_thread_count_py")) > 2
-            and atomic_load_i32(global_addr("pcc_gc_mark_active"), 0, "acquire")
-                == _THREAD_CALLBACK_MARK_WINDOW):
-        callback_ready = global_load_ptr("pcc_world_callback_ready_cond_py")
-        if ptr_is_null(callback_ready):
-            callback_ready = pcc_cond_new()
-            if not ptr_is_null(callback_ready):
-                global_store_ptr("pcc_world_callback_ready_cond_py", callback_ready)
-        if not ptr_is_null(callback_ready):
-            ready = callback_ready
-            global_store_ptr("pcc_world_active_ready_cond_py", callback_ready)
+    # The owner waits on its ready condition, which an arrival signals once
+    # every other mutator is parked or exited. Waiting on the world
+    # condition, where parked peers wait, each arrival had to broadcast it:
+    # k arrivals woke the peers already parked about k*k/2 times, each to
+    # take this lock only to wait again, and the last arrival queued for the
+    # lock behind them.
+    ready = global_load_ptr("pcc_world_ready_cond_py")
+    global_store_ptr("pcc_world_active_ready_cond_py", ready)
     # Awakening mutators from a prior epoch still uses the world condition.
-    # Only the current owner's all-peers-ready wait may use the private one.
     pcc_cond_broadcast(cond)
     while _world_i64(global_addr("pcc_live_thread_count_py")) > 1 and _world_i64(
         global_addr("pcc_parked_thread_count_py")
@@ -1850,7 +1850,7 @@ def pcc_thread_unregister_current() -> None:
         # A changed live count must reach a private stop-owner wait as well.
         ready = global_load_ptr("pcc_world_active_ready_cond_py")
         if not ptr_is_null(ready):
-            _signal_callback_owner_when_ready(ready)
+            _signal_stop_owner_when_ready(ready)
         pcc_cond_broadcast(global_load_ptr("pcc_world_cond_py"))
     pthread_mutex_unlock(lock)
     # All exception/buffer/allocator cleanup that can reenter graph locking

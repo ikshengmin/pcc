@@ -1,4 +1,4 @@
-"""The dedicated callback stop condition only wakes for the owner predicate."""
+"""A stop owner's ready condition only wakes for the owner predicate."""
 from pathlib import Path
 
 import pytest
@@ -17,7 +17,7 @@ KERNEL = (Path(__file__).resolve().parents[2]
     (2, 0, 0, []),
     (1, 0, 0, [17]),
 ))
-def test_callback_owner_notification_uses_readiness_predicate(live, parked, exited, expected):
+def test_stop_owner_notification_uses_readiness_predicate(live, parked, exited, expected):
     data = {
         "pcc_live_thread_count_py": live,
         "pcc_parked_thread_count_py": parked,
@@ -30,6 +30,6 @@ def test_callback_owner_notification_uses_readiness_predicate(live, parked, exit
         "pcc_cond_signal": lambda condition: notifications.append(condition) or 0,
         "pcc_platform_abort": lambda: pytest.fail("unexpected signal failure"),
     }
-    load_functions(KERNEL, {"_signal_callback_owner_when_ready"}, ns)
-    ns["_signal_callback_owner_when_ready"](17)
+    load_functions(KERNEL, {"_signal_stop_owner_when_ready"}, ns)
+    ns["_signal_stop_owner_when_ready"](17)
     assert notifications == expected
