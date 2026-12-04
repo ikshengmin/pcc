@@ -7,10 +7,11 @@ linker. No Objective-C source, external compiler, ``ctypes`` adapter or
 prebuilt bridge takes part.
 
 Host Python runs the compiler, so these are host-pcc0 results. They are not
-pcc1-native or five-GC evidence. The shared-event gates prove GPU-side
+pcc1-native or collector evidence. The shared-event gates prove GPU-side
 ordering, host waits with an in-band timeout and asynchronous completion of
-one launch; they do not prove collector-visible blocking or buffer release
-driven by a fence.
+one launch. The retire gate proves that a no-copy buffer and the pages under
+it are released only after the fence that protects them, with the GPU held
+by a host-signaled event. Collector-visible blocking is not proven.
 
 A machine without a Metal device reports that in band. The report is accepted
 by default and rejected when ``PCC_GPU_HARDWARE_STRICT=1``.
@@ -93,6 +94,34 @@ EVENT_EARLY_WAIT = 12
 EVENT_EARLY_VALUE = 13
 EVENT_COMMAND_CLEARED = 14
 
+# A third report the retire gate emits after the first one.
+RETIRE_REPORT_WORDS = 24
+RETIRE_REPORT_BYTES = RETIRE_REPORT_WORDS * 8
+RETIRE_WRAP = 0
+RETIRE_WRAP_OFFSET = 1
+RETIRE_WRAP_SHORT = 2
+RETIRE_INIT = 3
+RETIRE_DISPATCH = 4
+RETIRE_RECORD_BUFFER = 5
+RETIRE_RECORD_PAGES = 6
+RETIRE_FULL = 7
+RETIRE_BAD_KIND = 8
+RETIRE_BAD_VALUE = 9
+RETIRE_BAD_PAGES = 10
+RETIRE_EARLY = 11
+RETIRE_EARLY_RELEASED = 12
+RETIRE_EARLY_PENDING = 13
+RETIRE_EARLY_WAIT = 14
+RETIRE_EARLY_WAIT_RELEASED = 15
+RETIRE_EARLY_DONE = 16
+RETIRE_SIGNAL = 17
+RETIRE_SIGNAL_AGAIN = 18
+RETIRE_DRAIN = 19
+RETIRE_DRAIN_RELEASED = 20
+RETIRE_DRAIN_PENDING = 21
+RETIRE_DONE_VALUE = 22
+RETIRE_FINISH = 23
+
 _ALL_STATUSES = (
     abi.STATUS_BAD_ARGUMENT,
     abi.STATUS_OUT_OF_MEMORY,
@@ -111,6 +140,8 @@ _ALL_STATUSES = (
     abi.STATUS_COMMAND_FAILED,
     abi.STATUS_EVENT_TIMEOUT,
     abi.STATUS_EVENT_UNAVAILABLE,
+    abi.STATUS_RETIRE_FULL,
+    abi.STATUS_RELEASE_FAILED,
 )
 _UNAVAILABLE_STATUSES = (
     abi.STATUS_OBJC_RUNTIME_UNAVAILABLE,
@@ -138,6 +169,7 @@ _RUNTIME_CALLS = (
     ("device_close", "close", "i64", ("ptr",)),
     ("device_name", "name", "i64", ("ptr", "ptr", "i64")),
     ("buffer_create", "buffer_create", "i64", ("ptr", "i64", "ptr")),
+    ("buffer_wrap", "buffer_wrap", "i64", ("ptr", "ptr", "i64", "ptr")),
     ("buffer_contents", "buffer_contents", "ptr", ("ptr", "ptr")),
     ("buffer_length", "buffer_length", "i64", ("ptr", "ptr")),
     ("buffer_release", "buffer_release", "i64", ("ptr", "ptr")),
@@ -160,6 +192,14 @@ _RUNTIME_CALLS = (
         ("ptr", "ptr", "ptr", "i64", "ptr", "ptr", "ptr", "ptr"),
     ),
     ("command_finish", "command_finish", "i64", ("ptr", "ptr")),
+    ("event_signal", "event_signal", "i64", ("ptr", "ptr", "i64")),
+    ("retire_init", "retire_init", "i64", ("ptr", "i64")),
+    (
+        "release_after", "release_after", "i64",
+        ("ptr", "ptr", "i64", "ptr", "i64", "ptr", "i64"),
+    ),
+    ("retire_sweep", "retire", "i64", ("ptr", "ptr", "ptr")),
+    ("retire_wait", "retire_wait", "i64", ("ptr", "ptr", "i64", "ptr")),
 )
 
 
@@ -200,6 +240,8 @@ from pcc.unsafe import (
     load_i64,
     load_ptr,
     null,
+    page_alloc,
+    ptr_add,
     ptr_is_null,
     stack_alloc,
     store_i32,
@@ -351,6 +393,13 @@ def _substitutions() -> dict[str, str]:
         "E_EARLY_WAIT": EVENT_EARLY_WAIT * 8,
         "E_EARLY_VALUE": EVENT_EARLY_VALUE * 8,
         "E_COMMAND_CLEARED": EVENT_COMMAND_CLEARED * 8,
+        "RETIRE_REPORT_WORDS": RETIRE_REPORT_WORDS,
+        "RETIRE_REPORT_BYTES": RETIRE_REPORT_BYTES,
+        "RETIRE_HEADER_BYTES": abi.RETIRE_HEADER_BYTES,
+        "RETIRE_ENTRY_BYTES": abi.RETIRE_ENTRY_BYTES,
+        "RETIRE_COUNT": abi.RETIRE_COUNT,
+        "KIND_OBJECT": abi.RETIRE_KIND_OBJECT,
+        "KIND_PAGES": abi.RETIRE_KIND_PAGES,
         "FENCE_BYTES": abi.FENCE_BYTES,
         "FENCE_WAIT_EVENT": abi.FENCE_WAIT_EVENT,
         "FENCE_WAIT_VALUE": abi.FENCE_WAIT_VALUE,
@@ -364,6 +413,14 @@ def _substitutions() -> dict[str, str]:
         "KIND_BUFFER": abi.BINDING_KIND_BUFFER,
         "KIND_BYTES": abi.BINDING_KIND_BYTES,
     }
+    for name in (
+        "WRAP", "WRAP_OFFSET", "WRAP_SHORT", "INIT", "DISPATCH",
+        "RECORD_BUFFER", "RECORD_PAGES", "FULL", "BAD_KIND", "BAD_VALUE",
+        "BAD_PAGES", "EARLY", "EARLY_RELEASED", "EARLY_PENDING", "EARLY_WAIT",
+        "EARLY_WAIT_RELEASED", "EARLY_DONE", "SIGNAL", "SIGNAL_AGAIN", "DRAIN",
+        "DRAIN_RELEASED", "DRAIN_PENDING", "DONE_VALUE", "FINISH",
+    ):
+        values["T_" + name] = globals()["RETIRE_" + name] * 8
     for record in range(3):
         base = record * abi.BINDING_BYTES
         values[f"B{record}_KIND"] = base + abi.BINDING_KIND
@@ -501,6 +558,16 @@ def test_runtime_status_and_layout_constants_are_distinct():
     )
     assert fence == (0, 8, 16, 24)
     assert abi.FENCE_BYTES == 32
+    assert (abi.RETIRE_CAPACITY, abi.RETIRE_COUNT) == (0, 8)
+    assert abi.RETIRE_HEADER_BYTES == 16
+    entry = (
+        abi.RETIRE_ENTRY_KIND, abi.RETIRE_ENTRY_HANDLE, abi.RETIRE_ENTRY_EXTENT,
+        abi.RETIRE_ENTRY_EVENT, abi.RETIRE_ENTRY_VALUE,
+    )
+    assert entry == (0, 8, 16, 24, 32)
+    assert abi.RETIRE_ENTRY_BYTES == 40
+    assert abi.RETIRE_KIND_OBJECT != abi.RETIRE_KIND_PAGES
+    assert 0 not in (abi.RETIRE_KIND_OBJECT, abi.RETIRE_KIND_PAGES)
 
 
 def test_runtime_object_binds_only_libsystem_symbols(tmp_path):
@@ -508,12 +575,12 @@ def test_runtime_object_binds_only_libsystem_symbols(tmp_path):
     undefined = _undefined_symbols(obj)
     # Objective-C and Metal entry points are resolved through the dynamic
     # loader at run time; none may become a link-time dependency. What remains
-    # is the loader, the allocator, byte copies and the packet entry's two
-    # descriptor calls, all from libSystem.
+    # is the loader, the allocator, byte copies, the unmap a retire record
+    # performs and the packet entry's two descriptor calls, all from libSystem.
     assert undefined == {
         "_dlopen", "_dlsym", "_dlclose",
         "_calloc", "_realloc", "_free",
-        "_memcpy", "_memset",
+        "_memcpy", "_memset", "_munmap",
         "_read", "_write",
     }
     defined = {
@@ -526,7 +593,8 @@ def test_runtime_object_binds_only_libsystem_symbols(tmp_path):
         "buffer_length", "buffer_release", "pipeline_create",
         "pipeline_limits", "pipeline_release", "dispatch_sync",
         "event_create", "event_release", "event_value", "event_wait",
-        "dispatch_async", "command_finish",
+        "event_signal", "dispatch_async", "command_finish",
+        "buffer_wrap", "retire_init", "release_after", "retire", "retire_wait",
         "packet_result_bytes", "launch_packet", "packet_main",
     ):
         assert "_pcc_metal_device_" + name in defined
@@ -958,4 +1026,183 @@ def test_shared_event_orders_two_queues_on_the_gpu(tmp_path):
     assert events[EVENT_SECOND_FINISH] == abi.STATUS_OK
     payload = stdout[REPORT_BYTES + EVENT_REPORT_BYTES:]
     oracle = tuple(((i * 7 + 5) * 3 + 1 + 7) & 0xFFFFFFFF for i in range(count))
+    assert struct.unpack("<%dI" % count, payload) == oracle
+
+
+# --- release driven by a fence ------------------------------------------------
+
+RETIRE_BAIL = '''
+        emit(report, @REPORT_BYTES@)
+        emit(retires, @RETIRE_REPORT_BYTES@)
+        return 0
+'''
+
+
+@_needs_arm64_darwin
+def test_fence_drives_release_of_wrapped_buffer_and_its_pages(tmp_path):
+    # The source is a no-copy buffer over mapped pages. The consumer waits on
+    # the GPU for a gate the host has not signaled yet, so its done value
+    # cannot be reached: the retire record must release nothing, and a bounded
+    # drain must time out in band. Once the host signals the gate, the drain
+    # releases the wrapped buffer and then unmaps the pages, and the GPU read
+    # the original pages. A record that ignored its fence would release both
+    # entries in the first sweep.
+    count = 4096
+    body = PIPELINE_STEP + '''
+    retires = calloc(@RETIRE_REPORT_WORDS@, 8)
+    count: i64 = @COUNT@
+    nbytes: i64 = count * 4
+    pages = page_alloc(nbytes)
+    if ptr_is_null(pages):
+@RETIRE_BAIL@
+    index: i64 = 0
+    while index < count:
+        store_i32(pages, index * 4, index * 7 + 5)
+        index = index + 1
+    wrapped_slot = stack_alloc(8)
+    store_i64(retires, @T_WRAP_OFFSET@, buffer_wrap(
+        context, ptr_add(pages, 64), nbytes, wrapped_slot,
+    ))
+    store_i64(retires, @T_WRAP_SHORT@, buffer_wrap(
+        context, pages, nbytes - 4, wrapped_slot,
+    ))
+    store_i64(retires, @T_WRAP@, buffer_wrap(context, pages, nbytes, wrapped_slot))
+    wrapped = load_ptr(wrapped_slot, 0)
+    target_slot = stack_alloc(8)
+    buffer_create(context, nbytes, target_slot)
+    target_buffer = load_ptr(target_slot, 0)
+    if ptr_is_null(wrapped) or ptr_is_null(target_buffer):
+@RETIRE_BAIL@
+    target_data = buffer_contents(context, target_buffer)
+    index = 0
+    while index < count:
+        store_i32(target_data, index * 4, 0)
+        index = index + 1
+    count_slot = stack_alloc(8)
+    store_i32(count_slot, 0, count)
+    bindings = calloc(3, @BINDING_BYTES@)
+    store_i64(bindings, @B0_KIND@, @KIND_BUFFER@)
+    store_i64(bindings, @B0_INDEX@, 0)
+    store_ptr(bindings, @B0_POINTER@, wrapped)
+    store_i64(bindings, @B0_EXTENT@, 0)
+    store_i64(bindings, @B1_KIND@, @KIND_BUFFER@)
+    store_i64(bindings, @B1_INDEX@, 1)
+    store_ptr(bindings, @B1_POINTER@, target_buffer)
+    store_i64(bindings, @B1_EXTENT@, 0)
+    store_i64(bindings, @B2_KIND@, @KIND_BYTES@)
+    store_i64(bindings, @B2_INDEX@, 2)
+    store_ptr(bindings, @B2_POINTER@, count_slot)
+    store_i64(bindings, @B2_EXTENT@, 4)
+    grid = calloc(3, 8)
+    threads = calloc(3, 8)
+    store_i64(grid, 0, (count + width - 1) // width)
+    store_i64(grid, 8, 1)
+    store_i64(grid, 16, 1)
+    store_i64(threads, 0, width)
+    store_i64(threads, 8, 1)
+    store_i64(threads, 16, 1)
+    gate_slot = stack_alloc(8)
+    done_slot = stack_alloc(8)
+    event_create(context, gate_slot)
+    event_create(context, done_slot)
+    gate = load_ptr(gate_slot, 0)
+    done = load_ptr(done_slot, 0)
+    if ptr_is_null(gate) or ptr_is_null(done):
+@RETIRE_BAIL@
+    fence = calloc(1, @FENCE_BYTES@)
+    store_ptr(fence, @FENCE_WAIT_EVENT@, gate)
+    store_i64(fence, @FENCE_WAIT_VALUE@, 1)
+    store_ptr(fence, @FENCE_SIGNAL_EVENT@, done)
+    store_i64(fence, @FENCE_SIGNAL_VALUE@, 1)
+    command_slot = stack_alloc(8)
+    store_i64(retires, @T_DISPATCH@, dispatch_async(
+        context, pipeline, bindings, 3, grid, threads, fence, command_slot,
+    ))
+    retire_bytes: i64 = @RETIRE_HEADER_BYTES@ + 2 * @RETIRE_ENTRY_BYTES@
+    retire = calloc(1, retire_bytes)
+    store_i64(retires, @T_INIT@, retire_init(retire, retire_bytes))
+    store_i64(retires, @T_BAD_KIND@, release_after(
+        context, retire, 7, wrapped, 0, done, 1,
+    ))
+    store_i64(retires, @T_BAD_VALUE@, release_after(
+        context, retire, @KIND_OBJECT@, wrapped, 0, done, 0,
+    ))
+    store_i64(retires, @T_BAD_PAGES@, release_after(
+        context, retire, @KIND_PAGES@, pages, nbytes - 4, done, 1,
+    ))
+    store_i64(retires, @T_RECORD_BUFFER@, release_after(
+        context, retire, @KIND_OBJECT@, wrapped, 0, done, 1,
+    ))
+    store_i64(retires, @T_RECORD_PAGES@, release_after(
+        context, retire, @KIND_PAGES@, pages, nbytes, done, 1,
+    ))
+    store_i64(retires, @T_FULL@, release_after(
+        context, retire, @KIND_OBJECT@, target_buffer, 0, done, 1,
+    ))
+    released = stack_alloc(8)
+    store_i64(retires, @T_EARLY@, retire_sweep(context, retire, released))
+    store_i64(retires, @T_EARLY_RELEASED@, load_i64(released, 0))
+    store_i64(retires, @T_EARLY_PENDING@, load_i64(retire, @RETIRE_COUNT@))
+    store_i64(retires, @T_EARLY_WAIT@, retire_wait(context, retire, 50, released))
+    store_i64(retires, @T_EARLY_WAIT_RELEASED@, load_i64(released, 0))
+    value_slot = stack_alloc(8)
+    event_value(context, done, value_slot)
+    store_i64(retires, @T_EARLY_DONE@, load_i64(value_slot, 0))
+    store_i64(retires, @T_SIGNAL@, event_signal(context, gate, 1))
+    store_i64(retires, @T_SIGNAL_AGAIN@, event_signal(context, gate, 1))
+    store_i64(retires, @T_DRAIN@, retire_wait(context, retire, 10000, released))
+    store_i64(retires, @T_DRAIN_RELEASED@, load_i64(released, 0))
+    store_i64(retires, @T_DRAIN_PENDING@, load_i64(retire, @RETIRE_COUNT@))
+    event_value(context, done, value_slot)
+    store_i64(retires, @T_DONE_VALUE@, load_i64(value_slot, 0))
+    store_i64(retires, @T_FINISH@, command_finish(
+        context, load_ptr(command_slot, 0),
+    ))
+    emit(report, @REPORT_BYTES@)
+    emit(retires, @RETIRE_REPORT_BYTES@)
+    emit(target_data, nbytes)
+    event_release(context, done)
+    event_release(context, gate)
+    buffer_release(context, target_buffer)
+    pipeline_release(context, pipeline)
+    device_close(context)
+    return 0
+'''
+    stdout = _run_driver(
+        tmp_path, body, SOURCE=repr(PROBE_SOURCE), FUNCTION=repr("pcc_probe"),
+        COUNT=str(count), RETIRE_BAIL=RETIRE_BAIL,
+    )
+    report = _report(stdout)
+    if not _device_available(report):
+        return
+    assert report[REPORT_PIPELINE] == abi.STATUS_OK
+    assert len(stdout) >= REPORT_BYTES + RETIRE_REPORT_BYTES, len(stdout)
+    retires = struct.unpack_from("<%dq" % RETIRE_REPORT_WORDS, stdout, REPORT_BYTES)
+    assert retires[RETIRE_WRAP_OFFSET] == abi.STATUS_BAD_ARGUMENT
+    assert retires[RETIRE_WRAP_SHORT] == abi.STATUS_BAD_ARGUMENT
+    assert retires[RETIRE_WRAP] == abi.STATUS_OK
+    assert retires[RETIRE_DISPATCH] == abi.STATUS_OK
+    assert retires[RETIRE_INIT] == abi.STATUS_OK
+    assert retires[RETIRE_BAD_KIND] == abi.STATUS_BAD_ARGUMENT
+    assert retires[RETIRE_BAD_VALUE] == abi.STATUS_BAD_ARGUMENT
+    assert retires[RETIRE_BAD_PAGES] == abi.STATUS_BAD_ARGUMENT
+    assert retires[RETIRE_RECORD_BUFFER] == abi.STATUS_OK
+    assert retires[RETIRE_RECORD_PAGES] == abi.STATUS_OK
+    assert retires[RETIRE_FULL] == abi.STATUS_RETIRE_FULL
+    # The GPU is held at the gate: nothing may be released yet.
+    assert retires[RETIRE_EARLY] == abi.STATUS_OK
+    assert retires[RETIRE_EARLY_RELEASED] == 0
+    assert retires[RETIRE_EARLY_PENDING] == 2
+    assert retires[RETIRE_EARLY_WAIT] == abi.STATUS_EVENT_TIMEOUT
+    assert retires[RETIRE_EARLY_WAIT_RELEASED] == 0
+    assert retires[RETIRE_EARLY_DONE] == 0
+    assert retires[RETIRE_SIGNAL] == abi.STATUS_OK
+    assert retires[RETIRE_SIGNAL_AGAIN] == abi.STATUS_BAD_ARGUMENT
+    assert retires[RETIRE_DRAIN] == abi.STATUS_OK
+    assert retires[RETIRE_DRAIN_RELEASED] == 2
+    assert retires[RETIRE_DRAIN_PENDING] == 0
+    assert retires[RETIRE_DONE_VALUE] == 1
+    assert retires[RETIRE_FINISH] == abi.STATUS_OK
+    payload = stdout[REPORT_BYTES + RETIRE_REPORT_BYTES:]
+    oracle = tuple(((i * 7 + 5) * 3 + 1) & 0xFFFFFFFF for i in range(count))
     assert struct.unpack("<%dI" % count, payload) == oracle

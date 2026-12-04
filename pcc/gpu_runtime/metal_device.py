@@ -17,6 +17,7 @@ C ABI, all exported as ``pcc_metal_device_*``:
   set_language_version(context, version) -> status
   name(context, out, capacity) -> bytes copied
   buffer_create(context, nbytes, buffer_out) -> status
+  buffer_wrap(context, pages, nbytes, buffer_out) -> status
   buffer_contents(context, buffer) -> address
   buffer_length(context, buffer) -> bytes
   buffer_release(context, buffer) -> status
@@ -39,6 +40,7 @@ Objective-C completion blocks:
   event_release(context, event) -> status
   event_value(context, event, value_out) -> status
   event_wait(context, event, value, timeout_ms) -> status
+  event_signal(context, event, value) -> status
   dispatch_async(context, pipeline, bindings, binding_count,
                  grid, threads, fence, command_out) -> status
   command_finish(context, command) -> status
@@ -52,8 +54,38 @@ reached or the timeout passes, which is the in-band ``STATUS_EVENT_TIMEOUT``.
 ``command_finish`` waits for the handle, reports whether the command buffer
 completed without error and releases the handle; a failed command buffer may
 never signal, so a caller waits with a timeout and then finishes the handle.
-Bindings must stay alive until the signal value is observed. The blocked thread
-is not reported to the collectors; a caller must not wait on a carrier thread.
+The command buffer does not retain its bindings, its pipeline or its events
+(``commandBufferWithUnretainedReferences``): they must stay alive until the
+signal value is observed, and a fence, not the command buffer, decides when
+they may be released. ``event_signal`` raises an event's value from the host,
+which releases GPU work waiting on it. The blocked thread is not reported to
+the collectors; a caller must not wait on a carrier thread.
+
+Release driven by a fence goes through a caller-owned retire record:
+
+  retire_init(retire, retire_bytes) -> status
+  release_after(context, retire, kind, handle, extent, event, value) -> status
+  retire(context, retire, released_out) -> status
+  retire_wait(context, retire, timeout_ms, released_out) -> status
+
+``release_after`` moves the ownership of one handle into the record, with the
+event value that protects it, and retains the event. A full record refuses the
+entry in band and the caller keeps the handle. ``retire`` never blocks: it
+releases, in insertion order, every entry whose event has reached its value
+and keeps the others in order. ``retire_wait`` releases everything, waiting for
+the oldest pending value at a time; each wait is bounded by ``timeout_ms`` and
+a timeout returns ``STATUS_EVENT_TIMEOUT`` with the rest still recorded.
+A ``RETIRE_KIND_OBJECT`` entry is an Objective-C object (buffer, pipeline,
+event); a ``RETIRE_KIND_PAGES`` entry is a page range unmapped with its byte
+extent. Record a wrapped buffer before the pages under it, and protect the
+pages with the same event and a value no earlier than the buffer's: entries
+ready together are released in order, so the buffer is gone before its pages
+are unmapped.
+
+``buffer_wrap`` makes a shared buffer over caller pages without copying them
+(``newBufferWithBytesNoCopy:length:options:deallocator:`` with no deallocator).
+The address and the length must be multiples of the page size; anything else
+is refused in band. The pages stay the caller's and must outlive the buffer.
 
 A launch is refused before anything is encoded when the packet is malformed or
 when the threadgroup is larger than the pipeline allows. Metal does not execute
@@ -71,7 +103,8 @@ complete launcher executable. The packet and result layouts are the
 ``PACKET_*`` and ``RESULT_*`` constants below.
 
 Storage is shared (CPU-visible). Buffers and pipelines are owned by the caller
-and are released explicitly; this module keeps no table of them.
+and are released explicitly, directly or through a retire record the caller
+owns; this module keeps no table of them.
 """
 
 from pcc import i64
@@ -80,6 +113,7 @@ from pcc.unsafe import (
     call_c_abi,
     calloc,
     cstr,
+    darwin_libsystem_symbol,
     dynamic_library_close,
     dynamic_library_open,
     dynamic_library_symbol,
@@ -91,8 +125,10 @@ from pcc.unsafe import (
     memcpy,
     memset,
     null,
+    page_free,
     ptr_add,
     ptr_is_null,
+    ptr_to_int,
     read,
     realloc,
     stack_alloc,
@@ -119,6 +155,8 @@ STATUS_FUNCTION_NOT_FOUND = 21
 STATUS_PIPELINE_REJECTED = 22
 STATUS_BUFFER_UNAVAILABLE = 30
 STATUS_EVENT_UNAVAILABLE = 31
+STATUS_RETIRE_FULL = 32
+STATUS_RELEASE_FAILED = 33
 STATUS_BAD_BINDING = 40
 STATUS_DISPATCH_EXCEEDS_PIPELINE = 41
 STATUS_ENCODER_UNAVAILABLE = 42
@@ -137,7 +175,8 @@ CONTEXT_DEVICE = 56
 CONTEXT_QUEUE = 64
 CONTEXT_OPTIONS_CLASS = 72
 CONTEXT_LANGUAGE_VERSION = 80
-CONTEXT_BYTES = 88
+CONTEXT_PAGE_BYTES = 88
+CONTEXT_BYTES = 96
 
 # One launch binding. A zeroed record is invalid: both kinds are nonzero.
 BINDING_KIND = 0
@@ -229,6 +268,20 @@ FENCE_WAIT_VALUE = 8
 FENCE_SIGNAL_EVENT = 16
 FENCE_SIGNAL_VALUE = 24
 FENCE_BYTES = 32
+
+# Retire record: a header, then ``RETIRE_CAPACITY`` entries of which the first
+# ``RETIRE_COUNT`` are pending, oldest first.
+RETIRE_CAPACITY = 0
+RETIRE_COUNT = 8
+RETIRE_HEADER_BYTES = 16
+RETIRE_ENTRY_KIND = 0
+RETIRE_ENTRY_HANDLE = 8
+RETIRE_ENTRY_EXTENT = 16
+RETIRE_ENTRY_EVENT = 24
+RETIRE_ENTRY_VALUE = 32
+RETIRE_ENTRY_BYTES = 40
+RETIRE_KIND_OBJECT = 1
+RETIRE_KIND_PAGES = 2
 
 
 @c_abi_export("pcc_metal_device_objc_selector")
@@ -481,6 +534,17 @@ def pcc_metal_device_open(context_out) -> i64:
     store_ptr(context, CONTEXT_OPTIONS_CLASS, load_ptr(slot, 0))
     store_i64(context, CONTEXT_LANGUAGE_VERSION, DEFAULT_LANGUAGE_VERSION)
 
+    page_size = darwin_libsystem_symbol(cstr("getpagesize"))
+    if ptr_is_null(page_size):
+        _dispose(context)
+        return STATUS_SYMBOL_UNAVAILABLE
+    call_c_abi(page_size, "i32", (), (), slot)
+    page_bytes: i64 = load_i64(slot, 0) & 4294967295
+    if page_bytes <= 0:
+        _dispose(context)
+        return STATUS_SYMBOL_UNAVAILABLE
+    store_i64(context, CONTEXT_PAGE_BYTES, page_bytes)
+
     call_c_abi(create_device, "ptr", (), (), slot)
     if ptr_is_null(load_ptr(slot, 0)):
         _dispose(context)
@@ -546,6 +610,39 @@ def pcc_metal_device_buffer_create(context, nbytes: i64, buffer_out) -> i64:
             _selector(context, cstr("newBufferWithLength:options:")),
             nbytes,
             STORAGE_MODE_SHARED,
+        ),
+        slot,
+    )
+    if ptr_is_null(load_ptr(slot, 0)):
+        return STATUS_BUFFER_UNAVAILABLE
+    store_ptr(buffer_out, 0, load_ptr(slot, 0))
+    return STATUS_OK
+
+
+@c_abi_export("pcc_metal_device_buffer_wrap")
+def pcc_metal_device_buffer_wrap(context, pages, nbytes: i64, buffer_out) -> i64:
+    """A shared buffer over caller pages; the pages are not copied or owned."""
+    if ptr_is_null(context) or ptr_is_null(buffer_out):
+        return STATUS_BAD_ARGUMENT
+    store_ptr(buffer_out, 0, null())
+    if ptr_is_null(pages) or nbytes <= 0:
+        return STATUS_BAD_ARGUMENT
+    page_bytes: i64 = load_i64(context, CONTEXT_PAGE_BYTES)
+    if ptr_to_int(pages) % page_bytes != 0 or nbytes % page_bytes != 0:
+        return STATUS_BAD_ARGUMENT
+    slot = stack_alloc(8)
+    call_c_abi(
+        load_ptr(context, CONTEXT_SEND), "ptr",
+        ("ptr", "ptr", "ptr", "i64", "i64", "ptr"),
+        (
+            load_ptr(context, CONTEXT_DEVICE),
+            _selector(
+                context, cstr("newBufferWithBytesNoCopy:length:options:deallocator:")
+            ),
+            pages,
+            nbytes,
+            STORAGE_MODE_SHARED,
+            null(),
         ),
         slot,
     )
@@ -898,6 +995,17 @@ def pcc_metal_device_event_wait(
     return STATUS_EVENT_TIMEOUT
 
 
+@c_abi_export("pcc_metal_device_event_signal")
+def pcc_metal_device_event_signal(context, event, value: i64) -> i64:
+    """Raise the event to ``value`` from the host; values only increase."""
+    if ptr_is_null(context) or ptr_is_null(event) or value < 1:
+        return STATUS_BAD_ARGUMENT
+    if _send_word(context, event, cstr("signaledValue")) >= value:
+        return STATUS_BAD_ARGUMENT
+    _send_void_word(context, event, cstr("setSignaledValue:"), value)
+    return STATUS_OK
+
+
 @c_abi_export("pcc_metal_device_dispatch_async")
 def pcc_metal_device_dispatch_async(
     context,
@@ -928,8 +1036,10 @@ def pcc_metal_device_dispatch_async(
     if checked != STATUS_OK:
         return checked
     pool = _pool_push(context)
+    # Unretained: the fence, not the command buffer, owns binding lifetimes.
     command_buffer = _send(
-        context, load_ptr(context, CONTEXT_QUEUE), cstr("commandBuffer")
+        context, load_ptr(context, CONTEXT_QUEUE),
+        cstr("commandBufferWithUnretainedReferences"),
     )
     if ptr_is_null(command_buffer):
         _pool_pop(context, pool)
@@ -967,6 +1077,144 @@ def pcc_metal_device_command_finish(context, command) -> i64:
     if state != COMMAND_BUFFER_COMPLETED:
         return STATUS_COMMAND_FAILED
     return STATUS_OK
+
+
+@c_abi_export("pcc_metal_device_retire_init")
+def pcc_metal_device_retire_init(retire, retire_bytes: i64) -> i64:
+    """Prepare ``retire_bytes`` caller bytes as an empty retire record."""
+    if ptr_is_null(retire):
+        return STATUS_BAD_ARGUMENT
+    capacity: i64 = (retire_bytes - RETIRE_HEADER_BYTES) // RETIRE_ENTRY_BYTES
+    if retire_bytes < RETIRE_HEADER_BYTES or capacity < 1:
+        return STATUS_BAD_ARGUMENT
+    store_i64(retire, RETIRE_CAPACITY, capacity)
+    store_i64(retire, RETIRE_COUNT, 0)
+    return STATUS_OK
+
+
+@c_abi_export("pcc_metal_device_release_after")
+def pcc_metal_device_release_after(
+    context, retire, kind: i64, handle, extent: i64, event, value: i64
+) -> i64:
+    """Record ``handle`` for release once ``event`` reaches ``value``."""
+    if ptr_is_null(context) or ptr_is_null(retire) or ptr_is_null(handle):
+        return STATUS_BAD_ARGUMENT
+    if ptr_is_null(event) or value < 1:
+        return STATUS_BAD_ARGUMENT
+    if kind == RETIRE_KIND_OBJECT:
+        if extent != 0:
+            return STATUS_BAD_ARGUMENT
+    elif kind == RETIRE_KIND_PAGES:
+        page_bytes: i64 = load_i64(context, CONTEXT_PAGE_BYTES)
+        if extent <= 0 or extent % page_bytes != 0:
+            return STATUS_BAD_ARGUMENT
+        if ptr_to_int(handle) % page_bytes != 0:
+            return STATUS_BAD_ARGUMENT
+    else:
+        return STATUS_BAD_ARGUMENT
+    count: i64 = load_i64(retire, RETIRE_COUNT)
+    capacity: i64 = load_i64(retire, RETIRE_CAPACITY)
+    if count < 0 or count > capacity:
+        return STATUS_BAD_ARGUMENT
+    if count == capacity:
+        return STATUS_RETIRE_FULL
+    entry = ptr_add(retire, RETIRE_HEADER_BYTES + count * RETIRE_ENTRY_BYTES)
+    store_i64(entry, RETIRE_ENTRY_KIND, kind)
+    store_ptr(entry, RETIRE_ENTRY_HANDLE, handle)
+    store_i64(entry, RETIRE_ENTRY_EXTENT, extent)
+    # The record keeps its own reference, so the caller may drop the event.
+    _send(context, event, cstr("retain"))
+    store_ptr(entry, RETIRE_ENTRY_EVENT, event)
+    store_i64(entry, RETIRE_ENTRY_VALUE, value)
+    store_i64(retire, RETIRE_COUNT, count + 1)
+    return STATUS_OK
+
+
+@c_abi_export("pcc_metal_device_retire_entry")
+def _retire_entry(context, entry) -> i64:
+    """Release one ready entry and the record's reference to its event."""
+    status: i64 = STATUS_OK
+    handle = load_ptr(entry, RETIRE_ENTRY_HANDLE)
+    if load_i64(entry, RETIRE_ENTRY_KIND) == RETIRE_KIND_OBJECT:
+        _send_void(context, handle, cstr("release"))
+    elif page_free(handle, load_i64(entry, RETIRE_ENTRY_EXTENT)) != 0:
+        status = STATUS_RELEASE_FAILED
+    _send_void(context, load_ptr(entry, RETIRE_ENTRY_EVENT), cstr("release"))
+    return status
+
+
+@c_abi_export("pcc_metal_device_retire")
+def pcc_metal_device_retire(context, retire, released_out) -> i64:
+    """Release every entry whose event reached its value; never blocks."""
+    if ptr_is_null(context) or ptr_is_null(retire) or ptr_is_null(released_out):
+        return STATUS_BAD_ARGUMENT
+    store_i64(released_out, 0, 0)
+    count: i64 = load_i64(retire, RETIRE_COUNT)
+    if count < 0 or count > load_i64(retire, RETIRE_CAPACITY):
+        return STATUS_BAD_ARGUMENT
+    status: i64 = STATUS_OK
+    kept: i64 = 0
+    index: i64 = 0
+    while index < count:
+        entry = ptr_add(retire, RETIRE_HEADER_BYTES + index * RETIRE_ENTRY_BYTES)
+        reached: i64 = _send_word(
+            context, load_ptr(entry, RETIRE_ENTRY_EVENT), cstr("signaledValue")
+        )
+        if reached >= load_i64(entry, RETIRE_ENTRY_VALUE):
+            if _retire_entry(context, entry) != STATUS_OK:
+                status = STATUS_RELEASE_FAILED
+        else:
+            if kept != index:
+                memcpy(
+                    ptr_add(retire, RETIRE_HEADER_BYTES + kept * RETIRE_ENTRY_BYTES),
+                    entry,
+                    RETIRE_ENTRY_BYTES,
+                )
+            kept = kept + 1
+        index = index + 1
+    store_i64(retire, RETIRE_COUNT, kept)
+    store_i64(released_out, 0, count - kept)
+    return status
+
+
+@c_abi_export("pcc_metal_device_retire_wait")
+def pcc_metal_device_retire_wait(
+    context, retire, timeout_ms: i64, released_out
+) -> i64:
+    """Release every entry, waiting for the oldest pending value each time."""
+    if ptr_is_null(context) or ptr_is_null(retire) or ptr_is_null(released_out):
+        return STATUS_BAD_ARGUMENT
+    store_i64(released_out, 0, 0)
+    if timeout_ms < 0:
+        return STATUS_BAD_ARGUMENT
+    released = stack_alloc(8)
+    total: i64 = 0
+    status: i64 = STATUS_OK
+    done: i64 = 0
+    while done == 0:
+        swept: i64 = pcc_metal_device_retire(context, retire, released)
+        total = total + load_i64(released, 0)
+        if swept == STATUS_BAD_ARGUMENT:
+            status = swept
+            done = 1
+        else:
+            if swept != STATUS_OK:
+                status = swept
+            if load_i64(retire, RETIRE_COUNT) == 0:
+                done = 1
+            else:
+                oldest = ptr_add(retire, RETIRE_HEADER_BYTES)
+                waited: i64 = pcc_metal_device_event_wait(
+                    context,
+                    load_ptr(oldest, RETIRE_ENTRY_EVENT),
+                    load_i64(oldest, RETIRE_ENTRY_VALUE),
+                    timeout_ms,
+                )
+                if waited != STATUS_OK:
+                    status = waited
+                    done = 1
+    store_i64(released_out, 0, total)
+    return status
 
 
 @c_abi_export("pcc_metal_device_align8")
