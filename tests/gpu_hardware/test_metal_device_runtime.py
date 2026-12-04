@@ -40,6 +40,7 @@ from pcc.backend.macho_spec import parse_object
 from pcc.backend.owned_object_emit import emit_owned_object
 from pcc.frontends.python import pipeline
 from pcc.gpu_runtime import metal_device as abi
+from pcc.kernel_ir import metal_finalize
 from pcc import kernel_assets
 from pcc.kernel_assets import strata_rmsnorm as strata
 from pcc.kernel_ir.ir import (
@@ -1787,6 +1788,222 @@ def test_safe_math_mode_reaches_the_shader_compiler(tmp_path):
         != strata.f32_bits(strata.f32(pairs[2 * index] / pairs[2 * index + 1]))
     ]
     assert wrong == []
+
+
+SQRT_SWEEP_CHECKER = """
+// Whether r is sqrt(x) correctly rounded, for a positive binary32 x, decided
+// exactly in integers. r = m * 2**e with a 24-bit m and x = X * 2**f. The
+// midpoints next to r, squared, must bound x strictly; below a power of two
+// the lower neighbour is half as far, so its midpoint is a quarter step away.
+static bool pcc_rounded_sqrt(uint xb, uint rb) {
+    if ((rb >> 23) == 0u || (rb >> 23) >= 255u) {
+        return false;
+    }
+    ulong m = ulong((rb & 0x7fffffu) | 0x800000u);
+    int e = int(rb >> 23) - 150;
+    uint xe = xb >> 23;
+    ulong big_x = ulong(xb & 0x7fffffu) | (xe == 0u ? 0ul : 0x800000ul);
+    int f = xe == 0u ? -149 : int(xe) - 150;
+    int d = f - 2 * e + 2;
+    if (d < 0 || d > 61 || ((big_x << d) >> d) != big_x) {
+        return false;
+    }
+    ulong up = (2ul * m + 1ul) * (2ul * m + 1ul);
+    if ((big_x << d) >= up) {
+        return false;
+    }
+    if (m == 0x800000ul) {
+        return (big_x << (d + 2)) > (4ul * m - 1ul) * (4ul * m - 1ul);
+    }
+    return (big_x << d) > (2ul * m - 1ul) * (2ul * m - 1ul);
+}
+
+// The root under test: pcc's math.sqrt helper, Metal's sqrt, precise::sqrt,
+// or (which 3) the helper's correction applied to an estimate moved -2, +1,
+// -1 or +2 steps by the input's two low bits, whatever the device's own roots
+// are. A subnormal input goes to the helper itself.
+static uint pcc_root(uint xb, uint which) {
+    float x = as_type<float>(xb);
+    if (which == 0u || (which == 3u && xb < 0x800000u)) {
+        uint fault = 0xffffffffu;
+        uint operand = 0u;
+        return as_type<uint>(pcc_rt::sqrt_f32(x, 0u, fault, operand));
+    }
+    if (which == 1u) {
+        return as_type<uint>(sqrt(x));
+    }
+    if (which == 2u) {
+        return as_type<uint>(precise::sqrt(x));
+    }
+    uint fault = 0xffffffffu;
+    uint operand = 0u;
+    uint rb = as_type<uint>(pcc_rt::sqrt_f32(x, 0u, fault, operand));
+    uint low = xb & 3u;
+    rb = low == 0u ? rb - 2u : low == 1u ? rb + 1u : low == 2u ? rb - 1u : rb + 2u;
+    return pcc_rt::sqrt_corrected(xb, rb);
+}
+
+// Thread g checks the 256 positive binary32 values with bits 256 g .. 256 g
+// + 255 (bits 0, +0.0, is skipped). found[0] counts wrong results and
+// found[1] keeps the lowest input bits among them.
+static void pcc_sweep(device atomic_uint *found, uint gid, uint which, uint skew_mask) {
+    uint bad = 0u;
+    uint first = 0xffffffffu;
+    for (uint k = 0u; k < 256u; ++k) {
+        uint xb = gid * 256u + k;
+        if (xb == 0u) {
+            continue;
+        }
+        uint rb = pcc_root(xb, which);
+        // The control moves an odd input's root up one step and an input
+        // that is 2 mod 4 down one step; the checker must reject each.
+        if ((xb & skew_mask & 1u) != 0u) {
+            rb += 1u;
+        } else if ((xb & skew_mask & 3u) == 2u) {
+            rb -= 1u;
+        }
+        if (!pcc_rounded_sqrt(xb, rb)) {
+            bad += 1u;
+            first = min(first, xb);
+        }
+    }
+    if (bad != 0u) {
+        atomic_fetch_add_explicit(&found[0], bad, memory_order_relaxed);
+        atomic_fetch_min_explicit(&found[1], first, memory_order_relaxed);
+    }
+}
+
+kernel void pcc_sqrt_sweep(device atomic_uint *found [[buffer(0)]],
+                           uint gid [[thread_position_in_grid]]) {
+    pcc_sweep(found, gid, 0u, 0u);
+}
+
+kernel void pcc_sqrt_control(device atomic_uint *found [[buffer(0)]],
+                             uint gid [[thread_position_in_grid]]) {
+    pcc_sweep(found, gid, 0u, 3u);
+}
+
+kernel void pcc_sqrt_metal(device atomic_uint *found [[buffer(0)]],
+                           uint gid [[thread_position_in_grid]]) {
+    pcc_sweep(found, gid, 1u, 0u);
+}
+
+kernel void pcc_sqrt_precise(device atomic_uint *found [[buffer(0)]],
+                             uint gid [[thread_position_in_grid]]) {
+    pcc_sweep(found, gid, 2u, 0u);
+}
+
+kernel void pcc_sqrt_corrected(device atomic_uint *found [[buffer(0)]],
+                               uint gid [[thread_position_in_grid]]) {
+    pcc_sweep(found, gid, 3u, 0u);
+}
+"""
+
+SQRT_SWEEP_SOURCE = (
+    "#include <metal_stdlib>\nusing namespace metal;\n"
+    + metal_finalize.PYTHON_RUNTIME_MSL
+    + SQRT_SWEEP_CHECKER
+)
+
+# Every positive finite binary32 has bits below 0x7f800000 = 256 * 8355840.
+SQRT_SWEEP_THREADS = 0x7F800000 // 256
+SQRT_CONTROL_SKEWED = 0x7F800000 // 2 + 0x7F800000 // 4
+SQRT_RUNS = ("pcc", "control", "metal", "precise", "corrected")
+
+
+def _sqrt_sweep_step(name: str, pipeline: str, word: int) -> str:
+    return f"""
+    {name}_found = stack_alloc(8)
+    buffer_create(context, 8, {name}_found)
+    if ptr_is_null(load_ptr({name}_found, 0)):
+        emit(report, @REPORT_BYTES@)
+        return 0
+    {name}_data = buffer_contents(context, load_ptr({name}_found, 0))
+    store_i32({name}_data, 0, 0)
+    store_i32({name}_data, 4, -1)
+    {name}_bindings = calloc(1, @BINDING_BYTES@)
+    store_i64({name}_bindings, @B0_KIND@, @KIND_BUFFER@)
+    store_i64({name}_bindings, @B0_INDEX@, 0)
+    store_ptr({name}_bindings, @B0_POINTER@, load_ptr({name}_found, 0))
+    store_i64({name}_bindings, @B0_EXTENT@, 0)
+    store_i64(sweep, {word * 8}, dispatch_sync(
+        context, {pipeline}, {name}_bindings, 1, grid, threads,
+    ))
+"""
+
+
+def _sqrt_pipeline_step(name: str, function: str, word: int) -> str:
+    return f"""
+    {name}_slot = stack_alloc(8)
+    store_i64(sweep, {word * 8}, pipeline_create(
+        context, cstr(@SOURCE@), cstr("{function}"), {name}_slot,
+        diagnostic, @DIAGNOSTIC_BYTES@,
+    ))
+"""
+
+
+@_needs_arm64_darwin
+def test_kernel_sqrt_is_correctly_rounded_for_every_binary32(tmp_path):
+    # math.sqrt in @gpu.kernel is pcc_rt::sqrt_f32 from metal_finalize's
+    # runtime; under safe math it must give the correctly rounded root of
+    # every positive binary32, normal and subnormal. The checker runs on the
+    # device in exact integer arithmetic; a control moves three of every four
+    # of the helper's roots by one step, and the checker must reject exactly
+    # those. The helper's correction must also restore every normal root from
+    # an estimate up to two steps off, which the device's precise::sqrt never
+    # is on Apple7. The counts for Metal's sqrt and precise::sqrt under safe
+    # math are printed, not asserted: they are the evidence that the helper is
+    # needed (on Apple7, 698118622 and 8388607 wrong roots).
+    body = "    store_i64(report, @R_EXTRA_A@, set_math_mode(context, @SAFE@))\n" + PIPELINE_STEP + """
+    sweep = calloc(10, 8)
+""" + "".join([
+        _sqrt_pipeline_step("control", "pcc_sqrt_control", 0),
+        _sqrt_pipeline_step("metal", "pcc_sqrt_metal", 1),
+        _sqrt_pipeline_step("precise", "pcc_sqrt_precise", 2),
+        _sqrt_pipeline_step("corrected", "pcc_sqrt_corrected", 3),
+    ]) + """
+    grid = calloc(3, 8)
+    threads = calloc(3, 8)
+    store_i64(grid, 0, @GROUPS@)
+    store_i64(grid, 8, 1)
+    store_i64(grid, 16, 1)
+    store_i64(threads, 0, 32)
+    store_i64(threads, 8, 1)
+    store_i64(threads, 16, 1)
+""" + "".join([
+        _sqrt_sweep_step("pcc", "pipeline", 4),
+        _sqrt_sweep_step("control", "load_ptr(control_slot, 0)", 5),
+        _sqrt_sweep_step("metal", "load_ptr(metal_slot, 0)", 6),
+        _sqrt_sweep_step("precise", "load_ptr(precise_slot, 0)", 7),
+        _sqrt_sweep_step("corrected", "load_ptr(corrected_slot, 0)", 8),
+    ]) + """
+    emit(report, @REPORT_BYTES@)
+    emit(sweep, 80)
+    emit(pcc_data, 8)
+    emit(control_data, 8)
+    emit(metal_data, 8)
+    emit(precise_data, 8)
+    emit(corrected_data, 8)
+    return 0
+"""
+    stdout = _run_driver(
+        tmp_path, body, SOURCE=repr(SQRT_SWEEP_SOURCE),
+        FUNCTION=repr("pcc_sqrt_sweep"), SAFE=str(abi.MATH_MODE_SAFE),
+        GROUPS=str(SQRT_SWEEP_THREADS // 32),
+    )
+    report = _report(stdout)
+    if not _device_available(report):
+        return
+    assert report[REPORT_EXTRA_A] == abi.STATUS_OK
+    assert report[REPORT_PIPELINE] == abi.STATUS_OK, stdout[REPORT_BYTES:]
+    sweep = struct.unpack_from("<10q", stdout, REPORT_BYTES)
+    assert sweep[:9] == (abi.STATUS_OK,) * 9, sweep
+    found = dict(zip(SQRT_RUNS, struct.iter_unpack("<II", stdout[REPORT_BYTES + 80:])))
+    assert found["pcc"] == (0, 0xFFFFFFFF), found
+    assert found["corrected"] == (0, 0xFFFFFFFF), found
+    assert found["control"] == (SQRT_CONTROL_SKEWED, 1), found
+    print("safe-math sqrt and precise::sqrt: wrong roots, lowest input bits:",
+          found["metal"], found["precise"])
 
 
 FOREIGN_WORDS = (

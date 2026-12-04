@@ -110,11 +110,37 @@ F32_BITS_SOURCE = '''def __pcc_gpu_f32_bits(bits: int) -> int:
 '''
 
 
+F32_WIDEN_SOURCE = '''def __pcc_gpu_f64_bits_of_f32(bits: int) -> int:
+    """Binary64 bits of the binary32 value with bits ``bits``.
+
+    Binary64 holds every binary32 value exactly, a NaN's payload included.
+    Only integer operations are used, so the same text runs in a pcc-compiled
+    program.
+    """
+    sign: int = ((bits >> 31) & 1) << 63
+    exponent: int = (bits >> 23) & 255
+    fraction: int = bits & 0x7FFFFF
+    if exponent == 255:
+        return sign | 0x7FF0000000000000 | (fraction << 29)
+    if exponent == 0:
+        if fraction == 0:
+            return sign
+        # A subnormal, fraction * 2**-149: normalize the fraction.
+        power: int = -126
+        while fraction < 0x800000:
+            fraction = fraction << 1
+            power = power - 1
+        return sign | ((power + 1023) << 52) | ((fraction & 0x7FFFFF) << 29)
+    return sign | ((exponent + 896) << 52) | (fraction << 29)
+'''
+
+
 _PRELUDE_IMPORTS = '''from pcc.extern import extern, c_int64, c_obj, c_rawptr, c_void
 from pcc.unsafe import (
     f64_bits,
     frame_address,
     free,
+    load_f64,
     load_i8,
     load_i64,
     malloc,
@@ -194,8 +220,30 @@ def __pcc_gpu_count(count) -> int:
     return number
 
 
+def __pcc_gpu_word(data, at: int) -> int:
+    return data[at] | (data[at + 1] << 8) | (data[at + 2] << 16) | (data[at + 3] << 24)
+
+
+def __pcc_gpu_f32_value(bits: int) -> float:
+    """The binary32 value with bits ``bits`` as a Python float."""
+    wide: int = __pcc_gpu_f64_bits_of_f32(bits)
+    if wide >= 0x8000000000000000:
+        wide = wide - 0x10000000000000000
+    cell = malloc(8)
+    if ptr_is_null(cell):
+        raise MemoryError("gpu.launch: allocation failed")
+    store_i64(cell, 0, wide)
+    value: float = load_f64(cell, 0)
+    free(cell)
+    return value
+
+
 def __pcc_gpu_check_status(data) -> None:
-    """Raise the exception the first failing thread recorded, if any."""
+    """Raise the exception the first failing thread recorded, if any.
+
+    The status buffer's first word is the fault key, the second the operand
+    of a fault whose message names it.
+    """
     word: int = data[0] | (data[1] << 8) | (data[2] << 16) | (data[3] << 24)
     if word == @NO_FAULT@:
         return
@@ -220,6 +268,13 @@ def __pcc_gpu_check_status(data) -> None:
         raise OverflowError("can't convert negative value to unsigned int")
     if code == @FAULT_STORE_I32_RANGE@:
         raise OverflowError("signed integer is greater than maximum")
+    if code == @FAULT_SQRT_DOMAIN@:
+        raise ValueError(
+            "expected a nonnegative input, got "
+            + repr(__pcc_gpu_f32_value(__pcc_gpu_word(data, 4)))
+        )
+    if code == @FAULT_MATH_RANGE@:
+        raise OverflowError("math range error")
     raise RuntimeError("pcc gpu: unknown fault code " + str(code))
 
 
@@ -315,6 +370,48 @@ def __pcc_gpu_launch(
         index = index + 1
     free(result)
     return outputs
+
+
+def __pcc_gpu_status(outputs, status_at: int) -> int:
+    if len(outputs) <= status_at:
+        raise RuntimeError("pcc gpu: the launch result has the wrong number of buffers")
+    return __pcc_gpu_word(outputs[status_at], 0)
+
+
+def __pcc_gpu_run(
+    source, entry, kinds, indexes, payloads, readbacks, threads: int, count: int,
+    count_at: int, status_at: int,
+):
+    """Launch, then raise the exception of the first thread that raised.
+
+    When its message names an operand, the launch is repeated with that thread
+    as the last one. The kernel's threads before it did not raise, so it is
+    then the only thread that raises, and the operand it stores is its own.
+    The buffers start from the caller's data again, as each launch copies
+    them.
+    """
+    outputs = __pcc_gpu_launch(
+        source, entry, kinds, indexes, payloads, readbacks, threads, count
+    )
+    word: int = __pcc_gpu_status(outputs, status_at)
+    while (
+        word != @NO_FAULT@
+        and (word & 15) in @OPERAND_FAULTS@
+        and (word >> 4) + 1 < count
+    ):
+        count = (word >> 4) + 1
+        payloads[count_at] = __pcc_gpu_u32_bytes(count)
+        outputs = __pcc_gpu_launch(
+            source, entry, kinds, indexes, payloads, readbacks, threads, count
+        )
+        word = __pcc_gpu_status(outputs, status_at)
+        if word == @NO_FAULT@:
+            raise RuntimeError(
+                "pcc gpu: thread " + str(count - 1)
+                + " did not raise again when the launch was repeated up to it"
+            )
+    __pcc_gpu_check_status(outputs[status_at])
+    return outputs
 '''
 
 
@@ -338,9 +435,13 @@ def _substituted(template: str) -> str:
         "NO_FAULT", "FAULT_ZERO_DIVISION", "FAULT_INT_NAN",
         "FAULT_INT_INFINITY", "FAULT_INT_RANGE", "FAULT_I32_RANGE",
         "FAULT_U32_RANGE", "FAULT_LOAD_INDEX", "FAULT_STORE_INDEX",
-        "FAULT_STORE_NEGATIVE", "FAULT_STORE_I32_RANGE",
+        "FAULT_STORE_NEGATIVE", "FAULT_STORE_I32_RANGE", "FAULT_SQRT_DOMAIN",
+        "FAULT_MATH_RANGE",
     ):
         values[name] = getattr(metal_finalize, name)
+    values["OPERAND_FAULTS"] = "(" + "".join(
+        f"{code}, " for code in sorted(metal_finalize.OPERAND_FAULTS)
+    ).rstrip() + ")"
     for name in sorted(values, key=len, reverse=True):
         template = template.replace("@" + name + "@", str(values[name]))
     if "@" in template:
@@ -350,7 +451,8 @@ def _substituted(template: str) -> str:
 
 # A fault key carries the thread id above four code bits.
 COUNT_LIMIT = kernel_ir.FAULT_SITE_LIMIT
-_NO_FAULT_BYTES = (0xFFFFFFFF).to_bytes(4, "little")
+# The status buffer: the fault key, no fault yet, and a fault's operand.
+_STATUS_BYTES = (0xFFFFFFFF).to_bytes(4, "little") + bytes(4)
 
 
 def launcher_name(kernel: str) -> str:
@@ -386,11 +488,13 @@ def _kernel_launcher_source(kernel: GpuKernelLaunch) -> str:
     readbacks: list[str] = []
     written: list[str] = []
     status_output: int | None = None
+    count_payload: int | None = None
     for binding in kernel.bindings:
         indexes.append(str(binding.index))
         if binding.role == "count":
             if (binding.kind, binding.dtype) != ("scalar", "u32"):
                 raise GpuHostLaunchError(f"{kernel.name}: the thread count must be a u32 scalar")
+            count_payload = len(payloads)
             payloads.append("__pcc_gpu_u32_bytes(__pcc_count)")
             kinds.append(str(abi.BINDING_KIND_BYTES))
             readbacks.append("0")
@@ -398,7 +502,7 @@ def _kernel_launcher_source(kernel: GpuKernelLaunch) -> str:
         if binding.role == "status":
             if (binding.kind, binding.dtype) != ("buffer", "u32") or not binding.written:
                 raise GpuHostLaunchError(f"{kernel.name}: the status must be a written u32 buffer")
-            payloads.append(repr(_NO_FAULT_BYTES))
+            payloads.append(repr(_STATUS_BYTES))
             kinds.append(str(abi.BINDING_KIND_BUFFER))
             readbacks.append("1")
             status_output = len(written)
@@ -489,8 +593,14 @@ def _kernel_launcher_source(kernel: GpuKernelLaunch) -> str:
                 )
                 + ")",
             ]
+    if count_payload is None:
+        raise GpuHostLaunchError(f"{kernel.name}: the launch has no thread count")
+    # A kernel that can raise runs through __pcc_gpu_run, which raises before
+    # any copy-back, so a launch that raises leaves the caller's buffers
+    # unchanged.
+    helper = "__pcc_gpu_launch" if status_output is None else "__pcc_gpu_run"
     lines += [
-        "    __pcc_outputs = __pcc_gpu_launch(",
+        f"    __pcc_outputs = {helper}(",
         f"        {_bytes_literal(kernel.source)},",
         f"        {_bytes_literal(kernel.entry)},",
         f"        [{', '.join(kinds)}],",
@@ -499,14 +609,15 @@ def _kernel_launcher_source(kernel: GpuKernelLaunch) -> str:
         f"        [{', '.join(readbacks)}],",
         f"        {kernel.threads},",
         "        __pcc_count,",
+    ]
+    if status_output is not None:
+        lines += [f"        {count_payload},", f"        {status_output},"]
+    lines += [
         "    )",
         f"    if len(__pcc_outputs) != {len(written)}:",
         "        raise RuntimeError("
         "\"pcc gpu: the launch result has the wrong number of buffers\")",
     ]
-    if status_output is not None:
-        # A launch that raises leaves the caller's buffers unchanged.
-        lines.append(f"    __pcc_gpu_check_status(__pcc_outputs[{status_output}])")
     for position, argument in enumerate(written):
         if not argument:
             continue
@@ -572,6 +683,8 @@ def render_launch_prelude(
         _PRELUDE_IMPORTS,
         "\n",
         F32_BITS_SOURCE,
+        "\n\n",
+        F32_WIDEN_SOURCE,
         _substituted(_LAUNCH_HELPER),
     ]
     parts += [_kernel_launcher_source(kernel) for kernel in kernels]

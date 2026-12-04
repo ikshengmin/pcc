@@ -390,10 +390,11 @@ def test_the_launch_raises_the_recorded_exception_and_leaves_buffers_unchanged()
         node for node in ast.parse(render_launch_prelude([launch])).body
         if isinstance(node, ast.FunctionDef) and node.name == "__pcc_gpu_launch_k"
     ))
-    assert "b'\\xff\\xff\\xff\\xff'" in launcher
+    assert "b'\\xff\\xff\\xff\\xff\\x00\\x00\\x00\\x00'" in launcher
     assert "[1, 0, 0, 1, 0]" in launcher
-    # The status is checked before any caller buffer is written back.
-    assert launcher.index("__pcc_gpu_check_status(__pcc_outputs[1])") < launcher.index(
+    # The status is checked, by __pcc_gpu_run, before any caller buffer is
+    # written back.
+    assert launcher.index("__pcc_gpu_run(") < launcher.index(
         "__pcc_a0[0:len(__pcc_data0)] = __pcc_data0"
     )
 

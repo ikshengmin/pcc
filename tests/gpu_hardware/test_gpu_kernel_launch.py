@@ -17,7 +17,11 @@ operator gates do the same for negation, and/or/not, abs(), min() and max(),
 and for integer results outside their type. The buffer gates run f32, i32 and
 u32 buffers against the kernel executed with ``array.array`` buffers: negative
 indexes, element stores that convert or check the element type, and
-IndexError/OverflowError with CPython's messages.
+IndexError/OverflowError with CPython's messages. The math gates run
+math.sqrt and math.exp against the kernel executed as Python with
+pcc/kernel_ir/binary32.py, bit for bit, and check that a negative square root
+raises ValueError naming the first failing thread's operand and that an
+exponential overflowing binary32 raises OverflowError.
 
 Contract: pcc/gpu.py and docs/design/pcc-local-model-architecture.md, L0/L1.
 MSL semantics: Metal Shading Language specification, kernel functions and
@@ -39,6 +43,7 @@ import sys
 
 import pytest
 
+from pcc.kernel_ir import binary32
 from scripts.verify_nolibpython import linked_libraries
 
 
@@ -353,6 +358,13 @@ def _b32_minmax(name: str, *values):
     return kinds.pop()(result) if kinds else result
 
 
+def _b32_math(name: str, value):
+    """math.sqrt or math.exp of the operand converted to binary32, as the
+    kernel computes them (binary32.py), with CPython's exceptions."""
+    functions = {"sqrt": binary32.sqrt_f32, "exp": binary32.exp_f32}
+    return functions[name](_f32(float(value)))
+
+
 def _b32_int(value):
     result = int(value)
     if not -(1 << 31) <= result < (1 << 31):
@@ -427,6 +439,15 @@ class _Binary32Python(ast.NodeTransformer):
                 ast.Name("_b32_minmax", ast.Load()),
                 [ast.Constant(node.func.id), *node.args], [],
             )
+        if (
+            isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "math"
+        ):
+            return ast.Call(
+                ast.Name("_b32_math", ast.Load()),
+                [ast.Constant(node.func.attr), *node.args], [],
+            )
         return node
 
 
@@ -441,6 +462,7 @@ def _binary32_kernels(source: str) -> tuple[dict, _PythonGpu]:
         "gpu": python_gpu, "_f32": _f32, "_b32_binary": _b32_binary,
         "_b32_float": lambda value: _f32(float(value)), "_b32_int": _b32_int,
         "_b32_unary": _b32_unary, "_b32_abs": _b32_abs, "_b32_minmax": _b32_minmax,
+        "_b32_math": _b32_math,
         "_I32": _I32, "_U32": _U32,
     }
     exec(compile(tree, "<binary32 kernel>", "exec"), namespace)
@@ -1167,6 +1189,305 @@ def test_cli_kernel_buffer_errors_raise_arrays_exceptions(tmp_path, pcc_runtime_
     program.append("main()")
     binary, env = _compile_program(
         tmp_path, "buffer_errors", "\n".join(program) + "\n", pcc_runtime_archive,
+    )
+    _assert_all_collectors(binary, env, "\n".join(lines))
+
+
+MATH_KERNELS = """\
+@gpu.kernel
+def roots(src: gpu.ptr_f32, out: gpu.ptr_f32):
+    j = gpu.thread_id_x()
+    out[j] = math.sqrt(src[j])
+
+
+@gpu.kernel
+def powers(src: gpu.ptr_f32, out: gpu.ptr_f32):
+    j = gpu.thread_id_x()
+    out[j] = math.exp(src[j])
+
+
+@gpu.kernel
+def integers(out: gpu.ptr_f32, m: gpu.u32, k: gpu.i32):
+    j = gpu.thread_id_x()
+    base = int(j) * 3
+    out[base] = math.sqrt(m + j)
+    out[base + 1] = math.exp(k + int(j))
+    out[base + 2] = math.sqrt(j > 3) + math.exp(0.5 * math.sqrt(float(j)))
+"""
+
+# The host program builds each input from (first bits, step, count) segments,
+# so a large sample needs no large literal.
+MATH = """\
+import math
+from pcc import gpu
+
+{kernels}
+
+ROOT_SEGMENTS = {roots!r}
+POWER_SEGMENTS = {powers!r}
+
+
+def strided(segments):
+    total = 0
+    for segment in segments:
+        total = total + segment[2]
+    data = bytearray(total * 4)
+    at = 0
+    for segment in segments:
+        first = segment[0]
+        step = segment[1]
+        k = 0
+        while k < segment[2]:
+            value = (first + k * step) & 4294967295
+            data[at] = value & 255
+            data[at + 1] = (value >> 8) & 255
+            data[at + 2] = (value >> 16) & 255
+            data[at + 3] = (value >> 24) & 255
+            at = at + 4
+            k = k + 1
+    return bytes(data)
+
+
+def main():
+    src = strided(ROOT_SEGMENTS)
+    out = bytearray(len(src))
+    gpu.launch(roots, src, out, count=len(src) // 4)
+    print(out.hex())
+    src = strided(POWER_SEGMENTS)
+    out = bytearray(len(src))
+    gpu.launch(powers, src, out, count=len(src) // 4)
+    print(out.hex())
+    out = bytearray(64 * 3 * 4)
+    gpu.launch(integers, out, 4294967200, -110, count=64)
+    print(out.hex())
+
+main()
+"""
+
+
+def _from_bits(bits: int) -> float:
+    return struct.unpack("<f", struct.pack("<I", bits))[0]
+
+
+def _exp_finite_limit() -> int:
+    """Bits of the largest binary32 x whose exp_f32(x) is finite."""
+    bits = _f32_bits(88.7)
+    while True:
+        try:
+            binary32.exp_f32(_from_bits(bits + 1))
+        except OverflowError:
+            return bits
+        bits += 1
+
+
+def _strided(segments) -> list[float]:
+    return [
+        _from_bits((first + k * step) & 0xFFFFFFFF)
+        for first, step, count in segments for k in range(count)
+    ]
+
+
+def _window(value: float, half: int = 2048) -> tuple[int, int, int]:
+    return (_f32_bits(value) - half, 1, 2 * half)
+
+
+def test_cli_kernel_math_matches_binary32_python(tmp_path, pcc_runtime_archive):
+    # math.sqrt over a stride through every positive binary32, dense windows
+    # at zero, at the subnormal boundary and at the top, and the specials
+    # (-0.0, both infinities' roots, quiet NaNs of either sign). math.exp over
+    # strides through both signs up to the largest operand whose result is
+    # finite, and dense windows where k changes, where results become
+    # subnormal, where they round to zero and where they overflow. Every
+    # output is compared bit for bit with the kernel executed as Python, whose
+    # sqrt is CPython's rounded to binary32 and whose exp is binary32.py's
+    # sequence. integers() converts u32 above 2**24 and i32 operands, takes a
+    # bool and nests the calls.
+    limit = _exp_finite_limit()
+    assert 88.72 < _from_bits(limit) < 88.73
+    root_segments = [
+        (0, 1, 4096), (0x007FF000, 1, 8192), (1, 32633, 65536),
+        (0x7F7FF000, 1, 4096), (0x7F800000, 1, 1), (0x7FC00000, 1, 1),
+        (0x7FC12345, 1, 1), (0xFFC00000, 1, 1), (0x80000000, 1, 1),
+    ]
+    power_segments = [
+        (0, 1, 4096), (0x80000000, 1, 4096),
+        (1, 8535, 131072), (0x80000001, 8557, 131072),
+        (limit - 4095, 1, 4096), _window(0.34657359), _window(-0.34657359),
+        _window(-86.99), _window(-87.336544), _window(-103.27893),
+        _window(-103.97208), _window(-104.0), _window(1.0), _window(-1.0),
+        (0x7F800000, 1, 1), (0xFF800000, 1, 1), (0x7FC00000, 1, 1),
+        (0xFFC00000, 1, 1), (0xFF7FFFFF, 1, 1),
+    ]
+    assert power_segments[3][0] + power_segments[3][1] * 131071 < _f32_bits(-110.0)
+    assert power_segments[2][0] + power_segments[2][1] * 131071 <= limit
+    namespace, python_gpu = _binary32_kernels(MATH_KERNELS)
+    lines = []
+    for name, segments in (("roots", root_segments), ("powers", power_segments)):
+        values = _strided(segments)
+        out = _run_python_launch(
+            namespace, python_gpu, name, [values, [0.0] * len(values)], len(values),
+        )[1]
+        lines.append(struct.pack(f"<{len(out)}f", *out).hex())
+    out = _run_python_launch(
+        namespace, python_gpu, "integers", [[0.0] * 192, 4294967200, -110], 64,
+    )[0]
+    lines.append(struct.pack("<192f", *out).hex())
+    # A u32 operand above 2**24 rounds on conversion; exp(k) runs from zero
+    # through subnormal results.
+    assert out[0] == math.sqrt(_f32(4294967200.0)) == 65536.0 and out[1] == 0.0
+    assert 0.0 < out[22 * 3 + 1] < 2.0 ** -126 < out[23 * 3 + 1]
+    text = MATH.format(kernels=MATH_KERNELS, roots=root_segments, powers=power_segments)
+    binary, env = _compile_program(tmp_path, "math_values", text, pcc_runtime_archive)
+    metal = (tmp_path / "math_values.gpu" / "roots.metal").read_text()
+    assert "pcc_rt::sqrt_f32(" in metal and "pcc_operand" in metal
+    _assert_all_collectors(binary, env, "\n".join(lines))
+
+
+MATH_RAISING_KERNELS = """\
+@gpu.kernel
+def root(src: gpu.ptr_f32, out: gpu.ptr_f32):
+    j = gpu.thread_id_x()
+    out[j] = math.sqrt(src[j])
+
+
+@gpu.kernel
+def power(src: gpu.ptr_f32, out: gpu.ptr_f32):
+    j = gpu.thread_id_x()
+    out[j] = math.exp(src[j])
+
+
+@gpu.kernel
+def int_root(out: gpu.ptr_f32, d: gpu.i32):
+    j = int(gpu.thread_id_x())
+    out[j] = math.sqrt(d - j)
+
+
+@gpu.kernel
+def exp_then_root(src: gpu.ptr_f32, out: gpu.ptr_f32):
+    j = gpu.thread_id_x()
+    out[j] = math.exp(src[j]) + math.sqrt(-src[j])
+
+
+@gpu.kernel
+def root_then_exp(src: gpu.ptr_f32, out: gpu.ptr_f32):
+    j = gpu.thread_id_x()
+    out[j] = math.sqrt(-src[j]) + math.exp(src[j])
+
+
+@gpu.kernel
+def two_roots(src: gpu.ptr_f32, out: gpu.ptr_f32):
+    j = gpu.thread_id_x()
+    out[j] = math.sqrt(src[j]) - math.sqrt(src[j] - 1.0)
+"""
+
+
+def _math_raising_buffers(limit: int) -> dict[str, list[float]]:
+    count = 1024
+    negatives = [float(j) + 0.5 for j in range(5)] + [
+        -(j + 0.1) - 1.0 / (j + 3) for j in range(5, count)
+    ]
+    tiny = [j * 1e-3 for j in range(700)] + [-1.5e-43] + [-float(j) for j in range(701, count)]
+    last = [float(j) for j in range(count - 1)] + [-math.inf]
+    specials = [-0.0, math.nan, -math.nan, math.inf, 1e-45, 1e-40, 0.0, 2.0] * 8
+    hot = [1.0] * 64
+    hot[3], hot[7], hot[9] = math.inf, 88.8, 1e30
+    huge = [-1.0] * 64
+    huge[11] = 1e30
+    edge = [_from_bits(limit)] * 64
+    edge[20] = _from_bits(limit + 1)
+    both = [-float(j) - 1.0 for j in range(64)]
+    both[17], both[40] = 89.5, 90.0
+    mixed = [float(j) + 1.5 for j in range(64)]
+    mixed[12] = -3.0
+    return {
+        "negatives": negatives, "tiny": tiny, "last": last, "specials": specials,
+        "hot": hot, "huge": huge, "edge": edge, "both": both, "mixed": mixed,
+        "out": [7.0] * count,
+    }
+
+
+# (label, kernel, arguments, count); a string argument names a buffer.
+MATH_RAISING_CASES = [
+    # Threads 5 .. 1023 all fail with different operands; thread 5's is named.
+    ("negative", "root", ("negatives", "out"), 1024),
+    # Thread 700's operand is subnormal.
+    ("subnormal", "root", ("tiny", "out"), 1024),
+    # Only the last thread fails, with -inf.
+    ("last", "root", ("last", "out"), 1024),
+    ("specials", "root", ("specials", "out"), 64),
+    # Thread 4: the integer -1 converted to binary32.
+    ("int", "int_root", ("out", 3), 64),
+    # Thread 0: -16777217 converted to binary32 is -16777216.0.
+    ("int-wide", "int_root", ("out", -16777217), 64),
+    # exp(inf) is inf; thread 7's 88.8 overflows.
+    ("overflow", "power", ("hot", "out"), 64),
+    # Above the cutoff at 89 the result is not computed.
+    ("huge", "power", ("huge", "out"), 64),
+    # The largest operand with a finite result, and at thread 20 the next.
+    ("edge", "power", ("edge", "out"), 64),
+    # Thread 17 fails in both calls; the first one evaluated is raised.
+    ("exp-first", "exp_then_root", ("both", "out"), 64),
+    ("root-first", "root_then_exp", ("both", "out"), 64),
+    # Thread 12 fails in both square roots; the first one's operand is named.
+    ("two-roots", "two_roots", ("mixed", "out"), 64),
+]
+
+
+def test_cli_kernel_math_errors_raise_pythons_exceptions(tmp_path, pcc_runtime_archive):
+    # Each case also runs as Python with array.array('f') buffers. A
+    # ValueError names the operand of the lowest failing thread's first
+    # failing call: on the device every failing thread stores its operand, so
+    # the launch is repeated up to that thread. The caller's buffers stay
+    # unchanged.
+    buffers = _math_raising_buffers(_exp_finite_limit())
+    initial = {name: _Array("f", values).tobytes() for name, values in buffers.items()}
+    namespace, python_gpu = _binary32_kernels(MATH_RAISING_KERNELS)
+    lines = []
+    for label, kernel, arguments, count in MATH_RAISING_CASES:
+        arrays = {name: _Array("f", values) for name, values in buffers.items()}
+        outcome = _run_python_launch(
+            namespace, python_gpu, kernel,
+            [arrays[a] if isinstance(a, str) else a for a in arguments], count,
+        )
+        if isinstance(outcome, tuple):
+            lines.append(f"{label} {outcome[0]} {outcome[1]} True")
+        else:
+            lines.append(" ".join(
+                [label] + [arrays[a].tobytes().hex() for a in arguments if isinstance(a, str)]
+            ))
+    tiny = repr(_f32(-1.5e-43))
+    assert lines[:3] == [
+        f"negative ValueError expected a nonnegative input, got {_f32(-5.1 - 1 / 8)!r} True",
+        f"subnormal ValueError expected a nonnegative input, got {tiny} True",
+        "last ValueError expected a nonnegative input, got -inf True",
+    ]
+    assert lines[4:] == [
+        "int ValueError expected a nonnegative input, got -1.0 True",
+        "int-wide ValueError expected a nonnegative input, got -16777216.0 True",
+        "overflow OverflowError math range error True",
+        "huge OverflowError math range error True",
+        "edge OverflowError math range error True",
+        "exp-first OverflowError math range error True",
+        "root-first ValueError expected a nonnegative input, got -89.5 True",
+        "two-roots ValueError expected a nonnegative input, got -3.0 True",
+    ]
+    program = ["import math", "from pcc import gpu", "", MATH_RAISING_KERNELS, "def main():"]
+    program += [f"    {name}_initial = {data!r}" for name, data in initial.items()]
+    for label, kernel, arguments, count in MATH_RAISING_CASES:
+        named = [a for a in arguments if isinstance(a, str)]
+        shown = "".join(f", {a}.hex()" for a in named)
+        unchanged = " and ".join(f"bytes({a}) == {a}_initial" for a in named)
+        program += [f"    {a} = bytearray({a}_initial)" for a in named]
+        program += [
+            "    try:",
+            f"        gpu.launch({kernel}, {', '.join(map(str, arguments))}, count={count})",
+            f"        print({label!r}{shown})",
+            "    except (ValueError, OverflowError) as error:",
+            f"        print({label!r}, type(error).__name__, str(error), {unchanged})",
+        ]
+    program.append("main()")
+    binary, env = _compile_program(
+        tmp_path, "math_errors", "\n".join(program) + "\n", pcc_runtime_archive,
     )
     _assert_all_collectors(binary, env, "\n".join(lines))
 

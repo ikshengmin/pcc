@@ -129,6 +129,13 @@ def prepare_gpu_kernels_for_source(
     if not kernels:
         return source, []
 
+    for kernel in kernels:
+        if _calls_math(kernel) and not _imports_math(module):
+            # The kernel is Python: math.sqrt needs the module's import math.
+            raise GpuKernelError(
+                f"{kernel.name}: the kernel calls math functions but the module "
+                "has no top-level 'import math'"
+            )
     out_dir = Path(artifact_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     artifacts = []
@@ -888,6 +895,48 @@ def _expr_record(
                 "left": record, "right": value,
             }
         return record, dtype, refs
+    if (
+        isinstance(expr, ast.Call)
+        and _is_math_call(expr)
+        and "math" not in symbol_types
+        and "math" not in buffer_types
+    ):
+        assert isinstance(expr.func, ast.Attribute)
+        function = expr.func.attr
+        if function not in _MATH_FUNCTIONS:
+            raise GpuKernelError(
+                f"{function_name}: GPU math.{function}() is not supported; "
+                "math.sqrt() and math.exp() are"
+            )
+        if (
+            len(expr.args) != 1
+            or expr.keywords
+            or isinstance(expr.args[0], ast.Starred)
+        ):
+            raise GpuKernelError(
+                f"{function_name}: GPU math.{function}() takes one positional argument"
+            )
+        value, value_type, refs = _expr_record(
+            expr.args[0],
+            symbol_types=symbol_types,
+            buffer_types=buffer_types,
+            function_name=function_name,
+        )
+        # The operand is converted to binary32, as for /, and the result is
+        # rounded once (binary32.py defines math.exp's sequence). math.sqrt
+        # raises ValueError for a negative operand; math.exp raises
+        # OverflowError when a finite operand's result overflows binary32.
+        return (
+            {
+                "kind": "checked_unary",
+                "op": function,
+                "dtype": ScalarType.F32.value,
+                "value": _convert(value, value_type, ScalarType.F32),
+                "site": 0,
+            },
+            ScalarType.F32,
+            refs,
+        )
     if isinstance(expr, ast.Subscript):
         if not isinstance(expr.value, ast.Name):
             raise GpuKernelError(
@@ -1476,6 +1525,34 @@ def _is_gpu_import(node: ast.stmt) -> bool:
         if node.module == "pcc.gpu":
             return True
     return False
+
+
+# The math functions a kernel may call, as math.<name>(x).
+_MATH_FUNCTIONS = frozenset({"sqrt", "exp"})
+
+
+def _is_math_call(call: ast.Call) -> bool:
+    return (
+        isinstance(call.func, ast.Attribute)
+        and isinstance(call.func.value, ast.Name)
+        and call.func.value.id == "math"
+    )
+
+
+def _imports_math(module: ast.Module) -> bool:
+    """Whether the module binds the name ``math`` to the math module with a
+    top-level ``import math``."""
+    return any(
+        isinstance(node, ast.Import)
+        and any(alias.name == "math" and alias.asname in (None, "math") for alias in node.names)
+        for node in module.body
+    )
+
+
+def _calls_math(fn: ast.FunctionDef) -> bool:
+    return any(
+        isinstance(node, ast.Call) and _is_math_call(node) for node in ast.walk(fn)
+    )
 
 
 def _is_gpu_attr(expr: ast.AST, attr: str) -> bool:

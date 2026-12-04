@@ -390,7 +390,14 @@ _CHECKED_BINARY = {
 _CHECKED_CONVERSIONS = frozenset({("f32", "i32"), ("u32", "i32")})
 # Exact unary operations on binary32 values, and the i32 ones that can raise.
 _UNARY = {"neg": frozenset({"f32"}), "abs": frozenset({"f32"})}
-_CHECKED_UNARY = {"neg": frozenset({"i32"}), "abs": frozenset({"i32"})}
+# neg and abs of an i32 overflow at -2**31; math.sqrt raises for a negative
+# operand and math.exp for a finite operand whose result overflows.
+_CHECKED_UNARY = {
+    "neg": frozenset({"i32"}),
+    "abs": frozenset({"i32"}),
+    "sqrt": frozenset({"f32"}),
+    "exp": frozenset({"f32"}),
+}
 _LOGICAL_OPS = frozenset({"and", "or"})
 _MINMAX_DTYPES = frozenset({"f32", "i32", "u32"})
 # Storing an integer into an integer buffer of the other type.

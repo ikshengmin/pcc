@@ -221,8 +221,43 @@ stores `(gid << 4) | code` into a hidden status word with an atomic minimum,
 so the lowest faulting thread wins. The host reads the status word before any
 copy-back. It raises `ZeroDivisionError`, `ValueError` or `OverflowError`
 with CPython's message, and the caller's buffers stay unchanged. The count is
-limited to 2**28 so that the key fits. Not covered yet: there is no square
-root or exponential (E1d).
+limited to 2**28 so that the key fits.
+
+A module that imports `math` may call `math.sqrt(x)` and `math.exp(x)` in a
+kernel (E1d). The operand is converted to binary32, as for `/`; an integer
+operand is therefore named as its binary32 value (`-16777217` as
+`-16777216.0`, where CPython converts it to binary64). Under safe math
+Metal's `sqrt` is not correctly rounded on Apple7 (698,118,622 of the
+positive binary32 roots differ), and `precise::sqrt` reads a subnormal
+operand as zero (its 8,388,607 wrong roots are exactly the subnormal
+operands). `pcc_rt::sqrt_f32` therefore scales a subnormal operand by 2**64
+through its bits, takes `precise::sqrt` and corrects the root by whole steps
+with an exact integer test; a device sweep checks the result for every
+positive binary32. A negative operand raises `ValueError("expected a
+nonnegative input, got <x>")`. The exponential is the sequence of
+`pcc/kernel_ir/binary32.py`: a two-part reduction by ln 2, a degree-7
+polynomial, `1 + r` added with its rounding error kept, and a final scaling
+that rounds a subnormal result in integers. The device computes the same
+sequence bit for bit on every operand of the math gate. Enumerated in Python
+over all 2,239,849,421 binary32 operands with a finite, nonzero result, its
+error against `math.exp` is at most 0.7943 binary32 steps for a normal
+result and 0.8019 for a subnormal one, and 3,071,043 (0.137%) of the results
+differ from `math.exp` rounded to binary32. The unit tests pin both maxima. A finite operand whose result
+overflows binary32 (above 88.72283) raises `OverflowError("math range
+error")`, as `math.exp` does when binary64 overflows.
+
+The square root's message names its operand. Each failing thread also stores
+its fault's operand in a second status word, so the word holds an arbitrary
+failing thread's operand. When the lowest failing thread's fault names an
+operand, the host launches again with that thread as the last one; the
+threads before it did not fail, so it fails alone and the word is its own.
+
+The device flushes subnormal results of binary32 arithmetic to zero and reads
+subnormal operands as zero, under safe math as well (measured for `*` and `+`
+on Apple7). The square root and exponential avoid it. `+`, `-`, `*` and `/`
+do not yet, so a subnormal intermediate differs from Python's; the choice
+between that and software subnormals is open in
+[#22](https://github.com/ikshengmin/pcc/issues/22).
 
 A buffer parameter is `gpu.ptr_f32`, `gpu.ptr_i32` or `gpu.ptr_u32` and
 behaves as `array.array` with type code `'f'`, `'i'` or `'I'`. The launcher
@@ -412,7 +447,7 @@ higher.
 |---|---|---|
 | M0 | Owned Metal device runtime, synchronous launch | `tests/gpu_hardware/test_metal_device_runtime.py` under `PCC_GPU_HARDWARE_STRICT=1`: real launches equal a CPU oracle, including the Kernel IR copy source. Host-pcc0, local Apple silicon. Done 2026-11-12. |
 | M1 | Launch packet and runner; Kernel IR kernels through the owned device | `tests/gpu_hardware/test_metal_device_packet.py` under `PCC_GPU_HARDWARE_STRICT=1`: the copy kernel, the imported scalar GEMM and two simdgroup GEMM shapes run from their validated launch plans with `device_owner=pcc-metal-device` and equal the CPU reference. Host-pcc0. Done 2026-11-12 for those kernels; the other Kernel IR shapes are not yet run on this path. |
-| M1a | Public `@gpu.kernel` / `gpu.launch` through the owned device | `tests/gpu_hardware/test_gpu_kernel_launch.py`: five executed gates, CPU/binary32 references and observed GC0–4 identities; embedded-source binaries run without inspection sidecars. Host-pcc0/self, local Darwin arm64, 2026-11-12. No external host compiler with a verified prebuilt runtime. Not pcc1 or asynchronous lifetime evidence. 2026-12-04 (host-pcc0, local Apple silicon): the loop gate executes in the same file and equals the kernel run as Python; mutants that re-evaluate the stop bound, ignore a negative step's direction or drop `continue` each fail. 2026-12-05 (host-pcc0, local Apple silicon): the arithmetic and raising gates equal the kernels executed as Python with binary32 rounding. Each of 22 mutants fails one of them: fast math, contraction, no count guard, floor or modulo without its adjustment, each of the six exact comparisons made naive, a dropped mirror, a 32-bit widening, floor in place of truncation, the highest site or thread kept, a dropped division, NaN or u32 range check, a zeroed status word, and a status read that is missing or comes after the copy-back. The operator and overflow gates (E1b) equal the kernels executed as Python with typed, checked integers. Each of 15 mutants fails one of them: Metal's min in place of Python's, max keeping the wrong operand, swapped min/max operands, each i32, u32 and u32 multiply range check dropped, wrapping `//`, negation or abs(), an eager `and`, a dropped `not`, negation as subtraction from zero, abs() as a select, swapped overflow messages, and an unchecked `+`. |
+| M1a | Public `@gpu.kernel` / `gpu.launch` through the owned device | `tests/gpu_hardware/test_gpu_kernel_launch.py`: five executed gates, CPU/binary32 references and observed GC0–4 identities; embedded-source binaries run without inspection sidecars. Host-pcc0/self, local Darwin arm64, 2026-11-12. No external host compiler with a verified prebuilt runtime. Not pcc1 or asynchronous lifetime evidence. 2026-12-04 (host-pcc0, local Apple silicon): the loop gate executes in the same file and equals the kernel run as Python; mutants that re-evaluate the stop bound, ignore a negative step's direction or drop `continue` each fail. 2026-12-05 (host-pcc0, local Apple silicon): the arithmetic and raising gates equal the kernels executed as Python with binary32 rounding. Each of 22 mutants fails one of them: fast math, contraction, no count guard, floor or modulo without its adjustment, each of the six exact comparisons made naive, a dropped mirror, a 32-bit widening, floor in place of truncation, the highest site or thread kept, a dropped division, NaN or u32 range check, a zeroed status word, and a status read that is missing or comes after the copy-back. The operator and overflow gates (E1b) equal the kernels executed as Python with typed, checked integers. Each of 15 mutants fails one of them: Metal's min in place of Python's, max keeping the wrong operand, swapped min/max operands, each i32, u32 and u32 multiply range check dropped, wrapping `//`, negation or abs(), an eager `and`, a dropped `not`, negation as subtraction from zero, abs() as a select, swapped overflow messages, and an unchecked `+`. The buffer gates (E1c) equal the kernels executed with `array.array` buffers; each of 12 mutants fails one of them. The math gates (E1d) equal the kernels executed as Python with `pcc/kernel_ir/binary32.py`, bit for bit, over 81,925 square roots and 311,301 exponentials; the raising gate names CPython's exceptions and the first failing thread's operand, and leaves the buffers unchanged; a device sweep finds the root of `pcc_rt::sqrt_f32` correctly rounded for every positive binary32. Each of 20 mutants fails one of them: a subnormal root without its scaling, Metal's `sqrt` uncorrected, the correction removed, reversed, cut to one step or without its quarter step below a power of two, NaN for a negative operand, the operand dropped or taken from the last site, the exponential without its rounding-error term, with a subnormal result by multiplication, without the overflow check, with infinity above the cutoff, without the low clamp or with k truncated, and on the host no relaunch, a relaunch with the same count, the operand read from the key word, a subnormal operand read as zero, and a range error raised as `ValueError`. Three changes are equivalent on Apple7: `precise::sqrt` uncorrected (it is wrong only on subnormal operands, which are scaled first), Metal's `sqrt` corrected, and the exponential's operand left to Metal's implicit conversion. |
 | M2 | pcc1-native and five-GC handle lifetime on the owned device | The workload from a pcc1-built program plus resource-handle lifetime checks under observed GC0–4; merely selecting a collector or running synchronous copies is insufficient. |
 | M3 | Harness local route to an external engine (S1) | One prompt and one tool call through the pcc1-built Harness against a running local server; stopped engine gives `model-unavailable`; no cloud request is made. |
 | M4 | Asynchronous fence, no-copy weights, foreign kernel assets (S4) | A fence-ordered release test; one foreign kernel equal to its CPU oracle. Prototype 2026-11-18 (`515280210`, host-pcc0): shared-event fences execute in `tests/gpu_hardware/test_metal_device_runtime.py`, including GPU-side ordering across two queues and an in-band host timeout. 2026-12-04 (host-pcc0, local Apple silicon): a fence-ordered release test executes there — with the GPU held by a host-signaled event, a retire record releases nothing and its bounded drain times out; after the signal it releases a no-copy buffer and unmaps its pages, and the readback equals the CPU oracle; a mutant that ignores the fence fails. The cross-queue ordering gate also runs on two queues of one context; a mutant that commits to the default queue times out. A threaded pcc program with the runtime's blocking hooks completes `gc.collect()` while another thread waits on an unsignaled event (`tests/gpu_hardware/test_gpu_kernel_launch.py`); without the hooks the collection waits until the device wait times out, and a mutant missing the enter hook fails. File-backed weights execute in the same file: a file region is mapped read-only and covered by two overlapping no-copy chunks, a tensor that straddles the chunk stride and one in the second chunk bind at their offsets in their chunks, values written to the file after the mapping reach the device, and the chunks and the mapping are released only after the fence; the readback equals the CPU oracle, and mutants that copy at map time, copy the chunks or ignore the overlap fail. A foreign kernel executes in the same file: Strata's RMSNorm, vendored unchanged and hash-checked, is compiled with safe math, refused unspecialized in band and specialized with and without its weight constant; its inputs come from a file through a no-copy buffer. The eight simdgroup partials of `hy4_flash_rms_part` equal the CPU oracle bit for bit, and every output of both specializations equals the oracle computed with one scale per row, which on this device is the correctly rounded reciprocal square root on every row (the gate allows a neighbouring binary32 value). A separate gate shows safe math reaching the compiler: its divisions are correctly rounded, while the default rounds 79 of 255 differently. Mutants that ignore the constants, drop the unspecialized refusal (the process aborts), ignore the math mode, or replace the oracle's butterfly with a sequential sum each fail. Both exit-evidence items have executed (host-pcc0, local Apple silicon, 2026-12-04); residency control and the tensor layout of a real weight format are M5 work ([#21](https://github.com/ikshengmin/pcc/issues/21)). |
@@ -448,7 +483,10 @@ fail it. Work is tracked in
    exponential. `math.sqrt` is added directly only if a device sweep shows that
    safe math rounds it correctly. `math.exp` is a pcc-owned sequence of
    correctly rounded operations, so the oracle can follow it exactly; its
-   error against `math.exp` is measured and recorded.
+   error against `math.exp` is measured and recorded. The sweep showed that
+   Metal's `sqrt` is not correctly rounded, so `math.sqrt` is a corrected pcc
+   helper; both functions and the measured error are described in the M1a
+   section.
 2. **E2: device-resident tensors.** A host buffer object outlives a launch. It
    is allocated on the device or mapped from a file through the M4 no-copy
    chunks. Launches bind it without copying, and reading it back is an
@@ -499,3 +537,10 @@ quantized weights and performance targets.
   device runtime does not exercise.
 - No pcc1 built from current source was available when M0 was executed, so
   M0 has no pcc1 evidence of any kind.
+- Open, for the maintainer (E1d, 2026-12-05): on Apple7 the device's binary32
+  arithmetic flushes subnormal results to zero and reads subnormal operands
+  as zero, under safe math as well. Kernel `+`, `-`, `*` and `/` therefore
+  differ from the binary32 oracle whenever a value is subnormal. Either the
+  kernels' arithmetic is defined as flush-to-zero and the oracle flushes too,
+  or subnormals are handled in software at the cost of a check per operation
+  ([#22](https://github.com/ikshengmin/pcc/issues/22)).

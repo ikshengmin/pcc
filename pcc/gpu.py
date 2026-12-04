@@ -34,6 +34,14 @@ a fixed type. An operation for which Python raises (a division by zero,
 ``int()`` of NaN) raises the same exception from ``gpu.launch``, and an
 integer result outside its type raises ``OverflowError``. The exception of the
 lowest failing thread is raised, and the caller's buffers are left unchanged.
+
+A module that imports ``math`` may call ``math.sqrt(x)`` and ``math.exp(x)``
+in a kernel. The operand is converted to binary32. The square root is
+correctly rounded and raises ``ValueError`` naming a negative operand. The
+exponential is a fixed sequence of binary32 operations
+(``pcc/kernel_ir/binary32.py``), at most 0.7943 binary32 steps from
+``math.exp`` for a normal result and 0.8019 for a subnormal one; it raises
+``OverflowError`` when a finite operand's result overflows binary32.
 """
 
 

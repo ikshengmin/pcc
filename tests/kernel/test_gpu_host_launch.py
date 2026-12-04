@@ -173,8 +173,13 @@ def test_prelude_is_python_with_runtime_offsets_and_one_launcher_per_kernel():
     assert "__pcc_gpu_u32_bytes(__pcc_count)" in add
     # Each buffer's element count comes from the argument itself.
     assert "__pcc_gpu_u32_bytes(len(__pcc_a2) // 4)" in add
-    # Indexing can raise IndexError, so the status word is checked.
-    assert "__pcc_gpu_check_status(__pcc_outputs[1])" in add
+    # Indexing can raise IndexError, so the launch goes through the helper
+    # that checks the status word: the count is payload 4, and the status is
+    # read-back 1. Its payload is the no-fault key and an empty operand word.
+    assert "__pcc_gpu_run(" in add and "__pcc_gpu_launch(" not in add
+    assert "__pcc_count, 4, 1)" in add
+    assert repr(b"\xff\xff\xff\xff\x00\x00\x00\x00") in add
+    assert "__pcc_gpu_check_status(outputs[status_at])" in prelude
     assert "__pcc_gpu_f32_bytes(__pcc_a4)" in ast.unparse(
         functions["__pcc_gpu_launch_saxpy"]
     )

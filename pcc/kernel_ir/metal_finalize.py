@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from pcc.kernel_ir import binary32
 from pcc.kernel_ir.ir import KernelModule, MemoryScope
 from pcc.kernel_ir.scalar_semantics import KernelScalarError, coerce_pod_scalar
 from pcc.kernel_ir.tirx_adapter import (
@@ -273,6 +274,9 @@ _CHECKED_BINARY_HELPERS = frozenset({
         for dtype in ("i32", "u32")
     ),
 })
+_CHECKED_UNARY_HELPERS = frozenset({
+    ("neg", "i32"), ("abs", "i32"), ("sqrt", "f32"), ("exp", "f32"),
+})
 _COMPARE_SYMBOLS = {"lt": "<", "le": "<=", "gt": ">", "ge": ">=", "eq": "==", "ne": "!="}
 # compare_exact helpers take the binary32 value first.
 _MIRRORED_COMPARE = {"lt": "gt", "le": "ge", "gt": "lt", "ge": "le", "eq": "eq", "ne": "ne"}
@@ -289,7 +293,16 @@ FAULT_LOAD_INDEX = 7
 FAULT_STORE_INDEX = 8
 FAULT_STORE_NEGATIVE = 9
 FAULT_STORE_I32_RANGE = 10
+FAULT_SQRT_DOMAIN = 11
+FAULT_MATH_RANGE = 12
 NO_FAULT = 0xFFFFFFFF
+# Faults whose message names the operand: the faulting thread also stores the
+# operand's binary32 bits in the status buffer's second word.
+OPERAND_FAULTS = frozenset({FAULT_SQRT_DOMAIN})
+
+_EXP_C7, _EXP_C6, _EXP_C5, _EXP_C4, _EXP_C3 = (
+    _f32_literal(value) for value in binary32.EXP_COEFFICIENTS
+)
 
 # Helpers for the Python meaning of @gpu.kernel arithmetic. An operation that
 # can raise records min(fault, site << 4 | code) in the thread's fault word and
@@ -299,6 +312,10 @@ NO_FAULT = 0xFFFFFFFF
 PYTHON_RUNTIME_MSL = f"""#pragma METAL fp contract(off)
 namespace pcc_rt {{
 inline void fault_at(thread uint& fault, uint key) {{ fault = min(fault, key); }}
+// A fault whose message names its operand; the lowest site's operand is kept.
+inline void fault_with(thread uint& fault, thread uint& operand, uint key, uint bits) {{
+    if (key < fault) {{ fault = key; operand = bits; }}
+}}
 // An exact integer result in the operands' type, else OverflowError.
 inline int fit_i32(long r, uint site, thread uint& fault) {{
     if (r < -2147483648L || r > 2147483647L) {{ fault_at(fault, site | {FAULT_I32_RANGE}u); return 0; }}
@@ -389,23 +406,130 @@ inline bool cmp_gt(float f, long i) {{ float g = (float)i; return g != f ? f > g
 inline bool cmp_ge(float f, long i) {{ float g = (float)i; return g != f ? f > g : (long)f >= i; }}
 inline bool cmp_eq(float f, long i) {{ float g = (float)i; return g != f ? false : (long)f == i; }}
 inline bool cmp_ne(float f, long i) {{ float g = (float)i; return g != f ? true : (long)f != i; }}
+// Which side of sqrt(x), correctly rounded, the positive normal binary32 r
+// lies on, for a positive normal x, decided exactly in integers: -1 below, 1
+// above, 0 when r is that root. With r = m * 2**e (24-bit m) and x = X * 2**f,
+// the midpoints next to r, squared, must bound x strictly (no midpoint is a
+// root). Below a power of two the lower neighbour is half as far, so its
+// midpoint is a quarter step away.
+inline int sqrt_side(uint xb, uint rb) {{
+    ulong m = ulong((rb & 0x7FFFFFu) | 0x800000u);
+    int d = (int(xb >> 23) - 150) - 2 * (int(rb >> 23) - 150) + 2;
+    if (d < 0 || d > 60) {{ return 0; }}
+    ulong scaled = ulong((xb & 0x7FFFFFu) | 0x800000u) << d;
+    if (scaled >= (2ul * m + 1ul) * (2ul * m + 1ul)) {{ return -1; }}
+    if (m == 0x800000ul) {{
+        return (scaled << 2) > (4ul * m - 1ul) * (4ul * m - 1ul) ? 0 : 1;
+    }}
+    return scaled > (2ul * m - 1ul) * (2ul * m - 1ul) ? 0 : 1;
+}}
+// The correctly rounded root of the positive normal x (bits xb), from an
+// estimate rb within four steps of it.
+inline uint sqrt_corrected(uint xb, uint rb) {{
+    for (int step = 0; step < 4; ++step) {{
+        int side = sqrt_side(xb, rb);
+        if (side == 0) {{ break; }}
+        rb = side < 0 ? rb + 1u : rb - 1u;
+    }}
+    return rb;
+}}
+// math.sqrt, correctly rounded. Metal's sqrt is not, so precise::sqrt gives
+// an estimate that sqrt_corrected corrects. The device's arithmetic reads a
+// subnormal as zero, so a subnormal x is first scaled by 2**64 in its bits and
+// the root then by 2**-32. A negative x raises ValueError naming x.
+inline float sqrt_f32(float x, uint site, thread uint& fault, thread uint& operand) {{
+    uint b = as_type<uint>(x);
+    if ((b & 0x7FFFFFFFu) > 0x7F800000u) {{ return as_type<float>(b | 0x400000u); }}
+    if ((b & 0x7FFFFFFFu) == 0u || b == 0x7F800000u) {{ return x; }}
+    if ((b >> 31) != 0u) {{
+        fault_with(fault, operand, site | {FAULT_SQRT_DOMAIN}u, b);
+        return 0.0f;
+    }}
+    uint unscale = 0u;
+    if (b < 0x800000u) {{
+        uint shift = clz(b) - 8u;
+        b = ((65u - shift) << 23) | ((b << shift) & 0x7FFFFFu);
+        unscale = 32u << 23;
+    }}
+    uint r = sqrt_corrected(b, as_type<uint>(precise::sqrt(as_type<float>(b))));
+    return as_type<float>(r - unscale);
+}}
+// math.exp: the fixed sequence of pcc/kernel_ir/binary32.py, each operation
+// rounded once. A subnormal result is rounded in integers, as the device's
+// arithmetic flushes subnormal results to zero. A finite x whose result
+// overflows raises OverflowError.
+inline float exp_f32(float x, uint site, thread uint& fault) {{
+    if (isnan(x)) {{ return as_type<float>(as_type<uint>(x) | 0x400000u); }}
+    if (x < {_f32_literal(binary32.EXP_LOW)}) {{ return 0.0f; }}
+    if (x > {_f32_literal(binary32.EXP_HIGH)}) {{
+        if (isinf(x)) {{ return x; }}
+        fault_at(fault, site | {FAULT_MATH_RANGE}u);
+        return 0.0f;
+    }}
+    float kf = floor(x * {_f32_literal(binary32.LOG2E)} + 0.5f);
+    int k = int(kf);
+    float rh = x - kf * {_f32_literal(binary32.LN2_HI)};
+    float rl = -(kf * {_f32_literal(binary32.LN2_LO)});
+    float r = rh + rl;
+    float r2 = r * r;
+    float q = {_EXP_C7};
+    q = q * r + {_EXP_C6};
+    q = q * r + {_EXP_C5};
+    q = q * r + {_EXP_C4};
+    q = q * r + {_EXP_C3};
+    q = q * r + 0.5f;
+    float s = 1.0f + rh;
+    float err = (1.0f - s) + rh;
+    float e = s + (err + (rl + q * r2));
+    float y;
+    if (k > 127) {{
+        y = (e * 0x1p127f) * 2.0f;
+    }} else if (k > -126) {{
+        y = e * as_type<float>(uint(k + 127) << 23);
+    }} else {{
+        // e is in [0.5, 2) and k in [-150, -126]: e * 2**k is m >> sh steps
+        // of 2**-149, which are a binary32 value's bits, rounded to even.
+        uint bits = as_type<uint>(e);
+        uint m = (bits & 0x7FFFFFu) | 0x800000u;
+        uint sh = uint(1 - int(bits >> 23) - k);
+        uint q32 = m >> sh;
+        if (sh > 0u) {{
+            uint rest = m & ((1u << sh) - 1u);
+            uint mid = 1u << (sh - 1u);
+            if (rest > mid || (rest == mid && (q32 & 1u) != 0u)) {{ q32 += 1u; }}
+        }}
+        y = as_type<float>(q32);
+    }}
+    if (isinf(y)) {{ fault_at(fault, site | {FAULT_MATH_RANGE}u); return 0.0f; }}
+    return y;
+}}
 inline void report(device uint* status, uint gid, uint fault) {{
     atomic_fetch_min_explicit(
         reinterpret_cast<device atomic_uint*>(status), (gid << 4) | (fault & 15u),
         memory_order_relaxed);
 }}
+// The operand is exact only when the reporting thread is the launch's only
+// faulting thread; the host launches again up to that thread to make it so.
+inline void report(device uint* status, uint gid, uint fault, uint operand) {{
+    report(status, gid, fault);
+    atomic_store_explicit(
+        reinterpret_cast<device atomic_uint*>(status + 1), operand, memory_order_relaxed);
+}}
 }}  // namespace pcc_rt
 """
 
 
-def _indexed_expr_to_metal(expr: Any, fault: str | None = None) -> str:
+def _indexed_expr_to_metal(
+    expr: Any, fault: str | None = None, operand: str | None = None
+) -> str:
     """Metal for one expression record; ``fault`` names the thread's fault
-    word, which an operation that can raise needs."""
+    word, which an operation that can raise needs, and ``operand`` the word
+    that keeps the operand of a fault in ``OPERAND_FAULTS``."""
     if not isinstance(expr, dict):
         raise MetalFinalizeError(f"indexed expression must be a record, got {expr!r}")
 
     def sub(child: Any) -> str:
-        return _indexed_expr_to_metal(child, fault)
+        return _indexed_expr_to_metal(child, fault, operand)
 
     def needs_fault() -> str:
         if fault is None:
@@ -474,10 +598,15 @@ def _indexed_expr_to_metal(expr: Any, fault: str | None = None) -> str:
             raise MetalFinalizeError(f"unsupported checked narrowing record {expr!r}")
         return f"pcc_rt::narrow_{target}({sub(expr.get('value'))}, {site << 4}u, {needs_fault()})"
     if kind == "checked_unary":
-        op, site = expr.get("op"), expr.get("site")
-        if op not in {"neg", "abs"} or expr.get("dtype") != "i32" or not isinstance(site, int):
+        op, dtype, site = expr.get("op"), expr.get("dtype"), expr.get("site")
+        if (op, dtype) not in _CHECKED_UNARY_HELPERS or not isinstance(site, int):
             raise MetalFinalizeError(f"unsupported checked unary record {expr!r}")
-        return f"pcc_rt::{op}_i32({sub(expr.get('value'))}, {site << 4}u, {needs_fault()})"
+        arguments = f"{sub(expr.get('value'))}, {site << 4}u, {needs_fault()}"
+        if op == "sqrt":
+            if operand is None:
+                raise MetalFinalizeError("math.sqrt needs the fault scope's operand word")
+            arguments += f", {operand}"
+        return f"pcc_rt::{op}_{dtype}({arguments})"
     if kind == "unary":
         op = expr.get("op")
         if expr.get("dtype") != "f32" or op not in {"neg", "abs"}:
@@ -515,6 +644,23 @@ def _indexed_expr_to_metal(expr: Any, fault: str | None = None) -> str:
             return f"pcc_rt::cmp_{_MIRRORED_COMPARE[op]}({sub(right)}, {sub(left)})"
         return f"pcc_rt::cmp_{op}({sub(left)}, {sub(right)})"
     raise MetalFinalizeError(f"unsupported indexed expression kind {kind!r}")
+
+
+def _has_operand_fault(expr: Any) -> bool:
+    if not isinstance(expr, dict):
+        return False
+    if expr.get("kind") == "checked_unary" and expr.get("op") == "sqrt":
+        return True
+    return any(_has_operand_fault(value) for value in expr.values() if isinstance(value, dict))
+
+
+def _kernel_has_operand_faults(func: dict[str, Any]) -> bool:
+    """Whether an operation of the kernel raises an error naming its operand."""
+    return any(
+        _has_operand_fault(value)
+        for op in func.get("ops", [])
+        for value in (op.get("attrs") or {}).values()
+    )
 
 
 def _expr_can_raise(expr: Any) -> bool:
@@ -2473,15 +2619,19 @@ def emit_metal_source(module: KernelModule | PlainTirModule) -> str:
         # once a fault_scope has opened them.
         fault: str | None = None
         status: str | None = None
+        # The word keeping a fault's operand, when an operation's message
+        # names it.
+        operand: str | None = None
 
         def fault_check(indent: str) -> str:
+            reported = f"{fault}, {operand}" if operand is not None else str(fault)
             return (
                 f"{indent}if ({fault} != 0xFFFFFFFFu) {{ "
-                f"pcc_rt::report({status}, gid, {fault}); return; }}"
+                f"pcc_rt::report({status}, gid, {reported}); return; }}"
             )
 
         def expr(record: Any) -> str:
-            return _indexed_expr_to_metal(record, fault)
+            return _indexed_expr_to_metal(record, fault, operand)
 
         for op in func.get("ops", []):
             tir_op = op.get("tir_op")
@@ -2580,6 +2730,9 @@ def emit_metal_source(module: KernelModule | PlainTirModule) -> str:
                 status = str(args[0])
                 fault = _fresh_identifier("pcc_fault", taken_names)
                 body.append(f"    uint {fault} = 0xFFFFFFFFu;")
+                if _kernel_has_operand_faults(func):
+                    operand = _fresh_identifier("pcc_operand", taken_names)
+                    body.append(f"    uint {operand} = 0u;")
             elif tir_op == "tir.scalar_assign":
                 target = attrs.get("target")
                 dtype = attrs.get("dtype")
