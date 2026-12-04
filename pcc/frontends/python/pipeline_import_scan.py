@@ -102,14 +102,40 @@ def _source_uses_builtin_generic_alias(source: str) -> bool:
     return False
 
 
+def _source_uses_typing_runtime(source: str) -> bool:
+    """Whether ``source`` uses typing's run-time Generic, Protocol or TypeVar.
+
+    pcc resolves typing imports at compile time; the values of these names
+    (a TypeVar object, the Generic base of ``class Box(Generic[T])``) come
+    from the owned ``_typing`` module, which the runtime imports on first
+    use (py_typing_attr); the module must be in the program.
+    """
+    if "typing" not in source:
+        return False
+    for name in ("Generic", "Protocol", "TypeVar"):
+        start = source.find(name)
+        while start >= 0:
+            before = source[start - 1] if start > 0 else " "
+            end = start + len(name)
+            after = source[end] if end < len(source) else " "
+            if (not (before.isalnum() or before == "_")
+                    and not (after.isalnum() or after == "_")):
+                return True
+            start = source.find(name, start + 1)
+    return False
+
+
 def _iter_source_import_specs_with_scope_state(
     source: str, *, top_level_only: bool, scope_state=None,
 ) -> list[str]:
-    """Return module names from simple ``import mod[, other]`` lines, and
-    ``types`` for a module that builds builtin generic aliases."""
+    """Return module names from simple ``import mod[, other]`` lines,
+    ``types`` for a module that builds builtin generic aliases and
+    ``_typing`` for one that uses typing's run-time classes."""
     out: list[str] = []
     if _source_uses_builtin_generic_alias(source):
         out.append("types")
+    if _source_uses_typing_runtime(source):
+        out.append("_typing")
     lines = _source_import_lines_with_scope_state(source, top_level_only, scope_state)
     for raw_line, at_module_scope in lines:
         if top_level_only and not at_module_scope:

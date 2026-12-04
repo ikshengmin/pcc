@@ -1467,6 +1467,13 @@ def _runtime_signatures_part_34():
     # py_class_init_subclass(cls): calls the parent's __init_subclass__ on a
     # class just created; -1 with its exception.
     "py_class_init_subclass": (_I64, [_PYOBJ], False),
+    # py_typing_attr(name) -> NEW: typing's run-time ``name`` (Generic,
+    # Protocol, TypeVar) from the owned _typing module; NULL with the
+    # import's exception when the program lacks it.
+    "py_typing_attr": (_PYOBJ, [_CSTR], False),
+    # py_typing_base(name) -> BORROWED typing.Generic or typing.Protocol for
+    # a class statement's base array; the _typing module keeps it.
+    "py_typing_base": (_PYOBJ, [_CSTR], False),
     }
 
 

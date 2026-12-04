@@ -185,8 +185,11 @@ def test_classinfo_cache_creation_keeps_and_reloads_the_operand(tmp_path, classi
     else:
         assert body.index("@pcc_gc_store_root(") < cache
         assert "@pcc_gc_load_ptr(" in body[cache:predicate]
-        assert "@pcc_gc_unpin(" in body[predicate:]
-        assert re.search(r"@pcc_gc_frame_leave(?:_lifo)?(?:_mapped)?\(", body[predicate:])
+        # One collector: code generation emits no pin or unpin; the rooted
+        # temporary is released after the predicate.
+        assert "@pcc_gc_pin(" not in body and "@pcc_gc_unpin(" not in body
+        assert "@pcc_gc_release_known(" in body[predicate:]
+        assert re.search(r"@pcc_gc_frame_leave(?:_lifo)?(?:_local)?(?:_mapped)?\(", body[predicate:])
     output = tmp_path / "lease.o"
     output.write_bytes(emit_owned_object(text, target))
 

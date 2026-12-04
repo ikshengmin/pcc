@@ -847,6 +847,12 @@ class AttrLoadLoweringMixin:
             marker = self.class_lowering._abc_marker(expr)
             if marker:
                 return self._emit_abc_value(marker, expr)
+        if expr.name in ("Generic", "Protocol", "TypeVar") and hasattr(self, "class_lowering"):
+            # ``typing.Generic`` through ``import typing``: the values live in
+            # the owned _typing module.
+            marker = self.class_lowering._typing_marker(expr)
+            if marker:
+                return self._emit_typing_runtime_value(marker, expr)
         if not isinstance(expr.ty, RawPointerType):
             if live_import_expr_binding(self, expr.obj):
                 value = self._take_slot_call_root(

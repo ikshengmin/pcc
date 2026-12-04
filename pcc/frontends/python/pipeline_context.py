@@ -32,6 +32,7 @@ from pcc.frontends.python.pipeline_closed_world import _closed_world_dyn_module_
 from pcc.frontends.python.pipeline_exports import instance_field_assignment_statements, _class_is_dataclass, _class_is_valueclass, _closed_world_is_node, _export_annotation_or_none, export_default_factory_name as _export_default_factory_name, _export_call_sig, _export_module_defines_str_default_cells, _expand_local_valueclass_export_refs, _export_func_uses_unboxed_typed_int_abi, _export_literal_value_or_none, _export_method_symbol, _export_param_types, _export_return_ty_or_none, _export_return_type, _export_returns_none, _export_static_all_names, _export_static_literal_type, _normalise_export_annotation_text
 from pcc.frontends.python.pipeline_exports import (
     export_dataclass_factory_default,
+    compile_time_typevar_names,
     module_value_binding_names,
     protocol_class_names,
     runtime_base_flags,
@@ -282,6 +283,25 @@ def build_closed_world_context(
                         return True
             return False
 
+        compile_time_typevars = compile_time_typevar_names(ast_body)
+
+        def is_runtime_typevar_call(expr, target_name):
+            """``T = TypeVar(...)`` binds a run-time TypeVar (the owned _typing
+            module's) unless its arguments name a typing form."""
+            if not _closed_world_is_node(expr, _Call) or target_name in compile_time_typevars:
+                return False
+            func = _py_ast_field_value(expr, "func", None)
+            if _closed_world_is_node(func, _Name):
+                return typing_metadata_bindings.get(_py_ast_field_value(func, "ident", "")) == "TypeVar"
+            if _closed_world_is_node(func, _Attr):
+                obj = _py_ast_field_value(func, "obj", None)
+                return (
+                    _closed_world_is_node(obj, _Name)
+                    and _py_ast_field_value(obj, "ident", "") in typing_module_aliases
+                    and _py_ast_field_value(func, "name", "") == "TypeVar"
+                )
+            return False
+
         for stmt in ast_body:
             if _closed_world_is_node(stmt, _FuncDef):
                 top_level_func_names.add(_py_ast_field_value(stmt, "name", ""))
@@ -474,7 +494,10 @@ def build_closed_world_context(
                 annotation_name = _py_ast_field_value(annotation, "name", "")
                 if typing_metadata_bindings.get(
                     annotation_name
-                ) == "TypeAlias" or is_typing_metadata_expr(value):
+                ) == "TypeAlias" or (
+                    is_typing_metadata_expr(value)
+                    and not is_runtime_typevar_call(value, target_name)
+                ):
                     exports[target_name] = {
                         "kind": "typing_metadata",
                         "owning_module": mod_name,

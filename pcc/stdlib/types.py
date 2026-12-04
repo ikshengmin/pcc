@@ -123,6 +123,28 @@ def _type_repr(obj):
     return repr(obj)
 
 
+def _make_parameters(args):
+    """The type variables in ``args`` in order of first appearance: an
+    argument with ``__typing_subst__`` (a TypeVar) or the ``__parameters__``
+    of another alias; a type contributes none (CPython _Py_make_parameters)."""
+    parameters = []
+    for argument in args:
+        if isinstance(argument, type):
+            continue
+        if isinstance(argument, tuple):
+            found = _make_parameters(argument)
+        elif hasattr(argument, "__typing_subst__"):
+            found = (argument,)
+        else:
+            found = getattr(argument, "__parameters__", ())
+            if not isinstance(found, tuple):
+                found = ()
+        for parameter in found:
+            if parameter not in parameters:
+                parameters.append(parameter)
+    return tuple(parameters)
+
+
 class GenericAlias:
     """``list[int]``: a builtin generic type with its arguments."""
 
@@ -131,7 +153,42 @@ class GenericAlias:
             args = (args,)
         self.__origin__ = origin
         self.__args__ = args
-        self.__parameters__ = ()
+        self.__parameters__ = _make_parameters(args)
+
+    def __getitem__(self, items):
+        """``list[T][int]``: substitute the type variables (CPython
+        _Py_subs_parameters)."""
+        parameters = self.__parameters__
+        if not parameters:
+            raise TypeError(repr(self) + " is not a generic class")
+        if not isinstance(items, tuple):
+            items = (items,)
+        for parameter in parameters:
+            prepare = getattr(parameter, "__typing_prepare_subst__", None)
+            if prepare is not None:
+                items = prepare(self, items)
+        if len(items) != len(parameters):
+            many = "many" if len(items) > len(parameters) else "few"
+            raise TypeError("Too " + many + " arguments for " + repr(self) + "; actual "
+                            + str(len(items)) + ", expected " + str(len(parameters)))
+        substitution = {}
+        for index in range(len(parameters)):
+            substitution[parameters[index]] = items[index]
+        arguments = []
+        for argument in self.__args__:
+            if isinstance(argument, type):
+                arguments.append(argument)
+                continue
+            subst = getattr(argument, "__typing_subst__", None)
+            if subst is not None:
+                arguments.append(subst(substitution[argument]))
+                continue
+            inner = getattr(argument, "__parameters__", ())
+            if isinstance(inner, tuple) and inner:
+                arguments.append(argument[tuple(substitution[x] for x in inner)])
+            else:
+                arguments.append(argument)
+        return GenericAlias(self.__origin__, tuple(arguments))
 
     def __repr__(self):
         if not self.__args__:

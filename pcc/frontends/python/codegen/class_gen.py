@@ -2260,6 +2260,8 @@ class ClassLowering:
         # _module_runtime_base_flags.
         self._module_value_names = None
         self._module_import_origins = None
+        # pipeline_exports.typing_compile_time_names of the module body.
+        self._typing_compile_time = None
 
     # ------------------------------------------------------ declaration
 
@@ -2431,6 +2433,10 @@ class ClassLowering:
             base_kind = "generic"
             if _is_ast_node(base, Name) and base.ident in self.classes:
                 base_kind = self._class_subscription_kind(base.ident, seen)
+            elif self._typing_base_marker(base):
+                # typing's Generic and Protocol: the run-time
+                # __class_getitem__ checks the type parameters.
+                base_kind = "generic"
             elif _is_ast_node(base, Name) or _is_ast_node(base, Attr):
                 if self._base_is_owned_module_name(base):
                     # Bare typing/abc/enum markers: Protocol, ABC, Enum.
@@ -2485,6 +2491,125 @@ class ClassLowering:
             return ""
         return "abc." + exported
 
+    def _typing_marker(self, expr) -> str:
+        """"typing.Generic", "typing.Protocol" or "typing.TypeVar" when
+        ``expr`` names that typing value, else "".
+
+        typing is a compile-time-only import: its provider module never
+        runs. These names have run-time values in the owned _typing module
+        (py_typing_attr). A local, a class statement or a module-level value
+        binding of the same name is that binding instead.
+        """
+        from pcc.frontends.python.pipeline_exports import module_value_binding_names
+
+        origins = self._module_import_origins
+        if origins is None:
+            origins = _classgen_module_import_origins(self.parent.ast_module.body)
+            self._module_import_origins = origins
+        names = self._module_value_names
+        if names is None:
+            names = module_value_binding_names(self.parent.ast_module.body)
+            self._module_value_names = names
+        ident = ""
+        exported = ""
+        if _is_ast_node(expr, Name):
+            origin = origins.get(expr.ident)
+            if origin is not None and origin[0] == "typing":
+                ident = expr.ident
+                exported = origin[1]
+        elif _is_ast_node(expr, Attr) and _is_ast_node(expr.obj, Name):
+            origin = origins.get(expr.obj.ident)
+            if origin is not None and origin[0] == "typing" and not origin[1]:
+                ident = expr.obj.ident
+                exported = expr.name
+        if exported not in ("Generic", "Protocol", "TypeVar"):
+            return ""
+        if ident in self.classes or ident in names or ident in self.parent.env:
+            return ""
+        return "typing." + exported
+
+    def _typing_compile_time_names(self) -> tuple:
+        from pcc.frontends.python.pipeline_exports import typing_compile_time_names
+
+        names = self._typing_compile_time
+        if names is None:
+            names = typing_compile_time_names(self.parent.ast_module.body)
+            self._typing_compile_time = names
+        return names
+
+    def _typing_expr_is_compile_time(self, expr) -> bool:
+        """Whether ``expr`` names a typing form without a run-time value (a
+        typing alias such as List[int], or a compile-time-only TypeVar)."""
+        names, typing_modules, _typevars = self._typing_compile_time_names()
+        if _is_ast_node(expr, Name):
+            return expr.ident in names
+        if _is_ast_node(expr, Attr):
+            return (_is_ast_node(expr.obj, Name) and expr.obj.ident in typing_modules
+                    and expr.name not in ("Generic", "Protocol", "TypeVar"))
+        if _is_ast_node(expr, Subscript):
+            return self._typing_expr_is_compile_time(expr.obj) or self._typing_expr_is_compile_time(expr.idx)
+        if _is_ast_node(expr, BinOp):
+            return expr.op == "|" and (self._typing_expr_is_compile_time(expr.lhs)
+                                       or self._typing_expr_is_compile_time(expr.rhs))
+        if _is_ast_node(expr, TupleExpr) or _is_ast_node(expr, ListExpr):
+            for element in expr.elems:
+                if self._typing_expr_is_compile_time(element):
+                    return True
+        return False
+
+    def _typing_base_marker(self, expr) -> str:
+        """The typing class a base expression names: Generic or Protocol."""
+        marker = self._typing_marker(expr)
+        if marker == "typing.Generic" or marker == "typing.Protocol":
+            return marker
+        return ""
+
+    def _subscript_is_typing_alias(self, target) -> bool:
+        """Whether ``target[...]`` makes a typing alias (typing._GenericAlias)
+        rather than a builtin's types.GenericAlias.
+
+        Generic[...].__mro_entries__ returns no base when a later base is a
+        typing alias. A typing class (Generic, Protocol, List...), a class of
+        another module and a class of this module whose first subscription
+        provider in its bases is typing's make one; list[...], tuple[...]
+        and a class that subscripts through a builtin container do not.
+        """
+        if _is_ast_node(target, Name) and target.ident in self.classes:
+            return self._class_subscribes_through_typing(target.ident, set())
+        if self._base_is_owned_module_name(target):
+            return True
+        if (
+            _is_ast_node(target, Name)
+            and not self._base_import_qualified(target)
+            and not self.parent._iterator_builtin_is_shadowed(target.ident)
+            and target.ident in ("list", "tuple", "dict", "set", "frozenset", "type")
+        ):
+            return False
+        return True
+
+    def _class_subscribes_through_typing(self, ident: str, seen: set) -> bool:
+        if ident in seen:
+            return False
+        seen.add(ident)
+        info = self.classes[ident]
+        if info.owning_module is not None and info.owning_module != self.parent.ast_module.name:
+            return True
+        for base in info.bases_ast:
+            if self._typing_base_marker(base):
+                return True
+            if _is_ast_node(base, Name) and base.ident in self.classes:
+                if self._class_subscribes_through_typing(base.ident, seen):
+                    return True
+                continue
+            if (
+                _is_ast_node(base, Name)
+                and not self._base_import_qualified(base)
+                and not self.parent._iterator_builtin_is_shadowed(base.ident)
+                and base.ident in ("list", "tuple", "dict", "set", "frozenset", "type")
+            ):
+                return False
+        return False
+
     def _class_may_be_abc_managed(self, cd: ClassDef, info: ClassInfo) -> bool:
         """Whether the class statement must run the runtime abc hook.
 
@@ -2513,13 +2638,15 @@ class ClassLowering:
 
         object's hook does nothing without keywords and builtin types and
         builtin exceptions inherit it, so a class over only those skips the
-        run-time step. A class base of this or another compiled module and a
-        run-time base can define it.
+        run-time step. A class base of this or another compiled module, a
+        run-time base and typing's Generic and Protocol can define it.
         """
         for index, base in enumerate(info.bases_ast):
             if index < len(info.runtime_bases) and info.runtime_bases[index]:
                 return True
             if _is_ast_node(base, Name) and base.ident in self.classes:
+                return True
+            if self._typing_base_marker(base):
                 return True
         return False
 
@@ -2576,8 +2703,35 @@ class ClassLowering:
 
         bases = []
         changed = False
+        bare_protocol = False
         for base in cd.bases:
+            if self._typing_base_marker(base) == "typing.Protocol":
+                bare_protocol = True
+        for base_index, base in enumerate(cd.bases):
             if _is_ast_node(base, Subscript):
+                marker = self._typing_base_marker(base.obj)
+                if marker and self._typing_expr_is_compile_time(base.idx):
+                    # Its type arguments have no run-time value (a TypeVar
+                    # bound to typing.Callable, say): the marker keeps its
+                    # compile-time handling and contributes no base.
+                    bases.append(base)
+                    continue
+                if marker == "typing.Generic":
+                    # typing._GenericAlias.__mro_entries__: Generic[...]
+                    # adds no base when the bases name Protocol or a later
+                    # base is a typing alias, which brings Generic itself.
+                    changed = True
+                    later_alias = False
+                    for later in cd.bases[base_index + 1:]:
+                        if _is_ast_node(later, Subscript) and self._subscript_is_typing_alias(later.obj):
+                            later_alias = True
+                    if not bare_protocol and not later_alias:
+                        bases.append(base.obj)
+                    continue
+                if marker == "typing.Protocol":
+                    changed = True
+                    bases.append(base.obj)
+                    continue
                 origin_base = self._subscripted_base_origin(cd, base)
                 if origin_base is not None:
                     base = origin_base
@@ -2596,8 +2750,9 @@ class ClassLowering:
                     # dropped as in its bare-name form; any other name is an
                     # owned base without a native class.
                     qualified = module_name + "." + base.name
-                    if qualified == "abc.ABC":
-                        # abc.ABC is a real class the runtime provides.
+                    if qualified in ("abc.ABC", "typing.Generic", "typing.Protocol"):
+                        # Real classes the runtime provides (abc.ABC, and
+                        # typing's from the owned _typing module).
                         bases.append(base)
                         continue
                     if qualified in CLASS_LOWERING_OWNED_BASES:
@@ -2631,7 +2786,48 @@ class ClassLowering:
             bases.append(base)
         if not changed:
             return cd
-        return ClassDef(cd.span, cd.name, tuple(bases), cd.keywords, cd.body, cd.decorators)
+        return ClassDef(cd.span, cd.name, tuple(bases), cd.keywords,
+                        self._class_body_with_orig_bases(cd), cd.decorators)
+
+    def _class_body_with_orig_bases(self, cd: ClassDef) -> tuple:
+        """The class body, recording ``__orig_bases__`` for subscripted bases.
+
+        When a base has ``__mro_entries__`` (a subscripted generic class),
+        CPython's __build_class__ stores the original bases tuple as
+        ``__orig_bases__`` in the class namespace; typing's
+        ``__init_subclass__`` collects the type parameters from it. The
+        assignment evaluates the original base expressions first in the
+        body, after a docstring. A typing form other than Generic, Protocol
+        and TypeVar (List[int], a TypeVar bound to Callable...) has no
+        run-time value, so a class whose bases subscript one records nothing.
+        """
+        subscripted = False
+        for base in cd.bases:
+            if not _is_ast_node(base, Subscript):
+                continue
+            subscripted = True
+            if self._typing_expr_is_compile_time(base.idx):
+                return cd.body
+            if self._typing_base_marker(base.obj):
+                continue
+            if (_is_ast_node(base.obj, Name) and base.obj.ident in self.classes) or (
+                    not self._base_is_owned_module_name(base.obj)):
+                continue
+            return cd.body
+        if not subscripted:
+            return cd.body
+        dyn = DynType(name="dyn")
+        record = Assign(
+            cd.span,
+            (Name(cd.span, dyn, "__orig_bases__"),),
+            TupleExpr(cd.span, dyn, tuple(cd.bases)),
+        )
+        body = list(cd.body)
+        position = 0
+        if body and _is_ast_node(body[0], ExprStmt) and _is_ast_node(body[0].expr, StrLit):
+            position = 1
+        body.insert(position, record)
+        return tuple(body)
 
     def declare_class(self, cd: ClassDef) -> ClassInfo:
         """First-pass: register the class and declare all its methods.
@@ -6151,6 +6347,18 @@ class ClassLowering:
             if self._abc_marker(b) == "abc.ABC":
                 base_values.append(builder.call(
                     runtime["py_abc_class"], [], name=self._fresh(".base.abc"),
+                ))
+                self.parent._emit_post_call_err_check(cd.span)
+                continue
+            typing_base = self._typing_base_marker(b)
+            if typing_base:
+                # typing.Generic or typing.Protocol, borrowed from the owned
+                # _typing module, which keeps it; py_class_new takes its own
+                # reference.
+                base_values.append(builder.call(
+                    runtime["py_typing_base"],
+                    [self.parent._attr_name_ptr(typing_base[len("typing."):])],
+                    name=self._fresh(".base.typing"),
                 ))
                 self.parent._emit_post_call_err_check(cd.span)
                 continue

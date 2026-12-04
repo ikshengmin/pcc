@@ -1693,6 +1693,32 @@ def _type_ctor(union: int):
     return _registered_type_ctor(union)
 
 
+@c_abi_export("py_typing_attr")
+def py_typing_attr(name):
+    """typing's run-time value ``name`` (Generic, Protocol, TypeVar), a new
+    reference. pcc resolves typing imports at compile time; the values live
+    in the owned _typing module, which a program whose source uses them
+    contains. NULL with the import's exception when it is missing."""
+    module = py_compiled_module_import_by_name(cstr("_typing"))
+    if ptr_is_null(module) != 0:
+        return null()
+    value = py_obj_getattr(module, name)
+    py_decref(module)
+    return value
+
+
+@c_abi_export("py_typing_base")
+def py_typing_base(name):
+    """typing.Generic or typing.Protocol for a class statement's base array,
+    BORROWED: the _typing module, which sys.modules keeps, holds it, and
+    py_class_new takes the class's own reference. NULL with the exception
+    when the program lacks _typing."""
+    value = py_typing_attr(name)
+    if ptr_is_null(value) == 0:
+        py_decref(value)
+    return value
+
+
 def _type_ctor_call(ctor, a, b):
     args = py_tuple_new(2)
     if ptr_is_null(args) != 0:
@@ -6411,6 +6437,34 @@ def _builtin_subclass_instance(o, cls, tag: int) -> int:
     return 0
 
 
+def _instance_special_check(checker, obj, name) -> int:
+    """isinstance's ``__instancecheck__`` and issubclass's ``__subclasscheck__``
+    of a classinfo that is an instance: CPython looks the method up on
+    ``type(checker)`` and returns the truth of ``checker.<name>(obj)``.
+    -2 when the class defines no such method, -1 with the exception."""
+    if is_tagged_int(checker) != 0:
+        return -2
+    if _is_instance_tag(load_i32(checker, 8)) == 0:
+        return -2
+    owner = pcc_gc_load_ptr(checker, ptr_add(checker, PYINSTANCEOBJECT_CLS_OFFSET))
+    method = py_class_lookup(owner, name)
+    if ptr_is_null(method) != 0:
+        return -2
+    args = py_tuple_new(1)
+    if ptr_is_null(args) != 0:
+        return -1
+    py_tuple_set_item(args, 0, obj)
+    result = _dispatch_call_method_with_args(method, checker, args, null())
+    py_decref(args)
+    if ptr_is_null(result) != 0:
+        return -1
+    truth: int = py_obj_truthy(result)
+    py_decref(result)
+    if py_err_occurred() != 0:
+        return -1
+    return truth
+
+
 @c_abi_export("py_obj_isinstance")
 def py_obj_isinstance(o, cls) -> int:
     if ptr_is_null(o) != 0:
@@ -6446,6 +6500,9 @@ def py_obj_isinstance(o, cls) -> int:
             return union_matched
         if py_err_occurred() != 0:
             return -1
+        special: int = _instance_special_check(cls, o, cstr("__instancecheck__"))
+        if special != -2:
+            return special
         py_raise_owned(py_exc_new(3, cstr("isinstance() arg 2 must be a type, a tuple of types, or a union")))
         return -1
     # Every Python value, including tagged integers and class objects, is an
@@ -6539,6 +6596,10 @@ def py_obj_issubclass(derived, cls) -> int:
                     return matched
                 index += 1
             return 0
+        if ptr_is_null(derived) == 0:
+            special: int = _instance_special_check(cls, derived, cstr("__subclasscheck__"))
+            if special != -2:
+                return special
     if ptr_is_null(derived) != 0 or is_tagged_int(derived) != 0:
         py_raise_owned(py_exc_new(3, cstr("issubclass() arg 1 must be a class")))
         return -1

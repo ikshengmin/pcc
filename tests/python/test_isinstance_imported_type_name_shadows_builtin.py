@@ -135,7 +135,9 @@ def test_the_guard_reads_import_bindings(tmp_path) -> None:
         / "codegen"
         / "isinstance_lowering.py"
     ).read_text(encoding="utf-8")
-    assert "_name_is_imported_into_module(host, class_arg.ident)" in source
+    # The shared runtime-binding guard covers a bare classinfo name and each
+    # tuple member.
+    assert "_name_is_imported_into_module(host, element.ident)" in source
     helper = source.split("def _name_is_imported_into_module", 1)[1]
     # Both `from x import N` and `import x as N` bind the name.
     assert '("Import", "ImportFrom")' in helper

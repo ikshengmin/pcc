@@ -112,9 +112,10 @@ class MultiFileCompileTests(unittest.TestCase):
             binding_window,
             r"store i64 [^,]+, ptr @\.modvar\.pcc_consumer\.COMBINED",
         )
-        consumer_fini = ir_text.index(
-            "define void @_pcc_py_module_fini_pcc_consumer"
-        )
+        consumer_fini = re.search(
+            r"(?m)^define (?:external )?void @_pcc_py_module_fini_pcc_consumer\(",
+            ir_text,
+        ).start()
         consumer_fini_end = ir_text.index("\n}", consumer_fini)
         self.assertNotIn(
             "@.modvar.pcc_provider.FLAG",
@@ -194,19 +195,19 @@ class MultiFileCompileTests(unittest.TestCase):
             "pcc.frontends.python.pipeline._ensure_runtime",
             return_value="/tmp/fake_runtime.a",
         ):
-            with mock.patch("pcc.frontends.python.pipeline._link_with_clang") as clang_link:
-                with mock.patch(
-                    "pcc.frontends.python.pipeline._link_with_self_backend_ir_texts"
-                ) as self_link:
-                    compile_python_multi(
-                        [src],
-                        exe,
-                        entry_module="entry",
-                        backend="self",
-                    )
+            # The pipeline has no external clang link any more; the self
+            # backend's linker is the only route.
+            with mock.patch(
+                "pcc.frontends.python.pipeline._link_with_self_backend_ir_texts"
+            ) as self_link:
+                compile_python_multi(
+                    [src],
+                    exe,
+                    entry_module="entry",
+                    backend="self",
+                )
 
         self_link.assert_called_once()
-        clang_link.assert_not_called()
 
     def test_multi_compile_direct_indexed_assembly_runs(self):
         from pcc.frontends.python.pipeline import compile_python_multi
@@ -597,14 +598,16 @@ class MultiFileCompileTests(unittest.TestCase):
             pending_slots.append(re.escape(pending_root.group("slot")))
         self.assertRegex(
             ir_text,
-            r"call void \(ptr, ptr\) @pcc_gc_frame_enter"
+            r"call void \(ptr, ptr\) @pcc_gc_frame_enter(?:_lifo)?(?:_local)?(?:_mapped)?"
             r"\(ptr [%@][^,]+, ptr (?:" + "|".join(pending_slots) + r")\)",
         )
+        # The body ends where ``pending + 'x'`` starts: an inline
+        # %str.concat, or the rooted operands of the generic binary call.
         borrowed_rebind = re.search(
             r"%pending\.local\.copy\.retain[^\n]+ = call ptr \(ptr\) "
             r"@pcc_gc_retain\(ptr %stripped\.[^\n]+\)"
-            r"(?P<body>(?:(?!%str\.concat).)*?)"
-            r"%str\.concat",
+            r"(?P<body>(?:(?!%str\.concat|%binary\.object\.).)*?)"
+            r"(?:%str\.concat|%binary\.object\.)",
             ir_text,
             flags=re.S,
         )
@@ -883,7 +886,7 @@ class MultiFileCompileTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, msg=r.stderr)
         self.assertEqual(r.stdout, "42\n")
 
-    def test_native_module_constant_class_constructor_arg_uses_static_export(self):
+    def test_native_module_constant_class_constructor_arg_reads_the_module_attribute(self):
         """A native sibling constant passed to a sibling class constructor
         must not become getattr(module-name-string, constant-name).
         """
@@ -926,10 +929,14 @@ class MultiFileCompileTests(unittest.TestCase):
         with open(out_ll, "r", encoding="utf-8") as fh:
             ir_text = fh.read()
         self.assertNotIn("classgen.arg.KIND", ir_text)
+        # constants.KIND reads the attribute of the module object, which the
+        # module namespace holds; the receiver is never a string constant
+        # such as the module's name.
         self.assertNotRegex(
             ir_text,
-            r"py_obj_getattr\([^\n]*@\.pyattr\.KIND",
+            r"py_obj_getattr\(ptr @\.pystr[^\n]*@\.pyattr\.KIND",
         )
+        self.assertIn("@py_module_attr_get(", ir_text)
 
         exe = os.path.join(td, "module_constant_ctor_arg.out")
         pipeline.compile_python_multi(

@@ -9,7 +9,7 @@ from pcc.frontends.python.codegen import marshal
 from pcc.frontends.python.codegen.errors import L1CodegenError
 from pcc.frontends.python.codegen.import_lowering import _dataclass_field_names, _dataclass_field_value
 from pcc.frontends.python.pipeline_import_policy import native_builtin_import_from_owns
-from pcc.frontends.python.codegen.layer1_support import _import_from_module_or_empty
+from pcc.frontends.python.codegen.layer1_support import _import_from_binds_nothing_at_runtime, _import_from_module_or_empty
 from pcc.frontends.python.py_ast import assignment_storage_annotation
 from pcc.frontends.python.symbol_names import identifier_symbol
 
@@ -190,6 +190,14 @@ class ModuleGlobalLoweringMixin:
                         continue
                     if import_module == "pcc.unsafe":
                         self._register_unsafe_scaffold_imports(s)
+                        continue
+                    if (_import_from_binds_nothing_at_runtime(s)
+                            and not self._all_import_from_names_are_native_builtins(s, import_module)):
+                        # Statement lowering binds nothing for typing, abc,
+                        # __future__ and click (generation_lowering's
+                        # top-level branch); plan no run-time global.
+                        if import_module == "typing":
+                            self._register_typing_compile_time_aliases(s)
                         continue
                     if _predeclare_owned_builtin_import_globals(self, s, None):
                         continue

@@ -5,8 +5,9 @@ result (Language Reference 3.3.3.1, "Resolving MRO entries"; PEP 560). The
 alias that subscribing a typing generic class makes and a builtin's
 types.GenericAlias both answer with their origin alone, so ``class G(B[int])``
 has the bases of ``class G(B)``: G inherits B's methods and fields,
-``G.__bases__ == (B,)`` and ``isinstance(G(...), B)``. typing's own forms
-(``Generic[T]``, ``Protocol[T]``) keep their class-lowering handling.
+``G.__bases__ == (B,)`` and ``isinstance(G(...), B)``. ``Generic[T]`` and
+``Protocol[T]`` contribute typing's run-time Generic and Protocol classes
+(tests/python/test_typing_generic_runtime.py).
 
 pcc used to drop every subscripted base from the native class, so a subclass
 of a user generic class had no inherited attribute at all. A subscripted
@@ -229,7 +230,8 @@ GENERIC_HEADER = "from typing import Generic, TypeVar\n\nT = TypeVar('T')\n\n\nc
 @pytest.mark.parametrize("base", ["Box[int]", "Box[T]", "Box[list[int]]"])
 def test_user_generic_base_joins_the_native_class(base):
     text = _generate(GENERIC_HEADER + "class Sub(" + base + "):\n    pass\n")
-    assert _class_base_count(text, "Box") == 0
+    # Box's base is typing.Generic; Box[...] contributes Box alone.
+    assert _class_base_count(text, "Box") == 1
     assert _class_base_count(text, "Sub") == 1
 
 
@@ -272,13 +274,14 @@ def test_inherited_custom_class_getitem_is_rejected():
         _generate(source)
 
 
-def test_typing_markers_keep_class_lowering():
+def test_typing_generic_and_protocol_are_class_bases():
     text = _generate(
         GENERIC_HEADER
         + "from typing import Protocol\n\n\nclass P(Protocol[T]):\n    def f(self) -> int: ...\n"
     )
-    assert _class_base_count(text, "Box") == 0
-    assert _class_base_count(text, "P") == 0
+    # Generic[T] contributes typing.Generic, Protocol[T] typing.Protocol.
+    assert _class_base_count(text, "Box") == 1
+    assert _class_base_count(text, "P") == 1
 
 
 def test_abstract_class_without_init_checks_object_new():

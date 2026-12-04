@@ -1078,6 +1078,8 @@ class NameLoweringMixin:
             builtin_value = self._native_builtin_value_for_name(expr.ident)
             if builtin_value is not None and builtin_value.startswith("abc."):
                 return self._emit_abc_value(builtin_value, expr)
+            if builtin_value in ("typing.Generic", "typing.Protocol", "typing.TypeVar"):
+                return self._emit_typing_runtime_value(builtin_value, expr)
             if builtin_value == "tempfile.TemporaryDirectory":
                 return self._emit_owned_namespace_runtime_value("py_tempdir_type", (), expr)
             if builtin_value in ("os.fdopen", "os.open", "os.close", "os.mkdir", "os.pwrite", "os.ftruncate"):

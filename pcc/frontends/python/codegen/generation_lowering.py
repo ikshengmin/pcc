@@ -12,7 +12,7 @@ from pcc.ir.compat import ir
 
 from pcc.frontends.python.py_ast import Assign, AugAssign, ClassDef, Delete, Raise, DynType, ExprStmt, For, FuncDef, If, ImportFrom, Module, Name, Stmt, StrLit, Try, While, With
 from pcc.frontends.python.py_ast import Call, ListExpr, TupleExpr
-from pcc.frontends.python.codegen.layer1_support import _import_from_module_or_empty, _import_names_from_stmt, _is_import_from_stmt, _is_import_stmt
+from pcc.frontends.python.codegen.layer1_support import _import_from_binds_nothing_at_runtime, _import_from_module_or_empty, _import_names_from_stmt, _is_import_from_stmt, _is_import_stmt
 from pcc.frontends.python.codegen import marshal
 from pcc.frontends.python import pipeline_memory
 from pcc.frontends.python.codegen.hoist_lowering import hoist_nested_funcdefs
@@ -907,6 +907,16 @@ class GenerationLoweringMixin:
                     pass
                 elif import_module in _UNSAFE_SCAFFOLD_MODULES:
                     self._register_unsafe_scaffold_imports(stmt)
+                elif (_import_from_binds_nothing_at_runtime(stmt)
+                      and not self._all_import_from_names_are_native_builtins(stmt, import_module)):
+                    # typing, abc, __future__ and click: statement lowering
+                    # binds nothing, so no run-time global is planned either.
+                    # A typing line that also names a form without a native
+                    # alias (from typing import Callable, TypeVar) planned a
+                    # CPython global per name that stayed NULL, and TypeVar
+                    # calls went through it.
+                    if import_module == "typing":
+                        self._register_typing_compile_time_aliases(stmt)
                 elif _predeclare_owned_builtin_import_globals(self, stmt, None):
                     pass
                 elif self._register_native_builtin_import_from_aliases(

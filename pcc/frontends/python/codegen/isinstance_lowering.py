@@ -28,7 +28,6 @@ from pcc.frontends.python.codegen.freestanding_abi_constants import (
     PY_TYPE_TUPLE,
     PY_TYPE_USER_CLASS_START,
 )
-from pcc.frontends.python.codegen.hoist_boxing import CELL_READ
 from pcc.frontends.python.codegen.runtime_abi import declare_runtime_global
 
 _I1 = ir.IntType(1)
@@ -323,8 +322,8 @@ def _isinstance_classinfo_as_tuple(class_arg: Expr) -> Expr:
     reached the "second argument must be a bare class name..." error on
     ``isinstance(node, ast.List | ast.Tuple)``.
 
-    Only a ``|`` chain is flattened.  Anything else is returned untouched so
-    an unrecognized classinfo still reaches the existing diagnostics.
+    Only a ``|`` chain is flattened.  Anything else is returned untouched;
+    a classinfo without a compile-time class is checked at run time.
     """
     if not isinstance(class_arg, BinOp) or class_arg.op != "|":
         return class_arg
@@ -546,26 +545,6 @@ def _emit_isinstance_call_body_impl(host, expr: Call, current_operand) -> ir.Val
             return "NoneType", None, False
         return None, None, False
 
-    def is_dynamic_type_call(e: Expr) -> bool:
-        return (
-            isinstance(e, Call)
-            and isinstance(e.func, Name)
-            and e.func.ident == "type"
-            and len(e.args) == 1
-            and not e.kwargs
-        )
-
-    def is_closure_cell_read(e: Expr) -> bool:
-        # Hoisting rewrites a captured Name to this compiler-only operation.
-        # It is still a classinfo value read, not an arbitrary source call.
-        # Normal expression lowering validates the marker's arguments and
-        # preserves owning-local versus free-variable boundness errors.
-        return (
-            isinstance(e, Call)
-            and isinstance(e.func, Name)
-            and e.func.ident == CELL_READ
-        )
-
     def emit_dynamic_classinfo_isinstance(
         obj_val: ir.Value,
         classinfo_expr: Expr,
@@ -745,27 +724,11 @@ def _emit_isinstance_call_body_impl(host, expr: Call, current_operand) -> ir.Val
 
     cls_ident, ir_symbol, declared_classinfo = class_name_from_expr(class_arg)
     if cls_ident is None:
-        if is_dynamic_type_call(class_arg) or is_closure_cell_read(class_arg) or isinstance(class_arg, (Subscript, Attr)):
-            obj_val = current_operand()
-            return emit_dynamic_classinfo_isinstance(obj_val, class_arg)
-        span = getattr(class_arg, "span", None)
-        where = ""
-        if span is not None:
-            where = f" at {span.file}:{span.line}:{span.col}"
-        detail = ""
-        if isinstance(class_arg, Subscript):
-            obj = class_arg.obj
-            idx_expr = class_arg.idx
-            detail = (
-                f" (obj={type(obj).__name__}:{getattr(obj, 'ident', '')}, "
-                f"idx={type(idx_expr).__name__}:"
-                f"{getattr(idx_expr, 'value', '')})"
-            )
-        raise NotImplementedError(
-            "isinstance second argument must be a bare class name, "
-            "a tuple of bare class names, a module.attr chain, type(None), "
-            f"or type(expr); got {type(class_arg).__name__}{detail}{where}"
-        )
+        # Any other classinfo is a run-time value (a call, a subscript, an
+        # attribute, a closure cell): py_obj_isinstance checks it, including
+        # an instance whose class defines __instancecheck__.
+        obj_val = current_operand()
+        return emit_dynamic_classinfo_isinstance(obj_val, class_arg)
     cls_ident = host._resolve_class_alias(cls_ident)
     if ir_symbol is not None:
         obj_val = current_operand()
