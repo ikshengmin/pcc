@@ -31,6 +31,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from pcc.unsafe import abi_constant, load_i8, load_i32, load_i64
+
 from . import macho_spec as spec
 from .indexed_phase_timing import (
     CoarsePhaseTiming,
@@ -62,10 +64,12 @@ from .native_object import (
     PackedNativeSection,
     PackedNativeSymbol,
     is_native_object_bytes,
+    _NATIVE_PAYLOAD_READS,
     _decode_index,
     _packed_relocation_fields_at,
     _packed_relocation_sort_indices,
     _packed_section_target_relocations,
+    _relocation_fields_at,
 )
 from .precise_stackmap import (
     ARCH_AARCH64,
@@ -556,6 +560,101 @@ def _local_symbol_renames(symbol_tables) -> list[dict[str, str]]:
     return renames
 
 
+
+def _packed_relocation_records(
+    data: bytes,
+    base: int,
+    count: int,
+    order: int,
+    sorted_indices: list[int],
+    symbol_names: list[str],
+    section_keys: tuple,
+    offset_bias: int,
+):
+    """One packed section's records in link order, or None to defer.
+
+    Each 44-byte wire record (``native_object._RELOCATION``) is read in
+    place, so a row allocates only its ``Relocation``: no field tuple, no
+    per-row attribute lookups and one shared key per target section. Every
+    tracked allocation advances the young-collection trigger, and each
+    collection stops all link workers. The caller checked the span; a row
+    this loop does not prove (a missing symbol, an index outside the name or
+    section table) returns None before its record is built, and
+    ``_read_relocations`` replays the section through its reference loop.
+    """
+    out: list[Relocation] = []
+    names_count = len(symbol_names)
+    keys_count = len(section_keys)
+    native = _NATIVE_PAYLOAD_READS
+    data_offset = 0
+    if native:
+        data_offset = abi_constant("object.bytes.data_offset")
+    ordinal = 0
+    while ordinal < count:
+        storage_index = ordinal
+        if order > 0:
+            storage_index = count - 1 - ordinal
+        elif order == 0:
+            storage_index = sorted_indices[ordinal]
+        start = base + storage_index * 44
+        if native:
+            cursor = data_offset + start
+            offset = load_i64(data, cursor)
+            if offset < 0:
+                offset = offset + 0x10000000000000000
+            symbol_raw = load_i32(data, cursor + 8) & 0xFFFFFFFF
+            relocation_type = load_i32(data, cursor + 12) & 0xFFFFFFFF
+            pcrel_raw = load_i8(data, cursor + 16) & 0xFF
+            length = load_i8(data, cursor + 17) & 0xFF
+            addend = load_i64(data, cursor + 20)
+            target_raw = load_i32(data, cursor + 28) & 0xFFFFFFFF
+            minuend_raw = load_i32(data, cursor + 32) & 0xFFFFFFFF
+            target_offset_raw = load_i64(data, cursor + 36)
+        else:
+            fields = _relocation_fields_at(data, start)
+            offset = int(fields[0])
+            symbol_raw = int(fields[1])
+            relocation_type = int(fields[2])
+            pcrel_raw = int(fields[3])
+            length = int(fields[4])
+            addend = int(fields[5])
+            target_raw = int(fields[6])
+            minuend_raw = int(fields[7])
+            target_offset_raw = int(fields[8])
+        target_section = None
+        symbol_name = ""
+        if target_raw != 0xFFFFFFFF:
+            if target_raw < 1 or target_raw > keys_count:
+                return None
+            target_section = section_keys[target_raw - 1]
+        else:
+            if symbol_raw >= names_count:
+                return None
+            symbol_name = symbol_names[symbol_raw]
+        minuend = None
+        if minuend_raw != 0xFFFFFFFF:
+            if minuend_raw >= names_count:
+                return None
+            minuend = symbol_names[minuend_raw]
+        target_offset = None
+        if target_offset_raw != -1:
+            target_offset = target_offset_raw
+        relocated = offset + offset_bias
+        out.append(new_relocation(
+            relocated,
+            symbol_name,
+            relocation_type,
+            pcrel_raw != 0,
+            length,
+            addend,
+            target_section,
+            minuend,
+            target_offset,
+        ))
+        ordinal += 1
+    return out
+
+
 def _read_relocations(
     obj,
     section,
@@ -587,6 +686,19 @@ def _read_relocations(
         sorted_indices = []
         if order == 0:
             sorted_indices = _packed_relocation_sort_indices(obj, section)
+        data = obj.encoded
+        base = section.relocation_offset
+        if (type(data) is bytes and type(symbol_names) is list
+                and type(offset_bias) is int and type(count) is int
+                and type(base) is int and type(order) is int
+                and base >= 0 and 0 <= count <= (len(data) - base) // 44):
+            section_keys = tuple([_section_key(item) for item in obj.sections])
+            records = _packed_relocation_records(
+                data, base, count, order, sorted_indices, symbol_names,
+                section_keys, offset_bias,
+            )
+            if records is not None:
+                return records
         for ordinal in range(count):
             storage_index = ordinal
             if order > 0:

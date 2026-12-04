@@ -94,6 +94,7 @@ relocation.  A direct frozen-input A/B is required before any Stage2 rebuild.
 - No.5 Read-only mmap input lifetime [DENIED — incomplete]
 - No.6 Reuse packed validation summaries and avoid ordinary special-table materialization [CONFIRMED]
 - No.7 Thread-parallel per-section relocation work, input loading and object-free runtime stack-map tables [CONFIRMED]
+- No.8 Row kernels for final-link packing and packed relocation reads [CONFIRMED: CPU; wall inconclusive]
 
 ## No.1 Consume validated indexed `NativeObject` directly
 
@@ -359,3 +360,82 @@ relocation count, so its `OwnedMergedSourceView` item (8,589), final-link
 row packing (6,446, of which arena `get_unchecked` method calls 4,796),
 serial `_prepare_executable_image` (6,428) and the main thread's share of
 relocation reads (5,368) remain on the critical path.
+
+## No.8 Row kernels for final-link packing and packed relocation reads
+
+### Code Change
+
+Two per-row loops from the No.7 candidate's sample, each rewritten without
+per-row method calls, attribute lookups or field tuples:
+
+1. Final-link rows (5e73ec2cb).  `_pack_final_link_relocation_rows` and
+   `OwnedMergedSourceView._section_relocation_index_list` read the
+   `CompilerIntArena` words through `native_address()` and integer loads,
+   write the 12-byte rows into one exact allocation, and build radix order
+   keys in raw storage, instead of one generic `get_unchecked`/`append`
+   method call per word.
+2. Packed relocation reads.  `macho_link._packed_relocation_records` reads
+   each 44-byte `.pco` relocation record in place, shares one key per
+   target section and constructs only the `Relocation`, in the reference
+   link order.  A row it does not prove (missing symbol, an index outside
+   the name or section table) returns None before its record is built, and
+   `_read_relocations` replays the section through the unchanged reference
+   loop and its diagnostics.
+
+The No.7 candidate's main thread spent 8,009 samples in `_read_relocations`;
+5,208 of them were waits in `pcc_thread_safepoint`.  Young collections are
+scheduled every `py_gc_threshold0` (2,000) tracked allocations and stop
+every link worker.  Each relocation allocated a nine-field tuple and, for
+section targets, a fresh section-key tuple beside its `Relocation`; the
+whole sampled link spent 7,032 samples in `collect_impl`, 3,578 of them
+reached from `Relocation` construction.
+
+### Validation
+
+Row kernels: IR checks without generic arithmetic or method calls, a native
+execution against `struct.pack` and the radix order on 3,004 rows
+(`tests/python/test_native_object_fastpath.py`).  Relocation reads: equality
+with the reference loop for all three storage orders, the four deferral
+diagnostics, an IR check without generic arithmetic, attribute lookup or
+tuple construction, and a native execution on 2,004 rows with a u64 offset,
+negative addends and absent target offsets
+(`tests/python/test_macho_packed_relocation_call.py`).  On the 197 captured
+inputs CPython gives identical records for 576 sections and 1,148,087
+relocations, none deferred.  The 80 `test_macho_*`, `test_native_object*`,
+`test_owned_link*` and `test_precise_stackmap*` files pass (2,718 tests)
+except `test_precise_stackmap_table_policy.py`, whose three failures
+(default executables still carry `__pcc_stackmaps`) predate this round.
+That sweep also found that No.7's object-free runtime-table validator no
+longer read function rows through `_take`, which
+`test_macho_runtime_validation.py` pins for wire instrumentation; the
+function loop reads through `_take` again.
+
+### Result
+
+Same protocol as No.7 (captured 197-input link, `PCC_MACHO_LINK_JOBS=8`,
+rotating ctl/candidate/ctl over five pairs, shared performance lock, local
+Mac, 2026-12-04).  Every executable is byte-identical
+(sha256 `7a8861113f3d838d...`).
+
+```text
+round            arm        runs  wall median (range)     user median  max RSS median
+row kernels      control    10    38.52 s (36.37-46.37)   77.25 s      1013 MiB
+                 candidate  5     35.19 s (30.79-36.65)   70.71 s      1049 MiB
+relocation read  control    10    32.55 s (30.83-35.13)   69.11 s      1020 MiB
+                 candidate  5     33.34 s (29.61-34.66)   63.03 s      1101 MiB
+```
+
+Row kernels: the candidate wins every pair on wall (8.6% median) and user
+time (8.5%), but same-pair control/control wall noise is 8.1% median and
+12.2% maximum, so the wall gain is inconclusive; user-time noise is 4.7%
+median.  The main thread's `_packed_final_link_section_rows` falls from
+6,446 to 1,738 samples.
+
+Relocation reads: wall is unchanged within noise (3 of 5 pairs, control
+noise 4.8% median).  User time falls 8.8% and the candidate is below both
+controls in every pair, against 3.1% median user-time noise.  The read
+runs on the link pool, so it was not the wall-clock critical path; the
+remaining serial owners (the dominant merged section's
+`OwnedMergedSourceView` item and `_prepare_executable_image`) set the wall.
+Collector policy (young collections that stop all workers every 2,000
+tracked allocations) was not changed in this round.
