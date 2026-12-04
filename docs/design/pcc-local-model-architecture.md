@@ -4,7 +4,8 @@ Status: proposed architecture, 2026-11-12. Layer 0, the Kernel IR packet path
 of M1, the public annotated-kernel CLI of M1a and the M4 evidence (fences,
 fence-driven release, file-backed no-copy weights and a foreign Strata kernel)
 execute on a real device with host pcc0.
-Layers 2–6 remain specifications, not implemented local-model modes.
+Layers 2–6 remain specifications, not implemented local-model modes. The
+engine half of M5 is planned in section 5.
 Maintainer direction of 2026-11-12, translated: Metal is the first GPU device,
 and the architecture for a local-model mode that supports Strata and Harness
 must be built.
@@ -359,6 +360,59 @@ higher.
 
 M3 does not depend on M1 or M2. It can start as soon as the Harness
 translation reaches a working HTTP client.
+
+### M5 plan: the engine half
+
+M5's exit evidence has two halves: an engine whose tokens equal a CPU oracle,
+and Harness using that engine through the M3 client. The second half waits
+for M3 and a current pcc1. The engine half runs with host pcc0 on a local
+Apple-silicon Mac. Each step below is accepted only by an executed device gate
+whose result equals its CPU oracle bit for bit, together with mutants that
+fail it. Work is tracked in
+[#22](https://github.com/ikshengmin/pcc/issues/22).
+
+1. **E1: kernel arithmetic with Python's meaning.** Today `/` on two integers
+   lowers to C's truncating division (`n / 2` gives 3 for n = 7). It must be
+   true division, done in binary32 on the operands converted to binary32. Add
+   `//` and `%` with floor semantics, negation of any expression,
+   `and`/`or`/`not`, `float()` and `int()`, `min`, `max` and `abs`, and `i32`
+   and `u32` buffers beside `f32`. An integer division by zero must not reach
+   the device's undefined behaviour. E1 chooses between a launch error status,
+   raised by the host as `ZeroDivisionError`, and a refusal, and tests the
+   choice. `math.sqrt` is added directly only if a device sweep shows that
+   safe math rounds it correctly. `math.exp` is a pcc-owned sequence of
+   correctly rounded operations, so the oracle can follow it exactly; its
+   error against `math.exp` is measured and recorded.
+2. **E2: device-resident tensors.** A host buffer object outlives a launch. It
+   is allocated on the device or mapped from a file through the M4 no-copy
+   chunks. Launches bind it without copying, and reading it back is an
+   explicit call. Release follows the fence through the retire record and the
+   `pcc/gpu_gc/` external-resource seam, not the wrapper's collection. Gate: a
+   chain of kernels over resident tensors equals the oracle with no host copy
+   between kernels, and an early release is caught.
+3. **E3: a synthetic model and its oracle.** A small dense Llama-style model
+   (RMSNorm, rotary embeddings from host tables, attention with a KV cache,
+   SwiGLU and greedy argmax) is stored in llama2.c's checkpoint layout. Its
+   weights come from a seeded generator, so no download is needed. The oracle
+   is pure Python and rounds every operation to binary32 in the kernels'
+   order. This step does not depend on E1 or E2.
+4. **E4: the engine.** A pcc-compiled program implements the L3 interface
+   (`engine_open` to `engine_close`) over the E1 and E2 kernels, labeled
+   `engine_owner=pcc-inprocess`. Gate: for a fixed prompt, every logit and
+   every generated token equals the oracle, and the engine reports its real
+   context window.
+5. **E5: parallel kernels.** Add two- and three-dimensional thread ids,
+   threadgroup memory, barriers and SIMD-group shuffles, with fixed reduction
+   orders that the oracle follows. Gate: E4's equality still holds. Tokens per
+   second are recorded but have no target.
+6. **E6: a real small model.** llama2.c's `stories15M` (MIT, about 60 MB) and
+   its tokenizer are downloaded only with the maintainer's approval. The E3
+   reader loads the weights from a mapped file. Gate: the tokens for a fixed
+   prompt equal the oracle. How long the pure-Python oracle takes at this size
+   is an open point.
+
+Out of scope: the Harness half and loopback serving (M3), pcc1 evidence (M2),
+quantized weights and performance targets.
 
 ## 6. Open points
 

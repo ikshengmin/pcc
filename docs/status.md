@@ -59,8 +59,10 @@ emit-width correction landed in `fc416c4a2`. Its end-to-end target is item 8.
    [NumPy import](https://github.com/allstoalls/pcc/issues/155) ·
    [value payload ownership](https://github.com/allstoalls/pcc/issues/182)
 6. **Maintainer-selected branches.** The [local model and GPU](design/pcc-local-model-architecture.md)
-   need fence-driven Metal buffer lifetimes and native execution on Apple
-   silicon. The [proof checker](research/agda-class-proof-checker-exploration.md)
+   completed M4 with host pcc0. Next is the engine half of M5: a small model
+   whose tokens equal a CPU oracle on the owned Metal device
+   ([#22](https://github.com/ikshengmin/pcc/issues/22), steps E1–E6). Native
+   pcc1 execution (M2) waits for a current pcc1. The [proof checker](research/agda-class-proof-checker-exploration.md)
    continues with stage 2. Take a named branch when requested.
 7. **CPython replacement and standard library.** Advance the obligations in
    allstoalls/pcc issues 157–170 through the tracks above, or take an issue
