@@ -147,13 +147,17 @@ RECORD_FLAGS = RECORD_HAS_EXCEPTION_EDGE | RECORD_SUSPENDED
 NO_OFFSET = 0xFFFFFFFF
 NO_BASE = -1
 MAX_FUNCTIONS = 1_000_000
-MAX_RECORDS = 8_000_000  # same rationale as MAX_LOCATIONS below: the pcc
-                         # compiler closure is a legitimate payload and
-                         # grew past 4M safepoint records when the C
-                         # frontend joined it.  Not a format bound --
-                         # the per-function count is a u32 field and the
-                         # total is only summed here -- so this guards
-                         # against absurd payloads, not legit closures.
+MAX_RECORDS = 32_000_000  # same rationale as MAX_LOCATIONS below: the pcc
+                          # compiler closure is a legitimate payload. It
+                          # grew past 4M safepoint records when the C
+                          # frontend joined it, and Stage2's link of it
+                          # (766 PCOs, 2026-12-05) carried 10.3M before
+                          # the runtime's. The native linker merges with
+                          # no compact budget, so this guard applies to
+                          # every pcc1 link. Not a format bound -- the
+                          # per-function count is a u32 field and the
+                          # total is only summed here -- so this guards
+                          # against absurd payloads, not legit closures.
 # Resource budget, not a wire-format bound. Materialized maps charge every
 # record's locations; compact consumers and explicit shared immutable views
 # charge physical storage and actual unique-slice/frame validation work.
