@@ -2605,7 +2605,9 @@ def _check_runtime_rows(
     previous_id = -1
     cursor = header_size
     for _function in range(function_count):
-        function = _RUNTIME_FUNCTION.unpack_from(payload, cursor)
+        # Through _take, as the walk reads it: the span is already checked,
+        # but wire instrumentation observes the same reads in the same order.
+        function = _take(payload, cursor, _RUNTIME_FUNCTION, "runtime function")[0]
         cursor += function_size
         function_id = function[0]
         code_size = int(function[2])
