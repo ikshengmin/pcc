@@ -34,6 +34,7 @@ from pcc.unsafe import (
     memset,
     null,
     ptr_is_null,
+    ptr_to_int,
     store_i8,
     store_i32,
     store_i64,
@@ -1331,25 +1332,78 @@ def _pack_final_link_relocation_rows(records: CompilerIntArena) -> bytes:
             )
         return bytes(buffer)
 
-    allocation = malloc(total)
-    if ptr_is_null(allocation):
+    return _pack_final_link_relocation_rows_native(records.native_address(), int(count))
+
+
+def _pack_final_link_relocation_rows_native(address: int, count: int) -> bytes:
+    """Copy ``count`` six-scalar arena rows at raw ``address`` into 12-byte rows.
+
+    ``address`` is a native ``CompilerIntArena`` storage address, which the
+    caller keeps open and unchanged.  Reading its words directly replaces one
+    out-of-line ``get_unchecked`` method call per scalar, which was most of a
+    pcc-compiled final link's row packing.  Widths are literals (the
+    ``_FINAL_LINK_RELOCATION`` row and eight-byte arena words) so every cursor
+    stays an integer.  Both addresses stay integers and are converted inside
+    each intrinsic argument, as in the stack-map record kernels: a raw pointer
+    held in a local is not passed to ``py_bytes_new`` correctly in every
+    compilation context.
+    """
+    total = count * 12
+    output = ptr_to_int(malloc(total))
+    if output == 0:
         raise MemoryError("final-link relocation allocation failed")
     try:
-        for index in range(count):
-            source = index * _FINAL_LINK_RELOCATION_SCALAR_COUNT
-            target = index * _FINAL_LINK_RELOCATION.size
-            store_i32(allocation, target, records.get_unchecked(source))
-            store_i32(allocation, target + 4, records.get_unchecked(source + 1))
-            store_i8(allocation, target + 8, records.get_unchecked(source + 2))
-            store_i8(allocation, target + 9, records.get_unchecked(source + 3))
-            store_i8(allocation, target + 10, records.get_unchecked(source + 4))
-            store_i8(allocation, target + 11, records.get_unchecked(source + 5))
-        result = _py_bytes_new(allocation, total)
+        index = 0
+        while index < count:
+            source = index * 48
+            target = index * 12
+            address_word = load_i64(int_to_ptr(address), source)
+            symbol_word = load_i64(int_to_ptr(address), source + 8)
+            pcrel_word = load_i64(int_to_ptr(address), source + 16)
+            length_word = load_i64(int_to_ptr(address), source + 24)
+            extern_word = load_i64(int_to_ptr(address), source + 32)
+            type_word = load_i64(int_to_ptr(address), source + 40)
+            store_i32(int_to_ptr(output), target, address_word)
+            store_i32(int_to_ptr(output), target + 4, symbol_word)
+            store_i8(int_to_ptr(output), target + 8, pcrel_word)
+            store_i8(int_to_ptr(output), target + 9, length_word)
+            store_i8(int_to_ptr(output), target + 10, extern_word)
+            store_i8(int_to_ptr(output), target + 11, type_word)
+            index += 1
+        result = _py_bytes_new(int_to_ptr(output), total)
         if ptr_is_null(result):
             raise MemoryError("final-link relocation bytes allocation failed")
         return result
     finally:
-        free(allocation)
+        free(int_to_ptr(output))
+
+
+def _final_link_order_keys_native(rows: bytes, count: int, index_base: int, address: int) -> None:
+    """Write each 12-byte row's radix key (descending address, then row index).
+
+    ``rows`` is a bytes object read through its native payload; ``address`` is
+    native arena storage for ``count`` zeroed words.
+    """
+    data_offset = abi_constant("object.bytes.data_offset")
+    index = 0
+    while index < count:
+        offset = load_i32(rows, data_offset + index * 12) & 0xFFFFFFFF
+        if offset > 0x7FFFFFFF:
+            raise NativeObjectError(
+                "relocation offset exceeds signed r_address range"
+            )
+        key = (0x7FFFFFFF - offset) * index_base + index
+        store_i64(int_to_ptr(address), index * 8, key)
+        index += 1
+
+
+def _final_link_order_indices_native(address: int, count: int, index_mask: int, indices: list[int]) -> None:
+    """Append the row index of each sorted radix key at raw ``address``."""
+    index = 0
+    while index < count:
+        key = load_i64(int_to_ptr(address), index * 8)
+        indices.append(key & index_mask)
+        index += 1
 
 
 def encode_native_object(obj: NativeObject) -> bytes:
@@ -1739,8 +1793,9 @@ class OwnedMergedSourceView:
     def _section_relocation_index_list(self, rows: bytes, ordered: bool) -> list[int]:
         # A list, not a generator: the final link walks every index, and under
         # pcc1 each generator resume went through py_obj_next (a fifth of a
-        # prior-gate link).
-        row_size = _FINAL_LINK_RELOCATION.size
+        # prior-gate link).  The row width is the ``_FINAL_LINK_RELOCATION``
+        # size as a literal so the row arithmetic stays on integers.
+        row_size = 12
         if len(rows) % row_size:
             raise NativeObjectError("final-link relocation rows are truncated")
         count = len(rows) // row_size
@@ -1750,17 +1805,21 @@ class OwnedMergedSourceView:
             for index in range(count):
                 indices.append(index)
             return indices
-        index_base = _final_link_order_index_base(count)
+        index_base = int(_final_link_order_index_base(count))
         index_mask = index_base - 1
         order = CompilerIntArena(count)
         try:
-            data_offset = abi_constant("object.bytes.data_offset") if _NATIVE_PAYLOAD_READS else 0
+            if _NATIVE_PAYLOAD_READS and type(rows) is bytes and order.uses_native_storage:
+                # Keys and indices move through raw arena words, not one
+                # arena method call per row.
+                order.append_zeros(count)
+                _final_link_order_keys_native(rows, count, index_base, order.native_address())
+                order.sort_nonnegative_radix()
+                _final_link_order_indices_native(order.native_address(), count, index_mask, indices)
+                return indices
             for index in range(count):
                 start = index * row_size
-                if _NATIVE_PAYLOAD_READS:
-                    offset = load_i32(rows, data_offset + start) & 0xFFFFFFFF
-                else:
-                    offset = _U32.unpack_from(rows, start)[0]
+                offset = int(_U32.unpack_from(rows, start)[0])
                 if offset < 0 or offset > 0x7FFFFFFF:
                     raise NativeObjectError(
                         "relocation offset exceeds signed r_address range"
@@ -1768,7 +1827,7 @@ class OwnedMergedSourceView:
                 order.append((0x7FFFFFFF - offset) * index_base + index)
             order.sort_nonnegative_radix()
             for index in range(count):
-                indices.append(order.get_unchecked(index) & index_mask)
+                indices.append(int(order.get_unchecked(index)) & index_mask)
         finally:
             order.close()
         return indices

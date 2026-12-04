@@ -1527,3 +1527,155 @@ def test_packed_merge_resolves_shared_symbol_names_once_per_input(monkeypatch):
     assert actual == expected
     assert {symbol.name for symbol in actual.symbols} == {"_same", "_same$link1"}
     assert len(calls) <= 2 * sum(len(obj.symbols) for obj in objects)
+
+
+_FINAL_LINK_KERNELS = (
+    "_pack_final_link_relocation_rows_native",
+    "_final_link_order_keys_native",
+    "_final_link_order_indices_native",
+)
+
+
+def _native_object_layer1_functions(names):
+    from pcc.frontends.python.codegen.layer1 import L1CodeGen
+    from pcc.frontends.python.py_lift import parse_and_lift
+    from pcc.frontends.python.type_infer import infer_module
+    from pcc.ir.optimization.ir_mutator import MutableModule
+
+    path = Path(native_object_module.__file__)
+    typed = infer_module(parse_and_lift(path.read_text(), str(path), "pcc.backend.native_object"))
+    codegen = L1CodeGen(typed, emit_cpy_main_exitcode=False, ir_scaffold_mode="off")
+    module = MutableModule.parse(str(codegen.generate(typed)))
+    calls = {}
+    for name in names:
+        function = module.function("user_pcc_backend_native_object_" + name)
+        assert function is not None and function.blocks, name
+        calls[name] = [
+            instruction.text for block in function.blocks
+            for instruction in block.instructions if instruction.opcode == "call"
+        ]
+    return calls
+
+
+def test_final_link_row_kernels_lower_to_integer_loops():
+    # Host lowering of the actual module.  Arena method calls and run-time
+    # struct sizes made every row a generic method call or generic integer
+    # operation; the kernels read and write raw storage with integer cursors.
+    generic_arithmetic = (
+        "@py_obj_add(", "@py_obj_sub(", "@py_obj_mul_slots(", "@py_obj_and(",
+        "@py_obj_lt(", "@py_obj_gt(", "@py_obj_mod(", "@py_obj_floordiv(",
+        "@py_obj_compare_builtin_rooted(", "@py_obj_inplace_op(",
+    )
+    method_calls = ("@py_obj_call_method", "@py_obj_load_method", "@py_obj_call_loaded_method")
+    calls = _native_object_layer1_functions(
+        _FINAL_LINK_KERNELS + ("OwnedMergedSourceView__section_relocation_index_list",)
+    )
+    for name in _FINAL_LINK_KERNELS:
+        assert not [call for call in calls[name] if any(op in call for op in generic_arithmetic + method_calls)], name
+    index_list = calls["OwnedMergedSourceView__section_relocation_index_list"]
+    assert not [call for call in index_list if any(op in call for op in generic_arithmetic)]
+
+
+def test_final_link_row_kernels_execute_natively(
+    tmp_path, monkeypatch, pcc_runtime_archive, python_program_compiler,
+):
+    import inspect
+    import os
+
+    monkeypatch.setenv("PCC_PYTHON_IR_PASSES", "off")
+    kernels = "\n\n".join(
+        inspect.getsource(getattr(native_object_module, name)) for name in _FINAL_LINK_KERNELS
+    )
+    source = tmp_path / "final_link_rows.py"
+    source.write_text('''import struct
+from pcc.extern import c_int64, c_obj, c_ptr, extern
+from pcc.unsafe import (
+    abi_constant, free, int_to_ptr, load_i32, load_i64, malloc, ptr_is_null,
+    ptr_to_int, store_i8, store_i32, store_i64,
+)
+
+_py_bytes_new: "extern" = extern("py_bytes_new", (c_ptr, c_int64), c_obj)
+
+
+class NativeObjectError(Exception):
+    pass
+
+
+''' + kernels + '''
+
+
+def main():
+    rows = [
+        (0x10, 7, 1, 2, 1, 2),
+        (0x7FFFFFFF, 0xFFFFFFFF, 0, 3, 0, 0),
+        (4, 0, 1, 2, 1, 7),
+        (0x10, 3, 0, 3, 1, 0),
+    ]
+    index = 0
+    while index < 3000:
+        rows.append(((index * 7919) % 50021 * 4, index % 4093, index % 2, 2 + index % 2, 1, index % 11))
+        index += 1
+    count = len(rows)
+    raw = malloc(count * 48)
+    address = ptr_to_int(raw)
+    for row_index, row in enumerate(rows):
+        for field_index, value in enumerate(row):
+            store_i64(int_to_ptr(address), row_index * 48 + field_index * 8, value)
+    packed = _pack_final_link_relocation_rows_native(address, count)
+    expected = b"".join(struct.pack("<IIBBBB", *row) for row in rows)
+    assert packed == expected
+    base = 1
+    while base < count:
+        base *= 2
+    keys = malloc(count * 8)
+    key_address = ptr_to_int(keys)
+    _final_link_order_keys_native(packed, count, base, key_address)
+    values = [load_i64(int_to_ptr(key_address), index * 8) for index in range(count)]
+    assert values == [(0x7FFFFFFF - row[0]) * base + index for index, row in enumerate(rows)]
+    values.sort()
+    for index, value in enumerate(values):
+        store_i64(int_to_ptr(key_address), index * 8, value)
+    indices = []
+    _final_link_order_indices_native(key_address, count, base - 1, indices)
+    assert indices == sorted(range(count), key=lambda index: (0x7FFFFFFF - rows[index][0]) * base + index)
+    rejected = False
+    try:
+        _final_link_order_keys_native(struct.pack("<IIBBBB", 0x80000000, 0, 0, 3, 1, 0), 1, 1, key_address)
+    except NativeObjectError as exc:
+        rejected = "signed r_address" in str(exc)
+    assert rejected
+    free(raw)
+    free(keys)
+    print("ok", count, len(packed), indices[0], indices[-1])
+
+
+main()
+''')
+    binary = tmp_path / "final_link_rows"
+    python_program_compiler(str(source), str(binary), backend="self",
+                            runtime_archive=str(pcc_runtime_archive))
+    result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30, env=dict(os.environ))
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert result.stdout.split()[:3] == ["ok", "3004", str(3004 * 12)]
+
+
+def test_native_arena_rows_pack_from_raw_storage(monkeypatch):
+    class NativeRecords:
+        uses_native_storage = True
+
+        def __len__(self):
+            return 18
+
+        def native_address(self):
+            return 0x1000
+
+        def get_unchecked(self, index):
+            raise AssertionError("native rows were read through the arena method")
+
+    seen = []
+    monkeypatch.setattr(
+        native_object_module, "_pack_final_link_relocation_rows_native",
+        lambda address, count: seen.append((address, count)) or b"rows",
+    )
+    assert native_object_module._pack_final_link_relocation_rows(NativeRecords()) == b"rows"
+    assert seen == [(0x1000, 3)]
