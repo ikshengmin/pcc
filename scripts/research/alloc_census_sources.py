@@ -1,7 +1,7 @@
 """Exact owner-bound source overlays for opt-in allocation diagnostic only."""
 import ast,hashlib
 from pathlib import Path
-OWNERS={'pcc/runtime/py/py_obj.py':'d5c0ab35de2644ffec8fac1885b1248a41224dff','pcc/runtime/py/py_class.py':'60c9d30d6878d56b51a60dbab56eaa99b05a3f09','pcc/runtime/py/py_tuple.py':'027fbd04ee28b7771825c54494bec2b25fbe544a','pcc/runtime/py/py_str.py':'bed81000795291cc5a67992f30146f324393203b','pcc/runtime/py/freestanding_c_linux_start.py':'057afe2b220e08c1c8d770c0d42eb8b8f9c3a3d0'}
+OWNERS={'pcc/runtime/py/py_obj.py':'d5c0ab35de2644ffec8fac1885b1248a41224dff','pcc/runtime/py/py_class.py':'77ff74f7b266f8346d91aed0fa6cc0147a6e4db7','pcc/runtime/py/py_tuple.py':'027fbd04ee28b7771825c54494bec2b25fbe544a','pcc/runtime/py/py_str.py':'bed81000795291cc5a67992f30146f324393203b','pcc/runtime/py/freestanding_c_linux_start.py':'057afe2b220e08c1c8d770c0d42eb8b8f9c3a3d0'}
 OWNERS['pcc/runtime/py/freestanding_allocator.py']='3100e92b327fa49bb00ca2896c1fcdfc66829ed5'
 def blob(raw:bytes)->str:return hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest()
 def exact(s,a,b,n=1):
