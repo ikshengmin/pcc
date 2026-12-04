@@ -61,6 +61,7 @@ from .macho_obj import (
     _append_final_link_relocation_fields,
     emit_object,
 )
+from .macho_parallel import ParallelLinkError, cpu_bound_link_jobs, ordered_parallel_map
 from .self_backend_value_arena import CompilerIntArena
 
 
@@ -668,23 +669,66 @@ def _validate_source_sections(
             for section in sections
         }
         known = {name: index for index, name in enumerate(seen)}
+        if relocation_source is None:
+            # Each section's records are checked against shared, read-only
+            # source metadata only, so sections are independent work.
+            items = []
+            for section_index, section in enumerate(sections):
+                count = (
+                    len(section.relocations) if relocation_counts is None
+                    else relocation_counts[section_index]
+                )
+                proven = 0
+                if proven_relocations is not None:
+                    proven = proven_relocations[section_index]
+                items.append((
+                    section, known, section_by_name, section.relocations,
+                    count, proven,
+                ))
+            _ordered_section_map(
+                items, _validate_source_section_item, _section_bytes(sections),
+            )
+            return
         for section_index, section in enumerate(sections):
             count = (
                 len(section.relocations) if relocation_counts is None
                 else relocation_counts[section_index]
             )
-            relocations = (
-                section.relocations if relocation_source is None
-                else relocation_source(section_index)
-            )
-            proven = 0
-            if proven_relocations is not None and relocation_source is None:
-                proven = proven_relocations[section_index]
             _validate_source_section_relocations(
-                section, known, section_by_name, relocations, count, proven,
+                section, known, section_by_name,
+                relocation_source(section_index), count, 0,
             )
     except MachOEmitError as exc:
         raise NativeObjectError(str(exc)) from exc
+
+
+def _section_bytes(sections) -> int:
+    total = 0
+    for section in sections:
+        total += len(section.data)
+    return total
+
+
+def _ordered_section_map(items, function, total_bytes: int) -> list:
+    """Run one independent step per section on the link's ordered pool.
+
+    Results keep section order and the lowest failing section's error is
+    raised after every worker joins, so the outcome and the diagnostic match a
+    serial walk.  A GIL-bound host runs the steps inline.
+    """
+    try:
+        return ordered_parallel_map(
+            items, function, total_bytes=total_bytes, jobs=cpu_bound_link_jobs(),
+        )
+    except ParallelLinkError as exc:
+        raise NativeObjectError(str(exc)) from exc
+
+
+def _validate_source_section_item(item) -> None:
+    section, known, section_by_name, relocations, count, proven = item
+    _validate_source_section_relocations(
+        section, known, section_by_name, relocations, count, proven,
+    )
 
 
 def _validate_native_object(obj: NativeObject) -> None:
@@ -1443,6 +1487,63 @@ def _final_symbol_rows(source_sections, undefined_names, weak_names, addrs) -> l
     return result
 
 
+def _normalized_section_target_payload(item):
+    """One merged section's payload with its section-target fields resolved.
+
+    Only this section's payload is read or written; the layout tables are
+    shared and read-only.  The payload becomes a bytearray on its first write.
+    """
+    payload, relocations, addrs, section_index, source_sections = item
+    for relocation in relocations:
+        if relocation.section is None:
+            continue
+        target_index = section_index[relocation.section] - 1
+        width = 1 << relocation.length
+        start = relocation.offset
+        stored = int.from_bytes(payload[start:start + width], "little")
+        target_addr = addrs[target_index]
+        target_size = source_sections[target_index].vm_size
+        if relocation.target_offset is not None:
+            if stored:
+                raise NativeObjectError(
+                    "section-target relocation with target_offset "
+                    "must have a zero-filled field"
+                )
+            target_value = target_addr + relocation.target_offset
+        elif target_addr <= stored < target_addr + target_size:
+            target_value = stored
+        elif 0 <= stored < target_size:
+            target_value = target_addr + stored
+        else:
+            raise NativeObjectError(
+                f"section-target value {stored} is outside section "
+                f"{target_index + 1}"
+            )
+        if target_value >= 1 << (width * 8):
+            raise NativeObjectError(
+                "section-target value does not fit relocation width"
+            )
+        if not isinstance(payload, bytearray):
+            payload = bytearray(payload)
+        payload[start:start + width] = target_value.to_bytes(width, "little")
+    return payload
+
+
+def _packed_final_link_section_rows(item) -> bytes:
+    """One merged section's validated records as final-link 12-byte rows."""
+    relocations, nreloc, symbol_index, section_index = item
+    records = CompilerIntArena(nreloc * _FINAL_LINK_RELOCATION_SCALAR_COUNT)
+    try:
+        _append_final_link_relocation_fields(
+            records, relocations, symbol_index, section_index,
+        )
+        if len(records) // _FINAL_LINK_RELOCATION_SCALAR_COUNT != nreloc:
+            raise NativeObjectError("merged relocation count changed")
+        return _pack_final_link_relocation_rows(records)
+    finally:
+        records.close()
+
+
 class OwnedMergedSourceView:
     """Final-link view over one validated, privately owned section merge.
 
@@ -1502,45 +1603,18 @@ class OwnedMergedSourceView:
         self._section_index = section_index
 
         # Match NativeObjectView's normalization of section-target payloads.
+        # A section rewrites only its own payload from the shared layout.
+        section_bytes = _section_bytes(source_sections)
+        normalize_items = []
         for source_index, section in enumerate(source_sections):
-            for relocation in section.relocations:
-                if relocation.section is None:
-                    continue
-                target_index = section_index[relocation.section] - 1
-                width = 1 << relocation.length
-                start = relocation.offset
-                stored = int.from_bytes(
-                    self._payloads[source_index][start:start + width], "little"
-                )
-                target_addr = addrs[target_index]
-                target_size = source_sections[target_index].vm_size
-                if relocation.target_offset is not None:
-                    if stored:
-                        raise NativeObjectError(
-                            "section-target relocation with target_offset "
-                            "must have a zero-filled field"
-                        )
-                    target_value = target_addr + relocation.target_offset
-                elif target_addr <= stored < target_addr + target_size:
-                    target_value = stored
-                elif 0 <= stored < target_size:
-                    target_value = target_addr + stored
-                else:
-                    raise NativeObjectError(
-                        f"section-target value {stored} is outside section "
-                        f"{target_index + 1}"
-                    )
-                if target_value >= 1 << (width * 8):
-                    raise NativeObjectError(
-                        "section-target value does not fit relocation width"
-                    )
-                if not isinstance(self._payloads[source_index], bytearray):
-                    self._payloads[source_index] = bytearray(
-                        self._payloads[source_index]
-                    )
-                self._payloads[source_index][start:start + width] = (
-                    target_value.to_bytes(width, "little")
-                )
+            normalize_items.append((
+                self._payloads[source_index], section.relocations, addrs,
+                section_index, source_sections,
+            ))
+        self._payloads = _ordered_section_map(
+            normalize_items, _normalized_section_target_payload, section_bytes,
+        )
+        normalize_items = None
 
         self._sections = _final_section_rows(source_sections, self._payloads, addrs)
         self._symbols = _final_symbol_rows(source_sections, undefined_names, weak_names, addrs)
@@ -1568,27 +1642,16 @@ class OwnedMergedSourceView:
                 )
                 self._source_sections = ()
                 return
-        self._raw_relocations = []
+        pack_items = []
         for section_index, section in enumerate(source_sections):
-            records = CompilerIntArena(
-                self._sections[section_index]["nreloc"]
-                * _FINAL_LINK_RELOCATION_SCALAR_COUNT
-            )
-            try:
-                _append_final_link_relocation_fields(
-                    records, section.relocations,
-                    self._symbol_index, self._section_index,
-                )
-                if (
-                    len(records) // _FINAL_LINK_RELOCATION_SCALAR_COUNT
-                    != self._sections[section_index]["nreloc"]
-                ):
-                    raise NativeObjectError("merged relocation count changed")
-                self._raw_relocations.append(
-                    _pack_final_link_relocation_rows(records)
-                )
-            finally:
-                records.close()
+            pack_items.append((
+                section.relocations, self._sections[section_index]["nreloc"],
+                self._symbol_index, self._section_index,
+            ))
+        self._raw_relocations = _ordered_section_map(
+            pack_items, _packed_final_link_section_rows, section_bytes,
+        )
+        pack_items = None
         self._source_sections = ()
 
     def link_view(self):

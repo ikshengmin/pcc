@@ -48,6 +48,7 @@ from .macho_parallel import (
     ParallelLinkError,
     ShardedSymbolDefinitions,
     SymbolDefinition,
+    cpu_bound_link_jobs,
     ordered_parallel_map,
 )
 from .native_object import (
@@ -1132,6 +1133,15 @@ def _merge_input_symbols(
         defined[name] = merged_key
 
 
+def _read_placed_section_relocations(item) -> list:
+    """One placed input section's records, shifted to its merged base."""
+    obj, sec, symbols, local_rename, base, symbol_names, sections = item
+    return _read_relocations(
+        obj, sec, symbols, local_rename, offset_bias=base,
+        symbol_names=symbol_names, object_sections=sections,
+    )
+
+
 def link_relocatable_native(
     objects: list[LinkInput], *, _consume_inputs: bool = False,
     _source_view: bool = False,
@@ -1218,6 +1228,13 @@ def link_relocatable_native(
     local_renames = _local_symbol_renames(symbol_tables)
     text_chunk_index = 0
     text_chunk_key = _TEXT_KEY
+    # Each placed input section's relocation read, and the merged section and
+    # rebase context its records join, in merge order.  The reads depend only
+    # on their own input and placement, so they run on the ordered pool once
+    # every input is placed; their records are then appended in this order.
+    relocation_reads: list = []
+    relocation_owners: list = []
+    relocation_read_bytes = 0
 
     for index, obj in enumerate(parsed_objects):
 
@@ -1462,27 +1479,14 @@ def link_relocatable_native(
                 for region in data_regions_by_section.get(sec_index, ())
             )
 
-            for reloc in _read_relocations(
-                obj, sec, symbols, local_rename, offset_bias=base,
-                symbol_names=relocation_symbol_names,
-                object_sections=sections,
-            ):
-                if reloc.section is None:
-                    target.relocations.append(reloc)
-                    referenced.add(reloc.symbol)
-                    if reloc.minuend is not None:
-                        referenced.add(reloc.minuend)
-                else:
-                    # The stored value is an address in THIS input's space;
-                    # record what it has to be rebased by once the merged
-                    # layout is known.
-                    rebases.append((
-                        target, reloc, input_section_addr, input_merged_key,
-                    ))
-            if relocations_proven and target.proven_prefix_open:
-                target.proven_relocations = len(target.relocations)
-            else:
-                target.proven_prefix_open = False
+            relocation_reads.append((
+                obj, sec, symbols, local_rename, base,
+                relocation_symbol_names, sections,
+            ))
+            relocation_owners.append((
+                target, relocations_proven, input_section_addr, input_merged_key,
+            ))
+            relocation_read_bytes += sec_size
 
         _merge_input_symbols(
             index, symbols, relocation_target_indices[index], sections,
@@ -1490,6 +1494,37 @@ def link_relocatable_native(
             external_definitions, merged, defined, referenced,
             weak_references, strong_references,
         )
+
+    # A read error is reported after the placement loop's own errors and,
+    # among reads, for the earliest input section, as the pool re-raises it.
+    try:
+        relocation_lists = ordered_parallel_map(
+            relocation_reads, _read_placed_section_relocations,
+            total_bytes=relocation_read_bytes, jobs=cpu_bound_link_jobs(),
+        )
+    except ParallelLinkError as exc:
+        raise LinkError(f"parallel relocation reading failed: {exc}") from exc
+    relocation_reads.clear()
+    for position in range(len(relocation_owners)):
+        target, relocations_proven, input_addrs, input_keys = relocation_owners[position]
+        for reloc in relocation_lists[position]:
+            if reloc.section is None:
+                target.relocations.append(reloc)
+                referenced.add(reloc.symbol)
+                if reloc.minuend is not None:
+                    referenced.add(reloc.minuend)
+            else:
+                # The stored value is an address in THIS input's space;
+                # record what it has to be rebased by once the merged
+                # layout is known.
+                rebases.append((target, reloc, input_addrs, input_keys))
+        relocation_lists[position] = None
+        if relocations_proven and target.proven_prefix_open:
+            target.proven_relocations = len(target.relocations)
+        else:
+            target.proven_prefix_open = False
+    relocation_owners = None
+    relocation_lists = None
 
     if _consume_inputs:
         # The merge loop was the inputs' last use; only the payload views in

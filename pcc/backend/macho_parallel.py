@@ -203,6 +203,24 @@ def _automatic_cpu_budget() -> int:
     return max(1, cpu_count // max(1, outer_parallelism))
 
 
+def cpu_bound_link_jobs() -> int | None:
+    """Worker request for pure pcc-Python CPU work inside one link.
+
+    ``None`` defers to :func:`resolve_link_jobs` (``PCC_MACHO_LINK_JOBS``,
+    then the automatic budget): native pcc threads run such work in
+    parallel.  A GIL-bound CPython host would only interleave it, so it runs
+    the work inline whatever the configured worker bound.
+    """
+
+    import sys as execution_runtime
+
+    if execution_runtime.implementation.name == "cpython":
+        gil_enabled = getattr(execution_runtime, "_is_gil_enabled", None)
+        if gil_enabled is None or gil_enabled():
+            return 1
+    return None
+
+
 def resolve_link_jobs(
     task_count: int,
     total_bytes: int,
