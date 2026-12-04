@@ -18,7 +18,8 @@ class NoAliasTypeCheckingScanTests(unittest.TestCase):
             "x = '\ud800'\nif …: pass\x00",
         )
         for source in cases:
-            with self.subTest(source=source):
+            # repr: a lone surrogate label cannot cross xdist's execnet channel.
+            with self.subTest(source=repr(source)):
                 out = scan._without_type_checking_imports_uncached(source)
                 expected = "".join(source.splitlines(keepends=True))
                 self.assertEqual(out, expected)
