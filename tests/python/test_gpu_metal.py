@@ -129,8 +129,9 @@ def test_gpu_kernel_vector_add_imports_to_kernel_ir_before_metal():
 
     assert data["module"] == "add_gpu_kernel_ir"
     assert data["funcs"][0]["name"] == "add"
-    # The last parameter is the thread count the launch supplies; the guard
-    # on it runs exactly ``count`` threads.
+    # The launch supplies the thread count, whose guard runs exactly ``count``
+    # threads, the status word that reports an exception, and each indexed
+    # buffer's element count.
     assert [
         (param["kind"], param["name"]) for param in data["funcs"][0]["params"]
     ] == [
@@ -139,17 +140,31 @@ def test_gpu_kernel_vector_add_imports_to_kernel_ir_before_metal():
         ("buffer", "out"),
         ("scalar", "n"),
         ("scalar", "pcc_count"),
+        ("buffer", "pcc_status"),
+        ("scalar", "pcc_len_a"),
+        ("scalar", "pcc_len_b"),
+        ("scalar", "pcc_len_out"),
     ]
     assert [op["op"] for op in data["funcs"][0]["body"]] == [
         "launch_guard",
-        "parallel",
-        "elementwise_add",
+        "fault_scope",
+        "scalar_assign",
+        "if_begin",
+        "indexed_store",
+        "if_end",
     ]
 
     metal_source = lower_function_to_metal(kernel)
     assert "pcc route: Kernel IR -> TIRx -> Metal" in metal_source
     assert "kernel void add" in metal_source
-    assert "out[i] = (a[i] + b[i]);" in metal_source
+    assert (
+        "const auto pcc_value = (a[pcc_rt::item((long)(i), pcc_len_a, 23u, pcc_fault)] "
+        "+ b[pcc_rt::item((long)(i), pcc_len_b, 39u, pcc_fault)]);"
+    ) in metal_source
+    assert "const auto pcc_index = pcc_rt::item((long)(i), pcc_len_out, 56u, pcc_fault);" in (
+        metal_source
+    )
+    assert "out[pcc_index] = pcc_value;" in metal_source
 
 
 def test_gpu_kernel_structured_subset_has_no_direct_ast_to_metal_route():
@@ -162,6 +177,7 @@ def test_gpu_kernel_structured_subset_has_no_direct_ast_to_metal_route():
 
     assert [op["op"] for op in ops] == [
         "launch_guard",
+        "fault_scope",
         "scalar_assign",
         "if_begin",
         "scalar_assign",
@@ -172,15 +188,16 @@ def test_gpu_kernel_structured_subset_has_no_direct_ast_to_metal_route():
         "if_end",
         "if_end",
     ]
-    assert ops[1]["attrs"]["expr"] == {"kind": "thread_id_x"}
-    assert ops[3]["attrs"]["dtype"] == "f32"
+    assert ops[2]["attrs"]["expr"] == {"kind": "thread_id_x"}
+    assert ops[4]["attrs"]["dtype"] == "f32"
 
     metal_source = lower_function_to_metal(kernel)
     assert "pcc route: Kernel IR -> TIRx -> Metal" in metal_source
     assert "uint i = gid;" in metal_source
-    assert "float value = ((a[i] * alpha) + b[i]);" in metal_source
-    assert "out[i] = value;" in metal_source
-    assert "out[i] = (b[i] - alpha);" in metal_source
+    assert "float value = ((a[pcc_rt::item((long)(i), pcc_len_a, " in metal_source
+    assert "* alpha) + b[pcc_rt::item((long)(i), pcc_len_b, " in metal_source
+    assert "out[pcc_index] = pcc_value;" in metal_source
+    assert "- alpha);" in metal_source
 
 
 def test_gpu_kernel_unsupported_syntax_fails_closed_without_metal_fallback():
@@ -218,7 +235,7 @@ def test_prepare_gpu_kernel_embeds_source_and_keeps_inspectable_metal(tmp_path):
     assert artifact.source_sha256 == hashlib.sha256(metal_text.encode()).hexdigest()
     assert "kernel void add" in metal_text
     assert "thread_position_in_grid" in metal_text
-    assert "out[i] = (a[i] + b[i]);" in metal_text
+    assert "out[pcc_index] = pcc_value;" in metal_text
     assert sorted(path.name for path in (tmp_path / "gpu").iterdir()) == ["add.metal"]
     assert not list(tmp_path.glob("*.metallib"))
 

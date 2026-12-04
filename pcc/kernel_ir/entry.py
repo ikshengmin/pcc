@@ -14,7 +14,7 @@ import math
 import struct
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 from pcc.kernel_ir.gpu_host_launch import (
     GpuHostLaunchError,
@@ -55,9 +55,23 @@ class GpuKernelArtifact:
 
 _TYPE_MAP = {
     "ptr_f32": "ptr_f32",
+    "ptr_i32": "ptr_i32",
+    "ptr_u32": "ptr_u32",
     "i32": "i32",
     "u32": "u32",
     "f32": "f32",
+}
+# A buffer parameter holds elements of one type, as array.array('f'), ('i')
+# and ('I') do.
+_BUFFER_ANNOTATIONS = {
+    "ptr_f32": ScalarType.F32,
+    "ptr_i32": ScalarType.I32,
+    "ptr_u32": ScalarType.U32,
+}
+_SCALAR_ANNOTATIONS = {
+    "i32": ScalarType.I32,
+    "u32": ScalarType.U32,
+    "f32": ScalarType.F32,
 }
 
 _LAUNCH_MARKER = "pcc_metal_device_launch_packet"
@@ -293,74 +307,29 @@ def _lower_kernel(fn: ast.FunctionDef) -> tuple[KernelModule, dict[str, str]]:
         )
 
     params = []
-    ptr_params: set[str] = set()
-    scalar_params: set[str] = set()
     symbol_types: dict[str, ScalarType] = {}
     buffer_types: dict[str, ScalarType] = {}
     for arg in fn.args.args:
         kind = _gpu_annotation_name(arg.annotation)
         name = _sanitize_name(arg.arg)
-        if kind == "ptr_f32":
-            params.append(BufferParam(name, ScalarType.F32, rank=1))
-            ptr_params.add(name)
-            buffer_types[name] = ScalarType.F32
-        elif kind == "i32":
-            params.append(ScalarParam(name, ScalarType.I32))
-            scalar_params.add(name)
-            symbol_types[name] = ScalarType.I32
-        elif kind == "u32":
-            params.append(ScalarParam(name, ScalarType.U32))
-            scalar_params.add(name)
-            symbol_types[name] = ScalarType.U32
-        elif kind == "f32":
-            params.append(ScalarParam(name, ScalarType.F32))
-            scalar_params.add(name)
-            symbol_types[name] = ScalarType.F32
+        if kind in _BUFFER_ANNOTATIONS:
+            params.append(BufferParam(name, _BUFFER_ANNOTATIONS[kind], rank=1))
+            buffer_types[name] = _BUFFER_ANNOTATIONS[kind]
+        elif kind in _SCALAR_ANNOTATIONS:
+            params.append(ScalarParam(name, _SCALAR_ANNOTATIONS[kind]))
+            symbol_types[name] = _SCALAR_ANNOTATIONS[kind]
         else:
             raise GpuKernelError(f"{fn.name}: unsupported gpu annotation {kind!r}")
 
-    if len(fn.body) == 2:
-        try:
-            index_name = _kernel_ir_thread_index_name(fn.body[0])
-            guard_name, lhs_name, rhs_name, dst_name = _kernel_ir_vector_add_shape(
-                fn.body[1], index_name=index_name
-            )
-            if not {lhs_name, rhs_name, dst_name} <= ptr_params:
-                raise GpuKernelError(
-                    f"{fn.name}: vector-add operands must be ptr_f32 params"
-                )
-            if guard_name not in scalar_params:
-                raise GpuKernelError(
-                    f"{fn.name}: vector-add guard must be a scalar param"
-                )
-            body = (
-                KernelOp("parallel", (guard_name,), {"extent_param": guard_name}),
-                KernelOp(
-                    "elementwise_add",
-                    (lhs_name, rhs_name, dst_name),
-                    {"index": index_name, "guard": guard_name},
-                ),
-            )
-        except GpuKernelError:
-            body = tuple(
-                _lower_structured_statements(
-                    fn.body,
-                    symbol_types=dict(symbol_types),
-                    buffer_types=buffer_types,
-                    parameter_names=set(symbol_types) | set(buffer_types),
-                    function_name=fn.name,
-                )
-            )
-    else:
-        body = tuple(
-            _lower_structured_statements(
-                fn.body,
-                symbol_types=dict(symbol_types),
-                buffer_types=buffer_types,
-                parameter_names=set(symbol_types) | set(buffer_types),
-                function_name=fn.name,
-            )
+    body = tuple(
+        _lower_structured_statements(
+            fn.body,
+            symbol_types=dict(symbol_types),
+            buffer_types=buffer_types,
+            parameter_names=set(symbol_types) | set(buffer_types),
+            function_name=fn.name,
         )
+    )
 
     body, sites = _number_fault_sites(body)
     taken = {param.name for param in params}
@@ -378,6 +347,16 @@ def _lower_kernel(fn: ast.FunctionDef) -> tuple[KernelModule, dict[str, str]]:
         params.append(BufferParam(status_name, ScalarType.U32, rank=1))
         roles[status_name] = "status"
         prefix.append(KernelOp("fault_scope", (status_name,)))
+    # Each indexed buffer's element count, for Python's index meaning.
+    lengths: dict[str, str] = {}
+    for op in body:
+        for name in _EVALUATED_ATTRS.get(op.op, ()):
+            for buffer in _indexed_buffers(op.attrs[name]):
+                if buffer not in lengths:
+                    lengths[buffer] = _fresh_name(f"pcc_len_{buffer}", taken)
+                    params.append(ScalarParam(lengths[buffer], ScalarType.U32))
+                    roles[lengths[buffer]] = "length:" + buffer
+    body = tuple(_bind_lengths(op, lengths) for op in body)
     func = KernelFunc(
         name=_sanitize_name(fn.name),
         params=tuple(params),
@@ -397,6 +376,40 @@ def _fresh_name(base: str, taken: set[str]) -> str:
         name = "_" + name
     taken.add(name)
     return name
+
+
+def _indexed_buffers(expr: Any) -> list[str]:
+    """The buffers ``expr`` indexes, in a fixed order."""
+    if not isinstance(expr, dict):
+        return []
+    found = [expr["buffer"]] if expr.get("kind") == "checked_index" else []
+    for value in expr.values():
+        found += _indexed_buffers(value)
+    return found
+
+
+def _bind_lengths(op: KernelOp, lengths: dict[str, str]) -> KernelOp:
+    """``op`` with each checked index naming its buffer's length parameter,
+    and the length parameters among the op's references."""
+    names = _EVALUATED_ATTRS.get(op.op)
+    if names is None:
+        return op
+
+    def bind(expr: Any) -> Any:
+        if not isinstance(expr, dict):
+            return expr
+        record = {key: bind(value) for key, value in expr.items()}
+        if record.get("kind") == "checked_index":
+            record["length"] = lengths[record["buffer"]]
+        return record
+
+    attrs = dict(op.attrs)
+    used: set[str] = set()
+    for name in names:
+        attrs[name] = bind(attrs[name])
+        used.update(lengths[buffer] for buffer in _indexed_buffers(attrs[name]))
+    extra = tuple(sorted(used - set(op.args)))
+    return KernelOp(op.op, (*op.args, *extra), attrs)
 
 
 # Expression attributes of each structured op, in the order Python evaluates
@@ -421,6 +434,8 @@ _EVALUATED_FIELDS = {
     "not": ("value",),
     "logical": ("left", "right"),
     "minmax": ("left", "right"),
+    "checked_index": ("index",),
+    "checked_narrow": ("value",),
 }
 
 
@@ -450,8 +465,17 @@ def _number_fault_sites(body: Sequence[KernelOp]) -> tuple[tuple[KernelOp, ...],
             numbered.append(op)
             continue
         attrs = dict(op.attrs)
-        for name in names:
-            attrs[name] = walk(attrs[name])
+        value = attrs.get("value")
+        if op.op == "indexed_store" and value.get("kind") == "checked_narrow":
+            # array.__setitem__ checks the index before it converts the
+            # value, so the narrowing is numbered after the index.
+            narrowed = dict(value, value=walk(value["value"]))
+            attrs["index"] = walk(attrs["index"])
+            counter[0] += 1
+            attrs["value"] = dict(narrowed, site=counter[0])
+        else:
+            for name in names:
+                attrs[name] = walk(attrs[name])
         numbered.append(KernelOp(op.op, op.args, attrs))
     return tuple(numbered), counter[0]
 
@@ -886,7 +910,11 @@ def _expr_record(
                 f"{function_name}: GPU buffer index must be i32/u32"
             )
         return (
-            {"kind": "load", "buffer": buffer, "index": index},
+            {
+                "kind": "load",
+                "buffer": buffer,
+                "index": _checked_index(buffer, index, store=False),
+            },
             dtype,
             {buffer} | index_refs,
         )
@@ -1044,6 +1072,46 @@ def _compare_record(
     return {"kind": "compare_exact", "op": op_name, "left": wide, "right": float_side}
 
 
+def _stored_value(
+    value: dict,
+    value_type: ScalarType,
+    element_type: ScalarType,
+    *,
+    buffer: str,
+    function_name: str,
+) -> dict:
+    """``value`` as array.array's item assignment stores it.
+
+    A binary32 element converts an integer or bool. An integer element takes
+    a bool or an integer of either type; a value outside the element type
+    raises OverflowError when it is stored, as array.array does. A float is
+    not an integer element (array.array raises TypeError).
+    """
+    if value_type == element_type:
+        return value
+    if element_type == ScalarType.F32 and value_type in _INT_TYPES | {ScalarType.BOOL}:
+        return _convert(value, value_type, ScalarType.F32)
+    if element_type in _INT_TYPES and value_type == ScalarType.BOOL:
+        return _convert(value, value_type, element_type)
+    if element_type in _INT_TYPES and value_type in _INT_TYPES:
+        literal = _literal_int(value)
+        if literal is not None:
+            if _fits(literal, element_type):
+                return value
+            raise GpuKernelError(
+                f"{function_name}: {literal} does not fit the {element_type.value} "
+                f"elements of buffer {buffer!r}"
+            )
+        return {
+            "kind": "checked_narrow", "to": element_type.value,
+            "from": value_type.value, "value": value, "site": 0,
+        }
+    raise GpuKernelError(
+        f"{function_name}: cannot store {value_type.value} into "
+        f"{element_type.value} buffer {buffer!r}"
+    )
+
+
 def _store_target_record(
     target: ast.Subscript,
     *,
@@ -1068,7 +1136,17 @@ def _store_target_record(
     )
     if index_type not in {ScalarType.I32, ScalarType.U32}:
         raise GpuKernelError(f"{function_name}: GPU buffer index must be i32/u32")
-    return buffer, index, refs
+    return buffer, _checked_index(buffer, index, store=True), refs
+
+
+def _checked_index(buffer: str, index: dict, *, store: bool) -> dict:
+    """An index with Python's meaning: a negative index counts from the end,
+    and one outside the buffer raises IndexError. The length parameter is
+    bound once the kernel's parameters are known."""
+    return {
+        "kind": "checked_index", "buffer": buffer, "length": "", "store": store,
+        "index": index, "site": 0,
+    }
 
 
 def _range_step(node: ast.AST, function_name: str) -> int:
@@ -1160,17 +1238,10 @@ def _lower_structured_statements(
                     buffer_types=buffer_types,
                     function_name=function_name,
                 )
-                element_type = buffer_types[buffer]
-                if element_type == ScalarType.F32 and value_type in (
-                    _INT_TYPES | {ScalarType.BOOL}
-                ):
-                    # Storing an integer into binary32 storage converts it.
-                    value = _convert(value, value_type, ScalarType.F32)
-                elif value_type != element_type:
-                    raise GpuKernelError(
-                        f"{function_name}: cannot store {value_type.value} into "
-                        f"{element_type.value} buffer {buffer!r}"
-                    )
+                value = _stored_value(
+                    value, value_type, buffer_types[buffer],
+                    buffer=buffer, function_name=function_name,
+                )
                 refs = {buffer} | index_refs | value_refs
                 ops.append(
                     KernelOp(
@@ -1385,68 +1456,6 @@ def _lower_for(
         ),
         KernelOp("for_end"),
     ]
-
-
-def _kernel_ir_thread_index_name(stmt: ast.stmt) -> str:
-    if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1:
-        raise GpuKernelError("Kernel IR GPU import requires a thread id assignment")
-    target = stmt.targets[0]
-    if not isinstance(target, ast.Name):
-        raise GpuKernelError("Kernel IR GPU import requires a named thread id")
-    if not (isinstance(stmt.value, ast.Call) and _is_gpu_attr(stmt.value.func, "thread_id_x")):
-        raise GpuKernelError("Kernel IR GPU import requires gpu.thread_id_x()")
-    if stmt.value.args or stmt.value.keywords:
-        raise GpuKernelError("gpu.thread_id_x() takes no arguments")
-    return _sanitize_name(target.id)
-
-
-def _kernel_ir_vector_add_shape(
-    stmt: ast.stmt,
-    *,
-    index_name: str,
-) -> tuple[str, str, str, str]:
-    if not isinstance(stmt, ast.If):
-        raise GpuKernelError("Kernel IR GPU import requires a guarded vector-add if")
-    if stmt.orelse or len(stmt.body) != 1:
-        raise GpuKernelError("Kernel IR GPU import accepts one guarded vector-add body")
-    guard_name = _kernel_ir_guard_name(stmt.test, index_name=index_name)
-    assign = stmt.body[0]
-    if not isinstance(assign, ast.Assign) or len(assign.targets) != 1:
-        raise GpuKernelError("Kernel IR GPU import requires one vector-add assignment")
-    dst_name, dst_index = _kernel_ir_subscript(assign.targets[0])
-    if dst_index != index_name:
-        raise GpuKernelError("Kernel IR GPU import requires output indexed by thread id")
-    if not isinstance(assign.value, ast.BinOp) or not isinstance(assign.value.op, ast.Add):
-        raise GpuKernelError("Kernel IR GPU import currently accepts only vector add")
-    lhs_name, lhs_index = _kernel_ir_subscript(assign.value.left)
-    rhs_name, rhs_index = _kernel_ir_subscript(assign.value.right)
-    if lhs_index != index_name or rhs_index != index_name:
-        raise GpuKernelError("Kernel IR GPU import requires inputs indexed by thread id")
-    return guard_name, lhs_name, rhs_name, dst_name
-
-
-def _kernel_ir_guard_name(expr: ast.AST, *, index_name: str) -> str:
-    if not (
-        isinstance(expr, ast.Compare)
-        and len(expr.ops) == 1
-        and isinstance(expr.ops[0], ast.Lt)
-        and len(expr.comparators) == 1
-        and isinstance(expr.left, ast.Name)
-        and _sanitize_name(expr.left.id) == index_name
-        and isinstance(expr.comparators[0], ast.Name)
-    ):
-        raise GpuKernelError("Kernel IR GPU import requires `thread_index < scalar` guard")
-    return _sanitize_name(expr.comparators[0].id)
-
-
-def _kernel_ir_subscript(expr: ast.AST) -> tuple[str, str]:
-    if not (
-        isinstance(expr, ast.Subscript)
-        and isinstance(expr.value, ast.Name)
-        and isinstance(expr.slice, ast.Name)
-    ):
-        raise GpuKernelError("Kernel IR GPU import requires simple name[index] operands")
-    return _sanitize_name(expr.value.id), _sanitize_name(expr.slice.id)
 
 
 def _is_gpu_kernel(fn: ast.FunctionDef) -> bool:

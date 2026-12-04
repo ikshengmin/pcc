@@ -14,7 +14,10 @@ comparisons against the kernel executed as Python with every float operation
 rounded to binary32, and check that each raising operation reaches the caller
 as the exception Python raises, with the caller's buffers unchanged. The
 operator gates do the same for negation, and/or/not, abs(), min() and max(),
-and for integer results outside their type.
+and for integer results outside their type. The buffer gates run f32, i32 and
+u32 buffers against the kernel executed with ``array.array`` buffers: negative
+indexes, element stores that convert or check the element type, and
+IndexError/OverflowError with CPython's messages.
 
 Contract: pcc/gpu.py and docs/design/pcc-local-model-architecture.md, L0/L1.
 MSL semantics: Metal Shading Language specification, kernel functions and
@@ -23,6 +26,7 @@ thread_position_in_grid. The arithmetic oracle is ordinary host Python.
 
 from __future__ import annotations
 
+import array
 import ast
 import ctypes
 import math
@@ -428,7 +432,8 @@ class _Binary32Python(ast.NodeTransformer):
 
 def _binary32_kernels(source: str) -> tuple[dict, _PythonGpu]:
     tree = ast.fix_missing_locations(_Binary32Python().visit(ast.parse(
-        source.replace("gpu.ptr_f32", "object").replace("gpu.u32", "_U32")
+        source.replace("gpu.ptr_f32", "object").replace("gpu.ptr_i32", "object")
+        .replace("gpu.ptr_u32", "object").replace("gpu.u32", "_U32")
         .replace("gpu.i32", "_I32").replace("gpu.f32", "float")
     )))
     python_gpu = _TypedPythonGpu()
@@ -450,9 +455,23 @@ def _run_python_launch(namespace, python_gpu, name, args, count):
         python_gpu.thread = thread
         try:
             namespace[name](*buffers)
-        except (ZeroDivisionError, ValueError, OverflowError) as error:
+        except (ZeroDivisionError, ValueError, OverflowError, IndexError) as error:
             return type(error).__name__, str(error)
     return buffers
+
+
+class _Array(array.array):
+    """A kernel buffer as Python sees it: ``array.array`` with type code 'f',
+    'i' or 'I', whose index meaning and item assignment are CPython's own. A
+    loaded integer has the buffer's kernel type."""
+
+    def __getitem__(self, index):
+        value = super().__getitem__(index)
+        if self.typecode == "i":
+            return _I32(value)
+        if self.typecode == "I":
+            return _U32(value)
+        return value
 
 
 def _f32_list(data: bytes) -> list[float]:
@@ -927,6 +946,227 @@ def test_cli_kernel_integer_results_outside_their_type_raise(tmp_path, pcc_runti
     program.append("main()")
     binary, env = _compile_program(
         tmp_path, "overflow", "\n".join(program) + "\n", pcc_runtime_archive,
+    )
+    _assert_all_collectors(binary, env, "\n".join(lines))
+
+
+BUFFERS_KERNEL = """\
+@gpu.kernel
+def buffers(src: gpu.ptr_f32, ints: gpu.ptr_i32, words: gpu.ptr_u32, out: gpu.ptr_f32,
+            counts: gpu.ptr_i32, flags: gpu.ptr_u32, n: gpu.i32, d: gpu.i32):
+    r = int(gpu.thread_id_x())
+    base = r * 5
+    out[base] = src[-1 - r]
+    out[base + 1] = ints[r - n]
+    out[base + 2] = words[-1 - r] // 3
+    out[base + 3] = ints[-(r % 7) - 1] * d
+    out[base + 4] = ints[r] > 0
+    counts[r - n] = words[r] // 2
+    v = ints[r]
+    if v >= 0:
+        flags[gpu.thread_id_x()] = v
+    else:
+        flags[gpu.thread_id_x()] = v < -500
+"""
+
+BUFFERS = """\
+from pcc import gpu
+
+{kernel}
+
+def main():
+    out = bytearray({out!r})
+    counts = bytearray({counts!r})
+    flags = bytearray({flags!r})
+    gpu.launch(buffers, {src!r}, {ints!r}, {words!r}, out, counts, flags, {count}, -3,
+               count={count})
+    print(out.hex())
+    print(counts.hex())
+    print(flags.hex())
+
+main()
+"""
+
+
+def test_cli_kernel_buffers_match_array_python(tmp_path, pcc_runtime_archive):
+    # f32, i32 and u32 buffers of six different lengths. A negative index
+    # counts from the end of its own buffer, so src[-1 - r] and ints[r - n]
+    # reach the right elements only with each buffer's element count (not the
+    # thread count, another buffer's count or a byte count). A u32 element
+    # floor-divided and stored into binary32 is rounded once; a u32 stored
+    # into an i32 buffer and an i32 into a u32 buffer are checked and fit; a
+    # bool stores 0 or 1. counts' first element, flags' last two and the two
+    # words after out are never written.
+    count = 300
+    generator = random.Random(20261206)
+    src = _Array("f", [_f32(generator.uniform(-50.0, 50.0)) for _ in range(count + 3)])
+    ints = _Array("i", [generator.randint(-1000, 1000) for _ in range(count + 5)])
+    words = _Array("I", [generator.getrandbits(32) for _ in range(count + 7)])
+    canary = b"\x5a\xa5\x5a\xa5" * 2
+    out = _Array("f")
+    out.frombytes(bytes(count * 5 * 4) + canary)
+    counts = _Array("i", [-7] * (count + 1))
+    flags = _Array("I", [0xA5A5A5A5] * (count + 2))
+    text = BUFFERS.format(
+        kernel=BUFFERS_KERNEL,
+        src=src.tobytes(),
+        ints=ints.tobytes(),
+        words=words.tobytes(),
+        out=out.tobytes(),
+        counts=counts.tobytes(),
+        flags=flags.tobytes(),
+        count=count,
+    )
+    namespace, python_gpu = _binary32_kernels(BUFFERS_KERNEL)
+    expected = _run_python_launch(
+        namespace, python_gpu, "buffers", [src, ints, words, out, counts, flags, count, -3],
+        count,
+    )
+    assert expected[3] is out
+    # Both branches of the flags store, and u32 quotients that binary32 rounds.
+    assert {int(flags[r]) for r in range(count) if ints[r] < 0} == {0, 1}
+    assert any(_f32(words[r] // 3) != words[r] // 3 for r in range(7, count + 7))
+    assert counts[0] == -7 and list(flags)[-2:] == [0xA5A5A5A5] * 2
+    binary, env = _compile_program(tmp_path, "buffers", text, pcc_runtime_archive)
+    metal = (tmp_path / "buffers.gpu" / "buffers.metal").read_text()
+    assert "device int* counts" in metal and "const device uint* words" in metal
+    assert "pcc_rt::narrow_i32(" in metal and "pcc_rt::narrow_u32(" in metal
+    _assert_all_collectors(
+        binary, env, "\n".join(buffer.tobytes().hex() for buffer in (out, counts, flags)),
+    )
+
+
+BUFFER_RAISING_KERNELS = """\
+@gpu.kernel
+def load_past(src: gpu.ptr_f32, out: gpu.ptr_f32, k: gpu.i32):
+    j = int(gpu.thread_id_x())
+    out[j] = src[j + k]
+
+
+@gpu.kernel
+def load_before(src: gpu.ptr_f32, out: gpu.ptr_f32):
+    j = int(gpu.thread_id_x())
+    out[j] = src[-2 * j]
+
+
+@gpu.kernel
+def store_past(out: gpu.ptr_f32, k: gpu.i32):
+    j = int(gpu.thread_id_x())
+    out[j + k] = 1.0
+
+
+@gpu.kernel
+def store_negative(words: gpu.ptr_u32, d: gpu.i32):
+    j = int(gpu.thread_id_x())
+    words[j] = d - j
+
+
+@gpu.kernel
+def store_large(ints: gpu.ptr_i32, m: gpu.u32):
+    j = gpu.thread_id_x()
+    ints[j] = m + j
+
+
+@gpu.kernel
+def index_first(words: gpu.ptr_u32, d: gpu.i32):
+    j = int(gpu.thread_id_x())
+    words[j + 54] = d - j
+
+
+@gpu.kernel
+def value_first(src: gpu.ptr_f32, out: gpu.ptr_f32):
+    j = int(gpu.thread_id_x())
+    out[j + 54] = src[j + 54]
+
+
+@gpu.kernel
+def load_at(src: gpu.ptr_f32, out: gpu.ptr_f32, k: gpu.i32):
+    j = gpu.thread_id_x()
+    out[j] = src[k]
+
+
+@gpu.kernel
+def store_at(out: gpu.ptr_f32, k: gpu.i32):
+    out[k] = 2.0
+"""
+
+# The 64-element buffers a raising case names: (type code, elements).
+_RAISING_BUFFERS = {
+    "src": ("f", [index + 0.5 for index in range(64)]),
+    "out": ("f", [7.0] * 64),
+    "words": ("I", [0xA5A5A5A5] * 64),
+    "ints": ("i", [-7] * 64),
+}
+
+# (label, kernel, arguments, count); a string argument names a buffer. Each
+# raising case fails first at the thread its comment names, and only in the
+# operation it names. The "fits" cases raise nowhere.
+BUFFER_RAISING_CASES = [
+    ("load-past", "load_past", ("src", "out", 10), 64),  # thread 54: src[64]
+    ("load-before", "load_before", ("src", "out"), 64),  # thread 33: src[-66]
+    ("store-past", "store_past", ("out", 3), 64),  # thread 61: out[64]
+    ("negative", "store_negative", ("words", 9), 64),  # thread 10: -1 into u32
+    ("large", "store_large", ("ints", 2147483638), 64),  # thread 10: 2**31 into i32
+    # Thread 10 stores -1 at index 64; array.__setitem__ checks the index
+    # before it converts the value.
+    ("index-first", "index_first", ("words", 9), 64),
+    # Thread 10 loads and stores at index 64; the value is evaluated first.
+    ("value-first", "value_first", ("src", "out"), 64),
+    # The index check is the statement's only operation that can raise.
+    ("load-at", "load_at", ("src", "out", 64), 64),  # thread 0: src[64]
+    ("store-at", "store_at", ("out", -65), 64),  # thread 0: out[-65]
+    ("fits", "store_negative", ("words", 63), 64),
+    ("fits-before", "load_before", ("src", "out"), 33),
+]
+
+
+def test_cli_kernel_buffer_errors_raise_arrays_exceptions(tmp_path, pcc_runtime_archive):
+    namespace, python_gpu = _binary32_kernels(BUFFER_RAISING_KERNELS)
+    initial = {
+        name: _Array(code, values).tobytes() for name, (code, values) in _RAISING_BUFFERS.items()
+    }
+    lines = []
+    for label, kernel, arguments, count in BUFFER_RAISING_CASES:
+        buffers = {
+            name: _Array(code, values) for name, (code, values) in _RAISING_BUFFERS.items()
+        }
+        outcome = _run_python_launch(
+            namespace, python_gpu, kernel,
+            [buffers[a] if isinstance(a, str) else a for a in arguments], count,
+        )
+        if isinstance(outcome, tuple):
+            lines.append(f"{label} {outcome[0]} {outcome[1]} True")
+        else:
+            lines.append(" ".join(
+                [label] + [buffers[a].tobytes().hex() for a in arguments if isinstance(a, str)]
+            ))
+    assert lines[:9] == [
+        "load-past IndexError array index out of range True",
+        "load-before IndexError array index out of range True",
+        "store-past IndexError array assignment index out of range True",
+        "negative OverflowError can't convert negative value to unsigned int True",
+        "large OverflowError signed integer is greater than maximum True",
+        "index-first IndexError array assignment index out of range True",
+        "value-first IndexError array index out of range True",
+        "load-at IndexError array index out of range True",
+        "store-at IndexError array assignment index out of range True",
+    ]
+    program = ["from pcc import gpu", "", BUFFER_RAISING_KERNELS, "def main():"]
+    program += [f"    {name}_initial = {data!r}" for name, data in initial.items()]
+    unchanged = " and ".join(f"bytes({name}) == {name}_initial" for name in initial)
+    for label, kernel, arguments, count in BUFFER_RAISING_CASES:
+        shown = "".join(f", {a}.hex()" for a in arguments if isinstance(a, str))
+        program += [f"    {name} = bytearray({name}_initial)" for name in initial]
+        program += [
+            "    try:",
+            f"        gpu.launch({kernel}, {', '.join(map(str, arguments))}, count={count})",
+            f"        print({label!r}{shown})",
+            "    except (IndexError, OverflowError) as error:",
+            f"        print({label!r}, type(error).__name__, str(error), {unchanged})",
+        ]
+    program.append("main()")
+    binary, env = _compile_program(
+        tmp_path, "buffer_errors", "\n".join(program) + "\n", pcc_runtime_archive,
     )
     _assert_all_collectors(binary, env, "\n".join(lines))
 

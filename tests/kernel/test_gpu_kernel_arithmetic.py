@@ -57,6 +57,14 @@ def _func(body: str, params: str = PARAMS) -> KernelFunc:
     return lower_function_to_kernel_ir(_kernel(body, params)).funcs[0]
 
 
+def _ops(func: KernelFunc) -> list[KernelOp]:
+    """The kernel's own ops, after the launch guard and the fault scope that a
+    kernel which indexes a buffer has."""
+    ops = list(func.body)
+    assert ops[0].op == "launch_guard"
+    return ops[2:] if ops[1].op == "fault_scope" else ops[1:]
+
+
 def _value(body: str) -> dict:
     """The expression of the kernel's last statement, ``out[0] = ...``."""
     op = _func(body).body[-1]
@@ -92,8 +100,9 @@ def test_true_division_converts_integers_to_binary32_and_can_raise():
     assert _value("out[0] = x / y")["left"] == _name("x")
     func = _func("out[0] = x / y")
     assert [op.op for op in func.body[:2]] == ["launch_guard", "fault_scope"]
-    assert [(p.name, p.dtype) for p in func.params[-2:]] == [
+    assert [(p.name, p.dtype) for p in func.params[-3:]] == [
         ("pcc_count", ScalarType.U32), ("pcc_status", ScalarType.U32),
+        ("pcc_len_out", ScalarType.U32),
     ]
     metal = _metal("q = n / 2\nout[0] = q")
     assert "float q = pcc_rt::truediv_f32(((float)(n)), 2.0f, 16u, pcc_fault);" in metal
@@ -147,7 +156,7 @@ def test_float_and_int_conversions():
 
 def test_comparisons_compare_values_exactly():
     def condition(text: str) -> dict:
-        op = _func(f"if {text}:\n    out[0] = 1.0").body[1]
+        op = _ops(_func(f"if {text}:\n    out[0] = 1.0"))[0]
         assert op.op == "if_begin"
         return op.attrs["condition"]
 
@@ -184,7 +193,7 @@ def test_a_name_keeps_the_type_of_its_first_value():
     with pytest.raises(GpuKernelError, match="would change from i32 to u32"):
         _func("j = 0\nj = 3000000000\nout[0] = j")
     # An integer literal whose value the name's type holds is that value.
-    reset = _func("acc = 0.0\nacc = 1\nout[0] = acc").body[2]
+    reset = _ops(_func("acc = 0.0\nacc = 1\nout[0] = acc"))[1]
     assert reset.attrs["expr"] == {"kind": "literal", "value": 1.0}
 
 
@@ -196,7 +205,7 @@ def test_integers_stored_into_binary32_buffers_are_converted():
 
 
 def test_range_bounds_have_one_integer_type():
-    loop = _func("for i in range(m):\n    out[i] = 1.0").body[1]
+    loop = _ops(_func("for i in range(m):\n    out[i] = 1.0"))[0]
     assert loop.attrs["dtype"] == "u32"
     with pytest.raises(GpuKernelError, match=r"GPU range\(\) mixes i32 and u32"):
         _func("for i in range(n, m):\n    out[i] = 1.0")
@@ -209,7 +218,7 @@ def test_float_literals_are_binary32_values():
         _func("out[0] = 1e39")
     # The binary32 value's shortest decimal with an f suffix: an unsuffixed
     # binary64 decimal could be rounded twice.
-    assert "out[0] = 0.10000000149011612f;" in _metal("out[0] = 0.1")
+    assert "const auto pcc_value = 0.10000000149011612f;" in _metal("out[0] = 0.1")
 
 
 def test_fault_sites_follow_python_evaluation_order():
@@ -220,22 +229,26 @@ def test_fault_sites_follow_python_evaluation_order():
     value, index = store.attrs["value"], store.attrs["index"]
     assert value["left"]["value"]["site"] == 1
     assert value["right"]["site"] == 2
-    assert index["site"] == 3
+    # The index is evaluated, then checked against the buffer.
+    assert index["index"]["site"] == 3
+    assert index["kind"] == "checked_index" and index["site"] == 4
 
 
 def test_launch_supplied_names_avoid_kernel_names():
-    func = _func("pcc_count = 1\npcc_status = 2\nout[0] = n / pcc_count")
-    assert [p.name for p in func.params[-2:]] == ["_pcc_count", "_pcc_status"]
-    quiet = _func("out[0] = x + y")
+    func = _func("pcc_count = 1\npcc_status = 2\npcc_len_out = 3\nout[0] = n / pcc_count")
+    assert [p.name for p in func.params[-3:]] == ["_pcc_count", "_pcc_status", "_pcc_len_out"]
+    # A kernel that neither indexes a buffer nor raises has no status word.
+    quiet = _func("z = x + y")
     assert [p.name for p in quiet.params[-1:]] == ["pcc_count"]
-    assert [op.op for op in quiet.body] == ["launch_guard", "indexed_store"]
+    assert [op.op for op in quiet.body] == ["launch_guard", "scalar_assign"]
 
 
 def test_statements_that_can_raise_check_before_their_effect():
     store = _metal("out[int(x)] = y / x")
     assert (
         "        const auto pcc_value = pcc_rt::truediv_f32(y, x, 16u, pcc_fault);\n"
-        "        const auto pcc_index = pcc_rt::int_from_f32(x, 32u, pcc_fault);\n"
+        "        const auto pcc_index = pcc_rt::item((long)(pcc_rt::int_from_f32(x, 32u, "
+        "pcc_fault)), pcc_len_out, 56u, pcc_fault);\n"
         "        if (pcc_fault != 0xFFFFFFFFu) { pcc_rt::report(pcc_status, gid, "
         "pcc_fault); return; }\n"
         "        out[pcc_index] = pcc_value;"
@@ -371,14 +384,14 @@ def test_the_launch_raises_the_recorded_exception_and_leaves_buffers_unchanged()
     launch = lower_function_to_launch(ast.parse(RAISING).body[0])
     assert [(b.name, b.role) for b in launch.bindings] == [
         ("out", "argument"), ("d", "argument"), ("pcc_count", "count"),
-        ("pcc_status", "status"),
+        ("pcc_status", "status"), ("pcc_len_out", "length:out"),
     ]
     launcher = ast.unparse(next(
         node for node in ast.parse(render_launch_prelude([launch])).body
         if isinstance(node, ast.FunctionDef) and node.name == "__pcc_gpu_launch_k"
     ))
     assert "b'\\xff\\xff\\xff\\xff'" in launcher
-    assert "[1, 0, 0, 1]" in launcher
+    assert "[1, 0, 0, 1, 0]" in launcher
     # The status is checked before any caller buffer is written back.
     assert launcher.index("__pcc_gpu_check_status(__pcc_outputs[1])") < launcher.index(
         "__pcc_a0[0:len(__pcc_data0)] = __pcc_data0"

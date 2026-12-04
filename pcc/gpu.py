@@ -17,9 +17,13 @@ A kernel runs once per thread id::
     gpu.launch(add, a, b, out, n, count=n)
 
 ``gpu.launch`` takes the kernel, one argument per kernel parameter and the
-number of thread ids as ``count``. A ``ptr_f32`` argument is ``bytes`` or
-``bytearray`` holding little-endian f32 elements; a buffer the kernel writes
-must be a ``bytearray`` and is updated in place when the launch has completed.
+number of thread ids as ``count``. A ``ptr_f32``, ``ptr_i32`` or ``ptr_u32``
+argument is ``bytes`` or ``bytearray`` holding little-endian f32, i32 or u32
+elements; a buffer the kernel writes must be a ``bytearray`` and is updated in
+place when the launch has completed. In the kernel a buffer behaves as
+``array.array`` with type code ``'f'``, ``'i'`` or ``'I'``: a negative index
+counts from the end, an index out of range raises ``IndexError``, and storing
+a value outside the element type raises ``OverflowError``.
 Passing the same buffer to multiple parameters is rejected if any of those
 parameters is written: the current copy-based launch packet cannot preserve
 writable aliases. Reusing a buffer for read-only parameters is allowed.
@@ -42,6 +46,8 @@ class _GpuType:
 
 
 ptr_f32 = _GpuType("ptr_f32")
+ptr_i32 = _GpuType("ptr_i32")
+ptr_u32 = _GpuType("ptr_u32")
 i32 = _GpuType("i32")
 u32 = _GpuType("u32")
 f32 = _GpuType("f32")

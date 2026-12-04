@@ -263,7 +263,7 @@ def _f32_literal(value: float) -> str:
     return repr(single) + "f"
 
 
-_CONVERSION_TYPES = {"f32": "float", "i32": "int", "i64": "long"}
+_CONVERSION_TYPES = {"f32": "float", "i32": "int", "u32": "uint", "i64": "long"}
 _MINMAX_TYPES = {"f32": "float", "i32": "int", "u32": "uint"}
 _CHECKED_BINARY_HELPERS = frozenset({
     ("truediv", "f32"),
@@ -285,6 +285,10 @@ FAULT_INT_INFINITY = 3
 FAULT_INT_RANGE = 4
 FAULT_I32_RANGE = 5
 FAULT_U32_RANGE = 6
+FAULT_LOAD_INDEX = 7
+FAULT_STORE_INDEX = 8
+FAULT_STORE_NEGATIVE = 9
+FAULT_STORE_I32_RANGE = 10
 NO_FAULT = 0xFFFFFFFF
 
 # Helpers for the Python meaning of @gpu.kernel arithmetic. An operation that
@@ -339,6 +343,23 @@ inline uint floordiv_u32(uint a, uint b, uint site, thread uint& fault) {{
 inline uint mod_u32(uint a, uint b, uint site, thread uint& fault) {{
     if (b == 0u) {{ fault_at(fault, site | {FAULT_ZERO_DIVISION}u); return 0u; }}
     return a % b;
+}}
+// array.array's item access: a negative index counts from the end; an index
+// outside the n elements raises IndexError. A launch never has an empty
+// buffer, so the placeholder index 0 is in range.
+inline uint item(long i, uint n, uint key, thread uint& fault) {{
+    long k = i < 0 ? i + (long)n : i;
+    if (k < 0 || k >= (long)n) {{ fault_at(fault, key); return 0u; }}
+    return (uint)k;
+}}
+// array.array's item assignment of an integer of the other type.
+inline uint narrow_u32(int v, uint site, thread uint& fault) {{
+    if (v < 0) {{ fault_at(fault, site | {FAULT_STORE_NEGATIVE}u); return 0u; }}
+    return (uint)v;
+}}
+inline int narrow_i32(uint v, uint site, thread uint& fault) {{
+    if (v > 2147483647u) {{ fault_at(fault, site | {FAULT_STORE_I32_RANGE}u); return 0; }}
+    return (int)v;
 }}
 // Python's min() and max() of two values: the later value replaces the
 // earlier one only if it compares less (greater), so the first of equal or
@@ -438,6 +459,20 @@ def _indexed_expr_to_metal(expr: Any, fault: str | None = None) -> str:
             f"pcc_rt::{op}_{dtype}({sub(expr.get('left'))}, "
             f"{sub(expr.get('right'))}, {site << 4}u, {needs_fault()})"
         )
+    if kind == "checked_index":
+        length, site = expr.get("length"), expr.get("site")
+        if not isinstance(length, str) or not length or not isinstance(site, int):
+            raise MetalFinalizeError(f"unsupported checked index record {expr!r}")
+        code = FAULT_STORE_INDEX if expr.get("store") else FAULT_LOAD_INDEX
+        return (
+            f"pcc_rt::item((long)({sub(expr.get('index'))}), {length}, "
+            f"{(site << 4) | code}u, {needs_fault()})"
+        )
+    if kind == "checked_narrow":
+        target, site = expr.get("to"), expr.get("site")
+        if target not in {"i32", "u32"} or not isinstance(site, int):
+            raise MetalFinalizeError(f"unsupported checked narrowing record {expr!r}")
+        return f"pcc_rt::narrow_{target}({sub(expr.get('value'))}, {site << 4}u, {needs_fault()})"
     if kind == "checked_unary":
         op, site = expr.get("op"), expr.get("site")
         if op not in {"neg", "abs"} or expr.get("dtype") != "i32" or not isinstance(site, int):
@@ -485,7 +520,10 @@ def _indexed_expr_to_metal(expr: Any, fault: str | None = None) -> str:
 def _expr_can_raise(expr: Any) -> bool:
     if not isinstance(expr, dict):
         return False
-    if expr.get("kind") in {"checked_binary", "checked_convert", "checked_unary"}:
+    if expr.get("kind") in {
+        "checked_binary", "checked_convert", "checked_unary", "checked_index",
+        "checked_narrow",
+    }:
         return True
     return any(_expr_can_raise(value) for value in expr.values() if isinstance(value, dict))
 

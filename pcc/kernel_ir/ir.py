@@ -376,7 +376,7 @@ _INDEXED_COMPARE_OPS = frozenset({"lt", "le", "gt", "ge", "eq", "ne"})
 # Conversions that cannot fail: (from, to).
 _CONVERSIONS = frozenset({
     ("i32", "f32"), ("u32", "f32"), ("bool", "f32"), ("bool", "i32"),
-    ("i32", "i64"), ("u32", "i64"),
+    ("bool", "u32"), ("i32", "i64"), ("u32", "i64"),
 })
 # Operations that can raise, by op: the operand types they accept.
 _CHECKED_BINARY = {
@@ -393,8 +393,20 @@ _UNARY = {"neg": frozenset({"f32"}), "abs": frozenset({"f32"})}
 _CHECKED_UNARY = {"neg": frozenset({"i32"}), "abs": frozenset({"i32"})}
 _LOGICAL_OPS = frozenset({"and", "or"})
 _MINMAX_DTYPES = frozenset({"f32", "i32", "u32"})
+# Storing an integer into an integer buffer of the other type.
+_NARROWINGS = frozenset({("i32", "u32"), ("u32", "i32")})
 # A fault key is site << 4 | code in 32 bits.
 FAULT_SITE_LIMIT = 1 << 28
+
+
+def _check_index_buffer(index: Any, buffer: str, *, func_name: str) -> None:
+    """A checked index belongs to the buffer it indexes."""
+    if isinstance(index, dict) and index.get("kind") == "checked_index":
+        if index.get("buffer") != buffer:
+            raise KernelIRError(
+                f"kernel {func_name!r}: checked_index of {index.get('buffer')!r} "
+                f"indexes buffer {buffer!r}"
+            )
 
 
 def _is_wide_int(expr: Any) -> bool:
@@ -464,6 +476,7 @@ def _validate_indexed_expr(
         buffer = expr.get("buffer")
         if not isinstance(buffer, str) or not buffer:
             raise KernelIRError(f"kernel {func_name!r}: indexed load has bad buffer")
+        _check_index_buffer(expr.get("index"), buffer, func_name=func_name)
         return {buffer} | _validate_indexed_expr(
             expr.get("index"), func_name=func_name, faults=faults
         )
@@ -520,6 +533,34 @@ def _validate_indexed_expr(
             )
         if checked:
             _validate_site(expr, func_name=func_name, faults=faults)
+        return _validate_indexed_expr(expr.get("value"), func_name=func_name, faults=faults)
+    if kind == "checked_index":
+        if set(expr) != {"kind", "buffer", "length", "store", "index", "site"}:
+            raise KernelIRError(
+                f"kernel {func_name!r}: checked_index expression has unexpected fields"
+            )
+        buffer, length = expr.get("buffer"), expr.get("length")
+        if not isinstance(buffer, str) or not buffer or not isinstance(length, str) or not length:
+            raise KernelIRError(
+                f"kernel {func_name!r}: checked_index needs a buffer and its length parameter"
+            )
+        if not isinstance(expr.get("store"), bool):
+            raise KernelIRError(f"kernel {func_name!r}: checked_index store flag must be bool")
+        _validate_site(expr, func_name=func_name, faults=faults)
+        return {length} | _validate_indexed_expr(
+            expr.get("index"), func_name=func_name, faults=faults
+        )
+    if kind == "checked_narrow":
+        if set(expr) != {"kind", "to", "from", "value", "site"}:
+            raise KernelIRError(
+                f"kernel {func_name!r}: checked_narrow expression has unexpected fields"
+            )
+        if (expr.get("from"), expr.get("to")) not in _NARROWINGS:
+            raise KernelIRError(
+                f"kernel {func_name!r}: unsupported checked narrowing "
+                f"{expr.get('from')!r} -> {expr.get('to')!r}"
+            )
+        _validate_site(expr, func_name=func_name, faults=faults)
         return _validate_indexed_expr(expr.get("value"), func_name=func_name, faults=faults)
     if kind == "not":
         if set(expr) != {"kind", "value"}:
@@ -647,6 +688,7 @@ def _validate_indexed_op(
         if not op.args:
             raise KernelIRError(f"kernel {func_name!r}: indexed store has no target")
         refs = {op.args[0]}
+        _check_index_buffer(attrs.get("index"), op.args[0], func_name=func_name)
         refs |= _validate_indexed_expr(attrs.get("index"), func_name=func_name, faults=faults)
         refs |= _validate_indexed_expr(attrs.get("value"), func_name=func_name, faults=faults)
         updated = set(visible)

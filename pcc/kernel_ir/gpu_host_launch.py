@@ -212,6 +212,14 @@ def __pcc_gpu_check_status(data) -> None:
         raise OverflowError("integer result does not fit gpu.i32")
     if code == @FAULT_U32_RANGE@:
         raise OverflowError("integer result does not fit gpu.u32")
+    if code == @FAULT_LOAD_INDEX@:
+        raise IndexError("array index out of range")
+    if code == @FAULT_STORE_INDEX@:
+        raise IndexError("array assignment index out of range")
+    if code == @FAULT_STORE_NEGATIVE@:
+        raise OverflowError("can't convert negative value to unsigned int")
+    if code == @FAULT_STORE_I32_RANGE@:
+        raise OverflowError("signed integer is greater than maximum")
     raise RuntimeError("pcc gpu: unknown fault code " + str(code))
 
 
@@ -329,7 +337,8 @@ def _substituted(template: str) -> str:
     for name in (
         "NO_FAULT", "FAULT_ZERO_DIVISION", "FAULT_INT_NAN",
         "FAULT_INT_INFINITY", "FAULT_INT_RANGE", "FAULT_I32_RANGE",
-        "FAULT_U32_RANGE",
+        "FAULT_U32_RANGE", "FAULT_LOAD_INDEX", "FAULT_STORE_INDEX",
+        "FAULT_STORE_NEGATIVE", "FAULT_STORE_I32_RANGE",
     ):
         values[name] = getattr(metal_finalize, name)
     for name in sorted(values, key=len, reverse=True):
@@ -365,6 +374,7 @@ def _kernel_launcher_source(kernel: GpuKernelLaunch) -> str:
         binding.name: f"__pcc_a{position}" for position, binding in enumerate(arguments)
     }
     names = [names_by_binding[binding.name] for binding in arguments]
+    by_name = {binding.name: binding for binding in arguments}
     lines = [
         "",
         f"def {launcher_name(kernel.name)}({', '.join(names + ['count'])}) -> None:",
@@ -393,6 +403,25 @@ def _kernel_launcher_source(kernel: GpuKernelLaunch) -> str:
             readbacks.append("1")
             status_output = len(written)
             written.append("")
+            continue
+        if binding.role.startswith("length:"):
+            # The element count of the buffer argument the role names; its
+            # own payload, earlier in the list, has validated it.
+            buffer_binding = by_name.get(binding.role[len("length:"):])
+            if (binding.kind, binding.dtype) != ("scalar", "u32") or (
+                buffer_binding is None or buffer_binding.kind != "buffer"
+            ):
+                raise GpuHostLaunchError(
+                    f"{kernel.name}: length {binding.name!r} must be a u32 scalar "
+                    "naming a buffer parameter"
+                )
+            element = _ELEMENT_BYTES[buffer_binding.dtype]
+            payloads.append(
+                f"__pcc_gpu_u32_bytes(len({names_by_binding[buffer_binding.name]}) "
+                f"// {element})"
+            )
+            kinds.append(str(abi.BINDING_KIND_BYTES))
+            readbacks.append("0")
             continue
         if binding.role != "argument":
             raise GpuHostLaunchError(

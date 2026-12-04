@@ -221,12 +221,24 @@ stores `(gid << 4) | code` into a hidden status word with an atomic minimum,
 so the lowest faulting thread wins. The host reads the status word before any
 copy-back. It raises `ZeroDivisionError`, `ValueError` or `OverflowError`
 with CPython's message, and the caller's buffers stay unchanged. The count is
-limited to 2**28 so that the key fits. Not covered yet: buffer indexes are
-neither bounds-checked nor counted from the end when negative, buffers hold
-only binary32 values, and there is no square root or exponential (E1c, E1d).
+limited to 2**28 so that the key fits. Not covered yet: there is no square
+root or exponential (E1d).
 
-The current pointer surface accepts `bytes` and `bytearray` containing f32
-values; writes require `bytearray`. A synchronous launch copies buffers into
+A buffer parameter is `gpu.ptr_f32`, `gpu.ptr_i32` or `gpu.ptr_u32` and
+behaves as `array.array` with type code `'f'`, `'i'` or `'I'`. The launcher
+passes each indexed buffer's element count as a hidden u32 parameter. A
+negative index counts from the end of its own buffer, and an index outside it
+raises `IndexError` ("array index out of range" when loading, "array
+assignment index out of range" when storing). A loaded element has the
+buffer's type. A store converts an integer or bool into a binary32 element
+and a bool into an integer element; an integer of the other integer type is
+checked after the index, as `array.__setitem__` checks the index first, and
+raises CPython's `OverflowError` ("can't convert negative value to unsigned
+int", "signed integer is greater than maximum"). Storing a binary32 value
+into an integer buffer, or a literal outside the element type, is refused.
+
+The current pointer surface accepts `bytes` and `bytearray` containing f32,
+i32 or u32 values; writes require `bytearray`. A synchronous launch copies buffers into
 and out of Metal storage. The same buffer may be passed to multiple read-only
 bindings, but any writable alias is rejected: this packet does not yet contain
 an alias-preserving buffer table. These are not no-copy tensor handles.
@@ -248,7 +260,13 @@ types and messages and leave the buffers unchanged. An operator kernel covers
 negation, `abs()`, `min()` and `max()` with NaN and both zeros in either
 position, `and`/`or`/`not` with a short-circuited division by zero, and checked
 i32/u32 arithmetic; eight integer kernels overflow i32 or u32 in `+`, `-`, `*`,
-`//`, negation and `abs()`. Each binary also verifies its actual
+`//`, negation and `abs()`. A buffer kernel reads and writes f32, i32 and
+u32 buffers of six lengths with negative indexes, rounded u32 conversions and
+checked cross-type stores; its results equal the kernel executed with
+`array.array` buffers. Nine buffer kernels raise `IndexError` or
+`OverflowError` with `array`'s messages, including a store whose index and
+value both fail, a statement whose load and store both fail, and statements
+whose index check is their only operation that can raise. Each binary also verifies its actual
 collector identity. This is host-pcc0/self evidence, not M2 lifetime or pcc1
 qualification. See [current status](../status.md) for the source identities,
 selected-directory results and explicitly unrun/blocked checks.

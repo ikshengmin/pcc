@@ -113,8 +113,13 @@ def test_kernel_bindings_follow_the_emitted_buffer_table():
         ("b", "buffer", "f32", 1, False),
         ("out", "buffer", "f32", 2, True),
         ("n", "scalar", "u32", 3, False),
-        # The launch supplies the thread count after the kernel's parameters.
+        # The launch supplies the thread count after the kernel's parameters,
+        # then the status word and each indexed buffer's element count.
         ("pcc_count", "scalar", "u32", 4, False),
+        ("pcc_status", "buffer", "u32", 5, True),
+        ("pcc_len_a", "scalar", "u32", 6, False),
+        ("pcc_len_b", "scalar", "u32", 7, False),
+        ("pcc_len_out", "scalar", "u32", 8, False),
     ]
     launch = _launch(SAXPY_KERNEL)
     assert launch.entry == "saxpy"
@@ -122,6 +127,8 @@ def test_kernel_bindings_follow_the_emitted_buffer_table():
     assert [(b.dtype, b.role) for b in launch.bindings] == [
         ("f32", "argument"), ("f32", "argument"), ("f32", "argument"),
         ("u32", "argument"), ("f32", "argument"), ("u32", "count"),
+        ("u32", "status"), ("u32", "length:a"), ("u32", "length:b"),
+        ("u32", "length:out"),
     ]
     assert "constant float& alpha [[buffer(4)]]" in launch.source
     assert "if (gid >= pcc_count) { return; }" in launch.source
@@ -159,12 +166,15 @@ def test_prelude_is_python_with_runtime_offsets_and_one_launcher_per_kernel():
     add = ast.unparse(functions["__pcc_gpu_launch_add"])
     assert "isinstance(__pcc_a2, bytearray)" in add
     assert "isinstance(__pcc_a0, bytearray)" not in add
-    # Read-back flags: only ``out`` among the arguments; then the count.
-    assert "[0, 0, 1, 0, 0]" in add
+    # Read-back flags: only ``out`` among the arguments, the count, the
+    # status word, and the three element counts.
+    assert "[0, 0, 1, 0, 0, 1, 0, 0, 0]" in add
     assert "__pcc_gpu_u32_bytes(__pcc_a3)" in add
     assert "__pcc_gpu_u32_bytes(__pcc_count)" in add
-    # No operation of add can raise, so no status word is bound or checked.
-    assert "__pcc_gpu_check_status" not in add
+    # Each buffer's element count comes from the argument itself.
+    assert "__pcc_gpu_u32_bytes(len(__pcc_a2) // 4)" in add
+    # Indexing can raise IndexError, so the status word is checked.
+    assert "__pcc_gpu_check_status(__pcc_outputs[1])" in add
     assert "__pcc_gpu_f32_bytes(__pcc_a4)" in ast.unparse(
         functions["__pcc_gpu_launch_saxpy"]
     )
