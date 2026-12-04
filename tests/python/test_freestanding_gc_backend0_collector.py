@@ -151,11 +151,15 @@ def test_backend0_collector_has_one_strict_source_owner():
     assert "py_gc_collect" not in _exported_symbols(managed)
     assert "freestanding_gc_backend0_collector" in makefile
 
-    # High-level inspection remains managed; raw collection does not.
+    # High-level inspection remains managed; raw collection does not. The
+    # cold live-heap diagnostics (0409a468b) are inspection too.
     assert _exported_symbols(managed) == {
         "py_gc_get_objects",
         "py_gc_get_referents",
         "py_gc_get_referrers",
+        "pcc_gc_live_dict_storage_snapshot",
+        "pcc_gc_live_managed_size_snapshot",
+        "pcc_gc_live_48_header_snapshot",
     }
     assert "py_list_new = extern(" in managed
     assert "py_list_new = extern(" not in strict

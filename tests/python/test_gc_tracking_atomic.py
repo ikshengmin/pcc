@@ -69,11 +69,14 @@ class TrackingState:
             "pcc_gc_deferred_node_free_head": None,
             "pcc_gc_tracking_flag_mode": {0: flag_mode},
             "pcc_gc_tracking_materialized": {0: 0},
+            # The immutable empty-tuple image object, skipped by address.
+            "pcc_empty_tuple_storage": {8: 0, 12: 0},
         }
         self.events = []
         self.expected_nontracked = initial & ~TRACKED
         self.namespace.update({
             "ptr_is_null": lambda obj: int(obj is None),
+            "ptr_eq": lambda left, right: int(left is right),
             "is_tagged_int": lambda obj: 0,
             "null": lambda: None,
             "pcc_threads_enabled": lambda: 1,
