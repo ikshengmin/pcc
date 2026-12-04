@@ -9,7 +9,7 @@ Search by symbol/symptom; inspect the matching experiment and its updates.
 Verify current code, source revision and artifacts before reusing a verdict.
 Do not repeat a matching failed experiment without identifying new evidence.
 
-671 verdicts across 144 investigations.
+672 verdicts across 145 investigations.
 
 ## [Investigation: retired raw span cache hides an object at a reused address](../investigations/allocator-span-cache-raw-address-reuse.md)
 
@@ -1042,6 +1042,10 @@ Do not repeat a matching failed experiment without identifying new evidence.
 
 - denied full-IR handoff, collection-only and repeatedly-decoded AST proposals,
 - rederive those denied memory explanations or widen the8GiB cap.
+
+## [Stage2 worker-budget parity and measured native bootstrap slowdown](../investigations/stage2-worker-budget-parity-45643044565.md)
+
+- is selected. Tests independently exercise both successful and denied
 
 ## [Investigation: strict decref ignores dynamic C-extension type tags](../investigations/strict-cext-dynamic-tag-decref-parity.md)
 

@@ -93,6 +93,7 @@ relocation.  A direct frozen-input A/B is required before any Stage2 rebuild.
 - No.4 Frozen semantic plan with parallel relocation/copy/fixup shards [pending]
 - No.5 Read-only mmap input lifetime [DENIED — incomplete]
 - No.6 Reuse packed validation summaries and avoid ordinary special-table materialization [CONFIRMED]
+- No.7 Thread-parallel per-section relocation work, input loading and object-free runtime stack-map tables [CONFIRMED]
 
 ## No.1 Consume validated indexed `NativeObject` directly
 
@@ -287,3 +288,74 @@ further streaming are not implemented in this round because No.75 attributes
 583.303 seconds to IR-to-assembly native emit and only 118.087 seconds to the
 owned assembler/linker.  The next optimization owner is the emit phase, not
 another linker micro-candidate.
+
+## No.7 Thread-parallel per-section relocation work, input loading and object-free runtime stack-map tables
+
+### Code Change
+
+A sampled mid-size pcc1 link (the `pcc.backend.macho_link`/`macho_exec`
+closure, 2026-12-04) spent its main thread as follows: runtime stack-map
+transcoding 29%, `OwnedMergedSourceView` construction 21%, input relocation
+reads 11%, runtime-table validation 7%, input `.pco` decoding 6%.  Each of
+these is either independent per section/input or a per-row Python-object
+walk:
+
+1. `OwnedMergedSourceView` validates, normalizes and packs each merged
+   section's relocations, and `link_relocatable_native` reads each placed
+   input section's relocations, on the ordered link pool
+   (`macho_parallel.ordered_parallel_map`), replaying results in serial
+   order (5ddd478b2).
+2. `macho_internal_inputs.load_ordered_link_inputs` reads and decodes the
+   ordered `.pco`/assembly inputs on the same pool for both the in-process
+   owner and `owned_link_driver`.
+3. `transcode_runtime_table` checks the frame, deduplicates live sets under
+   one integer key, allocates the output once at its exact size and writes
+   rows with native stores; malformed input defers to the unchanged
+   record-at-a-time reference for its first error.  `validate_runtime_table`
+   reduces each live set to its deepest slot and merges rare rows into the
+   record walk instead of building tuples and a dictionary.
+
+`macho_parallel.cpu_bound_link_jobs` keeps all of this inline on a GIL-bound
+CPython host, so the Stage1 host link gains only the object-free table work.
+
+### Validation
+
+Serial/parallel byte and diagnostic equality with forced workers
+(`tests/python/test_macho_section_parallel_link.py`); transcoder equality
+with the reference on random tables and on 20 malformed shapes; validator
+equality with the materializing walk on 7,200 random corruptions covering
+every error (`tests/python/test_precise_stackmap_runtime_table.py`).  On the
+captured 197-input link of the linker closure, CPython links before and after
+the change wrote the same executable (sha256 `7a8861113f3d838d...`).
+
+### Result
+
+Commits 5ddd478b2, 86086bc2d and b0caeb25a.  The A/B input is one captured
+deferred link: host pcc compiled a `linker_main.py` entry for
+`pcc.backend.owned_link_driver` at control 81a6b8097 and kept its 197 `.pco`
+inputs, internal-input manifest and runtime archive.  Each arm is that entry
+compiled by host pcc from a snapshot (control 81a6b8097; candidate with the
+three commits), run as `linker --internal-input-manifest ... --archive ...`
+with `PCC_MACHO_LINK_JOBS=8`, under the shared performance lock, in rotating
+order ctl/candidate/ctl over five pairs (local Mac, 2026-12-04):
+
+```text
+arm         runs   wall median (range)       user median   max RSS median
+control     10     60.39 s (59.05-64.71)     62.91 s       957 MiB
+candidate   5      37.88 s (33.91-41.58)     76.47 s       1043 MiB
+```
+
+Every pair favors the candidate (control/candidate wall 1.517, 1.750,
+1.590, 1.553, 1.696); same-pair control/control spread is 0.6% median and
+2.8% maximum.  All 15 executables are byte-identical to each other and to
+both CPython links (sha256 `7a8861113f3d838d...`).  Wall falls 37%; CPU rises
+22% and peak RSS 9% because more work runs concurrently.  The frozen No.75
+464-input Stage2 link (`scripts/run_pcc_link_ab.py`) was not rerun for this
+round.
+
+The candidate's own sampled link (main thread 33,353 samples) leaves the
+largest owners in single-section work: one merged section dominates the
+relocation count, so its `OwnedMergedSourceView` item (8,589), final-link
+row packing (6,446, of which arena `get_unchecked` method calls 4,796),
+serial `_prepare_executable_image` (6,428) and the main thread's share of
+relocation reads (5,368) remain on the critical path.
