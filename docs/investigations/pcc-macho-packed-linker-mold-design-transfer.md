@@ -95,6 +95,7 @@ relocation.  A direct frozen-input A/B is required before any Stage2 rebuild.
 - No.6 Reuse packed validation summaries and avoid ordinary special-table materialization [CONFIRMED]
 - No.7 Thread-parallel per-section relocation work, input loading and object-free runtime stack-map tables [CONFIRMED]
 - No.8 Row kernels for final-link packing and packed relocation reads [CONFIRMED: CPU; wall inconclusive]
+- No.9 Row windows for the dominant merged section and weighted link-pool partitions [DENIED]
 
 ## No.1 Consume validated indexed `NativeObject` directly
 
@@ -439,3 +440,61 @@ remaining serial owners (the dominant merged section's
 `OwnedMergedSourceView` item and `_prepare_executable_image`) set the wall.
 Collector policy (young collections that stop all workers every 2,000
 tracked allocations) was not changed in this round.
+
+## No.9 Row windows for the dominant merged section and weighted link-pool partitions
+
+### Code Change
+
+After No.8 the main thread of the captured link waited 5,300 samples in
+`thread_join` inside `link_relocatable_native`'s relocation-read map, and
+spent about 3,600 samples alone on one `OwnedMergedSourceView` item: the
+merged `__TEXT,__text` holds 1,129,113 of the 1,148,087 relocations (98.3%),
+so its validation (1,863) and packing (1,695) were one pool item.  The read
+map split 576 input sections into equal item counts; per-worker loads ranged
+from 109,659 to 200,240 relocations.
+
+The candidate (not committed):
+
+1. `ordered_parallel_map(..., weights=...)`, a contiguous partition by
+   cumulative weight with the same result order and lowest-failure
+   diagnostic;
+2. sections with at least 65,536 records validated and packed as row
+   windows, one per worker.  Each validation window claimed its offsets in
+   its own bitmap; disjoint claimed spans excluded duplicates across
+   windows, and any failure replayed the section serially.  Packing windows
+   concatenated to the serial rows;
+3. the relocation-read map weighted by relocation count.
+
+Focused tests (weighted bounds, windowed view equality with addends,
+SUBTRACTOR pairs, section targets and a proven prefix, cross-window
+duplicate and cross-section diagnostics) and the 80 link-subsystem test
+files (2,726 tests) passed.
+
+### DENIED
+
+Same protocol as No.7 and No.8 (local Mac, 2026-12-04), against the No.8
+candidate; all 15 executables are byte-identical (sha256
+`7a8861113f3d838d...`):
+
+```text
+arm        runs  wall median (range)     user median  max RSS median
+control    10    29.66 s (28.23-31.74)   61.00 s      959 MiB
+candidate  5     32.85 s (30.47-36.30)   75.58 s      930 MiB
+```
+
+Wall rises 10.8% (the candidate wins 1 of 5 pairs; control noise 2.8%
+median) and user time 23.9% (above both controls in every pair; noise 2.5%).
+One sampled run of each explains it: safepoint samples over all threads rose
+from 12,302 to 65,696 and `collect_impl` from 2,849 to 8,536.  The validation
+windows took 9,788 samples over all threads, against 1,863 for the serial
+item, and top-of-stack `_dict_get_gc0_locked` grew by 1,646: eight threads
+reading the shared name and section dictionaries take their locks, and every
+young collection one of them triggers stops all eight.  The read map's join
+wait did not move (5,300 to 5,104).
+
+Under the current runtime, splitting allocation- and dictionary-heavy
+per-row Python work over more threads multiplies stopped-world pauses and
+lock traffic instead of dividing the work.  Row parallelism for this owner
+waits on that runtime cost (young collections that stop every thread,
+locked reads of shared dictionaries), or on per-row work that neither
+allocates tracked objects nor reads shared dictionaries.

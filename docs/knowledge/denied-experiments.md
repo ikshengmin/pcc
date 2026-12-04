@@ -9,7 +9,7 @@ Search by symbol/symptom; inspect the matching experiment and its updates.
 Verify current code, source revision and artifacts before reusing a verdict.
 Do not repeat a matching failed experiment without identifying new evidence.
 
-672 verdicts across 145 investigations.
+674 verdicts across 145 investigations.
 
 ## [Investigation: retired raw span cache hides an object at a reused address](../investigations/allocator-span-cache-raw-address-reuse.md)
 
@@ -469,9 +469,11 @@ Do not repeat a matching failed experiment without identifying new evidence.
 
 - No.3 Global symbol-name interning and integer-only downstream identity [DENIED]
 - No.5 Read-only mmap input lifetime [DENIED — incomplete]
+- No.9 Row windows for the dominant merged section and weighted link-pool partitions [DENIED]
 - unchanged. This is not the denied trusted-provenance shortcut: disk/cache
 - DENIED — Both key modes passed 54 focused tests; integer IDs passed the complete 121
 - DENIED — incomplete — The candidate passed 126 focused tests, including mapping cleanup and full
+- DENIED — Same protocol as No.7 and No.8 (local Mac, 2026-12-04), against the No.8
 
 ## [Investigation: connect pcc-Python Thread objects to the owned pthread kernel](../investigations/pcc-python-thread-object-pthread-bridge.md)
 
