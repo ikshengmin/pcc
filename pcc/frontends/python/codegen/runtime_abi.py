@@ -1464,6 +1464,9 @@ def _runtime_signatures_part_34():
     # computes ``__abstractmethods__`` for an ABCMeta-managed class; -1 on
     # error.
     "py_class_init_abc": (_I64, [_PYOBJ, _PTR, _I64, _I64], False),
+    # py_class_init_subclass(cls): calls the parent's __init_subclass__ on a
+    # class just created; -1 with its exception.
+    "py_class_init_subclass": (_I64, [_PYOBJ], False),
     }
 
 

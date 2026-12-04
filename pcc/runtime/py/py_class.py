@@ -7047,15 +7047,19 @@ def _class_new_from_objects_body(slots: c_ptr, tokens: c_ptr) -> int:
         return _special_error(cstr("class construction failed"))
     status: int = _class_apply_namespace_bound(ptr_add(slots, _CLASS_OBJECTS_RESULT * C_POINTER_SIZE),
                                               ptr_add(slots, _CLASS_OBJECTS_NAMESPACE * C_POINTER_SIZE), 0)
-    if status == 0:
-        # type(name, bases, ns) over an ABCMeta-managed base runs
-        # ABCMeta.__new__, so the new class gets its __abstractmethods__.
-        status = py_class_init_abc(load_ptr(slots, _CLASS_OBJECTS_RESULT * C_POINTER_SIZE), null(), 0, 0)
     if status != 0:
         # This fresh class has not escaped. Its partially installed namespace
         # may refer back to it, so detach it now instead of leaving the cycle
         # to the collector.
         py_class_abort_definition_slots(ptr_add(slots, _CLASS_OBJECTS_RESULT * C_POINTER_SIZE))
+        return status
+    # type.__new__ then calls the parent's __init_subclass__, which can
+    # retain the class, so a later error leaves the class intact.
+    status = py_class_init_subclass(load_ptr(slots, _CLASS_OBJECTS_RESULT * C_POINTER_SIZE))
+    if status == 0:
+        # type(name, bases, ns) over an ABCMeta-managed base runs
+        # ABCMeta.__new__, so the new class gets its __abstractmethods__.
+        status = py_class_init_abc(load_ptr(slots, _CLASS_OBJECTS_RESULT * C_POINTER_SIZE), null(), 0, 0)
     return status
 
 
@@ -7432,6 +7436,110 @@ def _abc_set_abstract_flag(cls, abstract: int) -> None:
         atomic_rmw_i32("or", cls, PYOBJECTHEADER_FLAGS_OFFSET, _ABSTRACT_CLASS_FLAG, "relaxed")
     else:
         atomic_rmw_i32("and", cls, PYOBJECTHEADER_FLAGS_OFFSET, ~_ABSTRACT_CLASS_FLAG, "relaxed")
+
+
+def _implicit_classmethod_bind(method, cls, name):
+    """``method`` (consumed) as called for ``cls``: an implicit class method
+    that a three-argument type() namespace left a plain function binds to
+    ``cls``; a bound method or another callable is returned unchanged."""
+    if ptr_is_null(method) != 0 or py_func_kind(method) != 0:
+        return method
+    bound = py_instance_bind_method(method, cls, name)
+    py_decref(method)
+    return bound
+
+
+@c_abi_export("py_class_init_subclass")
+def py_class_init_subclass(cls) -> int:
+    """type.__new__'s last step: ``super(cls, cls).__init_subclass__()``.
+
+    Language Reference 3.3.3.2: the parent's hook is the first
+    ``__init_subclass__`` in the MRO after ``cls``. object's does nothing
+    without keywords, so reaching the root returns without a call. The hook
+    is implicitly a class method; a plain function that a three-argument
+    type() namespace installed binds to ``cls`` the same way. 0, or -1 with
+    the hook's exception set.
+    """
+    if not _ptr_is_class(cls):
+        return 0
+    owned_key: int = 0
+    key = pcc_cached_name_key(cstr("__init_subclass__"))
+    if ptr_is_null(key) != 0:
+        key = py_str_new(cstr("__init_subclass__"), 17)
+        if ptr_is_null(key) != 0:
+            return -1
+        owned_key = 1
+    n_mro: int = load_i32(cls, PYCLASSOBJECT_N_MRO_OFFSET)
+    mro = load_ptr(cls, PYCLASSOBJECT_MRO_OFFSET)
+    root = global_load_ptr("py_object_root_cache")
+    found: int = 0
+    failed: int = 0
+    j: int = 1
+    while found == 0 and failed == 0 and j < n_mro:
+        m = pcc_gc_load_ptr(cls, ptr_add(mro, j * C_POINTER_SIZE))
+        if ptr_is_null(m) == 0 and ptr_eq(m, root) == 0:
+            attrs = py_class_attrs_dict(m, 0)
+            if ptr_is_null(attrs) == 0:
+                entry = py_dict_get(attrs, key)
+                if ptr_is_null(entry) == 0:
+                    py_decref(entry)
+                    found = 1
+                elif py_err_occurred() != 0:
+                    failed = 1
+        j = j + 1
+    if owned_key != 0:
+        py_decref(key)
+    if failed != 0:
+        return -1
+    if found == 0:
+        return 0
+    hook = _implicit_classmethod_bind(
+        py_super_getattr(cls, cls, cls, cstr("__init_subclass__")), cls, cstr("__init_subclass__"))
+    if ptr_is_null(hook) != 0:
+        return -1
+    args = py_tuple_new(0)
+    if ptr_is_null(args) != 0:
+        py_decref(hook)
+        return -1
+    result = py_obj_call(hook, args, null())
+    py_decref(args)
+    py_decref(hook)
+    if ptr_is_null(result) != 0:
+        return -1
+    py_decref(result)
+    return 0
+
+
+@c_abi_export("py_class_getitem")
+def py_class_getitem(cls, key):
+    """``cls[key]`` when the metaclass defines no ``__getitem__``.
+
+    Language Reference 3.3.5.1: ``cls.__class_getitem__(key)``, implicitly
+    a class method (a plain function binds to ``cls``). Without one,
+    CPython's TypeError ``type 'C' is not subscriptable``. NEW, or NULL with
+    an exception.
+    """
+    method = py_class_getattr(cls, cstr("__class_getitem__"))
+    if ptr_is_null(method) != 0:
+        if py_err_occurred() != 0:
+            return null()
+        parts = stack_alloc(3 * C_POINTER_SIZE)
+        store_ptr(parts, 0, cstr("type '"))
+        store_ptr(parts, C_POINTER_SIZE, _super_class_name(cls))
+        store_ptr(parts, 2 * C_POINTER_SIZE, cstr("' is not subscriptable"))
+        return _super_raise_message(3, parts, 3)
+    method = _implicit_classmethod_bind(method, cls, cstr("__class_getitem__"))
+    if ptr_is_null(method) != 0:
+        return null()
+    args = py_tuple_new(1)
+    if ptr_is_null(args) != 0:
+        py_decref(method)
+        return null()
+    py_tuple_set_item(args, 0, key)
+    result = py_obj_call(method, args, null())
+    py_decref(args)
+    py_decref(method)
+    return result
 
 
 @c_abi_export("py_class_init_abc")

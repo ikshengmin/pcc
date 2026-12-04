@@ -143,7 +143,10 @@ from pcc.frontends.python.py_ast import (
 from pcc.frontends.python.py_ast_contract import PY_AST_FIELD_NAME_OVERRIDES
 from pcc.frontends.python.py_ast import assignment_storage_annotation
 from pcc.frontends.python.class_body_statements import run_call_parts
-from pcc.frontends.python.method_decorators import public_method_name
+from pcc.frontends.python.method_decorators import (
+    implicit_classmethod,
+    public_method_name,
+)
 from pcc.frontends.python.pipeline_closed_world import resolve_class_base_export
 from pcc.frontends.python.codegen import marshal
 from pcc.frontends.python.codegen.exact_int_lowering import allocate_forced_exact_int_locals, bind_forced_exact_int_parameter, forced_exact_int_local_names, mixed_scalar_object_local_names
@@ -2505,6 +2508,41 @@ class ClassLowering:
                 return True
         return False
 
+    def _class_may_have_init_subclass(self, info: ClassInfo) -> bool:
+        """Whether a base of the class can define ``__init_subclass__``.
+
+        object's hook does nothing without keywords and builtin types and
+        builtin exceptions inherit it, so a class over only those skips the
+        run-time step. A class base of this or another compiled module and a
+        run-time base can define it.
+        """
+        for index, base in enumerate(info.bases_ast):
+            if index < len(info.runtime_bases) and info.runtime_bases[index]:
+                return True
+            if _is_ast_node(base, Name) and base.ident in self.classes:
+                return True
+        return False
+
+    def _emit_class_init_subclass(self, cd: ClassDef, info: ClassInfo, class_root, abort_flag) -> None:
+        """Call the parent's ``__init_subclass__`` on the class just made.
+
+        type.__new__ does it after ``__set_name__`` and before the class
+        decorators and abc's class-creation step (Language Reference
+        3.3.3.2). The hook can retain the class, so the definition error
+        edge must no longer dismantle it.
+        """
+        if not self._class_may_have_init_subclass(info):
+            return
+        builder = self.parent.builder
+        if abort_flag is not None:
+            builder.store(ir.Constant(ir.IntType(1), 0), abort_flag)
+        current_class = builder.load(class_root, name=self._fresh("init_subclass.class.current"))
+        status = builder.call(
+            self.parent.runtime["py_class_init_subclass"], [current_class],
+            name=self._fresh("init_subclass.status"),
+        )
+        self.parent._slot_call_check_status(status, "__init_subclass__", cd.span)
+
     def _emit_class_abc_init(self, cd: ClassDef, info: ClassInfo, class_root) -> None:
         """Run abc's class-creation step on the class the statement made."""
         if not self._class_may_be_abc_managed(cd, info):
@@ -4150,6 +4188,8 @@ class ClassLowering:
                 raise L1CodegenError("continuation_factory requires an ordinary instance method")
             if not isinstance(fd.return_ty, DynType):
                 raise L1CodegenError("continuation_factory requires an inferred or Any return type")
+        if kind == "instance" and implicit_classmethod(fd.name):
+            kind = "classmethod"
         if kind != "property_setter" and kind != "property_deleter":
             info.method_kinds[fd.name] = kind
 
@@ -6594,6 +6634,7 @@ class ClassLowering:
                 name=self._fresh("structseq.class.current"))
             builder.call(seal, [current_class])
             self.parent._emit_post_call_err_check()
+        self._emit_class_init_subclass(cd, info, class_body_root, class_abort_flag)
         self._emit_class_abc_init(cd, info, class_body_root)
         self.parent._leave_container_temp_root(class_body_root)
         self.parent._try_err_block = class_error_target

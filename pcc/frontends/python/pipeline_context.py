@@ -20,6 +20,7 @@ from pcc.frontends.python.codegen.typed_int_bounded_proof import compute_bounded
 from pcc.frontends.python.codegen.layer1_support import _default_native_module_exports
 from pcc.frontends.python.codegen.vthread_effect_analysis import annotate_closed_world_vthread_effect_summaries, annotate_closed_world_vthread_effects, build_closed_world_vthread_effect_summary, closed_world_vthread_effect_export_surface, read_closed_world_vthread_effect_summary, write_closed_world_vthread_effect_summary
 from pcc.frontends.python.export_meta import encode_type
+from pcc.frontends.python.method_decorators import implicit_classmethod
 from pcc.frontends.python.private_names import mangle_private_name
 from pcc.frontends.python.raw_pointer_types import raw_pointer_annotation_names, verified_c_abi_export_symbol
 from pcc.frontends.python.pipeline_freestanding import (
@@ -891,6 +892,8 @@ def build_closed_world_context(
                             kind = "classmethod"
                         elif dec_ident == "property":
                             kind = "property_getter"
+                if kind == "instance" and implicit_classmethod(body_stmt_name):
+                    kind = "classmethod"
                 # Without a decorator the verified C ABI factory scan is
                 # necessarily empty. Reuse its single exact result for both
                 # the existing ABI metadata and the new source proof.

@@ -28,6 +28,7 @@ class NamespaceMemory(DictMemory):
         self.fail_write = False
         self.cleanup_error = False
         self.abc_inits = []
+        self.subclass_inits = []
         self.ns.update({
             'c_ptr': object,
             'strlen': self.strlen,
@@ -43,6 +44,7 @@ class NamespaceMemory(DictMemory):
             'py_class_abort_definition_slots': self.abort_class,
             'py_class_new_abi': self.class_new,
             'py_class_init_abc': self.init_abc,
+            'py_class_init_subclass': self.init_subclass,
             '_ptr_is_class': lambda value: isinstance(value, Object) and value.alive and value.tag == abi.PY_TYPE_CLASS,
             '_ptr_can_have_header': lambda value: isinstance(value, Object) and value.alive,
             # This model is the general slot protocol; the GC0 transaction
@@ -243,11 +245,20 @@ class NamespaceMemory(DictMemory):
             assert self.read(bases, index * 8).alive
         return self.make_class(name.value)
 
+    def init_subclass(self, cls):
+        # type.__new__ calls the parent's __init_subclass__ once the
+        # namespace is published and before ABCMeta's step.
+        assert cls.alive and cls not in self.abc_inits
+        assert self.read(cls, abi.PYCLASSOBJECT_ATTRS_OFFSET).fields
+        self.subclass_inits.append(cls)
+        return 0
+
     def init_abc(self, cls, names, count, root):
         # type(name, bases, ns) runs ABCMeta.__new__'s hook once the
         # namespace is published; a type() class passes no own names.
         assert cls.alive and not names and count == 0 and root == 0
         assert self.read(cls, abi.PYCLASSOBJECT_ATTRS_OFFSET).fields
+        assert self.subclass_inits[-1:] == [cls]
         self.abc_inits.append(cls)
         return 0
 
@@ -296,7 +307,7 @@ def test_type_constructor_keeps_name_bases_namespace_and_result(phase):
     memory = NamespaceMemory(phase)
     caller = memory.input_roots((memory.wrap('Created'), memory.wrap(()), memory.source({'value': ('kept',)}, True)))
     output = memory.ns['py_class_new_from_objects'](memory.read(caller, 0), memory.read(caller, 8), memory.read(caller, 16))
-    assert output.alive and memory.error is None and memory.abc_inits == [output]
+    assert output.alive and memory.error is None and memory.subclass_inits == memory.abc_inits == [output]
     assert memory.unwrap(memory.read(output, abi.PYCLASSOBJECT_ATTRS_OFFSET).fields['value']) == ('kept',)
     assert len(memory.roots) == 3 and not memory.frames and memory.depth == 0
     assert all(obj.leases == (1000 if obj is memory.none else 0) for obj in memory.objects if obj.alive)
@@ -308,6 +319,7 @@ def test_type_constructor_rejects_a_name_with_nul_before_creating_a_class(phase)
     caller = memory.input_roots((memory.wrap('A\0B'), memory.wrap(()), memory.source({'value': ('kept',)}, True)))
     output = memory.ns['py_class_new_from_objects'](memory.read(caller, 0), memory.read(caller, 8), memory.read(caller, 16))
     assert output is None and memory.error[0] == 2 and not memory.abc_inits
+    assert not memory.subclass_inits
     assert not any(obj.tag == abi.PY_TYPE_CLASS and obj.value == 'A\0B' for obj in memory.objects)
     assert len(memory.roots) == 3 and not memory.frames and memory.depth == 0
     assert all(obj.leases == (1000 if obj is memory.none else 0) for obj in memory.objects if obj.alive)
@@ -378,7 +390,7 @@ def test_type_constructor_copies_owned_nonempty_base_snapshot(phase):
     memory.set_tuple(bases, 1, memory.make_class('right'))
     caller = memory.input_roots((memory.wrap('Created'), bases, memory.source({'value': ('kept',)}, False)))
     output = memory.ns['py_class_new_from_objects'](memory.read(caller, 0), memory.read(caller, 8), memory.read(caller, 16))
-    assert output.alive and memory.error is None and memory.abc_inits == [output]
+    assert output.alive and memory.error is None and memory.subclass_inits == memory.abc_inits == [output]
     assert memory.unwrap(memory.read(output, abi.PYCLASSOBJECT_ATTRS_OFFSET).fields['value']) == ('kept',)
     assert len(memory.roots) == 3 and not memory.frames
 

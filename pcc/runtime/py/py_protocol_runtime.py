@@ -22,6 +22,7 @@ from pcc.runtime.py.py_abi_constants import (
     PY_TYPE_BOOL,
     PY_TYPE_BYTEARRAY,
     PY_TYPE_BYTES,
+    PY_TYPE_CLASS,
     PY_TYPE_COMPLEX,
     PY_TYPE_FLOAT,
     PY_TYPE_FUNC,
@@ -80,6 +81,7 @@ from pcc.unsafe import (
 py_class_lookup = extern("py_class_lookup", (c_ptr, c_ptr), c_ptr)
 py_container_subclass_storage = extern("py_container_subclass_storage", (c_ptr, c_int64), c_ptr)
 py_builtin_generic_alias = extern("py_builtin_generic_alias", (c_ptr, c_ptr), c_ptr)
+py_class_getitem = extern("py_class_getitem", (c_ptr, c_ptr), c_ptr)
 py_tuple_new = extern("py_tuple_new", (c_int64,), c_ptr)
 py_tuple_len = extern("py_tuple_len", (c_ptr,), c_int64)
 py_tuple_get = extern("py_tuple_get", (c_ptr, c_int64), c_ptr)
@@ -869,7 +871,13 @@ def py_user_getitem_dispatch(obj, key):
     if _class_is_dict_subclass(obj) != 0:
         return py_dict_subclass_getitem(obj, key)
     # A subscripted builtin list, tuple, dict, set or type is a generic alias.
-    return py_builtin_generic_alias(obj, key)
+    alias = py_builtin_generic_alias(obj, key)
+    if ptr_is_null(alias) == 0 or py_err_occurred() != 0:
+        return alias
+    if _type_of(obj) == PY_TYPE_CLASS:
+        # A class whose metaclass has no __getitem__: __class_getitem__.
+        return py_class_getitem(obj, key)
+    return null()
 
 
 @c_abi_export("py_user_matmul_dispatch")

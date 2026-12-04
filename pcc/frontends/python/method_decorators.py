@@ -91,6 +91,15 @@ def hidden_definition_name(index: int, name: str) -> str:
     return HIDDEN_DEFINITION_PREFIX + str(index) + "__" + name
 
 
+def implicit_classmethod(name: str) -> bool:
+    """Whether type.__new__ makes a plain function of this name a class method.
+
+    Language Reference 3.3.3.2 and 3.3.5.1: ``__init_subclass__`` and
+    ``__class_getitem__`` are implicitly class methods.
+    """
+    return name == "__init_subclass__" or name == "__class_getitem__"
+
+
 def public_method_name(name: str) -> str:
     """The source name of a class-body function class_gen keeps hidden.
 
