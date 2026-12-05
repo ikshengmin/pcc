@@ -2365,6 +2365,9 @@ def _prepare_single_source_compile_closure(
         auto_srcs,
         auto_mods,
         ir_scaffold_mode=ir_scaffold_mode,
+        # A request that is not auto-closed does not link, so it needs no
+        # link provider beside its one source.
+        link_providers=should_auto_close,
     )
     _profile_end(profile, "filter_ir_scaffold_closure", t)
     t = _profile_begin(profile)

@@ -664,6 +664,7 @@ def _filter_ir_scaffold_closure(
     module_names: list[str],
     *,
     ir_scaffold_mode: str,
+    link_providers: bool = True,
 ) -> tuple[list[str], list[str]]:
     """Map ON-mode IR scaffold imports to their real link provider.
 
@@ -673,6 +674,10 @@ def _filter_ir_scaffold_closure(
     calls, but it does not need ``compat.py`` or the LLVM-C/JIT
     ``binding.py`` module. Keeping those in the source closure is what
     drags libpython back into the self backend path.
+
+    ``link_providers=False`` is for a per-module request that does not link:
+    pipeline/codegen modules then keep their provider calls external instead
+    of adding ``pcc.ir.ir`` as a second source.
     """
     if ir_scaffold_mode != "on":
         return src_paths, module_names
@@ -693,8 +698,9 @@ def _filter_ir_scaffold_closure(
         mod = module_names[i]
         if root_dir is None and (mod == "pcc" or mod.startswith("pcc.")):
             root_dir = _module_root_from_src(src, mod)
-        if mod == "pcc.frontends.python.pipeline" or mod.startswith(
-            "pcc.frontends.python.codegen"
+        if link_providers and (
+            mod == "pcc.frontends.python.pipeline"
+            or mod.startswith("pcc.frontends.python.codegen")
         ):
             need_ir_provider = True
         if mod == "pcc.ir.compat":

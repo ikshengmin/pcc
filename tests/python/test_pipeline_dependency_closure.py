@@ -115,3 +115,52 @@ def test_absolute_discovery_bulk_only_owned_full_body_and_observers_keep_order(m
                        for line in custom_mask.splitlines())
     assert got == ["custom", "last", "changed", "changed.x"]
     assert calls == [("scan", True, False), ("direct", old_scan, False), ("from", old_scan, False)]
+
+
+def test_ir_scaffold_link_provider_is_only_added_for_linked_closures():
+    """pipeline.py and codegen modules emit user_pcc_ir_ir_* calls, so a
+    linked closure needs pcc.ir.ir as their link provider.  A per-module
+    request (emit-only, not auto-closed) does not link: adding the provider
+    there made pipeline.py a two-source compile, which --python-library
+    rejects ("python_library mode only supports a single Python source")."""
+    from pathlib import Path
+
+    from pcc.frontends.python import pipeline
+    from pcc.frontends.python.pipeline_dependency_closure import _filter_ir_scaffold_closure
+
+    root = Path(pipeline.__file__).resolve().parents[3]
+    source = str(root / "pcc/frontends/python/pipeline.py")
+    module = "pcc.frontends.python.pipeline"
+    linked = _filter_ir_scaffold_closure([source], [module], ir_scaffold_mode="on")
+    assert linked[1] == [module, "pcc.ir.ir"]
+    per_module = _filter_ir_scaffold_closure(
+        [source], [module], ir_scaffold_mode="on", link_providers=False,
+    )
+    assert per_module == ([source], [module])
+    # The compat scaffold is still replaced by its provider, not kept.
+    compat = str(root / "pcc/ir/compat.py")
+    replaced = _filter_ir_scaffold_closure(
+        [compat], ["pcc.ir.compat"], ir_scaffold_mode="on", link_providers=False,
+    )
+    assert replaced[1] == ["pcc.ir.ir"]
+
+
+def test_python_library_emit_request_for_pipeline_is_one_source():
+    from pathlib import Path
+
+    from pcc.frontends.python import pipeline
+
+    root = Path(pipeline.__file__).resolve().parents[3]
+    source = str(root / "pcc/frontends/python/pipeline.py")
+    module = pipeline._module_name_from_src(source)
+    sources, modules, recursive = pipeline._prepare_single_source_compile_closure(
+        source, module, emit_llvm_only=True, ir_scaffold_mode="on",
+        recursive_stdlib=False, python_library=True,
+    )
+    assert (sources, modules, recursive) == ([source], [module], False)
+    # An executable build still closes over the provider.
+    sources, modules, _recursive = pipeline._prepare_single_source_compile_closure(
+        source, module, emit_llvm_only=False, ir_scaffold_mode="on",
+        recursive_stdlib=False, python_library=False,
+    )
+    assert "pcc.ir.ir" in modules
