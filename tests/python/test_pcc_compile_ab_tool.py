@@ -2296,3 +2296,38 @@ def test_guard_progress_rewrites_preserve_live_admission_contract(tmp_path, monk
     path.write_text(json.dumps(payload), encoding="utf-8")
     with pytest.raises(tool.CompileABError, match="guard contract changed"):
         budget.verify()
+
+
+@pytest.mark.parametrize("jobs,accepted", [("8", True), ("1", True), ("0", False), ("x", False)])
+def test_build_receipts_accept_parallel_ir_pass_jobs(tmp_path, jobs, accepted):
+    """The pass pool is byte-identical to the serial loop
+    (test_owned_passes_parallel), so a Stage1 receipt may record any positive
+    pass-job count; bootstrap already runs the passes in parallel."""
+    tool = _load_tool()
+    compilers = []
+    for arm in ("candidate", "baseline"):
+        compiler = tmp_path / arm
+        compiler.write_text(arm, encoding="utf-8")
+        compilers.append(compiler)
+    runtime = tmp_path / "runtime.a"
+    runtime.write_bytes(b"runtime")
+    receipts, _source_diff = _write_build_evidence(tool, tmp_path, compilers, runtime)
+    payload = json.loads(receipts[0].read_text(encoding="utf-8"))
+    payload["environment"]["PCC_PYTHON_IR_PASS_JOBS"] = jobs
+    payload["environment_sha256"] = tool._canonical_sha256(payload["environment"])
+    receipts[0].write_text(json.dumps(payload), encoding="utf-8")
+
+    def load():
+        return tool._load_build_receipt(
+            receipts[0],
+            arm="candidate",
+            compiler_sha256=tool.sha256_path(compilers[0]),
+            runtime_sha256=tool.sha256_path(runtime),
+            compiler_size_bytes=compilers[0].stat().st_size,
+        )
+
+    if accepted:
+        load()
+    else:
+        with pytest.raises(tool.CompileABError, match="invalid PCC_PYTHON_IR_PASS_JOBS"):
+            load()

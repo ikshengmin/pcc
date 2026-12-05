@@ -354,3 +354,21 @@ def test_stage1_host_split_rejects_constructed_environment_leakage(value):
             {"PCC_HOST_INDEXED_PROCESS_SPLIT": value}, with_threads=1,
             direct_indexed_emit=True,
         )
+
+
+def test_stage1_ir_passes_run_with_the_backend_job_width() -> None:
+    """Stage1 forced PCC_PYTHON_IR_PASS_JOBS=1: 411 s of serial passes in a
+    3094 s build, while bootstrap runs them in parallel.  With passes on, the
+    tool now records the self-backend width; with passes off it stays 1."""
+    tool = _load_tool()
+    environment = {"PCC_PYTHON_IR_PASS_JOBS": "1"}
+    tool._set_stage1_build_modes(environment, with_threads=1, python_ir_pass_jobs=8)
+    assert environment["PCC_PYTHON_IR_PASSES"] == "default"
+    assert environment["PCC_PYTHON_IR_PASS_JOBS"] == "8"
+    environment = {"PCC_PYTHON_IR_PASS_JOBS": "1"}
+    tool._set_stage1_build_modes(
+        environment, with_threads=1, python_ir_passes="off", python_ir_pass_jobs=8,
+    )
+    assert environment["PCC_PYTHON_IR_PASS_JOBS"] == "1"
+    with pytest.raises(ValueError, match="python IR pass jobs"):
+        tool._set_stage1_build_modes({}, with_threads=1, python_ir_pass_jobs=0)

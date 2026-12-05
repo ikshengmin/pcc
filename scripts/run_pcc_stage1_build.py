@@ -198,6 +198,7 @@ def _set_stage1_build_modes(
     host_indexed_process_split: bool = False,
     host_indexed_prior_v4: bool = False,
     python_ir_passes: str = "default",
+    python_ir_pass_jobs: int | None = None,
 ) -> None:
     if host_indexed_process_split and not direct_indexed_emit:
         raise ValueError("--host-indexed-process-split requires --direct-indexed-emit")
@@ -212,6 +213,13 @@ def _set_stage1_build_modes(
         raise ValueError("stage1 thread mode must be 1: the single-thread runtime was removed")
     env["PCC_WITH_THREADS"] = "1"
     env["PCC_PYTHON_IR_PASSES"] = python_ir_passes
+    if python_ir_pass_jobs is not None:
+        if python_ir_pass_jobs < 1:
+            raise ValueError("python IR pass jobs must be positive")
+        # The base measurement environment pins one pass job. Bootstrap runs
+        # the byte-identical pass pool, so enabled passes take the backend width.
+        if python_ir_passes != "off":
+            env["PCC_PYTHON_IR_PASS_JOBS"] = str(python_ir_pass_jobs)
     if direct_indexed_emit:
         env.update(
             {
@@ -424,6 +432,7 @@ def _run_build(args: argparse.Namespace, ab, *, run_token: str) -> dict[str, Any
         host_indexed_process_split=getattr(args, "host_indexed_process_split", False),
         host_indexed_prior_v4=getattr(args, "host_indexed_prior_v4", False),
         python_ir_passes=args.python_ir_passes,
+        python_ir_pass_jobs=args.self_backend_jobs,
     )
     execution_route = _stage1_execution_route(
         requested=getattr(args, "host_indexed_process_split", False), env=env,

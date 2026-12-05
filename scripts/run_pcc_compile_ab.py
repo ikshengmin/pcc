@@ -1887,7 +1887,6 @@ def _load_build_receipt(
         # Historical unoptimized receipts remain readable; their effective
         # policy stays recorded and is not relabeled as an optimized build.
         "PCC_PYTHON_IR_PASSES": {"off", "default"},
-        "PCC_PYTHON_IR_PASS_JOBS": {"1"},
         "PCC_PY_FRONTEND_IR_CACHE": {"0"},
         "PCC_SELF_BACKEND_OBJECT_CACHE": {"0"},
         "PCC_DEBUG_IR_CALL": {"0"},
@@ -1897,6 +1896,11 @@ def _load_build_receipt(
     for key, accepted in required_env.items():
         if environment.get(key) not in accepted:
             raise CompileABError(f"{arm} build environment has invalid {key}")
+    # The pass pool is byte-identical to the serial loop, so any positive
+    # width is the same build; the receipt records the width that ran.
+    pass_jobs = str(environment.get("PCC_PYTHON_IR_PASS_JOBS", ""))
+    if not pass_jobs.isdecimal() or int(pass_jobs) < 1:
+        raise CompileABError(f"{arm} build environment has invalid PCC_PYTHON_IR_PASS_JOBS")
     if (
         expected_gc_backend is not None
         and environment.get("PCC_GC_BACKEND") != str(expected_gc_backend)
