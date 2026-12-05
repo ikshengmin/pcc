@@ -66,6 +66,15 @@ _SCALAR_TYPES = frozenset(
 # terminators are deliberately absent, so a function containing one is left
 # alone rather than analysed with an incomplete CFG.
 _TERMINATORS_WITHOUT_SUCCESSORS = frozenset({"ret", "unreachable", "resume"})
+
+# A promoted slot trades its loads and stores for phi operands, and every
+# operand is an edge copy in machine code.  The frontend's i1 ``.owned`` flags
+# are read once at a function's shared error exit; Stage1's largest function
+# has 2178 error edges into that exit, so promoting its 240 flags added 522k
+# phi operands (25.7 MB of a 33.6 MB module) to remove about 20 accesses each.
+# Promote a slot only while its phi operands stay within this budget.
+_PHI_OPERANDS_PER_ACCESS = 4
+_PHI_OPERAND_SLACK = 64
 _TERMINATORS_WITH_LABELS = frozenset(
     {"br", "switch", "indirectbr", "invoke", "callbr"}
 )
@@ -772,13 +781,27 @@ def _rename(
     # phi_for[block][alloca] = phi ssa name
     phi_for: dict[str, dict] = {}
     phi_sequence: list = []
-    names = sorted(uses.keys())
-    for name in names:
+    names = []
+    placements: dict[str, list] = {}
+    for name in sorted(uses.keys()):
         store_blocks = []
         for block_name, _index, _value in uses[name]["stores"]:
             store_blocks.append(block_name)
         live_in = _live_in_blocks(uses[name], predecessors, reachable)
-        for block_name in _phi_blocks(store_blocks, frontiers, reachable, live_in):
+        blocks_for_name = _phi_blocks(store_blocks, frontiers, reachable, live_in)
+        operands = 0
+        for block_name in blocks_for_name:
+            operands = operands + len(predecessors.get(block_name, []))
+        accesses = len(uses[name]["loads"]) + len(uses[name]["stores"])
+        if operands > _PHI_OPERANDS_PER_ACCESS * accesses + _PHI_OPERAND_SLACK:
+            # Left exactly as it was: its alloca, loads and stores stay.
+            continue
+        names.append(name)
+        placements[name] = blocks_for_name
+    if not names:
+        return None
+    for name in names:
+        for block_name in placements[name]:
             slot = phi_for.get(block_name)
             if slot is None:
                 slot = {}
