@@ -103,13 +103,18 @@ def test_list_reverse_permutes_owners_in_one_transaction():
 
 
 def test_hash_rehash_copies_owners_before_publishing_and_unlocks_before_free():
-    for filename, copy, publish in (
-        ("py_set.py","store_ptr(new_entries, new_off + 8, key)", "store_ptr(s, 40, new_entries)"),
+    # A set's rehash holds its table lock inside the graph lock and releases
+    # both through _set_graph_table_unlock, which ends with the graph unlock.
+    _order(_body("py_set.py", "_set_graph_table_unlock"),
+           "_set_table_unlock(s)", "pcc_py_gc_minor_graph_unlock()")
+    for filename, copy, publish, unlock in (
+        ("py_set.py","store_ptr(new_entries, new_off + 8, key)", "store_ptr(s, 40, new_entries)",
+         "_set_graph_table_unlock(s)"),
         ("py_dict.py","store_ptr(new_entries, new_off + DICTENTRY_VALUE_OFFSET, value)",
-         "store_ptr(d, PYDICTOBJECT_ENTRIES_OFFSET, new_entries)"),
+         "store_ptr(d, PYDICTOBJECT_ENTRIES_OFFSET, new_entries)", "pcc_py_gc_minor_graph_unlock()"),
     ):
         body = _body(filename,"_rehash")
-        _order(body, copy,publish,"pcc_py_gc_minor_graph_unlock()","free(old_entries)")
+        _order(body, copy, publish, unlock, "free(old_entries)")
         assert "py_obj_eq" not in _body(filename,"_rehash_find_empty_slot")
 
 

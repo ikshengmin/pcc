@@ -70,9 +70,13 @@ class _GetMemory(DictMemory):
                     and isinstance(node.targets[0], ast.Name)
                     and node.targets[0].id.startswith('_DICT_SLOT_')):
                 self.ns[node.targets[0].id] = ast.literal_eval(node.value)
-        names = {'_dict_slot_set_core', '_dict_slot_set_bound', 'py_dict_get_default_slots'}
+        # The GC0 locked probe is not admitted here (runtime switches read 0),
+        # so these cases run the rooted transaction it falls back to.
+        names = {'_dict_slot_set_core', '_dict_slot_set_bound', 'py_dict_get_default_slots',
+                 '_dict_fast0_key_kind', '_dict_fast0_hash', '_dict_get_default_gc0_locked',
+                 '_dict_gc0_admitted_locked', '_dict_read_lock', '_dict_read_unlock'}
         body = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
-        assert len(body) == 3
+        assert len(body) == 9
         for node in body:
             node.decorator_list = []
         exec(compile(ast.Module(body=body, type_ignores=[]), str(path), 'exec'), self.ns)

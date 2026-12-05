@@ -1231,6 +1231,38 @@ def _dict_get_gc0_locked(d, key, kind: int, result_slot) -> int:
     return status
 
 
+def _dict_get_default_gc0_locked(d, key, kind: int, default_slot, result_slot) -> int:
+    """Threaded GC0 ``d.get(key, default)`` for a str or tagged-int key in
+    one lookup transaction.
+
+    Retains the found value, or the default when the key is absent, into the
+    caller's empty result owner and returns 1. Returns -1 with nothing
+    published when the rooted operation must decide: an equality callback,
+    an exhausted probe budget, a refused retain or an unadmitted state.
+    """
+    hash_val: int = _dict_fast0_hash(key, kind)
+    insert_slot = stack_alloc(8)
+    status: int = -1
+    _dict_read_lock(d)
+    if _dict_gc0_admitted_locked() != 0:
+        ix: int = _dict_probe_fast0(d, key, kind, hash_val, insert_slot, 0)
+        source = null()
+        if ix >= 0:
+            field = ptr_add(
+                load_ptr(d, PYDICTOBJECT_ENTRIES_OFFSET),
+                ix * DICTENTRY_SIZE + DICTENTRY_VALUE_OFFSET,
+            )
+            if ptr_is_null(load_ptr(field, 0)) == 0:
+                source = field
+        elif ix == -1 and load_i64(insert_slot, 0) >= 0:
+            source = default_slot
+        if ptr_is_null(source) == 0:
+            if pcc_gc_try_init_ptr_locked(result_slot, source) != 0:
+                status = 1
+    _dict_read_unlock(d)
+    return status
+
+
 @c_abi_export("pcc_dict_get_name_bytes")
 def pcc_dict_get_name_bytes(d, text, length: int, result_slot) -> int:
     """Exact byte lookup. Negative means caller must construct its original
@@ -2004,47 +2036,52 @@ def py_dict_get_default_slots(dict_slot, key_slot, default_slot, result_slot) ->
     Get-only mode never inserts, replaces, grows or notifies namespace writers.
     The legacy set/setdefault namespace context and -2 retry paths are unchanged.
     """
-    # py_incref's gate (one thread on backend 0, no probe, no log): for a
-    # str or tagged-int key, py_dict_get's GC0 probe runs no Python code and
+    # For a str or tagged-int key the GC0 probe runs no Python code and
     # nothing moves, so the scratch root frame, the leases and the exception
-    # swap of the transaction below protect nothing. Publish the found value
-    # or the default into the empty result owner directly; a probe that needs
-    # __eq__ (or a dict that is not exact) still takes the transaction.
+    # swap of the transaction below protect nothing: publish the found value
+    # or the default into the empty result owner directly. On the threaded
+    # runtime (py_incref's fast gate closed) the probe and the retain are one
+    # transaction under the dict's read lock (_dict_get_default_gc0_locked).
+    # With one thread on backend 0 and no runtime log they need no lock. A
+    # probe that needs __eq__, a dict that is not exact, or a state the
+    # locked lookup does not admit takes the rooted transaction.
     if (
-        load_i32(global_addr("pcc_gc_refcount_fast"), 0) != 0
-        and load_i32(global_addr("pcc_diagnostics_runtime_log_fast_state"), 0) == 0
-        and ptr_is_null(dict_slot) == 0 and ptr_is_null(key_slot) == 0
+        ptr_is_null(dict_slot) == 0 and ptr_is_null(key_slot) == 0
         and ptr_is_null(default_slot) == 0 and ptr_is_null(result_slot) == 0
         and ptr_is_null(load_ptr(result_slot, 0)) != 0
     ):
         fast_dict = load_ptr(dict_slot, 0)
         fast_key = load_ptr(key_slot, 0)
+        kind: int = 0
         if (
             ptr_is_null(fast_key) == 0
             and ptr_is_null(fast_dict) == 0
             and is_tagged_int(fast_dict) == 0
             and load_i32(fast_dict, PYOBJECTHEADER_TYPE_TAG_OFFSET) == PY_TYPE_DICT
         ):
-            kind: int = _dict_fast0_key_kind(fast_key)
-            if kind != 0:
-                insert_slot = stack_alloc(8)
-                ix: int = _dict_probe_fast0(
-                    fast_dict, fast_key, kind, _dict_fast0_hash(fast_key, kind), insert_slot, 0
-                )
-                fast_value = null()
-                decided: int = 0
-                if ix >= 0:
-                    entries = load_ptr(fast_dict, PYDICTOBJECT_ENTRIES_OFFSET)
-                    fast_value = load_ptr(entries, ix * DICTENTRY_SIZE + DICTENTRY_VALUE_OFFSET)
-                    if ptr_is_null(fast_value) == 0:
-                        decided = 1
-                elif ix == -1:
-                    fast_value = load_ptr(default_slot, 0)
+            kind = _dict_fast0_key_kind(fast_key)
+        if kind != 0 and load_i32(global_addr("pcc_gc_refcount_fast"), 0) == 0:
+            if _dict_get_default_gc0_locked(fast_dict, fast_key, kind, default_slot, result_slot) > 0:
+                return 0
+        elif kind != 0 and load_i32(global_addr("pcc_diagnostics_runtime_log_fast_state"), 0) == 0:
+            insert_slot = stack_alloc(8)
+            ix: int = _dict_probe_fast0(
+                fast_dict, fast_key, kind, _dict_fast0_hash(fast_key, kind), insert_slot, 0
+            )
+            fast_value = null()
+            decided: int = 0
+            if ix >= 0:
+                entries = load_ptr(fast_dict, PYDICTOBJECT_ENTRIES_OFFSET)
+                fast_value = load_ptr(entries, ix * DICTENTRY_SIZE + DICTENTRY_VALUE_OFFSET)
+                if ptr_is_null(fast_value) == 0:
                     decided = 1
-                if decided != 0:
-                    py_incref(fast_value)
-                    store_ptr(result_slot, 0, fast_value)
-                    return 0
+            elif ix == -1:
+                fast_value = load_ptr(default_slot, 0)
+                decided = 1
+            if decided != 0:
+                py_incref(fast_value)
+                store_ptr(result_slot, 0, fast_value)
+                return 0
     return _dict_slot_set_bound(
         dict_slot, key_slot, default_slot, 0, 0, _DICT_SLOT_GET_ONLY, result_slot,
     )

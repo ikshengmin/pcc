@@ -31,6 +31,7 @@ class BufferModel:
         self.locked = False
         self.fail_malloc = False
         self.no_park = 0
+        self.payload_locked = 0
         self.frames = {}
         self.fail_frame = False
         self.conservative = False
@@ -52,6 +53,8 @@ class BufferModel:
             pcc_gc_unpin=lambda p: self.pin(p, False),
             pcc_py_gc_minor_graph_lock=lambda: self.lock(True),
             pcc_py_gc_minor_graph_unlock=lambda: self.lock(False),
+            py_bytearray_payload_lock=lambda p: self.payload_lock(1),
+            py_bytearray_payload_unlock=lambda p: self.payload_lock(-1),
             py_incref=lambda p: self.retain(p, 1),
             py_decref=lambda p: self.retain(p, -1),
             py_memoryview_new=self.new_view,
@@ -97,6 +100,10 @@ class BufferModel:
         return address
 
     def load(self, pointer, offset=0):
+        if isinstance(pointer, str):
+            # global_addr is the identity: a name reads a model global.
+            assert offset == 0
+            return self.globals.get(pointer, 0)
         return self.memory.get(pointer + offset, 0)
 
     def store(self, pointer, offset, value):
@@ -118,7 +125,14 @@ class BufferModel:
 
     def lock(self, locked):
         assert self.locked != locked
+        assert not self.payload_locked
         self.locked = locked
+
+    def payload_lock(self, n):
+        # A bytearray payload lock nests inside the graph lock (py_obj_stubs.py).
+        assert self.locked
+        self.payload_locked += n
+        assert self.payload_locked in (0, 1)
 
     def pin(self, pointer, pin):
         assert self.locked
@@ -280,17 +294,32 @@ def test_production_buffer_null_output_preserves_error_without_export():
     assert not model.locked
 
 
+@pytest.mark.parametrize("container", (0, 1))
 @pytest.mark.parametrize("depth", (0, 2))
-def test_getbuffer_length_linearizes_when_record_is_committed(depth):
+def test_getbuffer_length_linearizes_when_record_is_committed(depth, container):
     # Entirely model storage. A legitimate nonempty clear completes before
     # C admission. Check only .len / .shape and the retained object, never
-    # read the old .buf or inspect a live native address.
+    # read the old .buf or inspect a live native address. In container
+    # mode the clear holds the leaf's container lock alone, never inside
+    # GetBuffer's payload section.
     model = BufferModel()
+    model.globals["pcc_gc_list_container_mode"] = container
     leaf, original = model.chain(depth, True)
     view = model.raw(80)
+    held = []
+    def container_lock(obj):
+        assert not model.payload_locked and not held
+        held.append(obj)
+    def container_unlock(obj):
+        assert held == [obj]
+        held.pop()
+        model.clear_locks.append(obj)
+    model.clear_locks = []
     clear_ns = dict(model.ns)
     clear_ns.update(pcc_gc_frame_enter_local=lambda layout, slot: None,
                     pcc_gc_frame_leave_local=lambda slot: None,
+                    pcc_container_lock=container_lock,
+                    pcc_container_unlock=container_unlock,
                     pcc_gc_resolve_borrowed_root_slot_unlocked=lambda slot, off: model.load(slot, off))
     load_functions(RUNTIME / "py_obj_stubs.py", {"py_bytearray_clear"}, clear_ns)
     allocations = []
@@ -308,6 +337,7 @@ def test_getbuffer_length_linearizes_when_record_is_committed(depth):
     model.ns["PyBuffer_Release"](view)
     assert not model.pins and not model.frames and not model.allocations and not model.errors
     assert actual == (0, 0)
+    assert model.clear_locks == ([leaf] if container else []) and not held
 
 
 def test_getbuffer_registration_failure_does_not_mask_readonly_or_publish():

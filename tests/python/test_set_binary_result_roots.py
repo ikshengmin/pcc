@@ -42,7 +42,8 @@ class BinaryMemory(Memory):
         assert constants['_SET_BINARY_ERROR'] >= 10  # Core slot9 is a live equality candidate.
         self.ns.update(constants)
         self.ns.update(c_ptr=object, PYOBJECTHEADER_FLAGS_OFFSET=12,
-                       global_addr=lambda name: maps[name],
+                       global_addr=lambda name: (
+                           self.mode if name == 'pcc_gc_list_container_mode' else maps[name]),
                        load_i32=lambda ptr, offset: self.read(ptr, offset) or 0,
                        pcc_gc_frame_enter=self.frame_enter, pcc_gc_frame_leave=self.frame_leave,
                        pcc_gc_root_copy_borrowed_lease=self.copy,

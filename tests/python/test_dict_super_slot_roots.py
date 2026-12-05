@@ -65,6 +65,9 @@ class DictMemory(Memory):
             "py_tls_exc_swap_slot": self.swap_error,
             "py_runtime_error_if_unset": self.runtime_error,
             "py_dict_new": self.new_dict,
+            "atomic_load_i64": lambda pointer, offset, order: self.read(pointer, offset) or 0,
+            # A str hash runs no callback and needs no lease (_dict_fast0_hash).
+            "py_str_hash": lambda obj: hash(obj.value) if obj.alive else pytest.fail("stale str"),
             "py_dict_len": lambda obj: self.read(obj, abi.PYDICTOBJECT_ITEM_COUNT_OFFSET),
             "py_tuple_new": self.new_tuple, "py_tuple_len": lambda obj: self.read(obj, abi.PYTUPLEOBJECT_LEN_OFFSET),
             "py_tuple_set_item": self.set_tuple,

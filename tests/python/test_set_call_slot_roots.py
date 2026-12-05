@@ -29,7 +29,9 @@ def _compile_set_call_model(source, filename):
     tree = ast.parse(source)
     names = {"_ptr_is_set", "_perturb_shift5", "_rehash_find_empty_slot",
              "_entry_key", "_set_remove_rooted_slot",
-             "_set_add_rooted_slot"}
+             "_set_add_rooted_slot", "_set_table_lock", "_set_table_unlock",
+             "_set_graph_table_lock", "_set_graph_table_unlock",
+             "_set_graph_table_lock_pair", "_set_graph_table_unlock_pair"}
     body = [node for node in tree.body if isinstance(node, ast.FunctionDef)
             and (node.name.startswith("_set_call_") or node.name in names
                  or node.name == "py_set_call_method_slots")]
@@ -67,6 +69,11 @@ class Memory:
         self.on_equal = None
         self.fail_register, self.fail_allocation = fail_register, fail_allocation
         self.registrations, self.allocations = 0, 0
+        # pcc_gc_list_container_mode: 0 models the graph lock alone; 1 adds
+        # the sets' container locks inside it (test_set_container_lock.py).
+        self.mode = Block()
+        self.mode.fields[0] = 0
+        self.container_held = []
         self.dummy = object()
         self.none = self.make(None, 0)
         self.none.leases = 1000  # immortal static singleton
@@ -102,7 +109,13 @@ class Memory:
             "atomic_store_i64": lambda p, o, v, order: self.write(p, o, v),
             "py_set_len": lambda obj: self.read(obj, 16),
             "pcc_gc_note_slot_write_barrier": self.exchange_barrier,
-            "global_addr": lambda name: 1 if name == "pcc_set_bulk_pending_map" else None,
+            "global_addr": lambda name: (
+                self.mode if name == "pcc_gc_list_container_mode"
+                else 1 if name == "pcc_set_bulk_pending_map" else None),
+            "pcc_container_lock": lambda obj: self.container_lock([obj]),
+            "pcc_container_unlock": lambda obj: self.container_unlock([obj]),
+            "pcc_container_lock_pair": lambda a, b: self.container_lock([a, b]),
+            "pcc_container_unlock_pair": lambda a, b: self.container_unlock([a, b]),
             "pcc_gc_frame_enter": self.pending_enter, "pcc_gc_frame_leave": self.pending_leave,
             "py_tls_exc_swap_slot": self.pending_swap,
             "pcc_py_gc_minor_graph_lock": self.lock,
@@ -224,8 +237,19 @@ class Memory:
             del self.roots[handle]
 
     def lock(self):
+        # A container lock holder never takes the graph lock.
+        assert not self.container_held
         self.collect("lock")
         self.depth += 1
+
+    def container_lock(self, objs):
+        # Sets lock their table inside the graph lock, one stripe set at a time.
+        assert self.depth > 0 and not self.container_held
+        self.container_held = objs
+
+    def container_unlock(self, objs):
+        assert self.container_held == objs
+        self.container_held = []
 
     def unlock(self):
         self.depth -= 1
@@ -521,6 +545,36 @@ def test_set_call_slot_movement(method, args, expected, phase):
     assert memory.collections > 0
     # One collector: the collection point moves no object (item 2 (d)).
     assert memory.moves == 0
+
+
+@pytest.mark.parametrize("method,args,expected", [
+    (0, ([2, 3], [4]), {1, 2, 3, 4}),
+    (1, ([2, 3], [2, 4]), {2}),
+    (2, ([1], [8]), {2}),
+    (3, ([2, 3], [4]), {1, 2, 3, 4}),
+    (4, ([2, 3], [2, 4]), {2}),
+    (5, ([1], [8]), {2}),
+    (6, ([2, 2, 3, 3],), {1, 3}),
+    (7, ([2, 2, 3, 3],), {1, 3}),
+])
+def test_set_call_container_mode_locks_tables_inside_the_graph_lock(method, args, expected):
+    # In container mode each table section also holds its set's container
+    # lock (a replacement holds the pair), nested in the graph lock. The
+    # lock doubles check that order; the results do not change.
+    memory = Memory("register")
+    memory.mode.fields[0] = 1
+    taken = []
+    lock = memory.container_lock
+    def recording(objs):
+        taken.append(len(objs))
+        lock(objs)
+    memory.container_lock = recording
+    status, receiver, result = memory.call(method, {1, 2}, args)
+    assert status == 0 and memory.error is None
+    mutating = method in (3, 4, 5, 7)
+    assert receiver == (expected if mutating else {1, 2})
+    assert result == (None if mutating else expected)
+    assert taken and not memory.container_held and memory.depth == 0
 
 
 @pytest.mark.parametrize("failure", (1, 2, 3, 4, 5))

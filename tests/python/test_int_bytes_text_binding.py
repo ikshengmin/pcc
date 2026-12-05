@@ -43,6 +43,7 @@ class _IntTextModel:
     def __init__(self):
         self.error = None
         self.locked = 0
+        self.payload_locked = []
         self.roots = []
         self.allocations = []
         self.index_hook = None
@@ -66,6 +67,8 @@ class _IntTextModel:
             "pcc_gc_load_ptr": lambda _owner, slot: self.get_pointer(slot),
             "pcc_py_gc_minor_graph_lock": self.lock,
             "pcc_py_gc_minor_graph_unlock": self.unlock,
+            "py_bytearray_payload_lock": self.payload_lock,
+            "py_bytearray_payload_unlock": self.payload_unlock,
             "py_int_from_i64": lambda value: value,
             "py_int_mul": self.multiply, "py_int_add": lambda a, b: a + b,
             "py_incref": lambda _obj: None, "py_decref": lambda _obj: None,
@@ -98,6 +101,7 @@ class _IntTextModel:
 
     def payload(self, leaf):
         assert self.locked and leaf.alive
+        assert leaf in self.payload_locked, "bytearray payload read outside its lock"
         return memoryview(leaf.value)
 
     def byte(self, pointer, offset):
@@ -147,6 +151,14 @@ class _IntTextModel:
         if isinstance(value, int):
             return abi.PY_TYPE_INT
         return abi.PY_TYPE_INSTANCE
+
+    def payload_lock(self, leaf):
+        # The bytearray payload lock nests inside the graph lock.
+        assert self.locked and leaf.alive
+        self.payload_locked.append(leaf)
+
+    def payload_unlock(self, leaf):
+        assert self.locked and self.payload_locked.pop() is leaf
 
     def lock(self):
         self.locked += 1
@@ -204,7 +216,7 @@ class _IntTextModel:
     def convert(self, value, *base):
         argument = (self.boxed_none if base[0] is None else base[0]) if base else None
         result = self.ns["py_obj_as_int_object_args"](_Input(value), argument)
-        assert not self.allocations and not self.roots and not self.locked
+        assert not self.allocations and not self.roots and not self.locked and not self.payload_locked
         if self.error:
             raise self.error
         return result

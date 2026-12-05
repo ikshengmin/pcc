@@ -928,6 +928,10 @@ pcc_gc_frame_leave_local = extern("pcc_gc_frame_leave_local", (c_ptr,), c_void)
 pcc_gc_resolve_borrowed_root_slot_unlocked = extern(
     "pcc_gc_resolve_borrowed_root_slot_unlocked", (c_ptr, c_int64), c_ptr
 )
+pcc_container_lock = extern("pcc_container_lock", (c_ptr,), c_void)
+pcc_container_unlock = extern("pcc_container_unlock", (c_ptr,), c_void)
+pcc_container_lock_pair = extern("pcc_container_lock_pair", (c_ptr, c_ptr), c_void)
+pcc_container_unlock_pair = extern("pcc_container_unlock_pair", (c_ptr, c_ptr), c_void)
 define_global_i32("pcc_buffer_owned_map", 6)
 pcc_gc_frame_enter = extern("pcc_gc_frame_enter", (c_ptr, c_ptr), c_void)
 pcc_gc_frame_leave = extern("pcc_gc_frame_leave", (c_ptr,), c_void)
@@ -1098,23 +1102,24 @@ def _buffer_payload_fill(slots, mutable: int) -> int:
         # Owning the leaf does not freeze its logical payload.
         # Size the private destination, then take the pointer and length
         # together *after* its allocation/adoption. No raw source pointer
-        # crosses the allocation and only one payload copy is needed.
-        pcc_py_gc_minor_graph_lock()
-        reserved: int = load_i64(load_ptr(leaf, 0), 16)
-        pcc_py_gc_minor_graph_unlock()
+        # crosses the allocation and only one payload copy is needed. The
+        # leaf's owning slot is this function's own: it never changes.
+        _bytearray_lock(current)
+        reserved: int = load_i64(current, 16)
+        _bytearray_unlock(current)
         while True:
             if _buffer_new_raw(slots, null(), reserved, mutable) != 0:
                 return -1
-            pcc_py_gc_minor_graph_lock()
             current = load_ptr(leaf, 0)
+            _bytearray_lock(current)
             live: int = load_i64(current, 16)
             if live == reserved:
                 if live > 0:
                     dst = load_ptr(slots, _BUFFER_RESULT * _BUFFER_BYTES)
                     memcpy(_bytes_data(dst), _bytes_data(current), live)
-                pcc_py_gc_minor_graph_unlock()
+                _bytearray_unlock(current)
                 return 0
-            pcc_py_gc_minor_graph_unlock()
+            _bytearray_unlock(current)
             # Preserve exact destination size without publishing a partial
             # value. Releasing an owner may park; do it outside the lock.
             _buffer_drop(slots, _BUFFER_RESULT)
@@ -1648,6 +1653,47 @@ def _bytearray_length_exact(o) -> int:
     # The caller supplies a live, exact bytearray and any required exclusion.
     # Only a scalar leaves this accessor, never a payload address.
     return load_i64(o, PYBYTEARRAYOBJECT_BYTE_LEN_OFFSET)
+
+
+def _bytearray_lock(o) -> None:
+    """Lock bytearray ``o``'s length and inline payload for one transaction.
+
+    A bytearray keeps its bytes inline behind an exact-fit allocation, so no
+    transaction replaces its storage; only the length shrinks in place. In
+    container mode (GC0 without the provenance probe) every transaction that
+    writes the payload in place or reads a (length, bytes) pair holds ``o``'s
+    container lock, item reads and writes alone; a graph-lock holder takes it
+    through py_bytearray_payload_lock. Otherwise this is the graph lock. The
+    holder takes no other lock, runs no user code and allocates nothing.
+    """
+    if load_i32(global_addr("pcc_gc_list_container_mode"), 0) != 0:
+        pcc_container_lock(o)
+        return
+    pcc_py_gc_minor_graph_lock()
+
+
+def _bytearray_unlock(o) -> None:
+    if load_i32(global_addr("pcc_gc_list_container_mode"), 0) != 0:
+        pcc_container_unlock(o)
+        return
+    pcc_py_gc_minor_graph_unlock()
+
+
+@c_abi_export("py_bytearray_payload_lock")
+def py_bytearray_payload_lock(o) -> None:
+    """For a graph-lock holder about to read a bytes-like leaf's payload: in
+    container mode also lock an exact bytearray (_bytearray_lock). Bytes
+    never change, and without container mode the graph lock is the lock."""
+    if (load_i32(global_addr("pcc_gc_list_container_mode"), 0) != 0
+            and _type_of(o) == PY_TYPE_BYTEARRAY):
+        pcc_container_lock(o)
+
+
+@c_abi_export("py_bytearray_payload_unlock")
+def py_bytearray_payload_unlock(o) -> None:
+    if (load_i32(global_addr("pcc_gc_list_container_mode"), 0) != 0
+            and _type_of(o) == PY_TYPE_BYTEARRAY):
+        pcc_container_unlock(o)
 
 
 @c_abi_export("py_bytes_len")
@@ -2593,6 +2639,13 @@ _BYTEARRAY_BYTE_OUT_OF_RANGE = -3
 
 
 def _bytearray_shrink(o, at: int, clear: int) -> int:
+    if load_i32(global_addr("pcc_gc_list_container_mode"), 0) != 0:
+        # The container lock never parks and container mode never relocates,
+        # so the caller's borrowed receiver needs no root slot.
+        pcc_container_lock(o)
+        shrunk: int = _bytearray_shrink_locked(o, at, clear)
+        pcc_container_unlock(o)
+        return shrunk
     # A contended graph acquisition may park. Publish the caller-borrowed
     # receiver first and resolve that slot after acquisition; the returned
     # byte or error code is all that survives the release.
@@ -2600,7 +2653,15 @@ def _bytearray_shrink(o, at: int, clear: int) -> int:
     store_ptr(slot, 0, o)
     pcc_gc_frame_enter_local(global_addr("pcc_buffer_borrowed_map"), slot)
     pcc_py_gc_minor_graph_lock()
-    current = pcc_gc_resolve_borrowed_root_slot_unlocked(slot, 0)
+    result: int = _bytearray_shrink_locked(
+        pcc_gc_resolve_borrowed_root_slot_unlocked(slot, 0), at, clear)
+    pcc_py_gc_minor_graph_unlock()
+    pcc_gc_frame_leave_local(slot)
+    return result
+
+
+def _bytearray_shrink_locked(current, at: int, clear: int) -> int:
+    # pop(at) or clear() inside a transaction on ``current``'s payload.
     data = _bytes_data(current)
     result: int = 0
     new_length: int = 0
@@ -2621,8 +2682,6 @@ def _bytearray_shrink(o, at: int, clear: int) -> int:
     if result >= 0:
         store_i64(current, PYBYTESOBJECT_BYTE_LEN_OFFSET, new_length)
         store_i8(data, new_length, 0)
-    pcc_py_gc_minor_graph_unlock()
-    pcc_gc_frame_leave_local(slot)
     return result
 
 
@@ -3120,12 +3179,25 @@ def py_bytes_decode_with_encoding(o, encoding, errors):
 
 def _bytearray_read_item(o, i: int) -> int:
     # A pop can change both the length and the byte at a normalized index.
-    # Only a native byte or the miss sentinel leaves graph exclusion.
+    # Only a native byte or the miss sentinel leaves the transaction.
+    if load_i32(global_addr("pcc_gc_list_container_mode"), 0) != 0:
+        # The container lock never parks and container mode never relocates,
+        # so the caller's borrowed receiver needs no root slot.
+        pcc_container_lock(o)
+        byte: int = _bytearray_item_locked(o, i)
+        pcc_container_unlock(o)
+        return byte
     slot = stack_alloc(_BUFFER_BYTES)
     store_ptr(slot, 0, o)
     pcc_gc_frame_enter_local(global_addr("pcc_buffer_borrowed_map"), slot)
     pcc_py_gc_minor_graph_lock()
-    current = pcc_gc_resolve_borrowed_root_slot_unlocked(slot, 0)
+    value: int = _bytearray_item_locked(pcc_gc_resolve_borrowed_root_slot_unlocked(slot, 0), i)
+    pcc_py_gc_minor_graph_unlock()
+    pcc_gc_frame_leave_local(slot)
+    return value
+
+
+def _bytearray_item_locked(current, i: int) -> int:
     n: int = _bytearray_length_exact(current)
     if i < 0:
         i = i + n
@@ -3134,8 +3206,6 @@ def _bytearray_read_item(o, i: int) -> int:
         data = _bytes_data(current)
         if ptr_is_null(data) == 0:
             value = load_i8(data, i) & 255
-    pcc_py_gc_minor_graph_unlock()
-    pcc_gc_frame_leave_local(slot)
     return value
 
 
@@ -3632,29 +3702,40 @@ def py_bytearray_setitem(o, k, v) -> int:
     byte: int = py_int_value_i64(v)
     # The writer must validate against the size of the same payload it
     # updates: clear/pop can shrink it between an unlocked check and store.
-    slot = stack_alloc(_BUFFER_BYTES)
-    store_ptr(slot, 0, o)
-    pcc_gc_frame_enter_local(global_addr("pcc_buffer_borrowed_map"), slot)
-    pcc_py_gc_minor_graph_lock()
-    current = pcc_gc_resolve_borrowed_root_slot_unlocked(slot, 0)
-    n: int = _bytearray_length_exact(current)
-    if i < 0:
-        i = i + n
     status: int = 0
-    if i < 0 or i >= n:
-        status = _BYTEARRAY_INDEX_OUT_OF_RANGE
-    elif byte < 0 or byte > 255:
-        status = _BYTEARRAY_BYTE_OUT_OF_RANGE
+    if load_i32(global_addr("pcc_gc_list_container_mode"), 0) != 0:
+        # The container lock never parks and container mode never relocates,
+        # so the caller's borrowed receiver needs no root slot.
+        pcc_container_lock(o)
+        status = _bytearray_store_item_locked(o, i, byte)
+        pcc_container_unlock(o)
     else:
-        store_i8(_bytes_data(current), i, byte)
-    pcc_py_gc_minor_graph_unlock()
-    pcc_gc_frame_leave_local(slot)
+        slot = stack_alloc(_BUFFER_BYTES)
+        store_ptr(slot, 0, o)
+        pcc_gc_frame_enter_local(global_addr("pcc_buffer_borrowed_map"), slot)
+        pcc_py_gc_minor_graph_lock()
+        status = _bytearray_store_item_locked(
+            pcc_gc_resolve_borrowed_root_slot_unlocked(slot, 0), i, byte)
+        pcc_py_gc_minor_graph_unlock()
+        pcc_gc_frame_leave_local(slot)
     if status == _BYTEARRAY_INDEX_OUT_OF_RANGE:
         py_raise_owned(py_exc_new(5, cstr("bytearray index out of range")))
         return -1
     if status == _BYTEARRAY_BYTE_OUT_OF_RANGE:
         py_raise_owned(py_exc_new(2, cstr("byte must be in range(0, 256)")))
         return -1
+    return 0
+
+
+def _bytearray_store_item_locked(current, i: int, byte: int) -> int:
+    n: int = _bytearray_length_exact(current)
+    if i < 0:
+        i = i + n
+    if i < 0 or i >= n:
+        return _BYTEARRAY_INDEX_OUT_OF_RANGE
+    if byte < 0 or byte > 255:
+        return _BYTEARRAY_BYTE_OUT_OF_RANGE
+    store_i8(_bytes_data(current), i, byte)
     return 0
 
 
@@ -3689,11 +3770,25 @@ def _bytearray_delete_contiguous(o, lo, hi) -> int:
     if _bytes_is_none_or_null(hi) == 0:
         raw_hi = py_int_value_i64(hi)
 
+    if load_i32(global_addr("pcc_gc_list_container_mode"), 0) != 0:
+        # The container lock never parks and container mode never relocates,
+        # so the caller's borrowed receiver needs no root slot.
+        pcc_container_lock(o)
+        _bytearray_delete_contiguous_locked(o, raw_lo, raw_hi)
+        pcc_container_unlock(o)
+        return 0
     slot = stack_alloc(_BUFFER_BYTES)
     store_ptr(slot, 0, o)
     pcc_gc_frame_enter_local(global_addr("pcc_buffer_borrowed_map"), slot)
     pcc_py_gc_minor_graph_lock()
-    target = pcc_gc_resolve_borrowed_root_slot_unlocked(slot, 0)
+    _bytearray_delete_contiguous_locked(
+        pcc_gc_resolve_borrowed_root_slot_unlocked(slot, 0), raw_lo, raw_hi)
+    pcc_py_gc_minor_graph_unlock()
+    pcc_gc_frame_leave_local(slot)
+    return 0
+
+
+def _bytearray_delete_contiguous_locked(target, raw_lo: int, raw_hi: int) -> None:
     length: int = load_i64(target, PYBYTEARRAYOBJECT_BYTE_LEN_OFFSET)
     start: int = _bytes_normalize_lo(raw_lo, length, 1)
     stop: int = _bytes_normalize_lo(raw_hi, length, 1)
@@ -3704,9 +3799,36 @@ def _bytearray_delete_contiguous(o, lo, hi) -> int:
         new_length: int = length - (stop - start)
         store_i64(target, PYBYTEARRAYOBJECT_BYTE_LEN_OFFSET, new_length)
         store_i8(data, new_length, 0)
+
+
+def _bytearray_delete_extended(o, lo, hi, step: int) -> int:
+    # The bounds are normalized against the length the deletion compacts.
+    if load_i32(global_addr("pcc_gc_list_container_mode"), 0) != 0:
+        # The container lock never parks and container mode never relocates,
+        # so the caller's borrowed receiver needs no root slot.
+        pcc_container_lock(o)
+        _bytearray_delete_extended_locked(o, lo, hi, step)
+        pcc_container_unlock(o)
+        return 0
+    slot = stack_alloc(_BUFFER_BYTES)
+    store_ptr(slot, 0, o)
+    pcc_gc_frame_enter_local(global_addr("pcc_buffer_borrowed_map"), slot)
+    pcc_py_gc_minor_graph_lock()
+    _bytearray_delete_extended_locked(
+        pcc_gc_resolve_borrowed_root_slot_unlocked(slot, 0), lo, hi, step)
     pcc_py_gc_minor_graph_unlock()
     pcc_gc_frame_leave_local(slot)
     return 0
+
+
+def _bytearray_delete_extended_locked(o, lo, hi, step: int) -> None:
+    # The bounds are ints or None (no callback reads them).
+    length: int = load_i64(o, PYBYTEARRAYOBJECT_BYTE_LEN_OFFSET)
+    lo_v: int = _bytes_slice_lo(lo, length, step)
+    hi_v: int = _bytes_slice_hi(hi, length, step)
+    lo_v = _bytes_normalize_lo(lo_v, length, step)
+    hi_v = _bytes_normalize_hi(hi, hi_v, length, step)
+    _bytearray_delete_selected(o, lo_v, hi_v, step, length)
 
 
 @c_abi_export("py_bytearray_del_slice")
@@ -3720,14 +3842,7 @@ def py_bytearray_del_slice(o, lo, hi, step) -> int:
             return -1
     if step_v == 1:
         return _bytearray_delete_contiguous(o, lo, hi)
-
-    length: int = load_i64(o, 16)
-    lo_v: int = _bytes_slice_lo(lo, length, step_v)
-    hi_v: int = _bytes_slice_hi(hi, length, step_v)
-    lo_v = _bytes_normalize_lo(lo_v, length, step_v)
-    hi_v = _bytes_normalize_hi(hi, hi_v, length, step_v)
-
-    return _bytearray_delete_selected(o, lo_v, hi_v, step_v, length)
+    return _bytearray_delete_extended(o, lo, hi, step_v)
 
 
 def _bytearray_extended_commit(receiver, source, scratch, raw_lo: int, raw_hi: int,
@@ -3735,9 +3850,16 @@ def _bytearray_extended_commit(receiver, source, scratch, raw_lo: int, raw_hi: i
     # These are registered slots, not object or data addresses. The actual
     # source leaf (or the independent converted bytes) and scratch are owned.
     # A positive return requests capacity only: no bytes have been changed.
-    pcc_py_gc_minor_graph_lock()
-    target = pcc_gc_resolve_borrowed_root_slot_unlocked(receiver, 0)
+    # In container mode the receiver's and the leaf's locks (one when they
+    # alias) exclude their item writers and shrinkers.
+    container: int = load_i32(global_addr("pcc_gc_list_container_mode"), 0)
+    target = load_ptr(receiver, 0)
     leaf = load_ptr(source, 0)
+    if container != 0:
+        pcc_container_lock_pair(target, leaf)
+    else:
+        pcc_py_gc_minor_graph_lock()
+        target = pcc_gc_resolve_borrowed_root_slot_unlocked(receiver, 0)
     length: int = load_i64(target, PYBYTESOBJECT_BYTE_LEN_OFFSET)
     count: int = load_i64(leaf, PYBYTESOBJECT_BYTE_LEN_OFFSET)
     start: int = _bytes_normalize_lo(raw_lo, length, step)
@@ -3772,16 +3894,26 @@ def _bytearray_extended_commit(receiver, source, scratch, raw_lo: int, raw_hi: i
                 i = i + 1
                 if i < count:
                     pos = pos + step  # Only compute a position in the validated slice.
-    pcc_py_gc_minor_graph_unlock()
+    if container != 0:
+        pcc_container_unlock_pair(target, leaf)
+    else:
+        pcc_py_gc_minor_graph_unlock()
     return result
 
 
 def _bytearray_contiguous_commit(receiver, source, raw_lo: int, raw_hi: int) -> int:
     # The RHS leaf is already owned or is the independent converted bytes.
     # Recompute bounds after conversion: __index__ may have changed the target.
-    pcc_py_gc_minor_graph_lock()
-    target = pcc_gc_resolve_borrowed_root_slot_unlocked(receiver, 0)
+    # In container mode the receiver's and the leaf's locks (one when they
+    # alias) exclude their item writers and shrinkers.
+    container: int = load_i32(global_addr("pcc_gc_list_container_mode"), 0)
+    target = load_ptr(receiver, 0)
     leaf = load_ptr(source, 0)
+    if container != 0:
+        pcc_container_lock_pair(target, leaf)
+    else:
+        pcc_py_gc_minor_graph_lock()
+        target = pcc_gc_resolve_borrowed_root_slot_unlocked(receiver, 0)
     length: int = load_i64(target, PYBYTESOBJECT_BYTE_LEN_OFFSET)
     count: int = load_i64(leaf, PYBYTESOBJECT_BYTE_LEN_OFFSET)
     start: int = _bytes_normalize_lo(raw_lo, length, 1)
@@ -3804,7 +3936,10 @@ def _bytearray_contiguous_commit(receiver, source, raw_lo: int, raw_hi: int) -> 
             store_i8(data, new_length, 0)
     # A non-growing contiguous assignment from this very leaf is an identity:
     # source length == target length, and count <= span <= target length.
-    pcc_py_gc_minor_graph_unlock()
+    if container != 0:
+        pcc_container_unlock_pair(target, leaf)
+    else:
+        pcc_py_gc_minor_graph_unlock()
     return result
 
 

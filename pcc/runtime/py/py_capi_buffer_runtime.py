@@ -81,6 +81,8 @@ pcc_gc_alloc = extern("pcc_gc_alloc", (c_int64, c_int32, c_int32), c_ptr)
 pcc_gc_load_ptr = extern("pcc_gc_load_ptr", (c_ptr, c_ptr), c_ptr)
 pcc_py_gc_minor_graph_lock = extern("pcc_py_gc_minor_graph_lock", (), c_void)
 pcc_py_gc_minor_graph_unlock = extern("pcc_py_gc_minor_graph_unlock", (), c_void)
+py_bytearray_payload_lock = extern("py_bytearray_payload_lock", (c_ptr,), c_void)
+py_bytearray_payload_unlock = extern("py_bytearray_payload_unlock", (c_ptr,), c_void)
 pcc_gc_memoryview_initialize_owned_buffer = extern(
     "pcc_gc_memoryview_initialize_owned_buffer", (c_ptr, c_ptr), c_int64
 )
@@ -244,8 +246,11 @@ def PyObject_GetBuffer(obj, view, flags: int) -> int:
     obj = pcc_gc_resolve_borrowed_root_slot_unlocked(roots, _GET_ORIGINAL)
     lease_owner = pcc_gc_resolve_borrowed_root_slot_unlocked(roots, _GET_LEAF)
     # Sample once, at registration, never across the metadata allocation.
+    # A bytearray's pointer and length are one pair under its payload lock.
+    py_bytearray_payload_lock(lease_owner)
     buf = py_bytes_data_ptr(lease_owner)
     length: int = load_i64(lease_owner, 16)
+    py_bytearray_payload_unlock(lease_owner)
     readonly: int = 1 if load_i32(lease_owner, 8) == PY_TYPE_BYTES else 0
     store_i64(meta, 0, length)  # shape
     store_i64(meta, 8, 1)  # strides

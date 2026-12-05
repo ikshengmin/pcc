@@ -70,6 +70,8 @@ pcc_gc_load_ptr = extern("pcc_gc_load_ptr", (c_ptr, c_ptr), c_ptr)
 py_bytes_data_ptr = extern("py_bytes_data_ptr", (c_ptr,), c_ptr)
 pcc_py_gc_minor_graph_lock = extern("pcc_py_gc_minor_graph_lock", (), c_void)
 pcc_py_gc_minor_graph_unlock = extern("pcc_py_gc_minor_graph_unlock", (), c_void)
+py_bytearray_payload_lock = extern("py_bytearray_payload_lock", (c_ptr,), c_void)
+py_bytearray_payload_unlock = extern("py_bytearray_payload_unlock", (c_ptr,), c_void)
 _int_open_root = extern("_pcc_int_bytes_open_root", (c_ptr, c_ptr), c_ptr)
 _int_close_root = extern("_pcc_int_bytes_close_root", (c_ptr, c_ptr), c_void)
 _int_save_result = extern("_pcc_int_bytes_save_result", (c_ptr, c_ptr), c_ptr)
@@ -507,6 +509,9 @@ def _copy_int_bytes_text(obj, metadata: c_ptr) -> c_ptr:
         current = pcc_gc_load_ptr(current, ptr_add(current, PYMEMORYVIEWOBJECT_BASE_OFFSET))
         tag = py_obj_type_tag(current)
     if tag == PY_TYPE_BYTES or tag == PY_TYPE_BYTEARRAY:
+        # A bytearray's length and bytes are one pair under its payload
+        # lock; the raw malloc inside it runs no runtime code.
+        py_bytearray_payload_lock(current)
         length: int = load_i64(current, PYBYTESOBJECT_BYTE_LEN_OFFSET)
         store_i64(metadata, 0, length)
         snapshot = malloc(length + 1)
@@ -520,6 +525,7 @@ def _copy_int_bytes_text(obj, metadata: c_ptr) -> c_ptr:
                 store_i8(snapshot, i, load_i8(data, i))
                 i = i + 1
             store_i8(snapshot, length, 0)
+        py_bytearray_payload_unlock(current)
     pcc_py_gc_minor_graph_unlock()
     return snapshot
 

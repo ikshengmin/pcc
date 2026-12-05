@@ -473,6 +473,7 @@ def _scan(state, node, cursor: i64, marking: i64, concurrent: i64) -> i64:
         if (
             tag == abi_constant("object.type.list")
             or tag == abi_constant("object.type.dict")
+            or tag == abi_constant("object.type.set")
             or tag == abi_constant("object.type.valuebox")
             or tag == abi_constant("object.type.instance")
             or tag >= abi_constant("object.type.user_class_start")

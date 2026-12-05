@@ -473,3 +473,71 @@ def test_every_graph_transaction_on_dict_tables_holds_the_table_lock():
         if "pcc_py_gc_minor_graph_lock" not in called or node.name in root_only:
             continue
         assert called & {"_dict_table_lock", "_dict_graph_table_lock"}, node.name
+
+
+# dict.get(key, default) (py_dict_get_default_slots) ran the rooted slot
+# transaction on the threaded runtime -- two graph-lock sections per probe
+# step -- and in the Stage2 link of the compiler's own closure it was the
+# largest graph-lock waiter (native_object._validate_packed_relocations'
+# relocation-shape table, 2026-12-05). For a str or tagged-int key it is
+# now one lookup transaction that publishes the found value or the default.
+GET_DEFAULT_NAMES = ["_dict_gc0_admitted_locked", "_dict_get_default_gc0_locked"] + LOCK_NAMES
+
+
+def _get_default(heap, ns, d, key, default):
+    default_slot, result_slot = heap.alloc(8), heap.alloc(8)
+    heap.store(default_slot, 0, default)
+    status = ns["_dict_get_default_gc0_locked"](d, key, 2, default_slot, result_slot)
+    return status, heap.load(result_slot)
+
+
+def test_get_default_publishes_the_found_value_or_the_default():
+    heap = Heap()
+    key, value, missing, default = heap.obj(), heap.obj(), heap.obj(), heap.obj()
+    d = heap.dict([(key, value)])
+    ns = _functions(heap, GET_DEFAULT_NAMES)
+    assert _get_default(heap, ns, d, key, default) == (1, value)
+    assert heap.refs[value] == 2 and heap.refs[default] == 1
+    assert _get_default(heap, ns, d, missing, default) == (1, default)
+    assert heap.refs[default] == 2
+    assert heap.calls == _get_calls(d) * 2
+
+
+def test_get_default_leaves_undecided_lookups_to_the_rooted_operation():
+    heap = Heap()
+    key, value, default = heap.obj(), heap.obj(), heap.obj()
+    d = heap.dict([(key, value)])
+    ns = _functions(heap, GET_DEFAULT_NAMES)
+    heap.needs_eq = True
+    assert _get_default(heap, ns, d, key, default) == (-1, 0)
+    heap.needs_eq = False
+    heap.rejected.add(value)
+    assert _get_default(heap, ns, d, key, default) == (-1, 0)
+    # An exhausted probe budget proves nothing about absence.
+    ns["_dict_probe_fast0"] = lambda *args: (heap.store(args[4], 0, -1), -1)[1]
+    assert _get_default(heap, ns, d, heap.obj(), default) == (-1, 0)
+    heap.flags["pcc_gc_foreign_lease_active"] = -1
+    ns["_dict_probe_fast0"] = heap.probe
+    assert _get_default(heap, ns, d, key, default) == (-1, 0)
+    assert heap.refs[value] == 1 and heap.refs[default] == 1
+
+
+def test_get_default_without_container_mode_is_a_graph_transaction():
+    heap = Heap()
+    heap.flags["pcc_gc_list_container_mode"] = 0
+    key, value, default = heap.obj(), heap.obj(), heap.obj()
+    d = heap.dict([(key, value)])
+    ns = _functions(heap, GET_DEFAULT_NAMES)
+    assert _get_default(heap, ns, d, key, default) == (1, value)
+    assert heap.calls == [("lock",), ("unlock",)]
+
+
+def test_get_default_tries_the_one_transaction_before_the_rooted_operation():
+    tree = ast.parse(DICT_SOURCE.read_text())
+    entry = next(node for node in tree.body
+                 if isinstance(node, ast.FunctionDef) and node.name == "py_dict_get_default_slots")
+    lines = {}
+    for call in ast.walk(entry):
+        if isinstance(call, ast.Call) and isinstance(call.func, ast.Name):
+            lines[call.func.id] = min(call.lineno, lines.get(call.func.id, call.lineno))
+    assert lines["_dict_get_default_gc0_locked"] < lines["_dict_slot_set_bound"]
