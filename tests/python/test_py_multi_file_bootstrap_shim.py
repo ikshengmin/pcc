@@ -2355,6 +2355,13 @@ class MultiFileBootstrapShimTests(unittest.TestCase):
                         f.write("self-aarch64-darwin-v0\n" + obj_path)
                     item += 4
 
+        def fake_weighted_worker_commands(commands, reservations, max_parallel,
+                                          undeclared_budget_bytes):
+            # Host source workers run one weighted lane, heaviest batch first.
+            self.assertEqual(len(reservations), len(commands))
+            self.assertGreater(undeclared_budget_bytes, 0)
+            fake_worker_commands(commands, max_parallel)
+
         with (
             mock.patch.object(
                 pipeline,
@@ -2386,6 +2393,10 @@ class MultiFileBootstrapShimTests(unittest.TestCase):
                             pipeline,
                             "_run_python_frontend_worker_commands",
                             side_effect=fake_worker_commands,
+                        ), mock.patch.object(
+                            pipeline,
+                            "_run_python_frontend_weighted_worker_commands",
+                            side_effect=fake_weighted_worker_commands,
                         ):
                             pairs = pipeline._emit_self_objects_many_in_process(
                                 [ir_text],
@@ -2406,7 +2417,8 @@ class MultiFileBootstrapShimTests(unittest.TestCase):
             with open(manifest_path, "r", encoding="utf-8") as f:
                 manifest_payload = f.read().splitlines()[1:]
             manifest_item_counts.append(len(manifest_payload) // 4)
-        self.assertEqual(manifest_item_counts, [4, 4, 2])
+        # Ten equal inputs packed by bytes into three batches, heaviest first.
+        self.assertEqual(manifest_item_counts, [4, 3, 3])
         self.assertTrue(
             all(
                 command.startswith("/usr/bin/python3 -m pcc ")

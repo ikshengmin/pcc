@@ -1306,6 +1306,7 @@ def _run_self_backend_emit_worker_pool(
             small_int_decimal=_small_int_decimal,
             shell_quote_arg=_shell_quote_arg,
             run_worker_commands=_run_python_frontend_worker_commands,
+            run_weighted_worker_commands=_run_python_frontend_weighted_worker_commands,
         )
     except _pipeline_self_backend_emit.SelfBackendEmitError as exc:
         raise PyPipelineError(str(exc) or type(exc).__name__) from exc
@@ -3348,6 +3349,9 @@ def run_python_multi_codegen_worker(manifest_path: str) -> int:
 
 _run_python_frontend_worker_commands = (
     _pipeline_frontend_workers.run_worker_commands
+)
+_run_python_frontend_weighted_worker_commands = (
+    _pipeline_frontend_workers.run_weighted_worker_commands
 )
 
 

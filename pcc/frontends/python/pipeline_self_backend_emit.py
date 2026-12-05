@@ -17,6 +17,18 @@ class SelfBackendEmitError(RuntimeError):
     """A self-backend emitter worker contract was invalid."""
 
 
+# Peak footprint of one host CPython emit worker, by the largest input of its
+# batch: about 12 MB plus 45 bytes per IR byte on sampled Stage1 inputs
+# (an 18.3 MB module peaked at 834 MB), rounded up.  Compiled workers retain
+# far more per input byte and keep their own lanes and admission.
+HOST_EMIT_WORKER_BASE_BYTES = 67108864
+HOST_EMIT_WORKER_BYTES_PER_INPUT_BYTE = 48
+# Without a declared worker tree budget, host emit admission spends at most
+# what the former two-worker huge lane could hold for the largest Stage1
+# module (two ~1.6 GB workers), with headroom.
+HOST_EMIT_UNDECLARED_BUDGET_BYTES = 4294967296
+
+
 def write_aarch64_linux_reference_object(target_id: str, asm_text: str,
                                          obj_path: str) -> bool:
     """Encode internal AArch64 text for an explicitly selected host linker."""
@@ -59,7 +71,7 @@ def _worker_phase_diagnostic(
         # Labels are internal constants, never commands, paths or IR. Sizes
         # retain the scheduler's units: unsplit text length or split file bytes.
         # -1 means unavailable. Requested jobs are not observed concurrency.
-        if lane not in ("split", "oversized", "huge", "medium", "small"):
+        if lane not in ("split", "oversized", "huge", "medium", "small", "host"):
             lane = "other"
         message = (
             "pcc self backend phase event=" + event
@@ -616,6 +628,7 @@ def run_emit_worker_pool(
     admission_width: int = 2,
     diagnostic_input_size_total: int = -1,
     diagnostic_input_size_max: int = -1,
+    run_weighted_worker_commands=None,
 ) -> int:
     if not worker_items:
         return 0
@@ -652,12 +665,18 @@ def run_emit_worker_pool(
                 diagnostic_input_size_total += input_size
                 diagnostic_input_size_max = max(diagnostic_input_size_max, input_size)
     command_bytes: list[int] = []
+    command_peak_bytes: list[int] = []
     commands: list[str] = []
     for batch_index, batch in enumerate(batches):
         batch_weight = 0
+        batch_peak = 0
         for batch_item in batch:
-            batch_weight = batch_weight + bytes_by_item.get(batch_item, 0)
+            item_weight = bytes_by_item.get(batch_item, 0)
+            batch_weight = batch_weight + item_weight
+            if item_weight > batch_peak:
+                batch_peak = item_weight
         command_bytes.append(batch_weight)
+        command_peak_bytes.append(batch_peak)
         manifest_path = str(
             os.path.join(
                 tmp_dir,
@@ -724,10 +743,36 @@ def run_emit_worker_pool(
         len(worker_items), len(commands), diagnostic_input_size_total, diagnostic_input_size_max,
         min(max_parallel, len(commands)),
     )
-    run_worker_commands(
-        commands,
-        max_parallel=min(max_parallel, len(commands)),
-    )
+    if (
+        batch_label == "host"
+        and run_weighted_worker_commands is not None
+        and bytes_by_item
+    ):
+        # One host lane: start the heaviest batches first and admit each by
+        # its worker's modeled peak, so no lane barrier idles the cores.
+        order = sorted(
+            range(len(commands)),
+            key=lambda index: (-command_bytes[index], index),
+        )
+        ordered_commands: list[str] = []
+        reservations: list[int] = []
+        for index in order:
+            ordered_commands.append(commands[index])
+            reservations.append(
+                HOST_EMIT_WORKER_BASE_BYTES
+                + HOST_EMIT_WORKER_BYTES_PER_INPUT_BYTE * command_peak_bytes[index]
+            )
+        run_weighted_worker_commands(
+            ordered_commands,
+            reservations,
+            min(max_parallel, len(commands)),
+            HOST_EMIT_UNDECLARED_BUDGET_BYTES,
+        )
+    else:
+        run_worker_commands(
+            commands,
+            max_parallel=min(max_parallel, len(commands)),
+        )
     _worker_phase_diagnostic(
         timing_enabled, "END", "emit", batch_label, 1,
         len(worker_items), len(commands), diagnostic_input_size_total, diagnostic_input_size_max,
@@ -1009,6 +1054,7 @@ def emit_objects_many_in_process(
         oversized_worker_items: list[tuple[int, tuple[str, str, str]]] = []
         large_worker_items: list[tuple[int, tuple[str, str, str]]] = []
         small_worker_items: list[tuple[str, str, str]] = []
+        small_worker_bytes: list[int] = []
         small_input_size_total = 0
         small_input_size_max = 0
         safe_emit_input_sizes: list[int] = []
@@ -1040,6 +1086,7 @@ def emit_objects_many_in_process(
             else:
                 safe_emit_input_sizes.append(input_bytes)
                 small_worker_items.append(worker_item)
+                small_worker_bytes.append(input_bytes)
                 if timing_enabled:
                     small_input_size_total += input_bytes
                     small_input_size_max = max(small_input_size_max, input_bytes)
@@ -1172,7 +1219,30 @@ def emit_objects_many_in_process(
             )
         safe_pool_processes = 0
         safe_emit_t = profile_begin(profile)
-        if large_worker_items:
+        # Host CPython workers peak near 48 bytes per input byte, so the lane
+        # widths below (a memory mitigation for compiled workers) only add
+        # barriers.  They run every safe item in one weighted lane instead.
+        host_lane = not native_worker
+        if host_lane and (large_worker_items or small_worker_items):
+            host_items: list[tuple[str, str, str]] = []
+            host_bytes: list[int] = []
+            for input_bytes, worker_item in large_worker_items:
+                host_items.append(worker_item)
+                host_bytes.append(input_bytes)
+            for small_index in range(len(small_worker_items)):
+                host_items.append(small_worker_items[small_index])
+                host_bytes.append(small_worker_bytes[small_index])
+            safe_pool_processes += run_emit_worker_pool(
+                worker_command_prefix,
+                host_items,
+                "" if internal_link else cc,
+                tmp_dir,
+                "host",
+                safe_emit_jobs,
+                bool(native_worker),
+                item_bytes=host_bytes,
+            )
+        if large_worker_items and not host_lane:
             huge_items: list[tuple[str, str, str]] = []
             huge_bytes: list[int] = []
             medium_items: list[tuple[str, str, str]] = []
@@ -1206,7 +1276,7 @@ def emit_objects_many_in_process(
                     bool(native_worker),
                     item_bytes=medium_bytes,
                 )
-        if small_worker_items:
+        if small_worker_items and not host_lane:
             safe_pool_processes += run_emit_worker_pool(
                 worker_command_prefix,
                 small_worker_items,

@@ -992,6 +992,34 @@ def run_worker_commands(commands, max_parallel=None) -> None:
     run_worker_processes(commands, max_parallel)
 
 
+def run_weighted_worker_commands(commands, reservations, max_parallel,
+                                 undeclared_budget_bytes) -> None:
+    """Run ordered commands, admitting each by its reserved peak bytes.
+
+    A declared worker tree budget pays for the resident coordinator first;
+    the caller's undeclared budget applies otherwise.  The pool starts the
+    first pending command that fits, so callers order heaviest first.
+    """
+    commands = list(commands)
+    if not commands:
+        return
+    try:
+        width = int(max_parallel)
+    except (TypeError, ValueError):
+        width = 1
+    width = max(1, min(width, len(commands)))
+    from pcc.frontends.python import worker_process_pool
+
+    budget = worker_tree_budget_bytes(os.environ.get(WORKER_TREE_BUDGET_ENV, ""))
+    if budget > 0:
+        available = compiled_native_worker_budget(budget, WORKER_COORDINATOR_RESERVE_BYTES)
+    else:
+        available = int(undeclared_budget_bytes)
+    worker_process_pool.run_weighted_worker_processes(
+        commands, list(reservations), width, available,
+    )
+
+
 def _artifact_size(path: str) -> int:
     with open(path, "rb") as stream:
         stream.seek(0, 2)
