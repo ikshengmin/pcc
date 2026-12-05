@@ -41,6 +41,7 @@ from pcc.frontends.python.py_ast import (
 from pcc.frontends.python.codegen import marshal
 from pcc.frontends.python.codegen.freestanding_abi_constants import PY_TYPE_STR
 from pcc.frontends.python.codegen.errors import L1CodegenError
+from pcc.frontends.python.codegen.set_lowering import SET_ALGEBRA_METHOD_NAMES
 from pcc.frontends.python.codegen.builtin_exceptions import builtin_exc_tag_or_missing
 
 _I1 = ir.IntType(1)
@@ -1122,10 +1123,12 @@ class MethodCallExpressionLoweringMixin:
         if (self._has_unpacked_operands(expr.args, expr.kwargs)
                 and not self._expr_looks_cpython(attr.obj)
                 and (isinstance(obj_ty0, (ListType, TupleType, DictType, StrType, BytesType, ByteArrayType))
-                     or self._is_native_set_dyn(obj_ty0))):
+                     or (self._is_native_set_dyn(obj_ty0)
+                         and attr.name not in SET_ALGEBRA_METHOD_NAMES))):
             # The typed fast paths take fixed operands. The generic call binds
             # the unpacked arguments against the receiver's method object, as
-            # for a dynamic receiver, instead of a CPython method call.
+            # for a dynamic receiver, instead of a CPython method call. Set
+            # algebra binds * and ** operands itself (py_set_call_method_slots).
             return self._emit_slot_call_object(expr, "method." + attr.name)
         if isinstance(obj_ty0, (BytesType, ByteArrayType)) and attr.name in ("strip", "lstrip", "rstrip"):
             native = self._emit_owned_strip_method(expr)

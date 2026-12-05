@@ -27,6 +27,9 @@ _SET_ALGEBRA_METHODS = {
     "symmetric_difference": 6,
     "symmetric_difference_update": 7,
 }
+# The algebra lowering binds expanded (* and **) operands, so a typed set
+# receiver keeps it for those calls (method_call_expression_lowering).
+SET_ALGEBRA_METHOD_NAMES = frozenset(_SET_ALGEBRA_METHODS)
 
 _DYN_SET_METHOD_NATIVE = frozenset(
     {

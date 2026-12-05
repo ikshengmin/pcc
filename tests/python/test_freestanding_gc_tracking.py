@@ -33,6 +33,7 @@ INTERNAL_SYMBOLS = {
     "pcc_gc_young_request_set",
     "pcc_gc_young_requested",
     "pcc_gc_young_log_note",
+    "pcc_gc_young_log_forget",
     "pcc_gc_young_log_collect",
     "pcc_gc_collect_logged_items",
     "pcc_gc_visit_young_log",

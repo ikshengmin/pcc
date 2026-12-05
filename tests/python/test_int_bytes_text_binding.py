@@ -329,8 +329,15 @@ def scalar(value: bytes) -> int:
         body = re.search(r"^define[^\n]*@user_int_text_" + name + r"\([^\n]*\)[^\n]*\{\n(.*?)^\}", text, re.M | re.S)
         assert body, name
         assert "@py_obj_as_int_object_args(" in body[1], name
-        assert "@pcc_gc_foreign_lease_acquire(" in body[1], name
-        assert "@pcc_gc_foreign_lease_release(" in body[1], name
+        # The argument is held by a counted root across the call: stored
+        # (retained) before it and taken and released after it. Code
+        # generation takes no address lease since 22d737106.
+        roots = re.findall(r"@pcc_gc_store_root\(ptr (%int\.argument\.root[\w.]*),", body[1])
+        assert roots, name
+        for root in roots:
+            assert re.search(r"@pcc_gc_take_slot\(ptr " + re.escape(root) + r"\)", body[1]), (name, root)
+        assert "@pcc_gc_release_known(" in body[1], name
+        assert "@pcc_gc_foreign_lease_" not in body[1], name
         assert "strict.nolib.stub" not in body[1] and "@py_cpy_" not in body[1], name
 
 

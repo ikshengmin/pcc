@@ -625,6 +625,34 @@ def _young_log_note(obj: c_ptr) -> None:
         global_store_ptr("pcc_tls_young_log_chunk", fresh)
 
 
+# An untracked object's hint is dead weight: a young collection would test
+# its liveness and skip it. Short-lived temporaries (a fresh default, an
+# iterator, a bound method) are untracked soon after they were logged while
+# net tracked growth stays flat and requests no collection, so their hints
+# filled the log to its cap. The untracking thread drops the object's hint
+# when it is among the last entries of its own current chunk. Order carries
+# no meaning in the log, so the last entry takes the hint's place.
+_YOUNG_LOG_FORGET_WINDOW: i64 = 4
+
+
+@c_abi_export("pcc_gc_young_log_forget")
+def _young_log_forget(obj: c_ptr) -> None:
+    first = global_load_ptr("pcc_tls_young_log_chunk")
+    if ptr_is_null(first) != 0:
+        return
+    chunk = load_ptr(first, _YOUNG_CHUNK_OWNER_CURRENT)
+    used: i64 = load_i64(chunk, _YOUNG_CHUNK_USED)
+    index: i64 = used - 1
+    stop: i64 = used - _YOUNG_LOG_FORGET_WINDOW
+    while index >= 0 and index >= stop:
+        if ptr_eq(load_ptr(chunk, _YOUNG_CHUNK_ITEMS + index * 8), obj) != 0:
+            last = load_ptr(chunk, _YOUNG_CHUNK_ITEMS + (used - 1) * 8)
+            store_ptr(chunk, _YOUNG_CHUNK_ITEMS + index * 8, last)
+            store_i64(chunk, _YOUNG_CHUNK_USED, used - 1)
+            return
+        index = index - 1
+
+
 @c_abi_export("pcc_gc_young_log_thread_exit")
 def _young_log_thread_exit() -> None:
     chunk = global_load_ptr("pcc_tls_young_log_chunk")
@@ -805,6 +833,9 @@ def py_gc_untrack(obj: c_ptr) -> None:
         previous: i64 = atomic_rmw_i32("and", obj, 12, ~_TRACKED, "acq_rel")
         if (previous & _TRACKED) != 0:
             _tracked_count_note(-1)
+            young: i64 = load_i32(global_addr("pcc_gc_tracking_young_bit"), 0)
+            if young != 0 and (previous & young) != 0:
+                _young_log_forget(obj)
         return
     merged: i64 = _tracked_table_owned_by_current()
     index: i64 = _tracked_shard_index(obj)

@@ -496,7 +496,7 @@ def test_buffer_failure_keeps_primary_error_through_free_and_owner_cleanup(kind,
     assert all(obj.refs == 0 for obj in model.objects)
 
 
-@pytest.mark.parametrize('function', ('py_bytearray_extend', 'py_bytearray_set_slice'))
+@pytest.mark.parametrize('function', ('py_bytearray_extend',))
 @pytest.mark.parametrize('failure', ('index-error', 'allocation-error', 'range-error'))
 def test_sequence_conversion_consumers_preserve_the_original_error(function, failure):
     primary = {
@@ -525,11 +525,41 @@ def test_sequence_conversion_consumers_preserve_the_original_error(function, fai
         'cstr': lambda value: value,
     }
     _functions(RUNTIME, {function}, namespace)
-    if function == 'py_bytearray_extend':
-        assert namespace[function]('receiver', 'replacement') is None
-    else:
-        assert namespace[function]('receiver', None, None, None, 'replacement') == -1
+    assert namespace[function]('receiver', 'replacement') is None
     assert state['pending'] is primary and state['raised'] == 0
+
+
+@pytest.mark.parametrize('step', (None, -1))
+@pytest.mark.parametrize('failure,expected', (
+    ('index-error', (2, 'index-callback-error')),
+    ('allocation-error', (19, 'byte sequence: out of memory')),
+    ('range-error', (2, 'bytes must be in range(0, 256)')),
+))
+def test_slice_assignment_keeps_the_sequence_conversion_error(failure, expected, step):
+    # py_bytearray_set_slice converts a list RHS in owning slots
+    # (_buffer_sequence_fill, 637d1b104). The conversion's error stays
+    # pending: no TypeError on top, not the free callback's error, and
+    # the receiver is not written, for contiguous and extended slices.
+    model = BufferModel('bytearray', relocate=False, failure={
+        'index-error': 'index', 'allocation-error': 'raw-allocation'}.get(failure))
+    addr = model.ns['global_addr']
+    model.ns['global_addr'] = lambda name: (
+        -2 if name == 'pcc_bytearray_slice_borrowed_map' else addr(name))
+    _functions(RUNTIME, {'py_bytearray_set_slice'}, model.ns)
+    receiver, sequence = model.source, model.new('sequence', 6)
+    for i, value in enumerate((88, 256 if failure == 'range-error' else 89, 90)):
+        item = model.new('element-' + str(i), 30)
+        item[0].value = value
+        sequence[0].payload.append(item)
+    step_value = None
+    if step is not None:
+        step_value = model.new('step', 1)
+        step_value[0].value = step
+    status = model.ns['py_bytearray_set_slice'](receiver, None, None, step_value, sequence)
+    assert status == -1
+    assert (model.pending[0].kind, model.pending[0].message) == expected
+    assert model.content(receiver) == b'ABC'
+    assert not model.raw and not model.leases and model.frames == {model.external: 2}
 
 
 @pytest.mark.parametrize('function,kind,expected', (

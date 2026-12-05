@@ -14,6 +14,57 @@ static int chunk_count(void) {
     return count;
 }
 
+/* Each round frees the object logged RING rounds earlier, beyond the window
+ * in which py_gc_untrack drops the hint of the object it untracks, so
+ * every round leaves one dead hint while net tracked growth stays flat. */
+#define RING 8
+
+static int churn_beyond_forget_window(PyObject **ring, int rounds) {
+    for (int i = 0; i < RING; i++) {
+        ring[i] = py_list_new(0);
+        if (!ring[i]) return 1;
+    }
+    for (int i = 0; i < rounds; i++) {
+        py_decref(ring[i % RING]);
+        ring[i % RING] = py_list_new(0);
+        if (!ring[i % RING]) return 1;
+    }
+    for (int i = 0; i < RING; i++)
+        py_decref(ring[i]);
+    return 0;
+}
+
+/* Temporaries untracked soon after they were tracked leave no hint: one at
+ * a time, two freed in allocation order, and a list freed with the list it
+ * holds. No net growth requests a collection meanwhile, so dead hints would
+ * otherwise fill the log to its cap. */
+static int forgotten_temporaries(void) {
+    py_gc_collect();
+    /* The thread's first chunk comes with the first object it logs. */
+    PyObject *primer = py_list_new(0);
+    if (!primer) return 40;
+    py_decref(primer);
+    int initial = chunk_count();
+    for (int i = 0; i < 100000; i++) {
+        PyObject *item = py_list_new(0);
+        if (!item) return 40;
+        py_decref(item);
+        PyObject *first = py_list_new(0);
+        PyObject *second = py_list_new(0);
+        if (!first || !second) return 40;
+        py_decref(first);
+        py_decref(second);
+        PyObject *outer = py_list_new(0);
+        PyObject *inner = py_list_new(0);
+        if (!outer || !inner) return 40;
+        py_list_append(outer, inner);
+        py_decref(inner);
+        py_decref(outer);
+    }
+    if (pcc_gc_young_log_lost != 0 || chunk_count() != initial) return 42;
+    return 0;
+}
+
 static void *leave_young_cycle(void *unused) {
     PyObject *cycle = py_list_new(0);
     if (!cycle) return unused;
@@ -46,11 +97,8 @@ static int retired_carriers(void) {
  * and every later young collection enumerates the whole heap. */
 static int hoarded_chain(void) {
     py_gc_collect();
-    for (int i = 0; i < 200000; i++) {
-        PyObject *item = py_list_new(0);
-        if (!item) return 30;
-        py_decref(item);
-    }
+    PyObject *ring[RING];
+    if (churn_beyond_forget_window(ring, 200000) != 0) return 30;
     if (pcc_gc_young_log_lost != 1 || chunk_count() != 128) return 31;
     pcc_gc_young_request_set(1);
     pcc_gc_collect(0);
@@ -73,6 +121,7 @@ static int hoarded_chain(void) {
 
 int main(int argc, char **argv) {
     py_gc_init();
+    if (argc > 1 && argv[1][0] == 'f') return forgotten_temporaries();
     if (argc > 1 && argv[1][0] == 'h') return hoarded_chain();
     if (argc > 1) return retired_carriers();
     PyObject *old = py_list_new(0);
@@ -83,12 +132,9 @@ int main(int argc, char **argv) {
 
     int64_t before = pcc_gc_telemetry(PCC_GC_COUNTER_COLLECTION_STW_COUNT);
     int bound = 0;
+    PyObject *ring[RING];
     for (int batch = 0; batch < 4; batch++) {
-        for (int i = 0; i < 100000; i++) {
-            PyObject *item = py_list_new(0);
-            if (!item) return 11;
-            py_decref(item);
-        }
+        if (churn_beyond_forget_window(ring, 100000) != 0) return 11;
         if (py_gc_get_count(0) != 1) return 12;
         if (pcc_gc_telemetry(PCC_GC_COUNTER_COLLECTION_STW_COUNT) != before) return 13;
         int chunks = chunk_count();
