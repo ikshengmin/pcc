@@ -53,3 +53,22 @@ def test_reload_is_kept_unless_adjacent_same_slot_and_width():
         "  mov rcx, QWORD PTR [rbp - 48]",
     ]
     assert _forward_adjacent_frame_store_load(lines) == lines
+
+
+def test_sparse_forward_keeps_non_frame_rows_out_of_projection(monkeypatch):
+    from pcc.backend import self_backend_x86_64_linux as owner
+
+    seen = []
+    original = owner._parse_frame_transfer
+
+    def record(line):
+        seen.append(line)
+        return original(line)
+
+    monkeypatch.setattr(owner, "_parse_frame_transfer", record)
+    lines = ["", ".Lentry:", "  call helper", "  mov rax, rcx",
+             "\t mov QWORD PTR [rbp - 8], rax  ",
+             "\t mov rcx, QWORD PTR [rbp - 8]  ", "  ret"]
+    assert owner._forward_adjacent_frame_store_load(lines) == lines[:5] + [
+        "  mov rcx, rax", "  ret"]
+    assert seen == lines[4:6]

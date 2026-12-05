@@ -252,7 +252,7 @@ def _forward_adjacent_frame_store_load(lines: list[str]) -> list[str]:
     while index < count:
         line = lines[index]
         out.append(line)
-        if index + 1 < count:
+        if index + 1 < count and " PTR [rbp - " in line:
             store = _parse_frame_transfer(line)
             if store is not None and store[0]:
                 load = _parse_frame_transfer(lines[index + 1])
@@ -313,6 +313,12 @@ def _fuse_x86_compare_branches(lines: list[str]) -> list[str]:
     count = len(lines)
     while index < count:
         line = lines[index]
+        # Only these opcode families can start either rewrite. All other
+        # canonical rows pass through without constructing stripped strings.
+        if "r11" not in line and "set" not in line:
+            out.append(line)
+            index += 1
+            continue
         text = line.strip()
         if index + 2 < count and (text.startswith("mov r11") or text.startswith("xor r11")):
             fused_compare = _immediate_compare(
