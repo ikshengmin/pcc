@@ -12,7 +12,7 @@ from pcc.driver.python_target import (
     PYTHON_TARGET_FULL_VERSION, PYTHON_TARGET_VERSION_INFO,
     PYTHON_TARGET_MAJOR, PYTHON_TARGET_MINOR, PYTHON_TARGET_MICRO,
 )
-from pcc.frontends.python.py_ast import BoolLit, IntLit, NoneLit, StrLit
+from pcc.frontends.python.py_ast import BoolLit, BytesLit, FloatLit, IntLit, NoneLit, StrLit, TupleExpr, UnaryOp
 
 from pcc.frontends.python.py_ast import Attr, BinOp, BoolType, ByteArrayType, BytesType, Call, ClassType, DictType, DynType, Expr, FloatType, IntType, ListType, MemoryViewType, Name, NoneType, StrType, Subscript, TupleType, Type
 from pcc.frontends.python.codegen import marshal
@@ -23,6 +23,20 @@ from pcc.frontends.python.codegen.local_bound_lowering import check_local_bound
 from pcc.frontends.python.py_ast import RawPointerType
 from pcc.frontends.python.codegen.generator_lowering import emit_function_auto_park_role
 from pcc.frontends.python.codegen.runtime_abi import declare_runtime_global
+
+def _is_literal_class_value(value_expr) -> bool:
+    """A literal value, which no class attribute can turn into a descriptor."""
+    if isinstance(value_expr, (BoolLit, IntLit, NoneLit, StrLit, FloatLit, BytesLit)):
+        return True
+    if isinstance(value_expr, UnaryOp):
+        return value_expr.op in ("-", "+") and isinstance(value_expr.operand, (IntLit, FloatLit))
+    if isinstance(value_expr, TupleExpr):
+        for elem in value_expr.elems:
+            if not _is_literal_class_value(elem):
+                return False
+        return True
+    return False
+
 
 _I1 = ir.IntType(1)
 _I8 = ir.IntType(8)
@@ -881,6 +895,7 @@ class AttrLoadLoweringMixin:
             )
         if isinstance(expr.obj, Name) and hasattr(self, "class_lowering"):
             info = self.class_lowering.classes.get(expr.obj.ident)
+            class_receiver = info is not None
             if info is None:
                 hint = self._class_hint_for_expr(expr.obj)
                 if hint is not None:
@@ -891,6 +906,7 @@ class AttrLoadLoweringMixin:
                 info is not None
                 and self.class_lowering.lookup_class_attr(info, runtime_attr_name) is not None
                 and self.class_lowering.uses_live_class_attribute(info, runtime_attr_name)
+                and (class_receiver or not self._instance_field_shadows_class_value(info, expr.name))
             ):
                 return self.class_lowering.emit_live_class_attribute(expr)
         if (
@@ -1938,6 +1954,34 @@ class AttrLoadLoweringMixin:
                 self._gc_release(boxed, self._release_context_label("attr.scalar.receiver"))
             return result
         return self._emit_runtime_attr_read(expr, obj, runtime_attr_name)
+
+    def _instance_field_shadows_class_value(self, info, attr_name: str) -> bool:
+        """True when an instance's declared field hides a plain class value.
+
+        Lookup order for ``obj.name`` is data descriptor, then the instance,
+        then the class (Language Reference 3.3.2.1). A literal class value
+        such as a dataclass default (``size: int = 0``) cannot be a
+        descriptor, so a declared instance field is read by slot and an
+        unset slot falls back to the class in ``py_instance_get_field``.
+        Any non-literal initializer keeps the live by-name read.
+        """
+        lowering = self.class_lowering
+        if lowering.declared_field_index(info, attr_name) is None:
+            return False
+        if self._class_has_property(info.name, attr_name):
+            return False
+        runtime_attr_name = lowering.mangle_private_attr_name(info, attr_name)
+        owner = self._resolve_class_attr_mro(info.name, runtime_attr_name)
+        if owner is None:
+            return False
+        initializers = 0
+        for name, value_expr in owner.class_attr_initializers:
+            if name != runtime_attr_name:
+                continue
+            initializers += 1
+            if not _is_literal_class_value(value_expr):
+                return False
+        return initializers > 0
 
     def _emit_runtime_attr_read(self, expr: Attr, obj: ir.Value, runtime_attr_name: str) -> ir.Value:
         # Any object goes through py_obj_getattr; if the object is
