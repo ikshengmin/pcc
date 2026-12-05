@@ -79,6 +79,7 @@ pcc_container_unlock_pair = extern("pcc_container_unlock_pair", (c_ptr, c_ptr), 
 pcc_gc_try_init_ptr_locked = extern("pcc_gc_try_init_ptr_locked", (c_ptr, c_ptr), c_int64)
 py_str_eq = extern("py_str_eq", (c_ptr, c_ptr), c_int32)
 py_obj_hash          = extern("py_obj_hash",          (c_ptr,),                     c_int64)
+py_str_hash          = extern("py_str_hash",          (c_ptr,),                     c_int64)
 py_obj_eq            = extern("py_obj_eq",            (c_ptr, c_ptr),               c_int32)
 py_err_occurred      = extern("py_err_occurred",      (),                           c_int64)
 py_obj_iter = extern("py_obj_iter", (c_ptr,), c_ptr)
@@ -223,6 +224,14 @@ def _set_scalar_key_kind(item) -> int:
     if load_i32(item, PYOBJECTHEADER_TYPE_TAG_OFFSET) == PY_TYPE_STR:
         return 2
     return 0
+
+
+def _set_scalar_hash(key, kind: int) -> int:
+    # A tagged int or an exact str (_set_scalar_key_kind): neither hash can
+    # raise or run user code.
+    if kind == 1:
+        return py_obj_hash(key)
+    return py_str_hash(key)
 
 
 def _set_gc0_admitted_locked() -> int:
@@ -1760,7 +1769,7 @@ def _set_scalar_rooted(a, b, mode: int, hash_value: int, hash_known: int) -> int
         kind: int = _set_scalar_key_kind(b)
         if kind != 0:
             if hash_known == 0:
-                hash_value = py_obj_hash(b)
+                hash_value = _set_scalar_hash(b, kind)
                 hash_known = 1
             decided: int = _set_scalar_gc0_locked(a, b, kind, hash_value, mode)
             if decided >= 0:
