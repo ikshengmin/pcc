@@ -31,7 +31,14 @@ def _get(m, depth):
     # Execute the real attribute dispatch. The receiver is an exact builtin;
     # foreign-type hooks and unrelated name checks cannot supply its attribute.
     ns = {key: val for key, val in vars(abi).items() if key.startswith('PY_')}
+    # getattr tests the runtime log's fast state inline (262309010); the
+    # model runs with the log off.
+    globals_ = {'pcc_diagnostics_runtime_log_fast_state': 0}
+    def atomic_load_i32(address, offset, order):
+        assert offset == 0 and order == 'relaxed'
+        return globals_[address]
     ns.update(i64=int, null=lambda: None, ptr_is_null=lambda v: v is None,
+              global_addr=lambda name: name, atomic_load_i32=atomic_load_i32,
               load_i32=lambda o, offset: abi.PY_TYPE_MEMORYVIEW,
               is_tagged_int=lambda o: False, cstr=str, strcmp=lambda a,b: (a>b)-(a<b),
               pcc_diagnostics_runtime_log_event_code=lambda *args: None,
