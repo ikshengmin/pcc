@@ -31,6 +31,10 @@ class MkdirRuntime(FileRuntime):
     def read(self, value, offset):
         if isinstance(value, Obj) and value.kind == 'str' and offset == abi.PYSTROBJECT_BYTE_LEN_OFFSET:
             return len(value.value.encode('utf-8', 'surrogatepass'))
+        if isinstance(value, Obj) and value.kind == 'str' and offset == abi.PYSTROBJECT_CP_LEN_OFFSET:
+            # The code point count the encoder compares with the byte length
+            # to take its ASCII copy (93f1a039f).
+            return len(value.value)
         return super().read(value, offset)
 
     def ptr_add(self, value, offset):
@@ -285,10 +289,11 @@ def probe(path: c_ptr, mode: i64, directory: i64) -> i64:
 
 
 @pytest.mark.parametrize('target', ['x86_64-unknown-linux-gnu', 'arm64-apple-macosx11.0'])
-def test_complete_provider_compiles_to_owned_ir(tmp_path, target, monkeypatch):
+def test_complete_provider_compiles_to_owned_ir(tmp_path, target):
+    # Every native runtime is threaded: the provider compiles in that one
+    # configuration (PCC_WITH_THREADS=0 is rejected).
     from pcc.frontends.python.pipeline import compile_python
     from tests.owned_ir_validation import verify_ir_text
-    monkeypatch.setenv('PCC_WITH_THREADS','0')
     out=tmp_path/'py_os_mkdir.ll'
     compile_python(str(ROOT/'pcc/runtime/py/py_os_mkdir.py'), str(out),
         emit_llvm_only=True, python_library=True, target_triple=target)
