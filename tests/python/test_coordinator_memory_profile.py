@@ -35,7 +35,9 @@ def test_only_four_read_only_counters_in_order(monkeypatch, capsys, phase):
     expected = ('pcc coordinator memory phase=' + phase
         + ' live_requested_bytes=10 live_usable_bytes=16 mapped_bytes=65536 reclaimable_raw_slab_bytes=0\n')
     if phase == 'manifests-ready':
+        # 0409a468b added the managed slab size snapshot after the dict one.
         expected += 'pcc coordinator dict storage phase=manifests-ready status=unavailable\n'
+        expected += 'pcc coordinator managed slab sizes phase=manifests-ready status=unavailable\n'
     assert capsys.readouterr().err == expected
 
 
@@ -46,6 +48,8 @@ def test_dictionary_snapshot_only_at_manifest_readiness_and_no_addresses(monkeyp
     calls = []
     output_address = 123456789
     def stack(size):
+        if size == 1184:
+            return output_address + 1
         assert size == 1792
         calls.append('allocate-output')
         return output_address
@@ -59,6 +63,7 @@ def test_dictionary_snapshot_only_at_manifest_readiness_and_no_addresses(monkeyp
                 32: 2, 40: 4, 48: 512, 56: 640}.get(offset, 0)
     monkeypatch.setattr(memory, 'stack_alloc', stack)
     monkeypatch.setattr(memory, '_dict_storage_snapshot', snapshot)
+    monkeypatch.setattr(memory, '_managed_size_snapshot', lambda address, size: -1)
     monkeypatch.setattr(memory, 'load_i64', load)
     memory.coordinator_memory_phase('exports-returned')
     assert calls == []
@@ -66,7 +71,8 @@ def test_dictionary_snapshot_only_at_manifest_readiness_and_no_addresses(monkeyp
     memory.coordinator_memory_phase('manifests-ready')
     assert calls == ['allocate-output', 'snapshot']
     report = capsys.readouterr().err
-    assert report.endswith('pcc coordinator dict storage phase=manifests-ready status=ok bins=4:3:6:384:480,8:2:4:512:640\n')
+    assert report.endswith('pcc coordinator dict storage phase=manifests-ready status=ok bins=4:3:6:384:480,8:2:4:512:640\n'
+                           + 'pcc coordinator managed slab sizes phase=manifests-ready status=unavailable\n')
     assert str(output_address) not in report
 
 
@@ -88,7 +94,8 @@ def test_dictionary_snapshot_failure_never_masks_compilation_error(monkeypatch, 
         finally:
             memory.coordinator_memory_phase('manifests-ready')
     assert caught.value is error
-    assert capsys.readouterr().err.endswith('pcc coordinator dict storage phase=manifests-ready status=unavailable\n')
+    assert capsys.readouterr().err.endswith('pcc coordinator dict storage phase=manifests-ready status=unavailable\n'
+                                            + 'pcc coordinator managed slab sizes phase=manifests-ready status=unavailable\n')
 
 
 def test_dictionary_snapshot_cancel_propagates(monkeypatch):
