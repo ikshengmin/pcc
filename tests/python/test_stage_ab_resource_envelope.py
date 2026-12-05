@@ -248,8 +248,11 @@ def test_stage1_admission_receipt_accepts_the_actual_matching_budget():
 def test_frontend_policy_reports_auto_without_relabelling_requested_width():
     stage_ab = _load_stage_ab()
     args = _args()
+    # A Stage1 receipt always records the link width the compile-ab producer
+    # sets (8 outside the guarded budget); Stage2 overrides keep it.
     host_env = dict(_ENV, PCC_PY_FRONTEND_JOBS="2",
-                    PCC_BOOTSTRAP_STAGE1_PY_FRONTEND_JOBS="2")
+                    PCC_BOOTSTRAP_STAGE1_PY_FRONTEND_JOBS="2",
+                    PCC_MACHO_LINK_JOBS="8")
     native_env = dict(host_env)
     native_env.update(stage_ab._stage2_environment_overrides(
         pair_index=1, arm="baseline", self_backend_jobs=2,

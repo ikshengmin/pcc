@@ -991,7 +991,7 @@ def _run_stage1(
         "normalized_environment": normalized_environment,
         "normalized_environment_sha256": _canonical_sha256(normalized_environment),
         "source_snapshot": str(source_snapshot),
-        "runtime_archive": str(output / "runtime-bundle" / "libpy_runtime_pcc_py.a"),
+        "runtime_archive": str(ab.bundled_runtime_archive(output / "runtime-bundle", receipt)),
         "compiler": str(output / "pcc1"),
         "resource_envelope": _resource_envelope(
             args=args,

@@ -1248,6 +1248,30 @@ def verify_portable_file_receipt(receipt: dict[str, Any], label: str) -> None:
         raise CompileABError(f"{label} changed: {path}")
 
 
+def bundled_runtime_archive(bundle_dir: Path, receipt: dict[str, Any]) -> Path:
+    """The archive a sealed runtime bundle holds, as its build receipt names it.
+
+    ``_prepare_runtime_bundle`` keeps the input archive's file name, so a
+    reader takes the one bundled ``.a`` whose recorded hash is the receipt's
+    runtime archive hash instead of assuming a name.
+    """
+    expected = receipt.get("runtime_archive_sha256")
+    bundle = receipt.get("runtime_bundle")
+    files = bundle.get("files") if isinstance(bundle, dict) else None
+    if not isinstance(files, dict) or not isinstance(expected, str) or not expected:
+        raise CompileABError("build receipt names no runtime bundle archive")
+    names = sorted(
+        name for name, item in files.items()
+        if isinstance(item, dict) and item.get("sha256") == expected
+        and name.endswith(".a") and "/" not in name
+    )
+    if len(names) != 1:
+        raise CompileABError(
+            f"build receipt names {len(names)} runtime bundle archives with its runtime hash"
+        )
+    return bundle_dir / names[0]
+
+
 def runtime_bundle_evidence(bundle: dict[str, Any]) -> dict[str, Any]:
     files = bundle.get("files")
     verification = bundle.get("verification")

@@ -194,7 +194,10 @@ def _stage1_record(stage1_dir: Path, *, ab, stage1) -> dict[str, str]:
         raise Stage2ReceiptError("Stage1 compiler hash disagrees with its receipt")
     source_snapshot = root / str(receipt.get("source_snapshot", ""))
     stage1._require_immutable_source(source_snapshot, ab)
-    runtime_archive = root / "runtime-bundle" / "libpy_runtime_pcc_py.a"
+    try:
+        runtime_archive = ab.bundled_runtime_archive(root / "runtime-bundle", receipt)
+    except Exception as exc:
+        raise Stage2ReceiptError(str(exc)) from exc
     if not runtime_archive.is_file():
         raise Stage2ReceiptError("Stage1 runtime bundle is missing")
     if ab.sha256_path(runtime_archive) != receipt.get("runtime_archive_sha256"):

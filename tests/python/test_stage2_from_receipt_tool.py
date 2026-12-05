@@ -32,6 +32,89 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _compile_ab():
+    tool = _load_tool()
+    return tool.stage_ab._load_module(
+        ROOT / "scripts" / "run_pcc_compile_ab.py", "pcc_stage2_receipt_test_compile_ab",
+    )
+
+
+def _bundle_files(archive: Path) -> dict:
+    """The runtime_bundle evidence shape the Stage1 receipt records."""
+    files = {archive.name: {"sha256": _sha256(archive), "size_bytes": archive.stat().st_size}}
+    sidecar = Path(str(archive) + ".provenance.json")
+    if sidecar.exists():
+        files[sidecar.name] = {"sha256": _sha256(sidecar), "size_bytes": sidecar.stat().st_size}
+    return {"files": files}
+
+
+def _named_bundle_stage1(tmp_path: Path, archive_name: str) -> tuple[Path, Path]:
+    stage1_dir = tmp_path / "stage1"
+    source = stage1_dir / "source-snapshot"
+    runtime = stage1_dir / "runtime-bundle" / archive_name
+    compiler = stage1_dir / "pcc1"
+    source.mkdir(parents=True)
+    runtime.parent.mkdir(parents=True)
+    compiler.write_bytes(b"pcc1")
+    compiler.chmod(0o755)
+    runtime.write_bytes(b"runtime")
+    Path(str(runtime) + ".provenance.json").write_text("{}", encoding="utf-8")
+    (stage1_dir / "manifest.json").write_text(
+        json.dumps({"status": "SUCCEEDED"}), encoding="utf-8"
+    )
+    (stage1_dir / "build-receipt.json").write_text(
+        json.dumps({
+            "status": "SUCCEEDED",
+            "source_snapshot": "source-snapshot",
+            "compiler_sha256": _sha256(compiler),
+            "runtime_archive_sha256": _sha256(runtime),
+            "runtime_bundle": _bundle_files(runtime),
+        }),
+        encoding="utf-8",
+    )
+    return stage1_dir, runtime
+
+
+def test_stage2_tool_takes_the_bundled_archive_name_from_the_receipt(tmp_path: Path):
+    # _prepare_runtime_bundle keeps the input archive's file name; a Stage1
+    # built with --runtime-archive .../libpy_runtime.a bundles libpy_runtime.a.
+    tool = _load_tool()
+    stage1_dir, runtime = _named_bundle_stage1(tmp_path, "libpy_runtime.a")
+
+    class FakeAB:
+        sha256_path = staticmethod(_sha256)
+        bundled_runtime_archive = staticmethod(_compile_ab().bundled_runtime_archive)
+
+    class FakeStage1:
+        @staticmethod
+        def _require_immutable_source(_path, _ab):
+            return None
+
+    record = tool._stage1_record(stage1_dir, ab=FakeAB, stage1=FakeStage1)
+    assert record["compiler"] == str((stage1_dir / "pcc1").resolve())
+    receipt = json.loads((stage1_dir / "build-receipt.json").read_text(encoding="utf-8"))
+    assert _compile_ab().bundled_runtime_archive(runtime.parent, receipt) == runtime
+
+
+@pytest.mark.parametrize("change", ("no-files", "no-match", "two-matches"))
+def test_bundled_runtime_archive_requires_exactly_one_receipt_archive(tmp_path: Path, change):
+    _stage1_dir, runtime = _named_bundle_stage1(tmp_path, "libpy_runtime.a")
+    receipt = {
+        "runtime_archive_sha256": _sha256(runtime),
+        "runtime_bundle": _bundle_files(runtime),
+    }
+    if change == "no-files":
+        receipt["runtime_bundle"] = {}
+    elif change == "no-match":
+        receipt["runtime_archive_sha256"] = "0" * 64
+    else:
+        receipt["runtime_bundle"]["files"]["copy.a"] = dict(
+            receipt["runtime_bundle"]["files"]["libpy_runtime.a"])
+    ab = _compile_ab()
+    with pytest.raises(ab.CompileABError, match="runtime bundle archive"):
+        ab.bundled_runtime_archive(runtime.parent, receipt)
+
+
 def test_stage2_tool_validates_and_materializes_stage1_record(tmp_path: Path):
     tool = _load_tool()
     stage1_dir = tmp_path / "stage1"
@@ -51,6 +134,7 @@ def test_stage2_tool_validates_and_materializes_stage1_record(tmp_path: Path):
         "source_snapshot": "source-snapshot",
         "compiler_sha256": _sha256(compiler),
         "runtime_archive_sha256": _sha256(runtime),
+        "runtime_bundle": _bundle_files(runtime),
     }
     (stage1_dir / "build-receipt.json").write_text(
         json.dumps(receipt), encoding="utf-8"
@@ -58,6 +142,7 @@ def test_stage2_tool_validates_and_materializes_stage1_record(tmp_path: Path):
 
     class FakeAB:
         sha256_path = staticmethod(_sha256)
+        bundled_runtime_archive = staticmethod(_compile_ab().bundled_runtime_archive)
 
     checked = []
 
@@ -97,6 +182,7 @@ def test_stage2_tool_rejects_compiler_hash_drift(tmp_path: Path):
                 "source_snapshot": "source-snapshot",
                 "compiler_sha256": "not-the-current-hash",
                 "runtime_archive_sha256": _sha256(runtime),
+                "runtime_bundle": _bundle_files(runtime),
             }
         ),
         encoding="utf-8",
@@ -104,6 +190,7 @@ def test_stage2_tool_rejects_compiler_hash_drift(tmp_path: Path):
 
     class FakeAB:
         sha256_path = staticmethod(_sha256)
+        bundled_runtime_archive = staticmethod(_compile_ab().bundled_runtime_archive)
 
     class FakeStage1:
         @staticmethod
