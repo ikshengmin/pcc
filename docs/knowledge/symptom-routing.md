@@ -7,7 +7,7 @@ Search for the error text or symbol after locating its current code path.
 Read the matching experiment and later corrections, expanding as needed.
 Titles, snippets and status are historical locators, not current diagnosis.
 
-606 investigations.
+607 investigations.
 
 - [`2**52` does not round-trip through pcc1's float formatting or parsing](../investigations/pcc1-float-repr-strtod-17-digit-defect.md) — **Root cause identified, minimised to a two-line probe, bisected per stage, and**
   - `stage2 -> stage3` · `verify: cmp pcc2 pcc3` · `0x...004` · `0x...000` · `1000.0` · `123456789012345.0`
@@ -191,6 +191,8 @@ Titles, snippets and status are historical locators, not current diagnosis.
 - [Investigation: a single carrier exits with sleeping children pending](../investigations/vthread-single-carrier-pending-timer-exit.md) — **active**
 - [Investigation: a tuple-unpack loop variable shadowing the enclosing method name infers as 'callable'](../investigations/type-infer-loop-var-shadowing-method-name.md) — **active**
   - `return value_id` · `pcc/backend/self_backend_kernel.py` · `value_id` · `block_id` · `[DENIED — host-green, pcc1-red]` · `[implemented; stage1 gate running]`
+- [Investigation: AArch64 Darwin emit workers reassemble their own assembly text](../investigations/aarch64-text-worker-structured-pco.md) — **Fixed for AArch64 Darwin (2026-12-05). Emit workers on the text route now**
+  - `select_direct_indexed_route` · `run_emit_worker` · `emit_aarch64_darwin_asm` · `assemble_file` · `emit_packed_object_in_process` · `emit_owned_object`
 - [Investigation: acquired package install loses index provenance](../investigations/package-acquisition-install-provenance.md) — **resolved**
   - `resolved_from: direct` · `test_pcc1_package_install_writes_manifest_without_host_python` · `pip_index_plan["installs"][0]["resolved_from"]` · `2 passed in 0.73s` · `resolved_from: index-url` · `artifact_path`
 - [Investigation: an owned rebind consumes a borrowed local's source reference](../investigations/borrowed-local-owned-rebind-consumes-source.md) — **active**

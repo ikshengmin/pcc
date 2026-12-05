@@ -3,7 +3,7 @@ import pytest
 
 from pcc.backend import self_backend_aarch64_typed_cfg as typed
 from pcc.backend import self_backend_aarch64_darwin as reference
-from pcc.backend.self_backend_aarch64_semantics import TOKEN_REGISTER, TOKEN_SYMBOL
+from pcc.backend.self_backend_aarch64_semantics import TOKEN_IMMEDIATE, TOKEN_REGISTER, TOKEN_SYMBOL
 
 
 class Events:
@@ -30,9 +30,11 @@ class Events:
 
     def emit(self, opcode, operands):
         target = self.symbol(operands[-1][1])
-        if opcode in ("cbz", "cbnz"):
+        if opcode in ("cbz", "cbnz", "tbz", "tbnz"):
             reg = operands[0][1]
             spelling = ("w" + str(reg - 32)) if reg >= 32 else ("x" + str(reg))
+            if opcode in ("tbz", "tbnz"):
+                spelling += ", #" + str(operands[1][1])
             text = "  " + opcode + " " + spelling + ", " + target
         else:
             text = "  " + opcode + " " + target
@@ -42,6 +44,8 @@ class Events:
         tokens = [(TOKEN_SYMBOL, self.intern(name), 0, 0)]
         if opcode in ("cbz", "cbnz"):
             tokens.insert(0, (TOKEN_REGISTER, reg, 0, 0))
+        elif opcode in ("tbz", "tbnz"):
+            tokens[:0] = [(TOKEN_REGISTER, reg, 0, 0), (TOKEN_IMMEDIATE, 3, 0, 0)]
         return self.emit(opcode, tokens)
 
     def mark(self, name):
@@ -66,8 +70,10 @@ class Events:
         return [self.events[record][0] for record in records]
 
 
+# tbz/tbnz reach +/-32 KiB like cbz/cbnz, so both owners give them the same
+# 6000-event guard (9e9a0e175 added the test branches to both passes).
 @pytest.mark.parametrize("padding", [0, 5995, 5996, 5997])
-@pytest.mark.parametrize("opcode", ["b", "cbz", "cbnz", "b.ne"])
+@pytest.mark.parametrize("opcode", ["b", "cbz", "cbnz", "tbz", "tbnz", "b.ne"])
 def test_threading_uses_all_event_distances(opcode, padding):
     ctx = Events()
     records = [ctx.mark("_first"), ctx.branch(opcode, "L_trampoline"), ctx.branch("b", "L_finish"),

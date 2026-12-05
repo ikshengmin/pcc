@@ -552,7 +552,7 @@ def test_worker_prepare_detail_faults_never_replace_failure_or_mutate_timer(monk
 
 
 def test_worker_prepare_detail_locates_prevalidation_failure(monkeypatch):
-    from pcc.backend.self_backend_aarch64_darwin import _NativeAArch64Emission
+    from pcc.backend.self_backend_aarch64_darwin import AArch64EmissionFragments, _NativeAArch64Emission
     timer = timing.ModulePhaseTiming("fixture")
     timing.mark_worker_owned_finalize_timing(timer)
     logger = Sink()
@@ -560,6 +560,9 @@ def test_worker_prepare_detail_locates_prevalidation_failure(monkeypatch):
     # Actual pre-validation branch, without constructing an unrelated active
     # module or instruction capture. The original exception is still required.
     sink = object.__new__(_NativeAArch64Emission)
+    # __init__ always creates the fragment owner; the CPython finish wrapper
+    # reads it to commit private module IDs before pre-validation.
+    sink.fragments = AArch64EmissionFragments(capture_semantics=False)
     sink.collecting_optimized = False
     sink._peephole_boundary_retirement = None
     sink._span_owner_transfer = None

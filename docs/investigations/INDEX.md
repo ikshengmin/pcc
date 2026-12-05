@@ -606,6 +606,8 @@ Regenerate with `uv run python scripts/regen_investigations_index.py`.
 
 - [aarch64-direct-instruction-capture-order.md](aarch64-direct-instruction-capture-order.md) — **direct AArch64 instruction capture order and lifetime**
   - Active. Correctness gate for the uncommitted producer-side instruction transport;
+- [aarch64-text-worker-structured-pco.md](aarch64-text-worker-structured-pco.md) — **AArch64 Darwin emit workers reassemble their own assembly text**
+  - Fixed for AArch64 Darwin (2026-12-05). Emit workers on the text route now
 - [allocator-span-cache-raw-address-reuse.md](allocator-span-cache-raw-address-reuse.md) — **retired raw span cache hides an object at a reused address**
   - Resolved locally on 2026-09-16: deterministic regression and scoped native
 - [backend0-finalizer-table-lock-reentrancy.md](backend0-finalizer-table-lock-reentrancy.md) — **backend-0 finalizer re-enters the tracked-object table lock**

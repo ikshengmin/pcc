@@ -158,8 +158,17 @@ def emit_packed_object_in_process(
     parse_target_triple,
     host_target_triple,
 ) -> Optional[tuple[str, bytes]]:
-    """Keep Linux x86 stack-map plans owned until final object offsets exist."""
-    from pcc.backend.self_backend_target_match import is_x86_64_linux_triple
+    """Encode the worker's object without rendering and reparsing assembly.
+
+    AArch64 Darwin keeps instruction records from the emitter through the
+    assembler (the runtime build's route). Linux x86 keeps its stack-map plans
+    owned until final object offsets exist. Other targets return None and the
+    worker uses the text route.
+    """
+    from pcc.backend.self_backend_target_match import (
+        is_aarch64_darwin_triple,
+        is_x86_64_linux_triple,
+    )
 
     triple = parse_target_triple(ir_text)
     if triple == "unknown-unknown-unknown":
@@ -169,6 +178,8 @@ def emit_packed_object_in_process(
         # placeholder; keep in-process capability/ABI checks equally bound.
         from .pipeline_targets import self_backend_ir_text
         ir_text = self_backend_ir_text(ir_text, host_target_triple=triple)
+    if is_aarch64_darwin_triple(triple):
+        return _emit_aarch64_darwin_structured_object(ir_text)
     if not is_x86_64_linux_triple(triple):
         return None
     from pcc.backend.self_backend_x86_64_linux import _emit_x86_64_module
@@ -189,6 +200,32 @@ def emit_packed_object_in_process(
         # Validation failures deliberately retain caller-owned plans in the
         # encoder. This worker owns its private list and must release it too.
         plans.clear()
+
+
+def _emit_aarch64_darwin_structured_object(ir_text: str) -> tuple[str, bytes]:
+    """The text route's emitter and optimizer, without its assembly text.
+
+    The emitter's text peepholes and the assembler's line parser were 22-35%
+    of AArch64 emit time on sampled Stage1 modules; the structured transport
+    produces the same object bytes from the same verified passes.
+    """
+    from pcc.backend.native_object import encode_native_object_from_sections
+    from pcc.backend.self_backend_aarch64_darwin import emit_aarch64_darwin_indexed_transport
+    from pcc.backend.self_backend_parse import parse_self_backend_module
+
+    module = parse_self_backend_module(ir_text)
+    transport = emit_aarch64_darwin_indexed_transport(
+        module, optimize=True, structured_instructions=True,
+        profile_ir_text=ir_text,
+    )
+    try:
+        sections, undefined = transport.assemble_sections()
+    finally:
+        if transport.encoded_line_records is not None:
+            transport.encoded_line_records.close()
+    return "self-aarch64-darwin-v0", encode_native_object_from_sections(
+        sections, undefined=undefined,
+    )
 
 
 def emit_via_host_python(

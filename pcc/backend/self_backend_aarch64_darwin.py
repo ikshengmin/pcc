@@ -1098,10 +1098,14 @@ def emit_aarch64_darwin_indexed_transport(
     optimize: bool = True,
     structured_instructions: bool = True,
     *,
+    profile_ir_text: str = "",
     phase_timing=None,
     _canonical_differential: bool = False,
 ) -> StructuredAArch64Module:
     """Emit indexed code plus final structured section payloads.
+
+    ``profile_ir_text`` is the module's IR text when it was parsed from text;
+    the code-profile function order reads it exactly as the text route does.
 
     The private test-only canonical differential switch withholds the
     fresh owner capability, never disables optimization or semantic checks.
@@ -1136,7 +1140,7 @@ def emit_aarch64_darwin_indexed_transport(
     lines = _emit_prepared_aarch64_darwin_lines(
         prepared,
         optimize,
-        profile_ir_text="",
+        profile_ir_text=profile_ir_text,
         structured_sections=structured_sections,
         encoded_line_records=(
             encoded_line_records if structured_instructions else None
@@ -3014,16 +3018,16 @@ def _thread_trampoline_branches(
         if resolved == target:
             rewritten.append(line)
             continue
-        # Range guard: cbz/cbnz reach +/-32KB (8192 instructions) and
-        # b.cond +/-1MB; threading a short trampoline hop into a direct
-        # far branch overflows the fixup in huge functions ("fixup value
-        # out of range"). Line distance conservatively over-approximates
-        # instruction distance (labels/directives are 0 bytes), so skip
-        # the rewrite and keep the trampoline when the resolved target is
-        # too far. Unconditional `b` reaches +/-128MB and never needs the
-        # guard.
+        # Range guard: cbz/cbnz and tbz/tbnz reach +/-32KB (8192
+        # instructions) and b.cond +/-1MB; threading a short trampoline hop
+        # into a direct far branch overflows the fixup in huge functions
+        # ("fixup value out of range"). Line distance conservatively
+        # over-approximates instruction distance (labels/directives are 0
+        # bytes), so skip the rewrite and keep the trampoline when the
+        # resolved target is too far. Unconditional `b` reaches +/-128MB and
+        # never needs the guard. The typed pass applies the same limits.
         limit = 0
-        if _parse_cond_zero_branch(line) is not None:
+        if _parse_cond_zero_branch(line) is not None or _parse_test_branch(line) is not None:
             limit = 6000
         elif _parse_direct_cond_branch(line) is not None:
             limit = 200000
