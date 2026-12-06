@@ -102,6 +102,55 @@ class CpyImportStateMixin:
             self._cpy_module_env = {}
         return self._cpy_module_env
 
+    def _library_import_links_at_run_time(self, module_name: str) -> bool:
+        """Whether an import of a module this compile does not provide
+        resolves in the image that links it.
+
+        A one-module ``--python-library`` compile holds no other module, and
+        the image that links the library may hold any compiled module. Such an
+        import goes through that image's registry
+        (``py_compiled_module_import_by_name``), which raises
+        ModuleNotFoundError for a module the image lacks, as CPython's import
+        system does. Planned as a CPython module instead, the import raised at
+        once under strict no-libpython compilation and every function using
+        it became a fail-closed stub. Runtime ports and freestanding modules
+        keep their own import contracts.
+        """
+        if not module_name:
+            return False
+        if not (getattr(self, "_python_library", False) and getattr(self, "_strict_no_libpython", False)):
+            return False
+        return not (getattr(self, "_runtime_port_module", False) or getattr(self, "_freestanding_module", False))
+
+    def _plan_unprovided_import_global(self, local_name: str, module_name: str) -> None:
+        """Plan the global an import of a module this compile does not
+        provide binds, before any function body reads it: the linking image's
+        module object in a library, else a CPython module."""
+        if self._library_import_links_at_run_time(module_name):
+            gv = self._native_extension_module_global(local_name)
+            self._native_extension_modules()[local_name] = gv
+            self._library_link_time_import_name_set().add(local_name)
+            return
+        self._cpy_modules()[local_name] = self._cpy_module_global(local_name)
+
+    def _library_link_time_import_name_set(self) -> set:
+        """Names a library's imports bind to the linking image's values.
+
+        Only the class statement's execution knows such a value, so a class
+        that names one as a base builds its class from it at run time
+        (class_gen._module_runtime_base_flags).
+        """
+        if not hasattr(self, "_library_link_time_import_names"):
+            self._library_link_time_import_names = set()
+        return self._library_link_time_import_names
+
+    def _plan_unprovided_import_star(self, module_name: str) -> None:
+        """``from m import *`` counterpart of ``_plan_unprovided_import_global``."""
+        if self._library_import_links_at_run_time(module_name):
+            self._native_extension_star_module_global(module_name)
+            return
+        self._cpy_star_module_global(module_name)
+
     def _native_extension_module_global(self, local_name: str) -> ir.GlobalVariable:
         """Share registered source-write staging storage with managed imports.
 

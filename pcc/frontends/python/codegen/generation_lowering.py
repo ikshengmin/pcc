@@ -870,7 +870,7 @@ class GenerationLoweringMixin:
                             )
                             continue
                     native_table = self._native_module_exports
-                    if native_table is not None and mod_name in native_table:
+                    if self._native_export_module_in_program(mod_name):
                         local_name = (
                             mod_name.split(".")[0]
                             if as_name is None and "." in mod_name
@@ -879,7 +879,7 @@ class GenerationLoweringMixin:
                         alias_module = mod_name
                         if as_name is None and "." in mod_name:
                             top_module = mod_name.split(".")[0]
-                            if top_module in native_table:
+                            if self._native_export_module_in_program(top_module):
                                 alias_module = top_module
                         # Class bases are resolved before import execution.
                         # Preserve the same parent binding as _emit_import.
@@ -896,10 +896,7 @@ class GenerationLoweringMixin:
                         gv = self._native_extension_module_global(local_name)
                         self._native_extension_modules()[local_name] = gv
                         continue
-                    self._cpy_module_global(local_name)
-                    self._cpy_modules()[local_name] = self._cpy_module_global(
-                        local_name
-                    )
+                    self._plan_unprovided_import_global(local_name, mod_name)
                 main_body.append(stmt)
             elif _is_import_from_stmt(stmt):
                 # Compile-time scaffold imports (pcc.extern / pcc.ir)
@@ -1006,7 +1003,7 @@ class GenerationLoweringMixin:
                                 )
                             if (
                                 full_submodule is not None
-                                and full_submodule in native_table
+                                and self._native_export_module_in_program(full_submodule)
                             ):
                                 self._register_native_module_alias(
                                     as_name or attr_name,
@@ -1032,12 +1029,11 @@ class GenerationLoweringMixin:
                     else:
                         for attr_name, as_name in _import_names_from_stmt(stmt):
                             if attr_name == "*":
-                                self._cpy_star_module_global(import_module)
+                                self._plan_unprovided_import_star(import_module)
                                 continue
                             local_name = as_name or attr_name
-                            self._cpy_module_global(local_name)
-                            self._cpy_modules()[local_name] = self._cpy_module_global(
-                                local_name
+                            self._plan_unprovided_import_global(
+                                local_name, self._resolve_relative_import(stmt)
                             )
                 if not self._freestanding_module:
                     main_body.append(runtime_import_stmt)

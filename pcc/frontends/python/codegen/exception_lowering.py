@@ -331,7 +331,6 @@ class ExceptionLoweringMixin:
                     return False
                 assigned_none[target.ident] = True
 
-        native_table = self._native_module_exports
         missing_locals = []
         for mod_name, as_name in stmt.body[0].names:
             if self._is_test_facade_import_module(mod_name):
@@ -368,9 +367,12 @@ class ExceptionLoweringMixin:
                 "warnings",
             ):
                 return False
-            if native_table is not None and mod_name in native_table:
+            if self._native_export_module_in_program(mod_name):
                 return False
             if self._resolve_pcc_native_extension_path(mod_name) is not None:
+                return False
+            if self._library_import_links_at_run_time(mod_name):
+                # The image that links a library may hold the module.
                 return False
             local_name = as_name or mod_name.split(".")[0]
             if local_name not in assigned_none:

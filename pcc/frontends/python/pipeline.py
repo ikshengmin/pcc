@@ -52,6 +52,7 @@ from pcc.frontends.python import pipeline_runtime_archive as _pipeline_runtime_a
 from pcc.frontends.python import pipeline_native_link as _pipeline_native_link
 from pcc.frontends.python import pipeline_ir_split as _pipeline_ir_split
 from pcc.frontends.python import pipeline_ast_wire as _pipeline_ast_wire
+from pcc.frontends.python import compiled_module_imports as _compiled_module_imports
 from pcc.frontends.python import pipeline_frontend_workers as _pipeline_frontend_workers
 from pcc.frontends.python import pipeline_frontend_worker_execution as _pipeline_frontend_worker_execution
 from pcc.frontends.python import vthread_effect_summary_wire as _vthread_effect_summary_wire
@@ -3063,6 +3064,10 @@ def _compile_python_routed(
     ir_text = _ir_text_with_target_triple(ir_text, target_triple)
     if freestanding_module:
         _validate_freestanding_ir(ir_text, freestanding_external_symbols)
+    if not python_library:
+        # A program of one module contains no other compiled module. A
+        # library's imports resolve in the image that links it.
+        _check_compiled_module_imports_are_in_closure(module_name, ir_text, [module_name])
     _profile_end(profile, "codegen_layer1", t)
     _profile_counter(profile, "ir_bytes", len(ir_text))
     native_backend = None
@@ -4036,40 +4041,12 @@ def _compile_python_multi_codegen_parallel_uncached(
         )
 
 
-# One per compiled-module import that import_lowering emits: ``import m``,
-# the initializer guard, ``from m import x`` and ``from m import *``.
-_COMPILED_MODULE_IMPORT_PREFIXES = (
-    "@.pcc.compiled.mod.",
-    "@.pcc.compiled.ensure.",
-    "@.pcc.compiled.from.mod.",
-    "@.pcc.compiled.star.mod.",
+# The compiled-module import globals and their scan live in
+# compiled_module_imports, which the frontend workers share.
+_COMPILED_MODULE_IMPORT_PREFIXES = tuple(
+    "@" + prefix for prefix in _compiled_module_imports.COMPILED_MODULE_IMPORT_GLOBAL_PREFIXES
 )
-
-
-def _compiled_module_import_targets(ir_text: str) -> list:
-    """Module names named by native compiled-module imports in ``ir_text``.
-
-    A plain scan rather than a regex: ``pipeline`` is in the self-host
-    closure and has no ``re`` import, and adding one to read two fixed
-    prefixes would put a regex dependency on the compiler's own hot path.
-    """
-    out: list = []
-    for prefix in _COMPILED_MODULE_IMPORT_PREFIXES:
-        start = ir_text.find(prefix)
-        while start >= 0:
-            cursor = start + len(prefix)
-            end = cursor
-            while end < len(ir_text):
-                ch = ir_text[end]
-                if ch == "." or ch == "_" or ch.isalnum():
-                    end += 1
-                    continue
-                break
-            name = ir_text[cursor:end]
-            if name and name not in out:
-                out.append(name)
-            start = ir_text.find(prefix, end)
-    return out
+_compiled_module_import_targets = _compiled_module_imports.compiled_module_import_targets
 
 
 def _check_compiled_module_imports_are_in_closure(
@@ -4088,24 +4065,11 @@ def _check_compiled_module_imports_are_in_closure(
     its provider, and ``pcc/frontends/c/codegen/c_codegen`` imports
     ``contextmanager``/``nullcontext`` as values at module scope.
     """
-    if not module_names:
-        return
-    available = set(module_names)
-    missing = []
-    for target in _compiled_module_import_targets(ir_text):
-        if target in available or target in missing:
-            continue
-        missing.append(target)
-    if missing:
-        raise PyPipelineError(
-            "module "
-            + mod_name
-            + " imports compiled module(s) missing from the closure: "
-            + ", ".join(sorted(missing))
-            + "; admit the provider (see "
-            + "pipeline_import_policy.NATIVE_BUILTIN_IMPORTS_WITH_COMPILED_PROVIDER)"
-            + " or give the imported names a native lowering"
-        )
+    message = _compiled_module_imports.missing_compiled_module_imports_message(
+        mod_name, _compiled_module_import_targets(ir_text), module_names,
+    )
+    if message:
+        raise PyPipelineError(message)
 
 
 def _release_selfhost_coordinator_lexical_caches(
@@ -4512,6 +4476,7 @@ def compile_python_multi(
                 codegen._skip_program_main = not is_entry
                 prep_step = "sibling_module_inits"
                 codegen._sibling_module_inits = sibling_inits
+                codegen._program_module_names = set(module_names)
                 if closed_young_proof is not None:
                     denial = closed_young_typed_module_denial(
                         closed_young_proof, typed_mod, src,

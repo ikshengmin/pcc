@@ -7,6 +7,10 @@ import sys
 import time
 
 from pcc.frontends.python.codegen.class_override_index import own_class_descendant_facts
+from pcc.frontends.python.compiled_module_imports import (
+    compiled_module_import_targets_in_globals,
+    missing_compiled_module_imports_message,
+)
 from pcc.frontends.python.pipeline_closed_world import _closed_world_boxed_int_functions
 from pcc.frontends.python.worker_resource_plan import publish_worker_resource
 from pcc.frontends.python.pipeline_frontend_metadata_worker import (
@@ -558,6 +562,7 @@ def run_codegen_worker(
                         break
                 codegen._skip_program_main = module_name != entry_module
                 codegen._sibling_module_inits = sibling_inits
+                codegen._program_module_names = set(module_names)
                 if closed_young_proof is not None:
                     denial = closed_young_typed_module_denial(
                         closed_young_proof, typed_module, src_paths[index],
@@ -715,6 +720,15 @@ def run_codegen_worker(
                 if phase_timing is not None:
                     phase_timing.add(0, phase_started)
                 publish_worker_resource("codegen:" + str(index))
+                # The direct routes render no IR text: read the import
+                # globals from the module the codegen built.
+                closure_message = missing_compiled_module_imports_message(
+                    module_name,
+                    compiled_module_import_targets_in_globals(codegen.module.globals),
+                    module_names,
+                )
+                if closure_message:
+                    raise _worker_failure(closure_message)
                 ir_text = str(generated_module) if render_ir_text else ""
                 if direct_passes:
                     from pcc.frontends.python.compiled_owned_passes import run_owned_passes

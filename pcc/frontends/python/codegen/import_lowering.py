@@ -15,11 +15,41 @@ from pcc.frontends.python.codegen.layer1_support import (
     _import_from_level_or_zero,
     _import_from_module_or_empty,
 )
+from pcc.frontends.python.codegen.errors import L1CodegenError
 from pcc.frontends.python.codegen.local_bound_lowering import mark_local_bound
-from pcc.frontends.python.pipeline_import_policy import native_builtin_import_from_owns
+from pcc.frontends.python.pipeline_import_policy import (
+    PCC_OWNED_COMPONENT_IMPORT_PREFIXES,
+    native_builtin_import_from_owns,
+)
 
 _Name = Name
 _CSTR = ir.IntType(8).as_pointer()
+
+
+def _program_leaves_out_compiler_module(host, module_name) -> bool:
+    """Whether a program module outside the pcc tree imports a pcc module
+    that its closure does not contain.
+
+    pipeline_import_policy admits the runtime components a program may
+    import from pcc; the other pcc-tree modules are the compiler itself.
+    CPython imports them from an installed pcc, a compiled program cannot,
+    and a guarded import would take its fallback without notice. Modules of
+    the pcc tree (the compiler compiling itself) and libraries keep the
+    run-time error.
+    """
+    if getattr(host, "_python_library", False):
+        return False
+    if module_name != "pcc" and not module_name.startswith("pcc."):
+        return False
+    source = getattr(host, "_module_source_path", "") or ""
+    if not source:
+        return False
+    from pcc.frontends.python.pipeline_dependency_closure import (
+        _path_is_under_any,
+        _pcc_package_dir_candidates,
+    )
+
+    return not _path_is_under_any(source, _pcc_package_dir_candidates())
 
 
 def _bind_owned_import_root(host, local_name, root, span=None):
@@ -303,6 +333,13 @@ class ImportLoweringMixin:
         module_name: str,
         span: Optional[SourceSpan],
     ) -> None:
+        if _program_leaves_out_compiler_module(self, module_name):
+            raise L1CodegenError(
+                "PCC-PY-IMPORT-COMPILER-MODULE: " + repr(module_name)
+                + " is a module of the pcc compiler, which a compiled program"
+                + " does not contain; a program imports only "
+                + ", ".join(PCC_OWNED_COMPONENT_IMPORT_PREFIXES) + " from pcc"
+            )
         # CPython's import system raises the ImportError subclass for a
         # module it cannot find.
         self._emit_builtin_exception_and_branch(
@@ -730,6 +767,41 @@ class ImportLoweringMixin:
             self, "py_compiled_module_import_by_name", (mod_ptr,), names=(("*", None),),
         )
 
+    def _emit_library_link_time_import(self, module_name: str, as_name) -> None:
+        """``import m`` in a one-module library, through the linking image's
+        registry (see ``_library_import_links_at_run_time``).  ``import a.b``
+        initializes ``a.b`` and binds the package ``a``."""
+        if as_name is None and "." in module_name:
+            top_name = module_name.split(".")[0]
+            self._emit_compiled_module_ensure_initialized(module_name)
+            self._emit_compiled_module_import(top_name, top_name)
+            return
+        self._emit_compiled_module_import(module_name, as_name or module_name)
+
+    def _emit_library_link_time_import_from(
+        self,
+        stmt: ImportFrom,
+        module_name: str,
+        names: list[tuple[str, Optional[str]]],
+    ) -> None:
+        """``from m import ...`` in a one-module library, through the
+        linking image's registry.  A name with its own source beside the
+        package's imports that submodule, as CPython's from-list handling
+        does for a package that does not already carry the name."""
+        root_dir = ""
+        source = getattr(self, "_module_source_path", "") or ""
+        if source and self.ast_module.name:
+            root_dir = self._module_root_from_src_path(source, self.ast_module.name)
+        for attr_name, as_name in names:
+            if attr_name == "*":
+                self._emit_compiled_module_import_star(module_name)
+                continue
+            submodule = module_name + "." + attr_name
+            if self._module_src_exists_under_root(root_dir, submodule):
+                self._emit_compiled_module_import(submodule, as_name or attr_name)
+                continue
+            self._emit_compiled_module_import_from(module_name, [(attr_name, as_name)])
+
     def _emit_import(self, stmt: Import) -> None:
         self._emit_import_unchecked(stmt)
         for module_name, alias in stmt.names:
@@ -765,7 +837,6 @@ class ImportLoweringMixin:
         # module into the multi-file native compile set, skip the
         # py_cpy_import call and register as a native module alias so
         # subsequent ``module.X`` access resolves to ``user_<mod>_<X>``.
-        native_table = self._native_module_exports
         for mod_name, as_name in stmt_names:
             builtin_module = mod_name
             if (
@@ -789,7 +860,7 @@ class ImportLoweringMixin:
                     mod_name,
                 )
                 continue
-            if native_table is not None and mod_name in native_table:
+            if self._native_export_module_in_program(mod_name):
                 # Native sibling: initialize it at the import statement, then
                 # register the static alias.  An unaliased dotted import binds
                 # the top-level package, not the leaf (``import a.b`` binds
@@ -802,7 +873,7 @@ class ImportLoweringMixin:
                 alias_module = mod_name
                 if as_name is None and "." in mod_name:
                     top_module = mod_name.split(".")[0]
-                    if top_module in native_table:
+                    if self._native_export_module_in_program(top_module):
                         alias_module = top_module
                 binds_alias_object = alias_module in sibling_inits and (
                     as_name is not None
@@ -828,6 +899,9 @@ class ImportLoweringMixin:
             if extension_path is not None:
                 local_name = as_name or mod_name.split(".")[0]
                 self._emit_native_extension_import(mod_name, local_name, extension_path)
+                continue
+            if self._library_import_links_at_run_time(mod_name):
+                self._emit_library_link_time_import(mod_name, as_name)
                 continue
             if self._strict_no_libpython_import_fallback_enabled():
                 self._emit_strict_no_libpython_import_error(mod_name, stmt.span)
@@ -1201,7 +1275,7 @@ class ImportLoweringMixin:
                         import_module,
                         attr_name,
                     )
-                if full_submodule is not None and full_submodule in native_table:
+                if full_submodule is not None and self._native_export_module_in_program(full_submodule):
                     local_name = as_name or attr_name
                     if full_submodule in getattr(self, "_sibling_module_inits", ()):
                         # Keep the real module object as the import binding as
@@ -1225,7 +1299,7 @@ class ImportLoweringMixin:
             if (
                 _import_from_level_or_zero(stmt) > 0
                 and raw_import_module == ""
-                and import_module in native_table
+                and self._native_export_module_in_program(import_module)
             ):
                 exports = native_table.get(import_module, {})
                 for attr_name, _as_name in stmt_names:
@@ -1274,6 +1348,9 @@ class ImportLoweringMixin:
             return
         if import_module in getattr(self, "_sibling_module_inits", ()):
             self._emit_compiled_module_import_from(import_module, stmt_names)
+            return
+        if self._library_import_links_at_run_time(import_module):
+            self._emit_library_link_time_import_from(stmt, import_module, stmt_names)
             return
         if os.environ.get("PCC_DEBUG_BOOTSTRAP_TRACE"):
             sys.stderr.write(

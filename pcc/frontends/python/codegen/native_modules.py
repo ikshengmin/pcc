@@ -671,6 +671,21 @@ class NativeModuleAliasMixin:
             "sys",
         )
 
+    def _native_export_module_in_program(self, module_name: str) -> bool:
+        """Whether ``module_name`` is a module this program compiles.
+
+        The export table can also carry modules that only give a codegen
+        mixin's host class its type context (pipeline_exports' contextual
+        host exports). The program does not contain them, so an import of
+        one is an import of a module the closure leaves out, not a compiled
+        sibling whose initializer the image registers.
+        """
+        native_table = self._native_module_exports
+        if native_table is None or module_name not in native_table:
+            return False
+        program = self._program_module_names
+        return not program or module_name in program
+
     def _is_native_dynamic_module(self, module_name: str) -> bool:
         if self._is_native_builtin_dynamic_module(module_name):
             return True
@@ -2125,10 +2140,7 @@ class NativeModuleAliasMixin:
         full_name = f"{src_module}.{attr_name}"
         if full_name == getattr(self.ast_module, "name", None):
             return full_name
-        native_table = self._native_module_exports
-        if native_table is None:
-            return None
-        if full_name in native_table:
+        if self._native_export_module_in_program(full_name):
             return full_name
         return None
 
@@ -2139,10 +2151,9 @@ class NativeModuleAliasMixin:
     ) -> bool:
         """Whether ``from src import ...`` touches any native sibling
         export or native sibling submodule."""
-        native_table = self._native_module_exports
-        if native_table is None:
+        if self._native_module_exports is None:
             return False
-        if src_module in native_table:
+        if self._native_export_module_in_program(src_module):
             return True
         for attr_name, _ in stmt.names:
             if self._native_import_from_submodule(src_module, attr_name):
@@ -2195,7 +2206,7 @@ class NativeModuleAliasMixin:
                         full_submodule,
                     )
                     continue
-                if src_module in (self._native_module_exports or {}):
+                if self._native_export_module_in_program(src_module):
                     self._emit_compiled_module_import_from(
                         src_module,
                         [(attr_name, as_name)],
@@ -2293,7 +2304,7 @@ class NativeModuleAliasMixin:
                         [(attr_name, as_name)],
                     )
                 continue
-            if src_module in (self._native_module_exports or {}):
+            if self._native_export_module_in_program(src_module):
                 self._emit_compiled_module_import_from(
                     src_module,
                     [(attr_name, as_name)],

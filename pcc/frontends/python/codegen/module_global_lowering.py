@@ -264,7 +264,7 @@ class ModuleGlobalLoweringMixin:
                                 )
                             if (
                                 full_submodule is not None
-                                and full_submodule in native_table
+                                and self._native_export_module_in_program(full_submodule)
                             ):
                                 self._register_native_module_alias(
                                     as_name or attr_name,
@@ -290,12 +290,11 @@ class ModuleGlobalLoweringMixin:
                         continue
                     for attr_name, as_name in _import_names_from_stmt(s):
                         if attr_name == "*":
-                            self._cpy_star_module_global(import_module)
+                            self._plan_unprovided_import_star(import_module)
                             continue
                         local_name = as_name or attr_name
-                        self._cpy_module_global(local_name)
-                        self._cpy_modules()[local_name] = self._cpy_module_global(
-                            local_name
+                        self._plan_unprovided_import_global(
+                            local_name, self._resolve_relative_import(s)
                         )
                     continue
                 for mod_name, as_name in _import_names_from_stmt(s):
@@ -350,7 +349,7 @@ class ModuleGlobalLoweringMixin:
                         alias_module = mod_name
                         if as_name is None and "." in mod_name:
                             top_module = mod_name.split(".")[0]
-                            if top_module in (self._native_module_exports or {}):
+                            if self._native_export_module_in_program(top_module):
                                 alias_module = top_module
                         self._register_native_module_alias(local_name, alias_module)
                         gv = self._native_extension_module_global(local_name)
@@ -360,10 +359,7 @@ class ModuleGlobalLoweringMixin:
                         gv = self._native_extension_module_global(local_name)
                         self._native_extension_modules()[local_name] = gv
                         continue
-                    self._cpy_module_global(local_name)
-                    self._cpy_modules()[local_name] = self._cpy_module_global(
-                        local_name
-                    )
+                    self._plan_unprovided_import_global(local_name, mod_name)
                 continue
             if fields is None:
                 fields = _dataclass_field_names(s)
@@ -665,14 +661,13 @@ class ModuleGlobalLoweringMixin:
                         if bound in global_names:
                             if (
                                 mod_name in getattr(self, "_sibling_module_inits", ())
-                                or mod_name in (self._native_module_exports or {})
+                                or self._native_export_module_in_program(mod_name)
                                 or self._resolve_pcc_native_extension_path(mod_name) is not None
                             ):
                                 gv = self._native_extension_module_global(bound)
                                 self._native_extension_modules()[bound] = gv
                                 continue
-                            gv = self._cpy_module_global(bound)
-                            self._cpy_modules()[bound] = gv
+                            self._plan_unprovided_import_global(bound, mod_name)
                     continue
                 if isinstance(s, ImportFrom):
                     if _predeclare_owned_builtin_import_globals(self, s, global_names):
@@ -684,10 +679,9 @@ class ModuleGlobalLoweringMixin:
                             continue
                         bound = as_name or imported_name
                         if bound in global_names:
-                            native_table = self._native_module_exports
                             resolved = self._resolve_relative_import(s)
                             if (
-                                resolved in (native_table or {})
+                                self._native_export_module_in_program(resolved)
                                 or resolved in getattr(self, "_sibling_module_inits", ())
                                 or self._resolve_pcc_native_extension_path(resolved) is not None
                             ):
@@ -698,8 +692,7 @@ class ModuleGlobalLoweringMixin:
                                 gv = self._native_extension_module_global(bound)
                                 self._native_extension_modules()[bound] = gv
                                 continue
-                            gv = self._cpy_module_global(bound)
-                            self._cpy_modules()[bound] = gv
+                            self._plan_unprovided_import_global(bound, resolved)
                     continue
                 if isinstance(s, If):
                     pending.append(s.else_body)

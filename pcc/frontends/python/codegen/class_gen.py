@@ -2280,11 +2280,16 @@ class ClassLowering:
         class: the statement builds its class from the base's value, as for a
         function-local class whose bases are locals (``local_flags``, from
         hoisting). Leaving such a base out of the native class dropped every
-        inherited attribute.
+        inherited attribute. A name a library's import binds to the linking
+        image's value is such a name too.
         """
         from pcc.frontends.python.pipeline_exports import runtime_base_flags
 
-        flags = runtime_base_flags(bases, self.module_value_names(), self.classes)
+        value_names = self.module_value_names()
+        linked = self.parent._library_link_time_import_name_set()
+        if linked:
+            value_names = value_names | linked
+        flags = runtime_base_flags(bases, value_names, self.classes)
         any_runtime = False
         merged = []
         for index, runtime in enumerate(flags):

@@ -14,8 +14,8 @@ base whose super() follows the MRO built when the class statement runs
 (test_module_class_runtime_bases).
 
 A standalone ``pcc --python-library --emit-llvm`` compile of a package module
-sees a sibling-module import as CPython-backed; the closed-world build binds
-the sibling's native class. Both shapes are executed below.
+binds a sibling-module import to the linking image's module, so the base is a
+run-time base too; the closed-world build binds the sibling's native class.
 """
 import os
 import re
@@ -164,7 +164,10 @@ def test_standalone_library_compile_of_the_package_module(tmp_path):
                              str(tmp_path / "pkg" / "derived.py")],
                             capture_output=True, text=True, timeout=600)
     assert result.returncode == 0, result.stderr
-    assert _init_body(output.read_text()).splitlines()[1] == "strict.nolib.stub:"
+    callees = _callees(_init_body(output.read_text()))
+    assert "py_super_getattr" in callees
+    assert not any(callee.startswith("py_cpy_") for callee in callees)
+    assert "no-libpython function unavailable" not in output.read_text()
 
 
 @pytest.mark.integration
