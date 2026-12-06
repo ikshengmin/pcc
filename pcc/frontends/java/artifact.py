@@ -22,7 +22,7 @@ class JavaCompilation:
     # Source projects retain class-qualified identities; compatibility callers
     # keep their existing four-argument construction and single-class field.
     emitted_class_methods: tuple[tuple[str, str, str], ...] = ()
-    # Calls the opt-in shared managed GC0 envelope (source_native_arrays).
+    # Calls the opt-in shared managed envelope (source_native_arrays).
     managed_runtime: bool = False
 
     @property
@@ -50,7 +50,7 @@ class JavaCompilation:
         if self.entry[1] != "()I":
             raise UnsupportedJava("executable entry must have descriptor ()I", code="java.unsupported.entry-descriptor")
         if self.managed_runtime:
-            # The startup stub has no GC0 runtime, carrier or root registry.
+            # The startup stub has no collector runtime, carrier or root registry.
             raise UnsupportedJava("managed Java arrays need the owned runtime archive and shared managed object; "
                                   "the runtime-free Java executable cannot link them",
                                   code="java.unsupported.array-storage")

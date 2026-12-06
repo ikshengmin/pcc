@@ -1,4 +1,4 @@
-"""An opt-in Linux GC0 object for the shared Java ABI test, not a Stage1 member.
+"""An opt-in Linux object for the shared Java ABI test, not a Stage1 member.
 
 A producer verifies its existing Stage1 export in-place, then builds only the
 optional product with the ordinary managed-runtime builder. The test campaign
@@ -70,7 +70,7 @@ def binding(root, directory, native):
             or native["source"]["commit"] != native["lease"]["sha"]):
         raise ValueError("managed input requires the verified Linux Stage1 native input")
     archive, _ = stage.verify_runtime(Path(native["runtime"]))
-    return {"schema": "pcc.ci-java-managed-input.v1", "target": TARGET, "gc_backend": 0,
+    return {"schema": "pcc.ci-java-managed-input.v2", "target": TARGET,
             "stage1_manifest_sha256": native["manifest_sha256"], "stage1_runtime_sha256": bundle.digest(archive),
             "source_sha256": native["source"]["source_sha256"], "lease": native["lease"],
             "object": object_identity(root, directory)}
@@ -119,14 +119,14 @@ def prepare_object(root, output):
     """Explicit producer only. The coordinator reservation always wins."""
     require_producer(root)
     if bundle.host_platform() != "linux-x86_64":
-        raise ValueError("Java managed object qualification requires Linux x86-64 GC0")
+        raise ValueError("Java managed object qualification requires Linux x86-64")
     from pcc.runtime.shared_managed_build import managed_runtime_objects
 
     if output.exists() or output.is_symlink():
         raise ValueError("refuse a prior managed object output")
     with tempfile.TemporaryDirectory(prefix="pcc-java-managed-") as temporary:
         working = Path(temporary)
-        result = managed_runtime_objects(str(root / "pcc/runtime"), str(working), TARGET, enabled=True, gc_backend=0)
+        result = managed_runtime_objects(str(root / "pcc/runtime"), str(working), TARGET, enabled=True)
         if result != [str(working / OBJECT)]:
             raise ValueError("optional production did not produce the selected object")
         checked = object_identity(root, working)

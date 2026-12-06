@@ -81,14 +81,14 @@ def link_managed_go_program(compilation, target, *, archive, companion):
     from pcc.backend.owned_elf_link import link_inputs
 
     if (type(compilation) is not ManagedGoProgram or target != LINUX
-            or compilation.target != target or compilation.gc_backend != 0
+            or compilation.target != target
             or compilation.module.globals.get(GO_MAIN_SYMBOL) is None):
         raise ValueError("no qualified managed Go program for this target")
     if not archive or not companion:
         raise ValueError("managed Go requires explicit PCC_RUNTIME_ARCHIVE and PCC_GO_MANAGED_OBJECT")
     runtime_dir = os.path.join(resolve_pcc_dir_from_environment(__file__), "runtime")
     admitted, digest, payload = admit_managed_runtime_artifacts(
-        runtime_dir, archive, companion, target, gc_backend=compilation.gc_backend)
+        runtime_dir, archive, companion, target)
     with tempfile.TemporaryDirectory(prefix="pcc-go-managed-") as working:
         program = os.path.join(working, "go-program.o")
         managed = os.path.join(working, "py_shared_managed.o")

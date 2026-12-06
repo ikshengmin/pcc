@@ -1,4 +1,4 @@
-"""Owned active-use roots on GC0. No JDK table/constant substitutes for Java storage."""
+"""Owned active-use roots on the collector. No JDK table/constant substitutes for Java storage."""
 import pytest
 
 from pcc.frontends.java import JavaError, UnsupportedJava, compile_source, compile_sources

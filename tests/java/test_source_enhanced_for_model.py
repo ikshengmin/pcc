@@ -316,7 +316,7 @@ def test_invalid_enhanced_for_originals_are_language_errors_not_capability_gaps(
 
 # Iteration over a top-level initialized local is the non-throwing native
 # array domain (tests/java/test_source_native_arrays.py); it lowers onto the
-# shared GC0 managed envelope instead of remaining a model-only plan.
+# shared managed envelope instead of remaining a model-only plan.
 NATIVE_ITERATION = {"variable-write-does-not-store-array", "later-components-read-after-body-writes",
                     "current-component-copied-before-body", "parenthesized-array-expression"}
 # A managed null is now representable. Replacing a live foreach source

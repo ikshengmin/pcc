@@ -2,7 +2,7 @@
 
 JLS 10.3-10.7 (array creation, access, initializers), 14.14.2 (enhanced for),
 15.10.3-15.10.4 and 15.26.1 (array access and component assignment).
-Only operations that cannot complete abruptly are lowered, onto the shared GC0
+Only operations that cannot complete abruptly are lowered, onto the shared
 managed envelope; every other array use keeps an explicit capability code.
 Native execution needs the owned runtime archive and the opt-in shared managed
 object, which the runtime-free Java executable cannot link. The ordinary
@@ -182,11 +182,11 @@ def test_scalar_programs_do_not_select_the_managed_runtime():
     assert not compile_source(original("int x=42;return x;")).managed_runtime
 
 
-def test_other_targets_do_not_receive_the_gc0_envelope():
+def test_other_targets_do_not_receive_the_managed_envelope():
     with pytest.raises(UnsupportedJava) as caught:
         compile_source(original("int[] a={42};return a[0];"), target="aarch64-unknown-linux-gnu")
     assert caught.value.code == "java.unsupported.array-storage"
-    assert "x86_64-unknown-linux-gnu GC0" in str(caught.value)
+    assert "admitted only for x86_64-unknown-linux-gnu" in str(caught.value)
 
 
 @pytest.mark.parametrize("name,text,code", GAPS, ids=[row[0] for row in GAPS])

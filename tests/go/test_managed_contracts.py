@@ -218,7 +218,7 @@ def test_opt_in_scalar_slice_emits_pointer_free_descriptor_and_alloc_call():
     i64 = ir.IntType(64)
     probe = ir.Function(module, ir.FunctionType(ir.IntType(32), [i64, pointer.as_pointer()]), "probe")
     builder = ir.IRBuilder(probe.append_basic_block("entry"))
-    runtime = ScalarSliceRuntime(module, gc_backend=0)
+    runtime = ScalarSliceRuntime(module)
     words = runtime.descriptor("uintptr")
     assert words is runtime.descriptor("uintptr")
     assert runtime.descriptor("uint8") is not words
@@ -235,7 +235,7 @@ def test_opt_in_scalar_slice_emits_pointer_free_descriptor_and_alloc_call():
 
     invalid = ir.Module()
     invalid.triple = module.triple
-    runtime = ScalarSliceRuntime(invalid, gc_backend=0)
+    runtime = ScalarSliceRuntime(invalid)
     with pytest.raises(ManagedContractError, match="requires its module"):
         runtime.allocate(builder, "uintptr", *probe.args)
     assert not invalid.globals
@@ -247,18 +247,15 @@ def test_opt_in_scalar_slice_emits_pointer_free_descriptor_and_alloc_call():
     assert set(invalid.globals) == {conflicting.name, bad_probe.name}
 
 
-@pytest.mark.parametrize("triple,backend", [
-    ("aarch64-unknown-linux-gnu", 0), ("arm64-apple-darwin", 0),
-    ("x86_64-unknown-linux-gnu", 3), ("x86_64-unknown-linux-gnu", False),
-])
-def test_opt_in_scalar_slice_descriptor_rejects_unqualified_lane_without_ir(triple, backend):
+@pytest.mark.parametrize("triple", ["aarch64-unknown-linux-gnu", "arm64-apple-darwin"])
+def test_opt_in_scalar_slice_descriptor_rejects_unqualified_lane_without_ir(triple):
     from pcc.frontends.go.scalar_slice_runtime import ScalarSliceRuntime
     from pcc.ir.compat import ir
 
     module = ir.Module()
     module.triple = triple
-    with pytest.raises(ManagedContractError, match="Linux x86-64 GC0"):
-        ScalarSliceRuntime(module, gc_backend=backend)
+    with pytest.raises(ManagedContractError, match="Linux x86-64"):
+        ScalarSliceRuntime(module)
     assert not module.globals
 
 
@@ -268,7 +265,7 @@ def test_opt_in_first_scalar_append_publishes_only_after_checked_initialization(
 
     module = ir.Module()
     module.triple = "x86_64-unknown-linux-gnu"
-    runtime = ScalarSliceRuntime(module, gc_backend=0)
+    runtime = ScalarSliceRuntime(module)
     fn = runtime.first_append_function("uintptr")
     assert fn is runtime.first_append_function("uintptr")
     assert fn.linkage == "internal"
@@ -292,7 +289,7 @@ def test_opt_in_closed_first_append_lowers_the_actual_source_producer():
               "var result []uintptr; return append(result, value) }")
     module, symbol = compile_scalar_first_append_entry(
         (("producer.go", source),), function_name="Collect",
-        target_triple="x86_64-unknown-linux-gnu", gc_backend=0,
+        target_triple="x86_64-unknown-linux-gnu",
     )
     assert symbol == function_symbol("Collect")
     assert "define i32 @" + symbol in str(module)
@@ -319,7 +316,7 @@ def test_opt_in_closed_first_append_rejects_unproved_source_before_emitting(prod
     with pytest.raises(GoDiagnostic):
         compile_scalar_first_append_entry(
             (("producer.go", "package main;" + producer),), function_name="F",
-            target_triple="x86_64-unknown-linux-gnu", gc_backend=0,
+            target_triple="x86_64-unknown-linux-gnu",
         )
 
 
@@ -329,7 +326,7 @@ def test_opt_in_full_scalar_growth_copies_after_allocation_before_publishing():
 
     module = ir.Module()
     module.triple = "x86_64-unknown-linux-gnu"
-    runtime = ScalarSliceRuntime(module, gc_backend=0)
+    runtime = ScalarSliceRuntime(module)
     grow = runtime.full_append_function("uintptr")
     assert grow is runtime.full_append_function("uintptr")
     assert grow.linkage == "internal"
@@ -351,7 +348,7 @@ def test_opt_in_in_capacity_append_checks_length_and_does_not_allocate():
 
     module = ir.Module()
     module.triple = "x86_64-unknown-linux-gnu"
-    runtime = ScalarSliceRuntime(module, gc_backend=0)
+    runtime = ScalarSliceRuntime(module)
     append = runtime.in_capacity_append_function("uintptr")
     assert append is runtime.in_capacity_append_function("uintptr")
     before, write = str(module).split("scalar_in_capacity_write:", 1)
@@ -369,7 +366,7 @@ def test_opt_in_append_owned_state_preserves_slots_until_success():
 
     module = ir.Module()
     module.triple = "x86_64-unknown-linux-gnu"
-    runtime = ScalarSliceRuntime(module, gc_backend=0)
+    runtime = ScalarSliceRuntime(module)
     append = runtime.append_owned_state_function("uintptr")
     assert append is runtime.append_owned_state_function("uintptr")
     text = str(module).split("define internal i32 @__pcc_go_scalar_append_owned_uintptr", 1)[1]
@@ -389,7 +386,7 @@ def test_opt_in_scalar_source_loop_returns_nil_or_an_owned_result():
               "dst = append(dst, uintptr(i)) }; return dst }")
     module, symbol = compile_scalar_append_loop_entry(
         (("loop.go", source),), function_name="Build",
-        target_triple="x86_64-unknown-linux-gnu", gc_backend=0,
+        target_triple="x86_64-unknown-linux-gnu",
     )
     text = str(module).split("define i32 @" + symbol, 1)[1]
     assert "phi i32" in text and "icmp ult i32" in text
@@ -418,7 +415,7 @@ def test_opt_in_scalar_source_loop_rejects_other_ownership_and_bounds(change):
     with pytest.raises(GoDiagnostic):
         compile_scalar_append_loop_entry(
             (("loop.go", source),), function_name="Build",
-            target_triple="x86_64-unknown-linux-gnu", gc_backend=0,
+            target_triple="x86_64-unknown-linux-gnu",
         )
 
 
@@ -592,7 +589,7 @@ def test_opt_in_copied_stack_bytes_require_valid_span_and_publish_after_copy():
 
     module = ir.Module()
     module.triple = "x86_64-unknown-linux-gnu"
-    runtime = ScalarSliceRuntime(module, gc_backend=0)
+    runtime = ScalarSliceRuntime(module)
     fn = runtime.copy_stack_bytes_function(48)
     assert fn is runtime.copy_stack_bytes_function(48)
     assert fn is not runtime.copy_stack_bytes_function(8)
@@ -629,7 +626,7 @@ def test_bounded_byte_string_real_source_entry_is_owned(monkeypatch):
     with monkeypatch.context() as denied:
         forbid_external_compiler(denied)
         module, symbol = compile_bounded_byte_string_entry((source,), function_name="produce",
-            local="data", target_triple="x86_64-unknown-linux-gnu", gc_backend=0)
+            local="data", target_triple="x86_64-unknown-linux-gnu")
         assert emit_owned_object(str(module), "x86_64-unknown-linux-gnu").startswith(b"\x7fELF")
     text = str(module)
     entry = text.split("define i32 @" + symbol, 1)[1]
@@ -664,15 +661,15 @@ def test_bounded_byte_string_entry_rejects_unproved_source(change):
     assert change[0] in source
     with pytest.raises(GoDiagnostic):
         compile_bounded_byte_string_entry(((name, source.replace(*change, 1)),),
-            function_name="produce", local="data", target_triple="x86_64-unknown-linux-gnu", gc_backend=0)
+            function_name="produce", local="data", target_triple="x86_64-unknown-linux-gnu")
 
 
 def test_bounded_byte_string_uses_actual_parameter_order_and_shifts():
     from pcc.frontends.go.scalar_slice_runtime import compile_bounded_byte_string_entry
     name, source = _bounded_byte_source()
     original, _ = compile_bounded_byte_string_entry(((name, source),), function_name="produce",
-        local="data", target_triple="x86_64-unknown-linux-gnu", gc_backend=0)
+        local="data", target_triple="x86_64-unknown-linux-gnu")
     changed, _ = compile_bounded_byte_string_entry(((name, source.replace("appendBytes(data, a, b)",
         "appendBytes(data, b, a)").replace("byte((arg >> 24))", "byte((arg >> 16))")),),
-        function_name="produce", local="data", target_triple="x86_64-unknown-linux-gnu", gc_backend=0)
+        function_name="produce", local="data", target_triple="x86_64-unknown-linux-gnu")
     assert str(original) != str(changed)

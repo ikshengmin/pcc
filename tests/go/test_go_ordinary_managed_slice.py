@@ -42,10 +42,10 @@ func Cache(index int) uintptr {
 """
 
 
-def compile_component(consumer=CONSUMER, producer=PRODUCER, *, target=TARGET, gc=0):
+def compile_component(consumer=CONSUMER, producer=PRODUCER, *, target=TARGET):
     return compile_ordinary_scalar_slice_consumer(
         (("owners.go",producer),), (("consumer.go",consumer),),
-        producer_path="owners", function_name="Observe", target_triple=target, gc_backend=gc)
+        producer_path="owners", function_name="Observe", target_triple=target)
 
 
 def locked_inputs():
@@ -62,7 +62,7 @@ def locked_inputs():
 
 def compile_cache():
     return compile_locked_data_cache_consumer(*locked_inputs(), (("cache.go",CACHE),),
-        function_name="Cache", target_triple=TARGET, gc_backend=0)
+        function_name="Cache", target_triple=TARGET)
 
 
 def check_consumer(module,symbol):
@@ -117,8 +117,6 @@ def test_default_raw_ordinary_path_still_rejects_managed_slice_and_unsupported_t
         compile_go_packages({"main":(("main.go",main),),"owners":(("owners.go",PRODUCER),)})
     with pytest.raises(ManagedContractError):
         compile_component(target="aarch64-unknown-linux-gnu")
-    with pytest.raises(ManagedContractError):
-        compile_component(gc=1)
 
 
 def test_ordinary_managed_source_changes_select_exact_shared_native_owner():
@@ -146,4 +144,4 @@ def test_managed_component_cannot_replace_runtime_owned_package():
         compile_ordinary_scalar_slice_consumer(
             (("owners.go",PRODUCER),),
             (("consumer.go",CONSUMER.replace('import "owners"','import owners "runtime"')),),
-            producer_path="runtime", function_name="Observe", target_triple=TARGET, gc_backend=0)
+            producer_path="runtime", function_name="Observe", target_triple=TARGET)

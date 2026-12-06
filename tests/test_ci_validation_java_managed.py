@@ -74,11 +74,11 @@ def test_artifact_directory_and_member_symlinks_are_never_consumed(tmp_path):
 
 def test_consumer_rejects_even_type_coercions_in_a_binding_manifest(tmp_path,monkeypatch):
     # Pure comparison model; no object production/admission or CI credentials are claimed.
-    expected={"schema":"contract-unit-test","gc_backend":0,"lease":{"run_attempt":1}}
+    expected={"schema":"contract-unit-test","lease":{"run_attempt":1}}
     monkeypatch.setattr(managed,"binding",lambda *a:expected)
     for name in (managed.OBJECT, managed.RECORD):
         (tmp_path/name).write_bytes(b"unit-model")
-    for wrong in ({"gc_backend":False},{"gc_backend":0.0},{"lease":{"run_attempt":True}},{"extra":0}):
+    for wrong in ({"lease":{"run_attempt":True}},{"lease":{"run_attempt":1.0}},{"extra":0}):
         (tmp_path/managed.MANIFEST).write_text(json.dumps(dict(expected,**wrong)))
         with pytest.raises(ValueError,match="differs"):
             managed.admit(ROOT,tmp_path,{})

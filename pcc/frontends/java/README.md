@@ -337,7 +337,7 @@ In the unchanged Commons Numbers original, the reported result-type diagnostic
 at Primes.java:31 actually belongs to its static final String field. The model
 parser can now retain that declaration's original type tokens and UTF-16 literal
 AST, but this does not supply java.lang.String, a constant String object, literal
-interning or class initialization. The shared managed envelope is opt-in GC0
+interning or class initialization. The shared managed envelope is opt-in
 infrastructure, not a String layout or language runtime. No native or complete
 Commons project acceptance follows, and its strict whole-project gate is unchanged.
 
@@ -654,7 +654,7 @@ and [constant expressions](https://docs.oracle.com/javase/specs/jls/se21/html/jl
 
 ### Static calls with cross-frame managed references
 
-The native source frontend on Linux x86-64 GC0 borrows reference parameters and
+The native source frontend on Linux x86-64 borrows reference parameters and
 returns a separately owning handle (or null). This applies to supplied, accessible
 non-generic class identities and one-dimensional integral/boolean arrays. A
 caller owns a returned value until it adopts or drops it; returning a borrowed
@@ -664,7 +664,7 @@ Frame locals must be initialized at the method top level and cannot be rebound.
 Only immutable aliases of a locally proven array extent may be dereferenced;
 a returned or externally borrowed reference does not gain a non-null, bounds or
 class-layout proof. Foreign callers must provide already live, correctly typed
-handles on the registered serialized GC0 carrier. Passing a handle is not Java
+handles on the registered serialized carrier. Passing a handle is not Java
 object construction. No Java class initializer, generic collection, virtual
 dispatch, reference field, classpath fallback, or exception implementation is
 implied. The runtime-free ELF startup rejects managed modules.
@@ -681,14 +681,14 @@ runs the identical originals with its own observers.
 
 ### Active use of final primitive-array class fields
 
-On the Linux x86-64 GC0 target, a supplied static-only class may declare
+On the Linux x86-64 target, a supplied static-only class may declare
 one-dimensional `static final` boolean or integral array fields. A first
 active use (a call to its static method or a read of a nonconstant field)
 runs the initializers in declaration order. Reading a primitive constant
 variable does not trigger this initialization. A registered PCC carrier
 owns initialization; a competing registered carrier waits and acquires the
 published fields. The same owner may reenter without reinitializing.
-Primitive arrays and immutable aliases use actual persistent GC0 handles:
+Primitive arrays and immutable aliases use actual persistent managed handles:
 their components remain mutable. A later `LAST = A[A.length - 1]` reads the
 component once, not after every future write. Supported bounded indices use a
 proof for bounds, not for dropping the active use or the access evaluation.
@@ -709,7 +709,7 @@ unknown/superclass initialization, and user exception delivery remain
 unsupported. A failed managed allocation marks the class erroneous and takes
 the existing fatal boundary; it does not create a Java exception. Persistent
 roots are process-lifetime; concurrent application mutation and class
-unloading are outside the owning, serialized GC0 ABI. Concurrent first use
+unloading are outside the owning, serialized managed ABI. Concurrent first use
 of different classes must be externally serialized whenever the managed
 initializations could overlap; contenders waiting for the same class make no
 managed mutation until publication. The immutable Commons

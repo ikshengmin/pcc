@@ -1,16 +1,16 @@
-"""Opt-in shared managed envelopes over the existing GC0 object/slot contract.
+"""Opt-in shared managed envelopes over the collector's object/slot contract.
 
 The owner is an INTERNAL tuple-shaped envelope, never a language value or a
 foreign payload passed to a Python tag walker. Its exact owner-slot prefix is
-followed by opaque metadata and scalar bytes. GC0 frees the allocator-recorded
-span; collectors which may infer/copy tuple size are deliberately rejected.
+followed by opaque metadata and scalar bytes. The collector frees the
+allocator-recorded span and never infers, copies or relocates tuple extents.
 No default runtime inventory imports or links this module.
 
 Handles are separately allocated stable root cells. A root-registry node is
 private bookkeeping, not object identity. All handles and descriptors are
 trusted compiler/runtime inputs, with caller-serialized lifetime and access.
-Only GC0, a registered carrier, and the explicitly selected native target are
-admitted; concurrent mutator use, finalizers and moving collectors are unproven.
+Only a registered carrier and the explicitly selected native target are
+admitted; concurrent mutator use and finalizers are unproven.
 """
 
 __pcc_runtime_port__ = True

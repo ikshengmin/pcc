@@ -1,4 +1,4 @@
-"""PCC Java static-call ABI for references on the serialized Linux GC0 carrier.
+"""PCC Java static-call ABI for references on the serialized Linux carrier.
 
 A reference is an opaque managed handle, not a payload or an identity address.
 A call borrows its reference arguments until it returns. A reference result is
@@ -215,8 +215,8 @@ class NativeReferenceLowering:
         self.child_failure(status, "java_gf_log_load", [exp, parent])
         log = builder.load(scratch)
         data = self.external("pcc_rt_managed_data", self.pointer, [self.pointer])
-        # Both arrays have independent owning roots, and the admitted GC0
-        # payload cannot move. No safepoints or calls occur inside either loop.
+        # Both arrays have independent owning roots, and the collector never
+        # moves a payload. No safepoints or calls occur inside either loop.
         exp_data = builder.bitcast(builder.call(data, [exp]), i32.as_pointer())
         log_data = builder.bitcast(builder.call(data, [log]), i32.as_pointer())
         limit = builder.sub(size, one)

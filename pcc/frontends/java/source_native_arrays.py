@@ -1,6 +1,6 @@
 """Non-throwing primitive arrays for the native static source domain.
 
-JLS 10.3-10.7, 14.14.2, 15.10.3 and 15.26.1, lowered onto the shared GC0 managed
+JLS 10.3-10.7, 14.14.2, 15.10.3 and 15.26.1, lowered onto the shared managed
 envelope (pcc/runtime/py/py_shared_managed.py). Only operations which cannot
 complete abruptly are admitted, as with the nonzero-constant division domain:
 
@@ -18,8 +18,8 @@ explicit fatal runtime boundary with a labeled diagnostic, not an exception.
 
 Each allocation is owned by a stable frame handle dropped on every method exit.
 Returning a local first gives the recipient an independent owning handle. Component storage is the envelope's payload with
-the component's PCC ABI width. Only the Linux x86-64 GC0 envelope is admitted:
-GC0 never moves an object, so a payload address is stable while its handle
+the component's PCC ABI width. Only the Linux x86-64 envelope is admitted:
+the collector never moves an object, so a payload address is stable while its handle
 roots it. Programs using it need the owned runtime archive and the opt-in
 shared managed object at link time; the tiny runtime-free Java executable
 cannot host them.
@@ -291,7 +291,7 @@ class NativeArrayLowering:
         if self.module.triple != MANAGED_TARGET:
             raise UnsupportedJava(str(token.filename) + ":" + str(token.line) + ":" + str(token.column)
                                   + ": Java arrays use the shared managed runtime, admitted only for "
-                                  + MANAGED_TARGET + " GC0", code="java.unsupported.array-storage")
+                                  + MANAGED_TARGET, code="java.unsupported.array-storage")
 
     def external(self, name, result, arguments):
         if name not in self.functions:

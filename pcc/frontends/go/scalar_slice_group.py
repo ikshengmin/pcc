@@ -47,12 +47,12 @@ class _ScalarGroupLowerer(Lowerer):
     exactly one child call. No ordinary slice value can reach base lowering.
     """
 
-    def __init__(self, program, target, name, entry, proofs, native, *, gc_backend):
+    def __init__(self, program, target, name, entry, proofs, native):
         super().__init__(program, target, name)
         self.entry = entry
         self.proofs = proofs
         self.native = native
-        self.runtime = ScalarSliceRuntime(self.module, gc_backend=gc_backend)
+        self.runtime = ScalarSliceRuntime(self.module)
         self.append = self.runtime.append_owned_state_function("uintptr")
         self.drop = self.module.globals["pcc_rt_managed_drop"]
 
@@ -303,7 +303,7 @@ class _ScalarGroupLowerer(Lowerer):
         return super().expression(expr)
 
 
-def _compile(program, function_name, *, target_triple, gc_backend, package_path=None, native=None):
+def _compile(program, function_name, *, target_triple, package_path=None, native=None):
     native = {} if native is None else native
     proof = scalar_slice_owner_group(program)
     if (not proof or function_name not in proof or program.types or program.variables or
@@ -329,18 +329,17 @@ def _compile(program, function_name, *, target_triple, gc_backend, package_path=
                     all(_scalar(dtype) and dtype != "void" for dtype in fn.result.elements)))):
             _gap(fn.token, "scalar slice group has unproved typed helper or result")
     entry = analyzer.functions[function_name]
-    lowered = _ScalarGroupLowerer(program, target_triple, function_name, entry, proof, native,
-                                  gc_backend=gc_backend)
+    lowered = _ScalarGroupLowerer(program, target_triple, function_name, entry, proof, native)
     return lowered.lower(), entry.abi_symbol
 
 
-def compile_scalar_slice_owner_group_entry(units, *, function_name, target_triple, gc_backend):
+def compile_scalar_slice_owner_group_entry(units, *, function_name, target_triple):
     """Compile a complete closed source group to the foreign status/out ABI."""
     program = parse_package(units, require_main=False)
-    return _compile(program, function_name, target_triple=target_triple, gc_backend=gc_backend)
+    return _compile(program, function_name, target_triple=target_triple)
 
 
-def compile_locked_data_cache_entry(data_cache, declarations, assembly, *, target_triple, gc_backend):
+def compile_locked_data_cache_entry(data_cache, declarations, assembly, *, target_triple):
     """Exact datacache_x86.go component, with original source-bound CPUID.
 
     Retain the full original datacache file's four definitions and the actual
@@ -368,12 +367,12 @@ def compile_locked_data_cache_entry(data_cache, declarations, assembly, *, targe
         raise GoSourcePlanError("Go CPUID source declaration differs")
     original.functions.append(candidates[0])
     module, symbol = _compile(original, "DataCacheSizes", target_triple=target_triple,
-                              gc_backend=gc_backend, package_path=CPUID_PACKAGE, native={"cpuid": binding})
+                              package_path=CPUID_PACKAGE, native={"cpuid": binding})
     return module, symbol, obj
 
 
 def _compile_ordinary_consumer(producer, consumer_units, function_name, *, target_triple,
-                               gc_backend, producer_path, native):
+                               producer_path, native):
     """Explicit managed-runtime component route; never the bare Go _start.
 
     The consuming function is ordinary Go scalar ABI. The producer's private
@@ -442,21 +441,20 @@ def _compile_ordinary_consumer(producer, consumer_units, function_name, *, targe
             or any(not _scalar(dtype) or dtype == "void" for _, dtype in entry.params)):
         _gap(entry.token, "managed ordinary caller requires typed scalar result and proved producer")
     linked = Program(consumer.token, [*producer.functions, *consumer.functions], [])
-    lowered = _ScalarGroupLowerer(linked, target_triple, function_name, entry, proof, native,
-                                  gc_backend=gc_backend)
+    lowered = _ScalarGroupLowerer(linked, target_triple, function_name, entry, proof, native)
     return lowered.lower(), entry.abi_symbol
 
 
 def compile_ordinary_scalar_slice_consumer(producer_units, consumer_units, *,
-                                            producer_path, function_name, target_triple, gc_backend):
+                                            producer_path, function_name, target_triple):
     """Compile exact ordinary two-package component with explicit managed ABI."""
     producer = parse_package(producer_units, require_main=False)
     return _compile_ordinary_consumer(producer, consumer_units, function_name,
-           target_triple=target_triple, gc_backend=gc_backend, producer_path=producer_path, native={})
+           target_triple=target_triple, producer_path=producer_path, native={})
 
 
 def compile_locked_data_cache_consumer(data_cache, declarations, assembly, consumer_units, *,
-                                       function_name, target_triple, gc_backend):
+                                       function_name, target_triple):
     """Actual pinned datacache source and CPUID, with an ordinary Go consumer.
 
     Requires managed carrier startup plus matching companion/runtime when
@@ -481,7 +479,7 @@ def compile_locked_data_cache_consumer(data_cache, declarations, assembly, consu
         raise GoSourcePlanError("Go CPUID source declaration differs")
     producer.functions.append(candidates[0])
     module, symbol = _compile_ordinary_consumer(producer, consumer_units, function_name,
-                     target_triple=target_triple, gc_backend=gc_backend,
+                     target_triple=target_triple,
                      producer_path=CPUID_PACKAGE, native={"cpuid": binding})
     return module, symbol, obj
 
@@ -489,13 +487,12 @@ def compile_locked_data_cache_consumer(data_cache, declarations, assembly, consu
 class ManagedGoProgram:
     """Typed closed Go main with an explicit ordinary managed carrier ABI."""
 
-    def __init__(self, module, target, gc_backend):
+    def __init__(self, module, target):
         self.module = module
         self.target = target
-        self.gc_backend = gc_backend
 
 
-def compile_ordinary_managed_go_program(units, *, target_triple, gc_backend=0):
+def compile_ordinary_managed_go_program(units, *, target_triple):
     """Compile the first same-package ordinary managed main, not source-only.
 
     One exclusive caller consumes a proved direct []uintptr producer in
@@ -547,6 +544,5 @@ def compile_ordinary_managed_go_program(units, *, target_triple, gc_backend=0):
     main = checker.functions["main"]
     if main.abi_symbol != GO_MAIN_SYMBOL:
         _gap(main.token, "managed Go main identity differs")
-    lowerer = _ScalarGroupLowerer(program, target_triple, "main", main, proof, {},
-                                  gc_backend=gc_backend)
-    return ManagedGoProgram(lowerer.lower(), target_triple, gc_backend)
+    lowerer = _ScalarGroupLowerer(program, target_triple, "main", main, proof, {})
+    return ManagedGoProgram(lowerer.lower(), target_triple)

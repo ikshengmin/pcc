@@ -6,17 +6,17 @@ runtime archive. It is not a second allocator, collector, or language runtime.
 """
 
 
-def managed_runtime_objects(runtime_dir, output_dir, target, *, enabled=False, gc_backend=0):
+def managed_runtime_objects(runtime_dir, output_dir, target, *, enabled=False):
     """Return optional owned objects; disabled selection has no build side effects.
 
-    Only the first native qualification target/collector is admitted. New lanes
-    must preserve envelope extent and run real collection/root/reclaim tests.
+    Only the first native qualification target is admitted. New lanes must
+    preserve envelope extent and run real collection/root/reclaim tests.
     The explicit boolean (not an ambient environment variable) is default off.
     """
     if not enabled:
         return []
-    if target != "x86_64-unknown-linux-gnu" or gc_backend != 0:
-        raise ValueError("experimental shared managed runtime supports Linux x86-64 GC0 only")
+    if target != "x86_64-unknown-linux-gnu":
+        raise ValueError("experimental shared managed runtime supports Linux x86-64 only")
     import os
     from pcc.frontends.python.owned_runtime_build import (
         _build_runtime_module,
@@ -34,13 +34,13 @@ def managed_runtime_objects(runtime_dir, output_dir, target, *, enabled=False, g
     return [os.path.join(output_dir, name + ".o")]
 
 
-def admit_managed_runtime_artifacts(runtime_dir, archive_path, object_path, target, *, gc_backend=0):
+def admit_managed_runtime_artifacts(runtime_dir, archive_path, object_path, target):
     """Admit the explicit same-source ordinary archive and shared companion.
 
     Return the exact companion bytes to stage privately; the caller binds the
     archive's verified digest to its owned link. No provisioning or fallback.
     """
-    if target != "x86_64-unknown-linux-gnu" or gc_backend != 0:
+    if target != "x86_64-unknown-linux-gnu":
         raise ValueError("managed runtime supports Linux x86-64 only")
     from pathlib import Path
     import json

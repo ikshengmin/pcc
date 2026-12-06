@@ -36,9 +36,9 @@ func forward(n uint32) []uintptr {
 """
 
 
-def compile_component(source=SOURCE, *, target=TRIPLE, gc=0):
+def compile_component(source=SOURCE, *, target=TRIPLE):
     return compile_scalar_slice_owner_group_entry((("exclusive.go", source),),
-        function_name="Entry", target_triple=target, gc_backend=gc)
+        function_name="Entry", target_triple=target)
 
 
 def locked_inputs():
@@ -73,7 +73,7 @@ def test_typed_group_emits_only_exclusive_foreign_owner_result():
 
 
 def test_exact_original_cpu_cache_component_uses_source_bound_native_cpuid():
-    module, symbol, cpuid = compile_locked_data_cache_entry(*locked_inputs(), target_triple=TRIPLE, gc_backend=0)
+    module, symbol, cpuid = compile_locked_data_cache_entry(*locked_inputs(), target_triple=TRIPLE)
     assert symbol == "__pcc_go_pkg_696e7465726e616c2f637075_44617461436163686553697a6573"
     assert sha256(cpuid).hexdigest() == "9622ab5281faa5b1f2536bc2e7d3e8b0b295371f9219b656d21a677a873d2bc4"
     assert cpuid.startswith(b"\x7fELF")
@@ -106,9 +106,8 @@ def test_ordinary_go_and_unqualified_target_remain_closed():
     ordinary = SOURCE.replace("package p", "package main") + "\nfunc main(){}"
     with pytest.raises(UnsupportedGo, match="shared-runtime backing storage"):
         compile_go(ordinary)
-    for target, gc in (("aarch64-unknown-linux-gnu", 0), (TRIPLE, 1)):
-        with pytest.raises(ManagedContractError, match="Linux x86-64 GC0"):
-            compile_component(target=target, gc=gc)
+    with pytest.raises(ManagedContractError, match="Linux x86-64"):
+        compile_component(target="aarch64-unknown-linux-gnu")
     with pytest.raises(UnsupportedGo, match="closed exclusive owners"):
         compile_component(SOURCE + "\nfunc external() uint32\n")
 
@@ -118,7 +117,7 @@ def test_pinned_source_or_assembly_mutation_cannot_keep_native_owner(index):
     raw = list(locked_inputs())
     raw[index] = raw[index] + b"\n"
     with pytest.raises(GoSourcePlanError, match="identity differs"):
-        compile_locked_data_cache_entry(*raw, target_triple=TRIPLE, gc_backend=0)
+        compile_locked_data_cache_entry(*raw, target_triple=TRIPLE)
 
 
 def test_new_go_managed_source_changes_keep_shared_native_obligation():
@@ -143,4 +142,4 @@ def test_mutable_pinned_source_identity_is_never_admitted(index):
     raw = list(locked_inputs())
     raw[index] = bytearray(raw[index])
     with pytest.raises(GoSourcePlanError, match="identity differs"):
-        compile_locked_data_cache_entry(*raw, target_triple=TRIPLE, gc_backend=0)
+        compile_locked_data_cache_entry(*raw, target_triple=TRIPLE)

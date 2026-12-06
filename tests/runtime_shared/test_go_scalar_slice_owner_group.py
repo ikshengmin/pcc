@@ -42,7 +42,7 @@ def test_go_scalar_slice_group_native_retirement_and_original_cache_values(tmp_p
             pytest.fail("Go managed source/native link attempted external ownership")
         patch.setattr(subprocess, "Popen", forbidden)
         group, group_symbol = compile_component()
-        cache, cache_symbol, cpuid = compile_locked_data_cache_entry(*raw, target_triple=TARGET, gc_backend=0)
+        cache, cache_symbol, cpuid = compile_locked_data_cache_entry(*raw, target_triple=TARGET)
         group_obj, cache_obj, cpu_obj = (tmp_path / name for name in ("group.o", "cache.o", "cpuid.o"))
         group_obj.write_bytes(emit_owned_object(str(group), TARGET))
         cache_obj.write_bytes(emit_owned_object(str(cache), TARGET))

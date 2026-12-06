@@ -1,6 +1,6 @@
-"""Explicit shared-managed selection; real GC0 graph proof needs owned archive.
+"""Explicit shared-managed selection; real collector graph proof needs owned archive.
 
-This does not qualify Go/Java semantics, other collectors, concurrency, Mac,
+This does not qualify Go/Java semantics, concurrency, Mac,
 performance, or native pcc1. The C caller and pcc-Python adapter share the real
 unchanged production allocator, root registry, slot walker and cycle collector.
 """
@@ -24,20 +24,17 @@ def test_managed_selection_defaults_off_without_imports_or_output(tmp_path):
     before = set(sys.modules)
     missing = tmp_path / "must-not-exist"
     assert managed_runtime_objects("missing", str(missing), "invalid") == []
-    assert managed_runtime_objects("missing", str(missing), "invalid", enabled=False, gc_backend=4) == []
     assert set(sys.modules) == before
     assert not missing.exists()
 
 
-@pytest.mark.parametrize("target,collector", [(TARGET, n) for n in range(1, 5)] + [
-    ("aarch64-unknown-linux-gnu", 0), ("arm64-apple-darwin", 0),
-])
-def test_managed_selection_rejects_unqualified_lanes_before_build(tmp_path, target, collector):
+@pytest.mark.parametrize("target", ["aarch64-unknown-linux-gnu", "arm64-apple-darwin"])
+def test_managed_selection_rejects_unqualified_lanes_before_build(tmp_path, target):
     from pcc.runtime.shared_managed_build import managed_runtime_objects
 
     out = tmp_path / "not-created"
-    with pytest.raises(ValueError, match="Linux x86-64 GC0 only"):
-        managed_runtime_objects("missing", str(out), target, enabled=True, gc_backend=collector)
+    with pytest.raises(ValueError, match="Linux x86-64 only"):
+        managed_runtime_objects("missing", str(out), target, enabled=True)
     assert not out.exists()
 
 
@@ -111,7 +108,7 @@ def test_go_scalar_slice_descriptor_calls_the_real_opt_in_allocator(tmp_path, mo
     fn = ir.Function(module, ir.FunctionType(ir.IntType(32), [i64, pointer.as_pointer()]),
                      "scalar_slice_alloc_words")
     builder = ir.IRBuilder(fn.append_basic_block("entry"))
-    runtime = ScalarSliceRuntime(module, gc_backend=0)
+    runtime = ScalarSliceRuntime(module)
     builder.ret(runtime.allocate(builder, "uintptr", *fn.args))
     adapter = tmp_path / "go_scalar_slice.o"
     adapter.write_bytes(emit_owned_object(str(module), TARGET))
@@ -135,7 +132,7 @@ def test_go_scalar_first_append_returns_a_live_owner_and_matches_go(tmp_path, mo
     producer = fixture_dir / "managed_slice_first_producer.go"
     original = (producer.name, producer.read_text())
     module, symbol = compile_scalar_first_append_entry((original,), function_name="first",
-                                                      target_triple=TARGET, gc_backend=0)
+                                                      target_triple=TARGET)
     adapter = tmp_path / "go_first_append.o"
     adapter.write_bytes(emit_owned_object(str(module), TARGET))
     expected = b"".join(x.to_bytes(8, "little") for x in (0, 1 << 63, (1 << 64) - 1))
@@ -166,7 +163,7 @@ def test_go_scalar_full_growth_preserves_both_owners_and_matches_go(tmp_path, mo
 
     module = ir.Module()
     module.triple = TARGET
-    runtime = ScalarSliceRuntime(module, gc_backend=0)
+    runtime = ScalarSliceRuntime(module)
     pointer = ir.IntType(8).as_pointer()
     i64 = ir.IntType(64)
     seed = ir.Function(module, ir.FunctionType(ir.IntType(32), [i64, pointer.as_pointer()]),
@@ -205,7 +202,7 @@ def test_go_scalar_within_capacity_aliases_share_writes_and_match_go(tmp_path, m
 
     module = ir.Module()
     module.triple = TARGET
-    runtime = ScalarSliceRuntime(module, gc_backend=0)
+    runtime = ScalarSliceRuntime(module)
     pointer = ir.IntType(8).as_pointer()
     i64 = ir.IntType(64)
     seed = ir.Function(module, ir.FunctionType(ir.IntType(32), [i64, pointer.as_pointer()]),
@@ -244,7 +241,7 @@ def test_go_scalar_loop_state_transitions_are_failure_atomic_and_match_go(tmp_pa
 
     module = ir.Module()
     module.triple = TARGET
-    runtime = ScalarSliceRuntime(module, gc_backend=0)
+    runtime = ScalarSliceRuntime(module)
     pointer = ir.IntType(8).as_pointer()
     i64 = ir.IntType(64)
     seed = ir.Function(module, ir.FunctionType(ir.IntType(32), [i64, pointer.as_pointer()]),
@@ -285,7 +282,7 @@ def test_identical_go_slice_building_loop_executes_with_owned_result(tmp_path, m
     observer = fixtures / "managed_slice_loop_observer.go"
     source = (producer.name, producer.read_text())
     module, symbol = compile_scalar_append_loop_entry((source,), function_name="build",
-                                                     target_triple=TARGET, gc_backend=0)
+                                                     target_triple=TARGET)
     adapter = tmp_path / "go_slice_loop.o"
     adapter.write_bytes(emit_owned_object(str(module), TARGET))
     expected = b"".join(word.to_bytes(8, "little") for n in (0, 1, 10) for word in (n, *range(n)))
@@ -316,7 +313,7 @@ def test_go_copied_stack_bytes_survive_frame_and_match_raw_reference(tmp_path, m
 
     module = ir.Module()
     module.triple = TARGET
-    copy = ScalarSliceRuntime(module, gc_backend=0).copy_stack_bytes_function(48)
+    copy = ScalarSliceRuntime(module).copy_stack_bytes_function(48)
     fn = ir.Function(module, copy.function_type, "copy_string_bytes")
     builder = ir.IRBuilder(fn.append_basic_block("entry"))
     builder.ret(builder.call(copy, list(fn.args)))
@@ -415,7 +412,7 @@ def _run_bounded_byte_source_native(tmp_path, monkeypatch):
     from tests.go.test_managed_contracts import _bounded_byte_source
     source = _bounded_byte_source()
     module, symbol = compile_bounded_byte_string_entry((source,), function_name="produce",
-        local="data", target_triple=TARGET, gc_backend=0)
+        local="data", target_triple=TARGET)
     adapter = tmp_path / "go-bounded-source.o"
     adapter.write_bytes(emit_owned_object(str(module), TARGET))
     observed = _run_managed_fixture(tmp_path, monkeypatch, "go_bounded_byte_source.c",

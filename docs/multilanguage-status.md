@@ -51,11 +51,10 @@ feature obligations belong in `specs/features/` and language tests, not this pag
 
 ## Shared prerequisites
 
-- The shared managed ABI is an experimental opt-in **GC0-only tuple envelope**,
-  not a general type-bitmap object model. Reuse the allocator, roots, slot visitor,
-  barriers and relocation owners to design one common object header and type
-  descriptor for Go/Java, coordinated with the count-free tracing work. Current
-  count-free GC1/2/4 experiments do not establish GC3 or five-GC acceptance.
+- The shared managed ABI is an experimental opt-in **tuple envelope** on the one
+  collector, Linux x86-64 only, not a general type-bitmap object model. Reuse the
+  allocator, roots, slot visitor and barriers to design one common object header
+  and type descriptor for Go/Java.
 - Reuse existing virtual threads, carrier threads and channel mechanisms.
   Shared language exceptions/panics need one owned unwinding design; CFI tables
   alone do not establish that design or cross-platform exception support.

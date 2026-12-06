@@ -1607,7 +1607,7 @@
         "tests/java/test_source_native_arrays.py::test_allocation_failure_is_a_labeled_fatal_boundary",
         "tests/java/test_source_native_arrays.py::test_runtime_free_executable_cannot_host_managed_arrays",
         "tests/java/test_source_native_arrays.py::test_scalar_programs_do_not_select_the_managed_runtime",
-        "tests/java/test_source_native_arrays.py::test_other_targets_do_not_receive_the_gc0_envelope",
+        "tests/java/test_source_native_arrays.py::test_other_targets_do_not_receive_the_managed_envelope",
         "tests/java/test_source_native_arrays.py::test_throwing_or_escaping_array_uses_keep_explicit_codes",
         "tests/java/test_source_native_arrays.py::test_invalid_array_originals_are_java_errors",
         "tests/java/test_source_native_arrays.py::test_native_array_originals_against_selected_jdk",

@@ -17,10 +17,9 @@ _BAD_LAYOUT = 3
 class ScalarSliceRuntime:
     """One module's immutable runtime-v1 descriptors and exact allocation ABI."""
 
-    def __init__(self, module, *, gc_backend):
-        if (module.triple != "x86_64-unknown-linux-gnu" or
-                type(gc_backend) is not int or gc_backend != 0):
-            raise ManagedContractError("Go scalar slice envelope requires Linux x86-64 GC0")
+    def __init__(self, module):
+        if module.triple != "x86_64-unknown-linux-gnu":
+            raise ManagedContractError("Go scalar slice envelope requires Linux x86-64")
         self.module = module
         self.descriptors = {}
         self.first_appends = {}
@@ -403,7 +402,7 @@ class ScalarSliceRuntime:
         return fn
 
 
-def compile_scalar_first_append_entry(units, *, function_name, target_triple, gc_backend):
+def compile_scalar_first_append_entry(units, *, function_name, target_triple):
     """Lower a checked complete producer through the explicit foreign entry.
 
     The generated symbol uses the Go linkage encoder, while its temporary
@@ -423,7 +422,7 @@ def compile_scalar_first_append_entry(units, *, function_name, target_triple, gc
                             "closed scalar first append requires a nil slice local and one scalar builtin append")
     module = ir.Module(name="go_scalar_slice_entry")
     module.triple = target_triple
-    helper = ScalarSliceRuntime(module, gc_backend=gc_backend).first_append_function(proof.element)
+    helper = ScalarSliceRuntime(module).first_append_function(proof.element)
     symbol = function_symbol(proof.token.text)
     fn = ir.Function(module, helper.function_type, symbol)
     builder = ir.IRBuilder(fn.append_basic_block("entry"))
@@ -431,7 +430,7 @@ def compile_scalar_first_append_entry(units, *, function_name, target_triple, gc
     return module, symbol
 
 
-def compile_scalar_append_loop_entry(units, *, function_name, target_triple, gc_backend):
+def compile_scalar_append_loop_entry(units, *, function_name, target_triple):
     """Opt-in foreign status/owner/length result for one proved Go loop."""
     from .diagnostics import UnsupportedGo
     from .lowering import function_symbol
@@ -447,7 +446,7 @@ def compile_scalar_append_loop_entry(units, *, function_name, target_triple, gc_
 
     module = ir.Module(name="go_scalar_append_loop")
     module.triple = target_triple
-    runtime = ScalarSliceRuntime(module, gc_backend=gc_backend)
+    runtime = ScalarSliceRuntime(module)
     append = runtime.append_owned_state_function("uintptr")
     drop = module.globals["pcc_rt_managed_drop"]
     pointer = ir.IntType(8).as_pointer()
@@ -497,7 +496,7 @@ def compile_scalar_append_loop_entry(units, *, function_name, target_triple, gc_
     return module, symbol
 
 
-def compile_bounded_byte_string_entry(units, *, function_name, local, target_triple, gc_backend):
+def compile_bounded_byte_string_entry(units, *, function_name, local, target_triple):
     """Compile a checked bounded source producer to a foreign owning result.
 
     The normal Go ABI is unchanged. The explicit return is status plus two
@@ -564,7 +563,7 @@ def compile_bounded_byte_string_entry(units, *, function_name, local, target_tri
 
     module = ir.Module(name="go_bounded_byte_string_entry")
     module.triple = target_triple
-    runtime = ScalarSliceRuntime(module, gc_backend=gc_backend)
+    runtime = ScalarSliceRuntime(module)
     copy = runtime.copy_stack_bytes_function(span.capacity)
     pointer = ir.IntType(8).as_pointer()
     i32, i64 = ir.IntType(32), ir.IntType(64)
