@@ -748,6 +748,64 @@ def test_frontend_ir_module_helpers_have_matching_static_exports():
     assert not problems, problems
 
 
+def _hot_dynamic_calls(ir_text: str, symbol: str) -> list:
+    """Dynamic call/value-box helpers ``symbol`` runs outside two cold paths.
+
+    A guarded cross-module void method loads the live method and takes its
+    direct native body only for the exact loaded entry; the other branch
+    calls the loaded callable so a rebound method keeps Python semantics.
+    That branch is the code reachable from ``method.<name>.live_void.dynamic``
+    and not from its direct branch. ``raise C(...)`` constructs the exception
+    through the ordinary call protocol (``%raise.construct.*``). Every other
+    ``py_obj_call*``/``py_valuebox_*`` call counts.
+    """
+    body = re.search(r"^define [^\n]*@" + re.escape(symbol) + r"\(.*?^}", ir_text, re.M | re.S)
+    assert body is not None, symbol
+    blocks: dict = {}
+    label = ""
+    for line in body.group(0).splitlines()[1:]:
+        heading = re.match(r"^([\w.$-]+):", line)
+        if heading:
+            label = heading.group(1)
+            blocks[label] = []
+        else:
+            blocks.setdefault(label, []).append(line)
+    successors = {
+        name: re.findall(r"label %([\w.$-]+)", "\n".join(lines)) for name, lines in blocks.items()
+    }
+
+    def reachable(start: str) -> set:
+        seen: set = set()
+        pending = [start]
+        while pending:
+            name = pending.pop()
+            if name in seen:
+                continue
+            seen.add(name)
+            pending.extend(successors.get(name, ()))
+        return seen
+
+    fallback: set = set()
+    for name in blocks:
+        guard = re.match(r"(method\..+\.live_void)\.dynamic\.\d+$", name)
+        if guard is None:
+            continue
+        direct = [other for other in blocks if other.startswith(guard.group(1) + ".direct.")]
+        assert len(direct) == 1, name
+        assert any(re.search(r"\bcall [^\n]*@user_", line) for line in blocks[direct[0]]), name
+        fallback |= reachable(name) - reachable(direct[0])
+    hot = []
+    for name, lines in blocks.items():
+        if name in fallback:
+            continue
+        for line in lines:
+            call = re.search(r"\bcall [^\n]*?@(py_obj_call\w*|py_valuebox_\w+)\(", line)
+            if call is None or re.match(r"\s*%raise\.construct\.", line):
+                continue
+            hot.append((name, call.group(1)))
+    return hot
+
+
 def _kernel_signature(function) -> dict:
     kernel = get_indexed_function_kernel(function)
     result = {
@@ -1330,7 +1388,7 @@ def test_direct_publication_uses_exact_static_abi_in_stage1_context(tmp_path):
         symbol = "user_pcc_backend_" + module_name + "_" + function_name
         function = IrSummary.parse(ir_text).functions[symbol]
         assert callee in function.calls, symbol
-        assert not any(call.startswith(("py_obj_call", "py_valuebox_")) for call in function.calls), symbol
+        assert _hot_dynamic_calls(ir_text, symbol) == [], symbol
     kernel_ir = (tmp_path / "pcc_backend_self_backend_kernel.ll").read_text(encoding="utf-8")
     for getter in (
         "block_fact", "block_phi_fact", "call_arg", "call_header", "call_span",

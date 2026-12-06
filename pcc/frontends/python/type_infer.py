@@ -5163,6 +5163,8 @@ def _class_fields_from_def(
     nullable_scalar_fields: set[str] = set()
     # field name -> its annotated class, or None once annotations disagree
     annotated_object_fields: dict = {}
+    # field name -> the ordinary class a class-body declaration names
+    declared_object_fields: dict = {}
     constructor_none_fields: set[str] = set()
     constructor_value_fields: set[str] = set()
     for body_stmt in stmt.body:
@@ -5177,6 +5179,8 @@ def _class_fields_from_def(
                 target_ident = _name_ident(target) if isinstance(target, Name) else None
                 if target_ident is not None:
                     _note_annotated_object_field(annotated_object_fields, target_ident, field_ty)
+                    if _declared_ordinary_class(ctx, field_ty):
+                        declared_object_fields[target_ident] = field_ty
             if not _class_has_valueclass_decorator(stmt):
                 default = body_stmt.value
                 if _class_is_dataclass(stmt) and body_stmt.has_value:
@@ -5300,6 +5304,17 @@ def _class_fields_from_def(
                                 break
                         if field_ty is None:
                             field_ty = DynType(name="dyn")
+                    if (
+                        explicit_ty is None
+                        and isinstance(field_ty, DynType)
+                        and not isinstance(target_value, NoneLit)
+                    ):
+                        # A class-body declaration of an ordinary class names
+                        # the field's type when the written value's type is
+                        # unknown here (the closed-world export keeps it too).
+                        declared_object = declared_object_fields.get(target.name)
+                        if declared_object is not None:
+                            field_ty = declared_object
                     if widen_from_none:
                         # A field the constructor only initialises to None and
                         # that some other method writes is, by construction, a
@@ -5331,10 +5346,26 @@ def _class_fields_from_def(
     payloads: dict = {}
     for field_name, field_ty in fields:
         payload = annotated_object_fields.get(field_name)
-        if payload is not None and isinstance(field_ty, DynType):
+        if (payload is not None and isinstance(field_ty, DynType)
+                and _declared_ordinary_class(ctx, payload)):
             payloads[field_name] = payload
     ctx.nullable_field_payloads[stmt.name] = payloads
     return tuple(fields)
+
+
+def _declared_ordinary_class(ctx: _InferCtx, ty: Type) -> bool:
+    """``ty`` is a known non-value class, stored as an object pointer like dyn.
+
+    A class of this module counts only once its own definition is known, so
+    a forward reference cannot stand in for a value class.
+    """
+    if not isinstance(ty, ClassType) or isinstance(ty, ValueClassType) or ty.valueclass:
+        return False
+    module = _class_type_module(ty)
+    if module and module != _ctx_module_name(ctx):
+        return True
+    known = ctx.class_types.get(_class_type_name(ty))
+    return known is not None and not isinstance(known, ValueClassType) and not known.valueclass
 
 
 def _note_annotated_object_field(annotated: dict, field_name: str, ty: Type) -> None:
