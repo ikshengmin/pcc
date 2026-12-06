@@ -1212,6 +1212,17 @@ def _load_bootstrap_profile_report(
         return None, str(exc)
 
 
+def _bootstrap_native_stage_timeout(environment):
+    # The exact CI bootstrap owner already runs under the original shared
+    # 1800-second integration guard. Avoid a second, unrelated 600-second
+    # cutoff for its native stages; preserve local test defaults and leave
+    # the outer guard and memory cap unchanged.
+    if environment is not None and environment.get("PCC_MARKER_PARTITION") == "bootstrap":
+        from scripts.ci_bootstrap_partition import INTEGRATION_SECONDS
+        return INTEGRATION_SECONDS - 60
+    return _BOOTSTRAP_STAGE_TIMEOUT_S
+
+
 def _bootstrap_stage_sampler_command(
     command: list[str],
     *,
@@ -1238,7 +1249,7 @@ def _bootstrap_stage_sampler_command(
         "--cwd",
         str(_REPO_ROOT),
         "--timeout",
-        str(_BOOTSTRAP_STAGE_TIMEOUT_S),
+        str(_bootstrap_native_stage_timeout(environment)),
         "--interval",
         "0.25",
         "--progress-interval",
@@ -1311,7 +1322,7 @@ def _run_bootstrap_stage(
     )
     sampled = run_process_group_timeout(
         sampler_command,
-        timeout=_BOOTSTRAP_STAGE_TIMEOUT_S + 60,
+        timeout=_bootstrap_native_stage_timeout(env) + 60,
         env=env,
     )
     try:
@@ -1524,6 +1535,18 @@ def test_bootstrap_stage_sampler_enforces_eight_gib_and_600_seconds(tmp_path):
     assert Path(command[command.index("--result") + 1]).name == (
         "stage2.process.result.json"
     )
+
+
+def test_bootstrap_ci_owner_uses_existing_integration_envelope(tmp_path):
+    from scripts.ci_bootstrap_partition import INTEGRATION_SECONDS
+    environment = {"PCC_MARKER_PARTITION": "bootstrap"}
+    command, _, _ = _bootstrap_stage_sampler_command(
+        ["/bin/echo", "stage"], profile_dir=tmp_path, stage=2,
+        environment=environment,
+    )
+    assert int(command[command.index("--timeout") + 1]) + 60 == INTEGRATION_SECONDS
+    assert command[command.index("--max-tree-rss-bytes") + 1] == str(8 * 1024**3)
+    assert _bootstrap_native_stage_timeout({"PCC_MARKER_PARTITION": "remainder"}) == 600
 
 
 def test_bootstrap_matrix_plan_single_backend_keeps_safe_local_parallelism():
