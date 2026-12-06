@@ -145,9 +145,9 @@ order.
 Kernels may be defined in any module of a program. A kernel is launched from
 the module that defines it, and only such a module may import ``pcc.gpu``:
 a module that names another module's kernel, or imports ``pcc.gpu`` and
-defines no kernel, is refused when it is compiled. A tensor or mapping works
-only with launches in the module that made it; a launch in another module
-raises ``TypeError`` for it.
+defines no kernel, is refused when it is compiled. The program has one device
+context: a tensor or mapping one module makes works with the launches of
+every other module.
 """
 
 

@@ -441,3 +441,20 @@ def test_launches_without_tensors_get_no_resident_runtime():
     assert "__pcc_gpu_resident(1, __pcc_source, __pcc_entry," in saxpy
     host = "def main():\n    print(gpu.f32)\n"
     assert rewrite_gpu_host_launch_calls(host, kernels) == host
+
+
+@pytest.mark.parametrize("host_template", [HOST, TENSOR_HOST], ids=["launch", "resident"])
+def test_prelude_follows_the_docstring_and_future_imports(tmp_path, host_template):
+    # A from __future__ import after other code is a SyntaxError, and a
+    # docstring after other code is not the module's __doc__.
+    header = '"""The module\'s docs."""\n\nfrom __future__ import annotations\n'
+    source = header + host_template.format(kernel=ADD_KERNEL)
+    host, _ = prepare_gpu_kernels_for_source(
+        source, "host.py", backend="metal", artifact_dir=tmp_path / "gpu",
+    )
+    assert host.startswith(header)
+    compile(host, "host.py", "exec", dont_inherit=True)
+    assert ast.get_docstring(ast.parse(host)) == "The module's docs."
+    tail = host.split("# --- end of generated GPU host launch ---\n", 1)[1]
+    removed = len(ADD_KERNEL.splitlines()) + 1
+    assert len(tail.splitlines()) == len(source.splitlines()) - removed - len(header.splitlines())

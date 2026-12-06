@@ -21,8 +21,10 @@ from pcc.kernel_ir.gpu_host_launch import (
     GpuHostLaunchError,
     GpuKernelLaunch,
     GpuLaunchBinding,
+    SharedHost,
     launcher_name,
     render_launch_prelude,
+    render_module_launchers,
 )
 from pcc.kernel_ir.ir import (
     BufferParam,
@@ -126,17 +128,37 @@ def lower_function_to_launch(fn: ast.FunctionDef) -> GpuKernelLaunch:
     )
 
 
+def plan_gpu_kernels_for_source(source: str, src_path: str) -> tuple[int, bool]:
+    """The number of ``@gpu.kernel`` functions of a module, and whether its
+    host code makes resident tensors or mappings."""
+    module = ast.parse(source, filename=src_path)
+    kernels = sum(
+        1 for node in module.body
+        if isinstance(node, ast.FunctionDef) and _is_gpu_kernel(node)
+    )
+    resident = any(
+        isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name) and node.value.id == "gpu"
+        and node.attr in TENSOR_CALLS
+        for node in ast.walk(module)
+    )
+    return kernels, resident
+
+
 def prepare_gpu_kernels_for_source(
     source: str,
     src_path: str,
     *,
     backend: str,
     artifact_dir: str | Path,
+    host: SharedHost | None = None,
 ) -> tuple[str, list[GpuKernelArtifact]]:
     """Lower every kernel and return the host source that launches them.
 
     Each kernel's Metal source is also written to ``artifact_dir`` for
     inspection; the program itself carries the source and needs no sidecar.
+    With ``host``, the launchers import the program's GPU host module (see
+    ``gpu_host_launch.SharedHost``) instead of carrying the helpers.
     """
     if backend != "metal":
         return source, []
@@ -172,14 +194,14 @@ def prepare_gpu_kernels_for_source(
                 launch=launch,
             )
         )
-    host = strip_gpu_kernel_host_source(source, module)
+    host_source = strip_gpu_kernel_host_source(source, module)
     try:
-        host = rewrite_gpu_host_launch_calls(
-            host, [artifact.launch for artifact in artifacts]
+        host_source = rewrite_gpu_host_launch_calls(
+            host_source, [artifact.launch for artifact in artifacts], host,
         )
     except GpuHostLaunchError as exc:
         raise GpuKernelError(str(exc)) from exc
-    return host, artifacts
+    return host_source, artifacts
 
 
 def source_contains_gpu_kernel(source: str, src_path: str = "<string>") -> bool:
@@ -407,13 +429,14 @@ def _host_name_edit(
 
 
 def rewrite_gpu_host_launch_calls(
-    source: str, kernels: Sequence[GpuKernelLaunch] = ()
+    source: str, kernels: Sequence[GpuKernelLaunch] = (), host: SharedHost | None = None,
 ) -> str:
     """Turn ``gpu.launch`` calls into generated launcher calls.
 
     Source that launches nothing and creates no tensor is returned unchanged.
-    Otherwise the launch helper and one launcher per kernel are prepended, so
-    the result is still a single module. ``gpu.tensor`` and ``gpu.zeros``
+    Otherwise the launch helper and one launcher per kernel are inserted
+    after the module's docstring and ``from __future__`` imports, so the
+    result is still a single module. ``gpu.tensor`` and ``gpu.zeros``
     become the resident runtime's helpers, which the prelude then includes,
     and ``gpu.f32``, ``gpu.i32`` and ``gpu.u32`` in host code become their
     names.
@@ -433,6 +456,10 @@ def rewrite_gpu_host_launch_calls(
     resident = any(node.attr in TENSOR_CALLS for node in names)
     if not calls and not uses_demo and not resident:
         return source
+    if host is not None:
+        # In a multi-module program the resident runtime is the program's,
+        # in its host module.
+        resident = host.resident
     by_name = {kernel.name: kernel for kernel in kernels}
     encoded = source.encode("utf-8")
     line_starts = [0]
@@ -454,7 +481,39 @@ def rewrite_gpu_host_launch_calls(
     rewritten = encoded.decode("utf-8")
     if uses_demo:
         rewritten = rewritten.replace(_DEMO_MARKER, "__pcc_gpu_run_add_f32_demo()")
-    return render_launch_prelude(kernels, add_demo=uses_demo, resident=resident) + rewritten
+    if host is not None:
+        prelude = render_module_launchers(kernels, host, rewritten, add_demo=uses_demo)
+    else:
+        prelude = render_launch_prelude(kernels, add_demo=uses_demo, resident=resident)
+    return _after_module_header(tree, rewritten, prelude)
+
+
+def _after_module_header(tree: ast.Module, source: str, prelude: str) -> str:
+    """``source`` with ``prelude`` after its docstring and its
+    ``from __future__`` imports.
+
+    Those must come first: a later ``from __future__`` import is a
+    SyntaxError, and a later docstring is not the module's ``__doc__``.
+    ``tree`` is ``source`` parsed; the launch edits leave its header lines
+    as they were.
+    """
+    end = 0
+    for index, node in enumerate(tree.body):
+        if (index == 0 and isinstance(node, ast.Expr)
+                and isinstance(node.value, ast.Constant)
+                and isinstance(node.value.value, str)):
+            end = node.end_lineno or node.lineno
+        elif isinstance(node, ast.ImportFrom) and node.module == "__future__":
+            end = node.end_lineno or node.lineno
+        else:
+            break
+    if end == 0:
+        return prelude + source
+    lines = source.splitlines(keepends=True)
+    head = "".join(lines[:end])
+    if not head.endswith("\n"):
+        head = head + "\n"
+    return head + prelude + "".join(lines[end:])
 
 
 def lower_function_to_metal(fn: ast.FunctionDef) -> str:

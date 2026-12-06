@@ -262,6 +262,10 @@ def _load_pcc_gpu_runtime_host_module():
     return importlib.import_module("pcc.gpu_runtime.metal_host")
 
 
+def _load_pcc_gpu_host_launch_module():
+    return importlib.import_module("pcc.kernel_ir.gpu_host_launch")
+
+
 def _resolve_pcc_dir_from_environment() -> str:
     return _resolve_pcc_dir_from_environment_impl(__file__)
 
@@ -2507,7 +2511,7 @@ def _lower_gpu_kernels_for_multi_module(
     target_triple: Optional[str],
     object_inputs: tuple[str, ...],
     profile: Optional[dict] = None,
-) -> tuple[list[str], tuple[str, ...]]:
+) -> tuple[list[str], list[str], tuple[str, ...]]:
     """Lower the ``@gpu.kernel`` code of each module that defines one.
 
     Every module of a multi-module compile is read from its own file, so each
@@ -2515,10 +2519,13 @@ def _lower_gpu_kernels_for_multi_module(
     its module's path; module names are unchanged. The entry's rewritten
     source and Metal sources go to the artifact directory itself, another
     module's to a subdirectory named after the module. A kernel is launched
-    from its own module, whose rewritten source carries its launcher and its
-    own device state; another module that names it is refused. When a
-    rewritten source launches a kernel, the owned device runtime object joins
-    the link as an object input.
+    from its own module, whose rewritten source carries its launcher; another
+    module that names it is refused. The launchers of every module import
+    the program's GPU host module, added to the compile, which holds the one
+    device context, the tensor and mapping types and a pipeline slot for
+    each kernel of the program, so a tensor or mapping works with every
+    module's launches. When the program launches a kernel or makes a tensor,
+    the owned device runtime object joins the link as an object input.
     """
     entry = os.path.abspath(src_path)
     positions = [
@@ -2536,10 +2543,40 @@ def _lower_gpu_kernels_for_multi_module(
         _load_pcc_kernel_ir_entry_module(),
         "prepare_gpu_kernels_for_source",
     )
+    plan_gpu_kernels_for_source = getattr(
+        _load_pcc_kernel_ir_entry_module(),
+        "plan_gpu_kernels_for_source",
+    )
+    host_launch = _load_pcc_gpu_host_launch_module()
+    host_module = getattr(host_launch, "HOST_MODULE")
+    shared_host = getattr(host_launch, "SharedHost")
+    if host_module in auto_mods:
+        raise PyPipelineError(
+            "--gpu-backend=metal adds the module " + host_module
+            + " to the program; the program already has a module of that name"
+        )
+    # Each module's kernels take consecutive pipeline slots; the program has
+    # resident tensors when any module makes one.
+    first_slots: list[int] = []
+    slot_count = 0
+    resident = False
+    for index, text in kernel_modules:
+        try:
+            planned = plan_gpu_kernels_for_source(text, auto_srcs[index])
+        except Exception as exc:
+            raise PyPipelineError(
+                "Metal GPU kernel lowering failed: " + str(exc)
+            ) from exc
+        first_slots.append(slot_count)
+        slot_count += planned[0]
+        if planned[1]:
+            resident = True
     srcs = list(auto_srcs)
+    mods = list(auto_mods)
     kernels_by_module: dict[str, list[str]] = {}
     kernel_count = 0
-    launches_device = False
+    uses_host = False
+    position = 0
     for index, text in kernel_modules:
         path = auto_srcs[index]
         module = auto_mods[index]
@@ -2547,12 +2584,15 @@ def _lower_gpu_kernels_for_multi_module(
             module_dir = artifact_dir
         else:
             module_dir = os.path.join(artifact_dir, module)
+        host = shared_host(host_module, first_slots[position], resident)
+        position += 1
         try:
             source, gpu_artifacts = prepare_gpu_kernels_for_source(
                 text,
                 path,
                 backend=gpu_backend_kind,
                 artifact_dir=module_dir,
+                host=host,
             )
         except Exception as exc:
             raise PyPipelineError(
@@ -2568,15 +2608,26 @@ def _lower_gpu_kernels_for_multi_module(
             names.append(artifact.name)
         kernels_by_module[module] = names
         kernel_count += len(gpu_artifacts)
-        if "pcc_metal_device_launch_packet" in source:
-            launches_device = True
+        if ("from " + host_module + " import") in source:
+            uses_host = True
     _reject_gpu_kernels_used_outside_their_modules(
         auto_srcs, auto_mods, kernels_by_module
     )
+    launches_device = False
+    if uses_host:
+        render_host_module = getattr(host_launch, "render_host_module")
+        host_source = render_host_module(slot_count, resident=resident)
+        os.makedirs(artifact_dir, exist_ok=True)
+        host_path = os.path.join(artifact_dir, host_module + ".py")
+        with open(host_path, "w", encoding="utf-8") as f:
+            f.write(host_source)
+        srcs.append(host_path)
+        mods.append(host_module)
+        launches_device = "pcc_metal_device_launch_packet" in host_source
     _profile_counter(profile, "gpu_kernels", kernel_count)
     _profile_end(profile, "gpu_kernel_lowering", t)
     if emit_llvm_only or not launches_device:
-        return srcs, object_inputs
+        return srcs, mods, object_inputs
     t = _profile_begin(profile)
     build_device_runtime_object = getattr(
         _load_pcc_gpu_runtime_host_module(),
@@ -2592,7 +2643,7 @@ def _lower_gpu_kernels_for_multi_module(
             "Metal device runtime build failed: " + str(exc)
         ) from exc
     _profile_end(profile, "gpu_metal_device_runtime", t)
-    return srcs, tuple(object_inputs) + (str(metal_device_obj),)
+    return srcs, mods, tuple(object_inputs) + (str(metal_device_obj),)
 
 
 def compile_python(
@@ -2758,7 +2809,7 @@ def _compile_python_routed(
                 "--gpu-backend=metal does not lower @gpu.kernel in a "
                 "multi-module python_library compile"
             )
-        auto_srcs, object_inputs = _lower_gpu_kernels_for_multi_module(
+        auto_srcs, auto_mods, object_inputs = _lower_gpu_kernels_for_multi_module(
             gpu_kernel_modules,
             src_path,
             auto_srcs,

@@ -189,10 +189,14 @@ kernel is launched from its own module. A module that names another module's
 kernel (an import of it, an attribute of the module, or a star import from
 it) is refused at compile time with the names it uses. So is a module that
 imports `pcc.gpu` and defines no kernel: nothing rewrites it, and it would
-fail with `ModuleNotFoundError` when it runs. Each rewritten module
-has its own tensor and mapping types, so a tensor or mapping works only with
-launches in the module that made it; another module's launch refuses it with
-`TypeError`. A shared host module for all of them is not built yet.
+fail with `ModuleNotFoundError` when it runs. The compile adds one more
+module, `_pcc_gpu_host`, written to `<output>.gpu/`. It holds the program's
+device context, its tensor and mapping types, the launch helper and one
+pipeline slot for each kernel of the program. Every rewritten module
+imports from it the names it uses, so a tensor or mapping that one module
+makes works with every module's launches. A program that already has a
+module of that name is refused. A rewritten module's launchers and imports
+follow its docstring and `from __future__` imports, which stay first.
 The launch helper runs its device call in the runtime's blocked state.
 A launch may also bind device-resident tensors in place (E2a) and tensors
 over a mapped file (E2b); see L2.
@@ -691,7 +695,8 @@ fail it. Work is tracked in
      reported one short, or the last returned token run.
 
    Not covered: pcc1 (M2) and speed (E5).
-   A tensor or mapping works only in the module that made it (M1a above).
+   A tensor or mapping worked only in the module that made it; since E5,
+   one GPU host module serves the whole program (M1a above).
 5. **E5: parallel kernels.** Add two- and three-dimensional thread ids,
    threadgroup memory, barriers and SIMD-group shuffles, with fixed reduction
    orders that the oracle follows. Gate: E4's equality still holds. Tokens per
