@@ -163,13 +163,64 @@ def test_native_budgeted_three_module_plan_compiles_and_executes(
     assert compiled.returncode == 0, compiled.stdout + compiled.stderr
     lines = codegen.read_text().splitlines()
     assert lines[0] == "pcc.frontend-codegen-plan.v2"
-    assert int(lines[7]) == int(lines[10]) == 3
+    # The GC observation imports pcc.extern, which now owns its real
+    # transitive package/stdlib closure. Keep exact source and object coverage,
+    # rather than treating the three user modules as the entire native plan.
+    expected = (
+        "main", "left", "right", "pcc", "pcc.extern", "pcc.diagnostics",
+        "pcc.diagnostics.wiring", "pcc.diagnostics.compile_observability",
+        "pcc.diagnostics.profile_events", "types", "typing", "json",
+        "functools", "hashlib", "os", "time", "subprocess", "contextlib",
+        "warnings", "pcc.stdlib._structseq", "pcc.virtual_thread", "pcc.unsafe",
+        "pcc.stdlib",
+    )
+    count = len(expected)
+    assert int(lines[7]) == int(lines[10]) == count
+    assert len(lines[12:]) == count
     assert 1 <= int(lines[9]) <= 2
+    assigned = []
+    closure = None
+    for path in lines[12:]:
+        rows = Path(path).read_text().splitlines()
+        assert rows[0] == "pcc.frontends.python.codegen_worker.v4"
+        assert rows[-2] == "1"
+        assigned.append(int(rows[-1]))
+        current = [tuple(row.split("\t")) for row in rows
+                   if len(row.split("\t")) == 3 and row.split("\t")[0].isdigit()]
+        if closure is None:
+            closure = current
+        assert current == closure
+    assert sorted(assigned) == list(range(count))
+    assert [int(row[0]) for row in closure] == list(range(count))
+    assert [row[1] for row in closure] == list(expected)
+    assert [Path(row[2]).resolve() for row in closure[:3]] == [
+        source.resolve(), (tmp_path / "left.py").resolve(),
+        (tmp_path / "right.py").resolve(),
+    ]
     inputs = Path(str(codegen) + ".internal-inputs").read_text().splitlines()
-    assert inputs[:2] == ["pcc.macho-internal-inputs.v1", "3"]
-    assert len(inputs[2:]) == 3 and all(item.startswith("PCO\t") for item in inputs[2:])
-    libraries = linked_libraries(output.read_bytes())
-    assert libraries
+    assert inputs[:2] == ["pcc.macho-internal-inputs.v1", str(count)]
+    assert inputs[2:] == [
+        "PCO\t" + str(Path(lines[6]) / f"module_{index}.direct.pco")
+        for index in range(count)
+    ]
+    image = output.read_bytes()
+    libraries = linked_libraries(image)
+    if image.startswith(b"\x7fELF"):
+        # Owned static ELF deliberately has no section headers or DT_NEEDED.
+        # Independently verify the executable program headers so an unreadable
+        # dependency table cannot masquerade as a valid static executable.
+        import struct
+        assert image[4:6] == b"\x02\x01"  # ELF64, little endian
+        assert struct.unpack_from("<H", image, 16)[0] == 2  # ET_EXEC
+        phoff = struct.unpack_from("<Q", image, 32)[0]
+        phentsize, phnum = struct.unpack_from("<HH", image, 54)
+        assert phentsize >= 56 and phnum > 0 and phoff + phentsize * phnum <= len(image)
+        kinds = [struct.unpack_from("<I", image, phoff + i * phentsize)[0] for i in range(phnum)]
+        assert 1 in kinds and 2 not in kinds and 3 not in kinds  # LOAD, no DYNAMIC/INTERP
+        assert libraries == []
+    else:
+        assert image.startswith((b"\xcf\xfa\xed\xfe", b"MZ"))
+        assert libraries
     assert not any("libpython" in name.lower() or "llvm" in name.lower() for name in libraries)
     assert reference.stdout == "42\n"
     for collector in (0,):
