@@ -1250,9 +1250,34 @@ def run_self_backend_indexed_emit_worker(
                 except Exception:
                     pass
         else:
-            _emit_indexed_module_file(
-                sidecar_path, output_path, artifact_kind, optimize=True,
-            )
+            # The native deferred Stage2 plan uses this route, not the host
+            # handoff request. Preserve its production default and expose the
+            # same emitter/assembler phase clocks only for an explicit run.
+            if (artifact_kind == "PCO"
+                    and os.environ.get("PCC_STAGE2_BACKEND_PHASE_TIMING", "") == "1"
+                    and _pipeline_frontend_workers.worker_timing_enabled(
+                        os.environ.get("PCC_PY_FRONTEND_WORKER_TIMING", ""),
+                    )):
+                try:
+                    from pcc.backend.indexed_phase_timing import ModulePhaseTiming, mark_worker_owned_finalize_timing
+
+                    # A deferred PIDX has no module name in its decoded IR.
+                    # The basename is the exact plan artifact/index identity;
+                    # consumers join it to the retained singleton manifest.
+                    phase_timing = ModulePhaseTiming(os.path.basename(sidecar_path))
+                    phase_timing.route = "indexed-deferred-sidecar"
+                    mark_worker_owned_finalize_timing(phase_timing)
+                except Exception:
+                    phase_timing = None
+            if phase_timing is None:
+                _emit_indexed_module_file(
+                    sidecar_path, output_path, artifact_kind, optimize=True,
+                )
+            else:
+                _emit_indexed_module_file(
+                    sidecar_path, output_path, artifact_kind, optimize=True,
+                    phase_timing=phase_timing,
+                )
         complete = True
         return 0
     except Exception as exc:

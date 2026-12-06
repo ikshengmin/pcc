@@ -71,7 +71,23 @@ def emit_indexed_module_file(
         from .indexed_input_receipts import sidecar_context
 
         input_receipt_context, input_receipt_passes = sidecar_context(sidecar_path)
+    observe_decode = (phase_timing is not None
+                      and getattr(phase_timing, "route", "") == "indexed-deferred-sidecar")
+    decode_started = phase_timing.start() if observe_decode else 0
     module = decode_indexed_module_file(sidecar_path)
+    if observe_decode:
+        try:
+            phase_timing.target = module.triple
+            decode_ended = phase_timing.start()
+            clock_ok = decode_started > 0 and decode_ended >= decode_started and not phase_timing.failed
+            sys.stderr.write(
+                "pcc indexed deferred decode artifact=" + phase_timing.module_name
+                + " target=" + module.triple + " clock_ok=" + str(int(clock_ok))
+                + " duration_ns=" + str(decode_ended - decode_started if clock_ok else 0)
+                + "\n"
+            )
+        except Exception:
+            pass
     if handoff_request:
         from pcc.frontends.python.pipeline_indexed_handoff import validate_handoff_module
 

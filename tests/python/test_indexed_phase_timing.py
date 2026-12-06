@@ -1618,3 +1618,43 @@ def test_x86_backend_progress_clock_failure_is_best_effort(monkeypatch, failure)
     assert len(calls) == before and timer.failed
     assert all('duration_ns' not in row for row in _events(sink))
     assert len(sink.lines) == 4 and timer.totals_ns == [0] * 16
+
+
+@pytest.mark.parametrize("triple", TARGETS)
+def test_deferred_pco_phase_receipt_keeps_the_real_artifact(tmp_path, monkeypatch, capsys, triple):
+    from pcc.backend.self_backend_indexed_codec import encode_indexed_module_file
+    from pcc.backend.self_backend_kernel import get_indexed_function_kernel
+    from pcc.backend.self_backend_parse import parse_self_backend_module
+    from pcc.frontends.python import pipeline
+
+    module = parse_self_backend_module(
+        'target triple = "' + triple + '"\n'
+        'define i64 @answer() {\nentry:\n  ret i64 42\n}\n'
+    )
+    for function in module.functions:
+        get_indexed_function_kernel(function)
+    sidecar = tmp_path / "module_17.direct.pidx"
+    encode_indexed_module_file(str(sidecar), module)
+    monkeypatch.delenv("PCC_INDEXED_HANDOFF_REQUEST", raising=False)
+    monkeypatch.setenv("PCC_PY_FRONTEND_WORKER_TIMING", "1")
+    monkeypatch.delenv("PCC_STAGE2_BACKEND_PHASE_TIMING", raising=False)
+    control = tmp_path / "control.pco"
+    assert pipeline.run_self_backend_indexed_emit_worker(str(sidecar), str(control), "PCO") == 0
+    assert "indexed-deferred-sidecar" not in capsys.readouterr().err
+    monkeypatch.setenv("PCC_STAGE2_BACKEND_PHASE_TIMING", "1")
+    observed = tmp_path / "observed.pco"
+    assert pipeline.run_self_backend_indexed_emit_worker(str(sidecar), str(observed), "PCO") == 0
+    assert observed.read_bytes() == control.read_bytes()
+    lines = capsys.readouterr().err.splitlines()
+    decode, summary = (
+        next(line for line in lines if line.startswith(prefix))
+        for prefix in ("pcc indexed deferred decode", "pcc indexed phase totals")
+    )
+    assert "artifact=module_17.direct.pidx" in decode
+    assert "target=" + triple in decode and "clock_ok=1" in decode
+    assert "module=module_17.direct.pidx" in summary
+    assert "target=" + triple in summary and "route=indexed-deferred-sidecar" in summary
+    assert "codegen_complete=1" in summary and "clock_ok=1" in summary
+    parts = dict(part.split("=", 1) for part in summary.split() if "=" in part)
+    assert int(parts["backend_call_inclusive_ns"]) > 0
+    assert int(parts["object_write_ns"]) > 0
