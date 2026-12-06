@@ -23,6 +23,13 @@ local machine, with pcc and pcc-gui as the owners underneath. "Supports Strata"
 is not one thing; it is five separable seams, listed in section 4, and only the
 first is needed for a first working mode.
 
+M3 reaches the goal with an external engine. With a pcc engine underneath, the
+model's context window must hold the Harness's own prompt, its system prompt
+and tool definitions (Strata's profile records about 29K tokens for the
+upstream Harness). That is M6's exit evidence. M5's small models check the
+same route and the refusal of a turn that does not fit, not an agent turn (see
+L4 and step H of the M5 plan).
+
 ## 1. Layers
 
 ```text
@@ -409,6 +416,13 @@ order.
 The engine reports real limits. A route may not declare a context window or
 output budget larger than the engine reports.
 
+The engine also decides whether a prompt fits. `engine_prefill` refuses a
+prompt whose tokens, with the requested output budget, exceed its context
+window. It returns a typed status before it generates, and it never truncates
+the prompt. An engine process reports `engine_limits` in its model list and
+returns the refusal as an error with the code `context_length_exceeded`, as
+OpenAI's API does.
+
 ### L4 inference interface
 
 Harness already has the seam: a provider registered by name whose
@@ -418,8 +432,14 @@ cancellation. A local route is one more provider, with these rules:
 - The route is explicit. A local route never resolves to a cloud model, and a
   missing or stopped engine is a typed `model-unavailable` error.
 - Context window and output budget come from the engine. The agent's system
-  prompt and tool definitions are counted against the window before a turn is
-  sent.
+  prompt and tool definitions, the fixed prompt, count against the window. A
+  turn whose fixed prompt, conversation and the route's minimum output budget
+  do not fit is a typed `context-exceeded` error.
+- The count is the engine's, in its own tokens. The provider maps the
+  engine's refusal (L3) to `context-exceeded`. It may count earlier with a
+  tokenizer the engine reports, but it never estimates in the engine's place.
+  Neither the provider nor the agent truncates the prompt, drops tools or
+  retries on another route.
 - The reasoning switch travels in the form the engine reads.
 - Cancellation stops generation; it does not kill a shared engine.
 
@@ -513,10 +533,10 @@ higher.
 | M1 | Launch packet and runner; Kernel IR kernels through the owned device | `tests/gpu_hardware/test_metal_device_packet.py` under `PCC_GPU_HARDWARE_STRICT=1`: the copy kernel, the imported scalar GEMM and two simdgroup GEMM shapes run from their validated launch plans with `device_owner=pcc-metal-device` and equal the CPU reference. Host-pcc0. Done 2026-11-12 for those kernels; the other Kernel IR shapes are not yet run on this path. |
 | M1a | Public `@gpu.kernel` / `gpu.launch` through the owned device | `tests/gpu_hardware/test_gpu_kernel_launch.py`: five executed gates, CPU/binary32 references and observed GC0–4 identities; embedded-source binaries run without inspection sidecars. Host-pcc0/self, local Darwin arm64, 2026-11-12. No external host compiler with a verified prebuilt runtime. Not pcc1 or asynchronous lifetime evidence. 2026-12-04 (host-pcc0, local Apple silicon): the loop gate executes in the same file and equals the kernel run as Python; mutants that re-evaluate the stop bound, ignore a negative step's direction or drop `continue` each fail. 2026-12-05 (host-pcc0, local Apple silicon): the arithmetic and raising gates equal the kernels executed as Python with binary32 rounding. Each of 22 mutants fails one of them: fast math, contraction, no count guard, floor or modulo without its adjustment, each of the six exact comparisons made naive, a dropped mirror, a 32-bit widening, floor in place of truncation, the highest site or thread kept, a dropped division, NaN or u32 range check, a zeroed status word, and a status read that is missing or comes after the copy-back. The operator and overflow gates (E1b) equal the kernels executed as Python with typed, checked integers. Each of 15 mutants fails one of them: Metal's min in place of Python's, max keeping the wrong operand, swapped min/max operands, each i32, u32 and u32 multiply range check dropped, wrapping `//`, negation or abs(), an eager `and`, a dropped `not`, negation as subtraction from zero, abs() as a select, swapped overflow messages, and an unchecked `+`. The buffer gates (E1c) equal the kernels executed with `array.array` buffers; each of 12 mutants fails one of them. The math gates (E1d) equal the kernels executed as Python with `pcc/kernel_ir/binary32.py`, bit for bit, over 81,925 square roots and 311,301 exponentials; the raising gate names CPython's exceptions and the first failing thread's operand, and leaves the buffers unchanged; a device sweep finds the root of `pcc_rt::sqrt_f32` correctly rounded for every positive binary32. Each of 20 mutants fails one of them: a subnormal root without its scaling, Metal's `sqrt` uncorrected, the correction removed, reversed, cut to one step or without its quarter step below a power of two, NaN for a negative operand, the operand dropped or taken from the last site, the exponential without its rounding-error term, with a subnormal result by multiplication, without the overflow check, with infinity above the cutoff, without the low clamp or with k truncated, and on the host no relaunch, a relaunch with the same count, the operand read from the key word, a subnormal operand read as zero, and a range error raised as `ValueError`. Three changes are equivalent on Apple7: `precise::sqrt` uncorrected (it is wrong only on subnormal operands, which are scaled first), Metal's `sqrt` corrected, and the exponential's operand left to Metal's implicit conversion. The subnormal gates (2026-12-05, host-pcc0, Apple7) equal IEEE binary32 with gradual underflow: a device sweep of 131,072 operand pairs checks the helpers' `+`, `-`, `*`, `/`, six comparisons, six comparisons with an integer, `min()` and `max()` bit for bit against Python's results, floats rounded to binary32, and finds the device's own `+`, `*`, `/` and `<` wrong on 54,236, 9,492, 49,186 and 10,676 of the pairs (the sweep passes on Apple8 too, with the same counts); a 600-thread kernel launched with subnormal operands, subnormal literals and quotients just above a rounding midpoint equals the kernel executed as Python. Each of 21 mutants fails one of them: the `+` fast path from 2**-126, the device's sum or difference, an exact zero sum that is always positive, a misaligned operand, `*` or `/` without its result check, infinity times a subnormal as NaN, rounding that never rounds up, ties away from zero, the wrong subnormal unit, the division's remainder dropped, a zero divisor tested by value, `<` or `==` by the device, an order that ignores the sign, an integer comparison or `min()` by the device, a subnormal literal written in decimal, and arithmetic or comparisons lowered without a dtype. The resident-tensor gates (E2a, 2026-12-05, host-pcc0, Apple7) run a chain of four launches over device tensors, one reading and writing a tensor through two parameters, and equal the kernels executed as binary32 Python over persistent `array.array` buffers with no byte copied between host and device; a launch mixing a tensor with bytes and a bytearray copies only those; a raising kernel, and a square-root fault repeated up to the lowest failing thread, leave the tensors as they were; an element type mismatch is a `TypeError`. Two releases during a 1.4 s launch on another thread release nothing until the launch returns, then exactly one buffer without failure; a launch or `read()` after release raises `ValueError`; a tensor dropped by its function is released. Each of 17 mutants fails one of them: a launch that takes no reference, a release that is not idempotent, a drop without its poll or its fence, no element type check, no released check at binding, one pipeline slot for every kernel, no backup, a repetition or a fault without the restore, a repetition with the same count, a readback after each launch, an aliased tensor rejected, a status word counted as a copy, a skipped write-back, bytes not copied in, and a device copy of half the bytes. A release function that frees nothing passes them: they see the registry run it, not the device memory returned. `copy_sync` is checked directly in `tests/gpu_hardware/test_metal_device_runtime.py`. The mapped-file gates (E2b, 2026-12-05, host-pcc0, Apple7) map a file read-only with 32 KiB chunks sharing 16 KiB and run a chain of four launches over tensors in it (one at a byte offset that is not a multiple of 16, one that lies only in the second chunk, and an i32 gather index) with no byte copied between host and device; the results equal the kernels executed as binary32 Python over the file's values, a write to the file reaches the next read and launch, and the default chunking maps the file whole. A written mapped tensor, a wrong element type, an unaligned offset, a range past the file or in no chunk, a chunk size that is not whole pages and an empty file are refused; a missing file raises `open()`'s exception. Releasing the mapping, twice, while a tensor over it lives releases nothing and the file stays mapped; the last release unmaps it, and a release during a 1.4 s launch on another thread waits for that launch. A mapping-record gate in `test_metal_device_runtime.py` and a rewrite test in `tests/kernel/test_gpu_host_launch.py` complete the four E2b gates. Each of 20 mutants fails one of them: a binding or read without the tensor's offset, a written view accepted or made writable, a view's offset not located or always in chunk 0, a view that takes no reference, a released mapping that still makes views, a mapping release that is not idempotent or not run when the mapping is dropped, no overlap on the host or in the record, the past-end, alignment, empty-file and chunk-size checks dropped, a release that keeps the pages, a registry release that does nothing, a refused create that leaves the record word, and a private mapping, which does not see the write. A release that keeps the chunk buffers passes them, since they do not observe device memory being returned. |
 | M2 | pcc1-native and five-GC handle lifetime on the owned device | The workload from a pcc1-built program plus resource-handle lifetime checks under observed GC0–4; merely selecting a collector or running synchronous copies is insufficient. |
-| M3 | Harness local route to an external engine (S1) | One prompt and one tool call through the pcc1-built Harness against a running local server; stopped engine gives `model-unavailable`; no cloud request is made. |
+| M3 | Harness local route to an external engine (S1) | One prompt and one tool call through the pcc1-built Harness against a running local server; stopped engine gives `model-unavailable`; no cloud request is made. An engine started with a window smaller than the Harness's fixed prompt gives `context-exceeded`, with nothing truncated and no cloud request. The fixed prompt of the pcc1-built Harness is measured in the engine's tokens and recorded. |
 | M4 | Asynchronous fence, no-copy weights, foreign kernel assets (S4) | A fence-ordered release test; one foreign kernel equal to its CPU oracle. Prototype 2026-11-18 (`515280210`, host-pcc0): shared-event fences execute in `tests/gpu_hardware/test_metal_device_runtime.py`, including GPU-side ordering across two queues and an in-band host timeout. 2026-12-04 (host-pcc0, local Apple silicon): a fence-ordered release test executes there — with the GPU held by a host-signaled event, a retire record releases nothing and its bounded drain times out; after the signal it releases a no-copy buffer and unmaps its pages, and the readback equals the CPU oracle; a mutant that ignores the fence fails. The cross-queue ordering gate also runs on two queues of one context; a mutant that commits to the default queue times out. A threaded pcc program with the runtime's blocking hooks completes `gc.collect()` while another thread waits on an unsignaled event (`tests/gpu_hardware/test_gpu_kernel_launch.py`); without the hooks the collection waits until the device wait times out, and a mutant missing the enter hook fails. File-backed weights execute in the same file: a file region is mapped read-only and covered by two overlapping no-copy chunks, a tensor that straddles the chunk stride and one in the second chunk bind at their offsets in their chunks, values written to the file after the mapping reach the device, and the chunks and the mapping are released only after the fence; the readback equals the CPU oracle, and mutants that copy at map time, copy the chunks or ignore the overlap fail. A foreign kernel executes in the same file: Strata's RMSNorm, vendored unchanged and hash-checked, is compiled with safe math, refused unspecialized in band and specialized with and without its weight constant; its inputs come from a file through a no-copy buffer. The eight simdgroup partials of `hy4_flash_rms_part` equal the CPU oracle bit for bit, and every output of both specializations equals the oracle computed with one scale per row, which on this device is the correctly rounded reciprocal square root on every row (the gate allows a neighbouring binary32 value). A separate gate shows safe math reaching the compiler: its divisions are correctly rounded, while the default rounds 79 of 255 differently. Mutants that ignore the constants, drop the unspecialized refusal (the process aborts), ignore the math mode, or replace the oracle's butterfly with a sequential sum each fail. Both exit-evidence items have executed (host-pcc0, local Apple silicon, 2026-12-04); residency control and the tensor layout of a real weight format are M5 work ([#21](https://github.com/ikshengmin/pcc/issues/21)). |
-| M5 | One small model in an engine process (topology C) | Token-exact against a CPU oracle; Harness uses it through the M3 client unchanged. |
-| M6 | A Strata-class model family (S3, S5) | Separate plan. |
+| M5 | One small model in an engine process (topology C) | Token-exact against a CPU oracle. The Harness half (step H of the M5 plan) runs the M3 client and route unchanged against the engine process. The model's window cannot hold an agent turn, so agent turns on a pcc engine are M6's evidence. |
+| M6 | A Strata-class model family (S3, S5) | Separate plan, not yet written. Whatever model it chooses, its exit includes the M3 gate against the pcc engine process: one prompt and one tool call through the pcc1-built Harness, on a window that holds the Harness's measured fixed prompt plus the route's minimum output budget. |
 
 M3 does not depend on M1 or M2. It can start as soon as the Harness
 translation reaches a working HTTP client.
@@ -524,8 +544,8 @@ translation reaches a working HTTP client.
 ### M5 plan: the engine half
 
 M5's exit evidence has two halves: an engine whose tokens equal a CPU oracle,
-and Harness using that engine through the M3 client. The second half waits
-for M3 and a current pcc1. The engine half runs with host pcc0 on a local
+and the Harness reaching that engine through the M3 client (step H). The
+second half waits for M3 and a current pcc1. The engine half runs with host pcc0 on a local
 Apple-silicon Mac. Each step below is accepted only by an executed device gate
 whose result equals its CPU oracle bit for bit, together with mutants that
 fail it. Work is tracked in
@@ -615,9 +635,26 @@ fail it. Work is tracked in
    reader loads the weights from a mapped file. Gate: the tokens for a fixed
    prompt equal the oracle. How long the pure-Python oracle takes at this size
    is an open point.
+7. **H: the Harness half.** After E6 and M3, the E6 engine runs as an engine
+   process (topology C). It serves the M3 protocol on loopback and reports
+   `engine_limits` (L3). The pcc1-built Harness reaches it through the M3
+   client and route, unchanged. The gate needs all four:
+   - The route reports the engine's context window and output budget, and a
+     route profile that declares larger values is refused.
+   - An agent turn is refused with `context-exceeded`, and the engine's
+     counters show no prefill and no generated token. The 256-token window of
+     `stories15M` cannot hold the Harness's fixed prompt.
+   - A provider request with greedy sampling and a short user message, without
+     the agent prompt, streams text whose tokens equal the oracle's for the
+     same prompt. A model without a chat template, like `stories15M`, gets the
+     message text after BOS, and the oracle is given the same tokens.
+   - A stopped engine is `model-unavailable`, and no cloud request is made.
 
-Out of scope: the Harness half and loopback serving (M3), pcc1 evidence (M2),
-quantized weights and performance targets.
+   Agent turns on a pcc engine need a window that holds the fixed prompt.
+   That is M6's evidence.
+
+Out of scope for E1–E6: the Harness half (H) and loopback serving (M3), pcc1
+evidence (M2), quantized weights and performance targets.
 
 ## 6. Open points
 
@@ -645,3 +682,11 @@ quantized weights and performance targets.
   flushing oracle ([#22](https://github.com/ikshengmin/pcc/issues/22)). The
   M1a section describes the helpers. Their cost per operation has not been
   measured.
+- Maintainer direction of 2026-12-06, translated: fill the design gap between
+  M5's small models and the Harness's prompt on the basis of the existing
+  milestones. The result is the fit rule in L3 and L4, the `context-exceeded`
+  check in M3, step H of the M5 plan and the M6 exit item. M6 itself is not
+  designed. Two facts are not checked: whether Strata reports its window or
+  refuses an over-long prompt with a typed error, and how many tokens the
+  fixed prompt of the pcc Harness port takes. Strata's profile records about
+  29K tokens for the upstream Harness.
