@@ -1,4 +1,5 @@
-"""E3: llama2.c checkpoints and the binary32 oracle of ``pcc/local_model/llama2c.py``.
+"""E3: llama2.c checkpoints (``pcc/local_model/llama2c.py``) and their binary32
+oracle (``pcc/local_model/llama2c_oracle.py``).
 
 Contract: docs/design/pcc-local-model-architecture.md, section 5, M5 plan, E3.
 The layout is checked against ``memory_map_weights`` of llama2.c's ``run.c``,
@@ -21,7 +22,7 @@ import struct
 import pytest
 
 from pcc.kernel_ir import binary32
-from pcc.local_model import llama2c
+from pcc.local_model import llama2c, llama2c_oracle
 from pcc.local_model.llama2c import Config
 
 f32 = binary32.f32
@@ -137,11 +138,11 @@ def test_matmul_accumulates_each_row_in_order_without_fusing():
     # Row 0: 1 + 2**-24 rounds to 1 twice; one rounding at the end, or the
     # small terms first, would give 1 + 2**-23.
     # Row 1: 1 + (1 + 2**-12) = 2 + 2**-12 exactly.
-    assert llama2c.matmul(x, w, 0, 3, 2) == [1.0, 2.0 + 2.0**-12]
+    assert llama2c_oracle.matmul(x, w, 0, 3, 2) == [1.0, 2.0 + 2.0**-12]
     assert f32(1.0 + 2.0**-23) != 1.0
     # The product is rounded before the sum: (1 + 2**-12)**2 rounds to
     # 1 + 2**-11, so the row is 2**-11; a fused multiply-add keeps 2**-24.
-    assert llama2c.matmul(x2, w2, 0, 2, 1) == [2.0**-11]
+    assert llama2c_oracle.matmul(x2, w2, 0, 2, 1) == [2.0**-11]
     assert -1.0 + one_and_a_bit * one_and_a_bit == 2.0**-11 + 2.0**-24
 
 
@@ -156,13 +157,13 @@ def test_rmsnorm_adds_the_epsilon_and_scales_x_before_the_weight():
     ss = f32(ss + f32(1e-5))
     ss = f32(1.0 / binary32.sqrt_f32(ss))
     expected = [f32(w[2 + j] * f32(ss * x[j])) for j in range(48)]
-    assert llama2c.rmsnorm(x, w, 2) == expected
+    assert llama2c_oracle.rmsnorm(x, w, 2) == expected
     assert expected != [f32(f32(w[2 + j] * ss) * x[j]) for j in range(48)]
     # The epsilon decides the scale of a tiny vector.
     tiny = [1e-3, -2e-3]
     scale = f32(1.0 / binary32.sqrt_f32(f32(f32(f32(f32(1e-3 * 1e-3) + f32(4e-6)) / 2.0)
                                               + f32(1e-5))))
-    assert llama2c.rmsnorm(tiny, [1.0, 1.0], 0) == [f32(scale * 1e-3), f32(scale * -2e-3)]
+    assert llama2c_oracle.rmsnorm(tiny, [1.0, 1.0], 0) == [f32(scale * 1e-3), f32(scale * -2e-3)]
     assert scale < 300.0 < 1.0 / math.sqrt(2.5e-6)
 
 
@@ -177,19 +178,19 @@ def test_softmax_uses_the_kernel_exponential_and_sums_in_order():
     total = 0.0
     for value in exps:
         total = f32(total + value)
-    assert llama2c.softmax(scores) == [f32(value / total) for value in exps]
+    assert llama2c_oracle.softmax(scores) == [f32(value / total) for value in exps]
     shifted = [f32(value + 3.25) for value in scores[::-1]]
     largest = max(shifted)
     exps = [binary32.exp_f32(f32(value - largest)) for value in shifted]
     total = 0.0
     for value in exps:
         total = f32(total + value)
-    assert llama2c.softmax(shifted) == [f32(value / total) for value in exps]
+    assert llama2c_oracle.softmax(shifted) == [f32(value / total) for value in exps]
 
 
 def test_argmax_takes_the_first_largest():
-    assert llama2c.argmax([0.5, 2.0, -1.0, 2.0, 1.0]) == 1
-    assert llama2c.argmax([3.0]) == 0
+    assert llama2c_oracle.argmax([0.5, 2.0, -1.0, 2.0, 1.0]) == 1
+    assert llama2c_oracle.argmax([3.0]) == 0
 
 
 def test_swiglu_gate_is_written_as_llama2c_writes_it():
@@ -202,10 +203,10 @@ def test_swiglu_gate_is_written_as_llama2c_writes_it():
         gate = f32(1.0 / f32(1.0 + binary32.exp_f32(-v)))
         expected.append(f32(f32(v * gate) * g))
         other.append(f32(f32(v / f32(1.0 + binary32.exp_f32(-v))) * g))
-    assert llama2c.swiglu(hb, hb2) == expected
+    assert llama2c_oracle.swiglu(hb, hb2) == expected
     assert expected != other
     with pytest.raises(OverflowError):
-        llama2c.swiglu([-90.0], [1.0])
+        llama2c_oracle.swiglu([-90.0], [1.0])
 
 
 def test_rope_reads_the_table_column_of_each_pair_and_spares_k_past_kv_dim():
@@ -223,7 +224,7 @@ def test_rope_reads_the_table_column_of_each_pair_and_spares_k_past_kv_dim():
             v0, v1 = vec[i], vec[i + 1]
             vec[i] = f32(f32(v0 * c) - f32(v1 * s))
             vec[i + 1] = f32(f32(v0 * s) + f32(v1 * c))
-    llama2c.rope(q, k, cosines, sines, pos, config.head_size)
+    llama2c_oracle.rope(q, k, cosines, sines, pos, config.head_size)
     assert (q, k) == (want_q, want_k)
 
 
@@ -245,13 +246,13 @@ def test_attention_maps_query_heads_to_their_shared_key_head():
             for i in range(8):
                 score = f32(score + f32(q[h * 8 + i] * keys[t * 16 + kvh + i]))
             scores.append(f32(score / root))
-        att = llama2c.softmax(scores)
+        att = llama2c_oracle.softmax(scores)
         for i in range(8):
             acc = 0.0
             for t in range(pos + 1):
                 acc = f32(acc + f32(att[t] * values[t * 16 + kvh + i]))
             expected[h * 8 + i] = acc
-    assert llama2c.attention(q, keys, values, pos, config) == expected
+    assert llama2c_oracle.attention(q, keys, values, pos, config) == expected
 
 
 # --- the model against a binary64 implementation of run.c ----------------------
@@ -333,7 +334,7 @@ class _Binary64RunC:
 
 def _compare_with_binary64(config, seed, steps):
     data = llama2c.synthetic_checkpoint(config, seed)
-    oracle = llama2c.Oracle.from_bytes(data)
+    oracle = llama2c_oracle.Oracle.from_bytes(data)
     produced, rows = oracle.generate(PROMPT, steps)
     reference = _Binary64RunC(data)
     fed = PROMPT + produced
@@ -373,18 +374,18 @@ def test_shared_classifier_model_equals_run_c_in_binary64():
 
 def test_generation_feeds_the_prompt_then_takes_argmax_and_stops_at_bos():
     data = llama2c.synthetic_checkpoint(llama2c.synthetic_config(), llama2c.SYNTHETIC_SEED)
-    produced, rows = llama2c.Oracle.from_bytes(data).generate(PROMPT, 10)
+    produced, rows = llama2c_oracle.Oracle.from_bytes(data).generate(PROMPT, 10)
     assert len(rows) == 10
-    assert produced == [llama2c.argmax(row) for row in rows[len(PROMPT) - 1:]]
+    assert produced == [llama2c_oracle.argmax(row) for row in rows[len(PROMPT) - 1:]]
     # Logits do not depend on the oracle's history beyond the KV cache.
-    again = llama2c.Oracle.from_bytes(data)
+    again = llama2c_oracle.Oracle.from_bytes(data)
     for pos, token in enumerate((PROMPT + produced)[:10]):
         assert again.forward(token, pos) == rows[pos]
     # A next token equal to BOS ends the generation, as in run.c, even when
     # the prompt supplies it.
-    produced, rows = llama2c.Oracle.from_bytes(data).generate([5, llama2c.BOS, 9], 10)
+    produced, rows = llama2c_oracle.Oracle.from_bytes(data).generate([5, llama2c.BOS, 9], 10)
     assert (produced, len(rows)) == ([], 1)
-    oracle = llama2c.Oracle.from_bytes(data)
+    oracle = llama2c_oracle.Oracle.from_bytes(data)
     with pytest.raises(ValueError, match="the prompt is empty"):
         oracle.generate([], 4)
     with pytest.raises(ValueError, match="33 steps exceed the context of 32"):

@@ -49,6 +49,8 @@ _FRONTEND_IRRELEVANT_PREFIXES = (
     "pcc/dist",          # distributed oracles
     "pcc/gpu_gc",        # GPU GC oracles
     "pcc/kernel_ir",     # GPU kernel IR thread
+    "pcc/local_model",   # the local-model engine a program imports; bound by
+                         # the per-module key of each program that imports it
     "pcc/tools",
     # The C toolchain.  `pcc/frontends/c/codegen` is the C code generator and
     # `pcc/frontends/c/evaluator` the C driver/evaluator; `pcc/frontends/python` imports

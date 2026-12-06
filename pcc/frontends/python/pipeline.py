@@ -2423,35 +2423,83 @@ def _admit_python_object_inputs(object_inputs, out_path, target_triple, backend,
         raise PyPipelineError(str(exc)) from exc
 
 
-def _reject_gpu_kernels_outside_entry(
-    src_path: str, auto_srcs: list[str], auto_mods: list[str]
-) -> None:
-    """Refuse ``@gpu.kernel`` definitions in modules other than the entry.
+def _gpu_kernel_modules(
+    auto_srcs: list[str], auto_mods: list[str]
+) -> list[tuple[int, str]]:
+    """``(index, source)`` of each closure module that defines a ``@gpu.kernel``.
 
-    Only the entry module's kernels are lowered; anywhere else the decorator
-    would reach the host frontend unlowered.
+    ``pcc.gpu`` exists only in a module whose kernels are lowered, so a
+    module that imports it and defines no kernel is refused by name; it would
+    otherwise fail with ``ModuleNotFoundError`` when the program runs.
     """
-    entry = os.path.abspath(src_path)
-    source_contains_gpu_kernel = getattr(
-        _load_pcc_kernel_ir_entry_module(),
-        "source_contains_gpu_kernel",
-    )
-    for path, module in zip(auto_srcs, auto_mods):
-        if os.path.abspath(path) == entry:
-            continue
+    entry = _load_pcc_kernel_ir_entry_module()
+    source_contains_gpu_kernel = getattr(entry, "source_contains_gpu_kernel")
+    imports_pcc_gpu = getattr(entry, "imports_pcc_gpu")
+    out: list[tuple[int, str]] = []
+    for index in range(len(auto_srcs)):
+        path = auto_srcs[index]
         with open(path, "r", encoding="utf-8") as f:
             text = f.read()
         if "kernel" in text and source_contains_gpu_kernel(text, path):
+            out.append((index, text))
+            continue
+        if "gpu" not in text:
+            continue
+        module = auto_mods[index]
+        is_package = os.path.basename(path) == "__init__.py"
+        if imports_pcc_gpu(text, path, module, is_package):
             raise PyPipelineError(
-                "--gpu-backend=metal lowers @gpu.kernel only in the entry "
-                "module; " + module + " (" + path + ") defines one"
+                "--gpu-backend=metal provides pcc.gpu only to a module that "
+                "defines a @gpu.kernel; " + module + " (" + path + ") imports "
+                "it and defines none"
+            )
+    return out
+
+
+def _reject_gpu_kernels_used_outside_their_modules(
+    auto_srcs: list[str],
+    auto_mods: list[str],
+    kernels_by_module: dict[str, list[str]],
+) -> None:
+    """Refuse a module that names a kernel another module defines.
+
+    A kernel is lowered inside its module and leaves no host function there,
+    so a name for it anywhere else would fail only when the program runs.
+    """
+    kernel_uses_outside_their_modules = getattr(
+        _load_pcc_kernel_ir_entry_module(),
+        "kernel_uses_outside_their_modules",
+    )
+    suffixes: list[str] = []
+    for name in kernels_by_module:
+        suffixes.append(name.rpartition(".")[2])
+    for index in range(len(auto_srcs)):
+        path = auto_srcs[index]
+        with open(path, "r", encoding="utf-8") as f:
+            text = f.read()
+        mentioned = False
+        for suffix in suffixes:
+            if suffix in text:
+                mentioned = True
+        if not mentioned:
+            continue
+        module = auto_mods[index]
+        is_package = os.path.basename(path) == "__init__.py"
+        uses = kernel_uses_outside_their_modules(
+            text, path, module, is_package, kernels_by_module
+        )
+        if uses:
+            raise PyPipelineError(
+                "--gpu-backend=metal lowers a @gpu.kernel inside its own module; "
+                + module + " (" + path + ") uses " + ", ".join(uses)
             )
 
 
 def _lower_gpu_kernels_for_multi_module(
-    gpu_source: str,
+    kernel_modules: list[tuple[int, str]],
     src_path: str,
     auto_srcs: list[str],
+    auto_mods: list[str],
     out_path: str,
     *,
     gpu_backend_kind: str,
@@ -2460,12 +2508,15 @@ def _lower_gpu_kernels_for_multi_module(
     object_inputs: tuple[str, ...],
     profile: Optional[dict] = None,
 ) -> tuple[list[str], tuple[str, ...]]:
-    """Lower the entry module's ``@gpu.kernel`` code for a multi-module compile.
+    """Lower the ``@gpu.kernel`` code of each module that defines one.
 
-    Every module of a multi-module compile is read from its own file, so the
-    rewritten entry source is written to the GPU artifact directory under the
-    entry's file name and replaces the entry's path; its module name is
-    unchanged. Kernels are lowered only from the entry source. When the
+    Every module of a multi-module compile is read from its own file, so each
+    rewritten source is written to the GPU artifact directory and replaces
+    its module's path; module names are unchanged. The entry's rewritten
+    source and Metal sources go to the artifact directory itself, another
+    module's to a subdirectory named after the module. A kernel is launched
+    from its own module, whose rewritten source carries its launcher and its
+    own device state; another module that names it is refused. When a
     rewritten source launches a kernel, the owned device runtime object joins
     the link as an object input.
     """
@@ -2485,26 +2536,46 @@ def _lower_gpu_kernels_for_multi_module(
         _load_pcc_kernel_ir_entry_module(),
         "prepare_gpu_kernels_for_source",
     )
-    try:
-        source, gpu_artifacts = prepare_gpu_kernels_for_source(
-            gpu_source,
-            src_path,
-            backend=gpu_backend_kind,
-            artifact_dir=artifact_dir,
-        )
-    except Exception as exc:
-        raise PyPipelineError(
-            "Metal GPU kernel lowering failed: " + str(exc)
-        ) from exc
-    os.makedirs(artifact_dir, exist_ok=True)
-    host_path = os.path.join(artifact_dir, os.path.basename(entry))
-    with open(host_path, "w", encoding="utf-8") as f:
-        f.write(source)
     srcs = list(auto_srcs)
-    srcs[positions[0]] = host_path
-    _profile_counter(profile, "gpu_kernels", len(gpu_artifacts))
+    kernels_by_module: dict[str, list[str]] = {}
+    kernel_count = 0
+    launches_device = False
+    for index, text in kernel_modules:
+        path = auto_srcs[index]
+        module = auto_mods[index]
+        if index == positions[0]:
+            module_dir = artifact_dir
+        else:
+            module_dir = os.path.join(artifact_dir, module)
+        try:
+            source, gpu_artifacts = prepare_gpu_kernels_for_source(
+                text,
+                path,
+                backend=gpu_backend_kind,
+                artifact_dir=module_dir,
+            )
+        except Exception as exc:
+            raise PyPipelineError(
+                "Metal GPU kernel lowering failed: " + str(exc)
+            ) from exc
+        os.makedirs(module_dir, exist_ok=True)
+        host_path = os.path.join(module_dir, os.path.basename(path))
+        with open(host_path, "w", encoding="utf-8") as f:
+            f.write(source)
+        srcs[index] = host_path
+        names: list[str] = []
+        for artifact in gpu_artifacts:
+            names.append(artifact.name)
+        kernels_by_module[module] = names
+        kernel_count += len(gpu_artifacts)
+        if "pcc_metal_device_launch_packet" in source:
+            launches_device = True
+    _reject_gpu_kernels_used_outside_their_modules(
+        auto_srcs, auto_mods, kernels_by_module
+    )
+    _profile_counter(profile, "gpu_kernels", kernel_count)
     _profile_end(profile, "gpu_kernel_lowering", t)
-    if emit_llvm_only or "pcc_metal_device_launch_packet" not in source:
+    if emit_llvm_only or not launches_device:
         return srcs, object_inputs
     t = _profile_begin(profile)
     build_device_runtime_object = getattr(
@@ -2676,20 +2747,22 @@ def _compile_python_routed(
         python_library=python_library,
         profile=profile,
     )
+    gpu_kernel_modules: list[tuple[int, str]] = []
     if gpu_backend_kind == "metal" and (
         effective_recursive_stdlib or len(auto_srcs) > 1
     ):
-        _reject_gpu_kernels_outside_entry(src_path, auto_srcs, auto_mods)
-    if gpu_source_has_kernels and (effective_recursive_stdlib or len(auto_srcs) > 1):
+        gpu_kernel_modules = _gpu_kernel_modules(auto_srcs, auto_mods)
+    if gpu_kernel_modules:
         if python_library:
             raise PyPipelineError(
                 "--gpu-backend=metal does not lower @gpu.kernel in a "
                 "multi-module python_library compile"
             )
         auto_srcs, object_inputs = _lower_gpu_kernels_for_multi_module(
-            gpu_source,
+            gpu_kernel_modules,
             src_path,
             auto_srcs,
+            auto_mods,
             out_path,
             gpu_backend_kind=gpu_backend_kind,
             emit_llvm_only=emit_llvm_only,

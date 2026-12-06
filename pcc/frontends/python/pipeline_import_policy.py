@@ -102,10 +102,11 @@ TEST_FACADE_IMPORT_MODULES = ("pytest", "pcc.test_runner")
 
 # Deliberate runtime components resolved from the pcc source/install root even
 # when the application lives outside that tree. The literal semantic target is
-# shared with stdlib providers; compiler implementation modules stay excluded.
+# shared with stdlib providers, and ``pcc.local_model`` is the local-model
+# engine a program imports; compiler implementation modules stay excluded.
 # Gateway/web packages resolve through the package site after their repo split.
 PCC_OWNED_COMPONENT_IMPORT_PREFIXES: tuple[str, ...] = (
-    "pcc.driver.python_target", "pcc.stdlib._structseq",
+    "pcc.driver.python_target", "pcc.stdlib._structseq", "pcc.local_model",
 )
 
 ANNOTATION_ONLY_IMPORT_MODULES = frozenset(

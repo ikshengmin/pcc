@@ -86,6 +86,13 @@ exponential is a fixed sequence of binary32 operations
 (``pcc/kernel_ir/binary32.py``), at most 0.7943 binary32 steps from
 ``math.exp`` for a normal result and 0.8019 for a subnormal one; it raises
 ``OverflowError`` when a finite operand's result overflows binary32.
+
+Kernels may be defined in any module of a program. A kernel is launched from
+the module that defines it, and only such a module may import ``pcc.gpu``:
+a module that names another module's kernel, or imports ``pcc.gpu`` and
+defines no kernel, is refused when it is compiled. A tensor or mapping works
+only with launches in the module that made it; a launch in another module
+raises ``TypeError`` for it.
 """
 
 

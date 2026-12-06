@@ -181,10 +181,18 @@ embedded in the executable, while `.gpu/*.metal` remains inspectable evidence.
 No `.air`, `.metallib`, Objective-C bridge or external host compiler is used
 on this route. The CLI's inspection sidecars may be removed before execution.
 A program that imports other modules (the standard library or local ones) is
-a multi-module compile: the entry module's rewritten source is written to
-`<output>.gpu/` and compiled in place of the entry under the same module name,
-and `metal_device.o` joins the link as an object input. Kernels are lowered
-only in the entry module; a kernel in any other module is refused by name.
+a multi-module compile. Every module that defines a kernel is rewritten: the
+entry's rewritten source is written to `<output>.gpu/`, another module's to
+`<output>.gpu/<module>/`, and each is compiled in place of its module under
+the same name; `metal_device.o` joins the link as an object input (E4). A
+kernel is launched from its own module. A module that names another module's
+kernel (an import of it, an attribute of the module, or a star import from
+it) is refused at compile time with the names it uses. So is a module that
+imports `pcc.gpu` and defines no kernel: nothing rewrites it, and it would
+fail with `ModuleNotFoundError` when it runs. Each rewritten module
+has its own tensor and mapping types, so a tensor or mapping works only with
+launches in the module that made it; another module's launch refuses it with
+`TypeError`. A shared host module for all of them is not built yet.
 The launch helper runs its device call in the runtime's blocked state.
 A launch may also bind device-resident tensors in place (E2a) and tensors
 over a mapped file (E2b); see L2.
@@ -395,7 +403,7 @@ One engine interface, two owners:
 engine_open(model_path, options) -> engine | status
 engine_limits(engine) -> context window, output budget, slots
 engine_tokenize(engine, text) -> tokens
-engine_prefill(engine, tokens) -> status
+engine_prefill(engine, tokens, max_tokens) -> status
 engine_decode(engine, sampling) -> token | end | status
 engine_cancel(engine)          engine_close(engine)
 ```
@@ -407,11 +415,15 @@ engine_cancel(engine)          engine_close(engine)
   is token-exact against a CPU oracle. A model family with routed experts,
   SSD streaming or draft-and-verify decoding is a later, separate target.
 
-`pcc/local_model/llama2c.py` reads and writes llama2.c's checkpoint layout
-and holds that oracle (E3): pure Python that rounds every operation to
-binary32 in the kernels' order, with the square root and the exponential of
-`pcc/kernel_ir/binary32.py`. Its module docstring states each operation's
-order.
+`pcc/local_model/llama2c.py` reads and writes llama2.c's checkpoint layout,
+and `pcc/local_model/llama2c_oracle.py` holds that oracle (E3): pure Python
+that rounds every operation to binary32 in the kernels' order, with the
+square root and the exponential of `pcc/kernel_ir/binary32.py`. Its module
+docstring states each operation's order. The oracle runs under CPython only:
+binary32 belongs to the kernel compiler, and a compiled program imports the
+reader without it. `pcc/local_model/engine.py` is the `pcc-inprocess` engine
+(E4). In it a status is an exception (`ContextExceeded`, `NoTokenizer`,
+`ValueError`) and `end` is `None`.
 
 The engine reports real limits. A route may not declare a context window or
 output budget larger than the engine reports.
@@ -587,9 +599,9 @@ fail it. Work is tracked in
    weights come from a seeded generator, so no download is needed. The oracle
    is pure Python and rounds every operation to binary32 in the kernels'
    order. This step does not depend on E1 or E2.
-   E3 is done (2026-12-06): `pcc/local_model/llama2c.py` is the reader,
-   writer and oracle, and `tests/local_model/test_llama2c_oracle.py` is its
-   gate. The step has no device part, so the gate runs on the host under
+   E3 is done (2026-12-06): `pcc/local_model/llama2c.py` is the reader and
+   writer, `pcc/local_model/llama2c_oracle.py` the oracle (split out in E4),
+   and `tests/local_model/test_llama2c_oracle.py` is their gate. The step has no device part, so the gate runs on the host under
    CPython; E4 runs the same operations as kernels against this oracle. The
    model has dimension 48, a hidden size of 128, two layers, six query heads
    sharing two key heads, a vocabulary of 96 and a context of 32. Its
@@ -618,14 +630,68 @@ fail it. Work is tracked in
    - a token chosen one position early, or a BOS that does not stop the
      generation.
 
-   A program compiled by host pcc0 that imports `pcc.local_model` links, but
-   raises `ModuleNotFoundError` for it when it runs, so the oracle has run
-   only under CPython. E4 starts with that failure.
+   A program compiled by host pcc0 that imported `pcc.local_model` linked,
+   but raised `ModuleNotFoundError` for it when it ran. E4 started with that
+   failure.
 4. **E4: the engine.** A pcc-compiled program implements the L3 interface
    (`engine_open` to `engine_close`) over the E1 and E2 kernels, labeled
    `engine_owner=pcc-inprocess`. Gate: for a fixed prompt, every logit and
    every generated token equals the oracle, and the engine reports its real
    context window.
+   E4 is done (2026-12-06): `pcc/local_model/engine.py` is the engine and
+   `tests/gpu_hardware/test_local_model_engine.py` its gate. Nine kernels
+   (an embedding row, RMSNorm, matrix rows, the rotation, scores, the
+   softmax, attention, the residual add and SwiGLU) run with one thread per
+   output element; a sum a thread needs runs in that thread in index order.
+   The weights are read-only tensors over the mapped checkpoint (E2b), the
+   activations and the KV cache are device tensors (E2a), only the logits
+   are read back, and the host takes their first largest index. Two compiler
+   changes came first:
+   - The closure takes `pcc.local_model` from the pcc tree as a first-party
+     component, so a compiled program imports it. Its sources are outside the
+     compiler identity that test runtimes are checked against.
+   - Every module of a multi-module compile that defines a kernel is lowered,
+     not only the entry (M1a above).
+
+   The oracle moved to `llama2c_oracle.py`: it uses the kernel compiler's
+   binary32 helpers, which a compiled program does not import. The gate
+   compiles one program with host pcc0 and runs it on the device. Every
+   logit row, as the bytes the device wrote, and every returned token equal
+   the oracle's:
+   - the E3 model filling its window of 32 (prompt [1, 17, 42, 5], 28
+     tokens, 31 rows), then a second prompt on the same engine from
+     position 0;
+   - a model whose classifier shares the embedding;
+   - a seed whose second generated token is BOS, which ends the sequence
+     before its budget;
+   - the E3 model with two classifier rows made equal, where the first
+     index is chosen.
+
+   The engine reports a window of 32, an output budget of 31 and one slot.
+   It refuses a prompt that does not fit before running anything, has no
+   tokenizer, stops after a cancel and refuses use after close. Each of 26
+   mutants of the engine fails the gate:
+   - a matrix row summed in reverse;
+   - RMSNorm scaling the weight first, without its epsilon, or dividing by
+     the size through a reciprocal;
+   - a rotation with the wrong sign, that spares the last key pair, that
+     takes its frequency across heads, or that rotates the key stored at
+     position 0;
+   - an unscaled score or a key head taken modulo;
+   - the softmax without its shift, or multiplying by the reciprocal of its
+     sum;
+   - attention that skips the last position;
+   - SwiGLU's gate as one division;
+   - a dropped feed-forward residual, values stored at position 0, or an
+     embedding row off by one;
+   - the last largest logit taken, a BOS that does not end the sequence, a
+     budget one over the window, a second prefill that keeps the position,
+     or a classifier never shared;
+   - a cancel that keeps generating, a closed engine not refused, a window
+     reported one short, or the last returned token run.
+
+   Not covered: pcc1 (M2) and speed (E5).
+   A tensor or mapping works only in the module that made it (M1a above).
 5. **E5: parallel kernels.** Add two- and three-dimensional thread ids,
    threadgroup memory, barriers and SIMD-group shuffles, with fixed reduction
    orders that the oracle follows. Gate: E4's equality still holds. Tokens per

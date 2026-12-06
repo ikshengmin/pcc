@@ -172,6 +172,128 @@ def source_contains_gpu_kernel(source: str, src_path: str = "<string>") -> bool:
     )
 
 
+def kernel_uses_outside_their_modules(
+    source: str,
+    src_path: str,
+    module_name: str,
+    is_package: bool,
+    kernels_by_module: dict[str, list[str]],
+) -> list[str]:
+    """The kernels of other modules that ``source`` names, as ``module.kernel``.
+
+    A kernel is lowered inside the module that defines it and leaves no host
+    function there, so no other module may name it. Names are followed
+    through ``import``, ``import ... as`` and ``from ... import``, relative
+    ones included. A star import from a module with kernels counts as
+    ``module.*``. ``kernels_by_module`` maps each module that defines kernels
+    to their names.
+    """
+    targets = [name for name in kernels_by_module if name != module_name]
+    if not targets:
+        return []
+    tree = ast.parse(source, filename=src_path)
+    if is_package:
+        package = module_name
+    else:
+        package = module_name.rpartition(".")[0]
+    aliases: dict[str, str] = {}
+    named: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.asname:
+                    aliases[alias.asname] = alias.name
+                else:
+                    head = alias.name.split(".")[0]
+                    aliases[head] = head
+        elif isinstance(node, ast.ImportFrom):
+            base = _absolute_import_base(node, package)
+            if base is None:
+                continue
+            for alias in node.names:
+                if alias.name == "*":
+                    named.append(base + ".*")
+                    continue
+                full = base + "." + alias.name
+                aliases[alias.asname or alias.name] = full
+                named.append(full)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute):
+            dotted = _dotted_name(node)
+            if dotted is None:
+                continue
+            head, _, rest = dotted.partition(".")
+            if head in aliases:
+                named.append(aliases[head] + "." + rest)
+    uses: list[str] = []
+    for name in named:
+        for target in targets:
+            prefix = target + "."
+            if name == target + ".*":
+                hit = True
+            elif name.startswith(prefix):
+                hit = name[len(prefix):] in kernels_by_module[target]
+            else:
+                hit = False
+            if hit and name not in uses:
+                uses.append(name)
+    return uses
+
+
+def imports_pcc_gpu(source: str, src_path: str, module_name: str, is_package: bool) -> bool:
+    """Whether ``source`` imports ``pcc.gpu`` anywhere, relative imports included."""
+    tree = ast.parse(source, filename=src_path)
+    if is_package:
+        package = module_name
+    else:
+        package = module_name.rpartition(".")[0]
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "pcc.gpu" or alias.name.startswith("pcc.gpu."):
+                    return True
+        elif isinstance(node, ast.ImportFrom):
+            base = _absolute_import_base(node, package)
+            if base is None:
+                continue
+            if base == "pcc.gpu" or base.startswith("pcc.gpu."):
+                return True
+            if base == "pcc":
+                for alias in node.names:
+                    if alias.name == "gpu":
+                        return True
+    return False
+
+
+def _absolute_import_base(node: ast.ImportFrom, package: str) -> str | None:
+    """The absolute module a ``from ... import`` reads from, or None."""
+    if node.level == 0:
+        return node.module
+    parts = package.split(".") if package else []
+    if node.level - 1 > len(parts):
+        return None
+    if node.level > 1:
+        parts = parts[: len(parts) - (node.level - 1)]
+    if node.module:
+        parts = parts + [node.module]
+    if not parts:
+        return None
+    return ".".join(parts)
+
+
+def _dotted_name(node: ast.AST) -> str | None:
+    """``a.b.c`` for an attribute chain on a plain name, else None."""
+    parts: list[str] = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name):
+        return None
+    parts.append(node.id)
+    parts.reverse()
+    return ".".join(parts)
+
+
 def strip_gpu_kernel_host_source(source: str, module: ast.Module) -> str:
     """Remove kernel definitions and ``pcc.gpu`` imports from host source."""
     remove_ranges = []
