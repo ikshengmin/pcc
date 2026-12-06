@@ -187,7 +187,7 @@ def test_a_group_launcher_takes_count_and_group():
     rewritten = rewrite_gpu_host_launch_calls(
         HOST.format(kernel="k", keywords="group=(64,), count=(128,)"), [kernel],
     )
-    assert "def __pcc_gpu_launch_k(__pcc_a0, __pcc_a1, __pcc_a2, __pcc_a3, count, group) -> None:" in rewritten
-    assert "__pcc_gpu_group_shape(count, group, False)" in rewritten
-    assert "__pcc_gpu_group_status(__pcc_shape)" in rewritten
+    assert "def _pcc_gpu_launch_k(__pcc_a0, __pcc_a1, __pcc_a2, __pcc_a3, count, group) -> None:" in rewritten
+    assert "_pcc_gpu_group_shape(count, group, False)" in rewritten
+    assert "_pcc_gpu_group_status(__pcc_shape)" in rewritten
     ast.parse(rewritten)

@@ -116,7 +116,7 @@ def test_gpu_kernel_source_stripping_removes_device_only_surface():
     # separate step in prepare_gpu_kernels_for_source.
     assert "pcc.extern" not in stripped
     assert "gpu.run_add_f32_demo()" in stripped
-    assert "__pcc_gpu_run_add_f32_demo()" not in stripped
+    assert "_pcc_gpu_run_add_f32_demo()" not in stripped
 
 
 def test_gpu_kernel_vector_add_imports_to_kernel_ir_before_metal():
@@ -228,7 +228,7 @@ def test_prepare_gpu_kernel_embeds_source_and_keeps_inspectable_metal(tmp_path):
 
     assert "def main" in host_source
     assert "gpu.run_add_f32_demo()" not in host_source
-    assert "__pcc_gpu_run_add_f32_demo()" in host_source
+    assert "_pcc_gpu_run_add_f32_demo()" in host_source
     assert "pcc_metal_device_launch_packet" in host_source
     assert len(artifacts) == 1
     artifact = artifacts[0]

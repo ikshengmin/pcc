@@ -63,7 +63,7 @@ def _emitted_f32_bits(tmp_path):
     spec = importlib.util.spec_from_file_location("emitted_f32_bits", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return getattr(module, "__pcc_gpu_f32_bits")
+    return getattr(module, "_pcc_gpu_f32_bits")
 
 
 def _c_float_bits(bits: int) -> int:
@@ -143,11 +143,11 @@ def test_prelude_is_python_with_runtime_offsets_and_one_launcher_per_kernel():
         node.name: node for node in module.body if isinstance(node, ast.FunctionDef)
     }
     assert {
-        "__pcc_gpu_f32_bits", "__pcc_gpu_launch",
-        "__pcc_gpu_launch_add", "__pcc_gpu_launch_saxpy",
+        "_pcc_gpu_f32_bits", "_pcc_gpu_launch",
+        "_pcc_gpu_launch_add", "_pcc_gpu_launch_saxpy",
     } <= set(functions)
-    assert "__pcc_gpu_run_add_f32_demo" not in functions
-    assert [a.arg for a in functions["__pcc_gpu_launch_saxpy"].args.args] == [
+    assert "_pcc_gpu_run_add_f32_demo" not in functions
+    assert [a.arg for a in functions["_pcc_gpu_launch_saxpy"].args.args] == [
         "__pcc_a0", "__pcc_a1", "__pcc_a2", "__pcc_a3", "__pcc_a4", "count",
     ]
     assert re.search(r"@[A-Z_]+@", prelude) is None
@@ -163,31 +163,31 @@ def test_prelude_is_python_with_runtime_offsets_and_one_launcher_per_kernel():
     }
     assert imported == {"pcc.extern", "pcc.unsafe"}
     assert not any(isinstance(node, ast.Import) for node in module.body)
-    add = ast.unparse(functions["__pcc_gpu_launch_add"])
+    add = ast.unparse(functions["_pcc_gpu_launch_add"])
     assert "isinstance(__pcc_a2, bytearray)" in add
     assert "isinstance(__pcc_a0, bytearray)" not in add
     # Read-back flags: only ``out`` among the arguments, the count, the
     # status word, and the three element counts.
     assert "[0, 0, 1, 0, 0, 1, 0, 0, 0]" in add
-    assert "__pcc_gpu_u32_bytes(__pcc_a3)" in add
-    assert "__pcc_gpu_u32_bytes(__pcc_count)" in add
+    assert "_pcc_gpu_u32_bytes(__pcc_a3)" in add
+    assert "_pcc_gpu_u32_bytes(__pcc_count)" in add
     # Each buffer's element count comes from the argument itself.
-    assert "__pcc_gpu_u32_bytes(len(__pcc_a2) // 4)" in add
+    assert "_pcc_gpu_u32_bytes(len(__pcc_a2) // 4)" in add
     # Indexing can raise IndexError, so the launch goes through the helper
     # that checks the status word: the count is payload 4, and the status is
     # read-back 1. Its payload is the no-fault key and an empty operand word.
-    assert "__pcc_gpu_run(" in add and "__pcc_gpu_launch(" not in add
+    assert "_pcc_gpu_run(" in add and "_pcc_gpu_launch(" not in add
     assert "__pcc_count, 4, 1)" in add
     assert repr(b"\xff\xff\xff\xff\x00\x00\x00\x00") in add
-    assert "__pcc_gpu_check_status(outputs[status_at])" in prelude
-    assert "__pcc_gpu_f32_bytes(__pcc_a4)" in ast.unparse(
-        functions["__pcc_gpu_launch_saxpy"]
+    assert "_pcc_gpu_check_status(outputs[status_at])" in prelude
+    assert "_pcc_gpu_f32_bytes(__pcc_a4)" in ast.unparse(
+        functions["_pcc_gpu_launch_saxpy"]
     )
 
 
 def test_add_demo_needs_a_matching_add_kernel():
     prelude = render_launch_prelude([_launch(ADD_KERNEL)], add_demo=True)
-    assert "def __pcc_gpu_run_add_f32_demo() -> int:" in prelude
+    assert "def _pcc_gpu_run_add_f32_demo() -> int:" in prelude
     assert "OK Metal add kernel via owned device runtime" in prelude
     expected = struct.pack("<4f", 11.0, 22.0, 33.0, 44.0)
     assert repr(expected) in prelude
@@ -258,7 +258,7 @@ def test_launch_calls_become_launcher_calls_and_keep_their_lines(tmp_path):
     # the same lines.
     assert len(tail.splitlines()) == len(source.splitlines()) - removed
     assert (
-        "__pcc_gpu_launch_add(\n\n        A, B, out, 4,\n        count=4,\n    )"
+        "_pcc_gpu_launch_add(\n\n        A, B, out, 4,\n        count=4,\n    )"
         in tail
     )
 
@@ -343,8 +343,8 @@ def test_tensor_calls_select_the_resident_runtime_and_keep_their_lines(tmp_path)
     prelude, tail = host.split("# --- end of generated GPU host launch ---\n", 1)
     removed = len(ADD_KERNEL.splitlines()) + 1
     assert len(tail.splitlines()) == len(source.splitlines()) - removed
-    assert "    x = __pcc_gpu_tensor('f32', A)\n" in tail
-    assert "    y = __pcc_gpu_zeros(\n        'u32', 4)\n" in tail
+    assert "    x = _pcc_gpu_tensor('f32', A)\n" in tail
+    assert "    y = _pcc_gpu_zeros(\n        'u32', 4)\n" in tail
     assert "    print('i32', y.read())\n" in tail
     assert [node.name for node in module.body if isinstance(node, ast.ClassDef)] == [
         "_PccGpuTensor", "_PccGpuMapping",
@@ -360,21 +360,21 @@ def test_tensor_calls_select_the_resident_runtime_and_keep_their_lines(tmp_path)
     assert re.search(r"@[A-Z_]+@", prelude) is None
     # The device state: context, lock word, copy counter and one pipeline.
     assert "ptr_to_int(calloc(1, 32))" in prelude
-    launcher = ast.unparse(_functions(host)["__pcc_gpu_launch_add"])
+    launcher = ast.unparse(_functions(host)["_pcc_gpu_launch_add"])
     # A tensor may be passed for a written buffer and aliased; bytes-like
     # arguments keep the copying launch's checks.
     assert "isinstance(__pcc_a2, bytearray)" not in launcher
-    assert "__pcc_gpu_buffer_value(__pcc_a2, 'f32', 'out', 'add', 1)" in launcher
-    assert "__pcc_gpu_length(__pcc_a0, 4)" in launcher
+    assert "_pcc_gpu_buffer_value(__pcc_a2, 'f32', 'out', 'add', 1)" in launcher
+    assert "_pcc_gpu_length(__pcc_a0, 4)" in launcher
     assert (
         "if __pcc_a0 is __pcc_a2 and (not isinstance(__pcc_a0, _PccGpuTensor)):"
         in launcher
     )
     # With a tensor among the arguments the launch binds it in place;
     # otherwise it is the copying launch, as without tensors.
-    assert "if __pcc_gpu_any_tensor(__pcc_values):" in launcher
-    assert "__pcc_gpu_resident(0, __pcc_source, __pcc_entry," in launcher
-    assert "__pcc_gpu_run(__pcc_source, __pcc_entry," in launcher
+    assert "if _pcc_gpu_any_tensor(__pcc_values):" in launcher
+    assert "_pcc_gpu_resident(0, __pcc_source, __pcc_entry," in launcher
+    assert "_pcc_gpu_run(__pcc_source, __pcc_entry," in launcher
 
 
 MAPPED_HOST = """\
@@ -403,7 +403,7 @@ def test_map_file_selects_the_resident_runtime_and_binds_views_at_their_offset(t
     prelude, tail = host.split("# --- end of generated GPU host launch ---\n", 1)
     removed = len(ADD_KERNEL.splitlines()) + 1
     assert len(tail.splitlines()) == len(source.splitlines()) - removed
-    assert "    m = __pcc_gpu_map_file(PATH,\n        chunk_bytes=32768)\n" in tail
+    assert "    m = _pcc_gpu_map_file(PATH,\n        chunk_bytes=32768)\n" in tail
     assert "    w = m.tensor('f32', 12, 4)\n" in tail
     for symbol in (
         "pcc_metal_device_page_bytes", "pcc_metal_device_buffer_max_length",
@@ -414,15 +414,15 @@ def test_map_file_selects_the_resident_runtime_and_binds_views_at_their_offset(t
         assert f'"{symbol}"' in prelude, symbol
     assert re.search(r"@[A-Z_]+@", prelude) is None
     functions = _functions(host)
-    resident = ast.unparse(functions["__pcc_gpu_resident_run"])
+    resident = ast.unparse(functions["_pcc_gpu_resident_run"])
     assert f"store_i64(record, {abi.BINDING_EXTENT}, value._offset)" in resident
-    value = ast.unparse(functions["__pcc_gpu_buffer_value"])
+    value = ast.unparse(functions["_pcc_gpu_buffer_value"])
     assert "if written == 1 and (not value._writable):" in value
     view = ast.unparse(functions["_pcc_gpu_mapping_tensor"])
     assert f"load_i64(location, {abi.LOCATION_CHUNK})" in view
     assert f"load_i64(location, {abi.LOCATION_OFFSET})" in view
     assert f"{abi.MAPPING_BUFFERS} + chunk * 8" in view
-    assert "__pcc_gpu_resource_retain(mapping._resource)" in view
+    assert "_pcc_gpu_resource_retain(mapping._resource)" in view
 
 
 def test_launches_without_tensors_get_no_resident_runtime():
@@ -430,15 +430,15 @@ def test_launches_without_tensors_get_no_resident_runtime():
     plain = render_launch_prelude(kernels)
     for word in ("_PccGpuTensor", "pcc_gc_external_resource", "copy_sync", "calloc"):
         assert word not in plain, word
-    plain_add = ast.unparse(_functions(plain)["__pcc_gpu_launch_add"])
+    plain_add = ast.unparse(_functions(plain)["_pcc_gpu_launch_add"])
     assert "isinstance(__pcc_a2, bytearray)" in plain_add
-    assert "__pcc_gpu_any_tensor" not in plain_add
+    assert "_pcc_gpu_any_tensor" not in plain_add
     resident = render_launch_prelude(kernels, resident=True)
     ast.parse(resident)
     # Each kernel has its own pipeline slot in the device state.
     assert "ptr_to_int(calloc(1, 40))" in resident
-    saxpy = ast.unparse(_functions(resident)["__pcc_gpu_launch_saxpy"])
-    assert "__pcc_gpu_resident(1, __pcc_source, __pcc_entry," in saxpy
+    saxpy = ast.unparse(_functions(resident)["_pcc_gpu_launch_saxpy"])
+    assert "_pcc_gpu_resident(1, __pcc_source, __pcc_entry," in saxpy
     host = "def main():\n    print(gpu.f32)\n"
     assert rewrite_gpu_host_launch_calls(host, kernels) == host
 

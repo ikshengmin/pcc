@@ -307,7 +307,7 @@ def test_the_launch_raises_overflow_for_integer_results_outside_their_type():
     prelude = ast.parse(render_launch_prelude([launch]))
     check = next(
         node for node in prelude.body
-        if isinstance(node, ast.FunctionDef) and node.name == "__pcc_gpu_check_status"
+        if isinstance(node, ast.FunctionDef) and node.name == "_pcc_gpu_check_status"
     )
     namespace: dict = {}
     exec(compile(ast.Module([check], []), "<prelude>", "exec"), namespace)
@@ -316,5 +316,5 @@ def test_the_launch_raises_overflow_for_integer_results_outside_their_type():
         metal_finalize.FAULT_U32_RANGE: "integer result does not fit gpu.u32",
     }.items():
         with pytest.raises(OverflowError) as raised:
-            namespace["__pcc_gpu_check_status"](struct.pack("<I", (3 << 4) | code))
+            namespace["_pcc_gpu_check_status"](struct.pack("<I", (3 << 4) | code))
         assert str(raised.value) == message

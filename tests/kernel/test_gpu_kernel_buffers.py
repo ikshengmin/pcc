@@ -237,11 +237,11 @@ def test_the_launch_raises_arrays_exceptions_and_sends_element_counts():
     ).body[0])
     prelude = ast.parse(render_launch_prelude([launch]))
     functions = {node.name: node for node in prelude.body if isinstance(node, ast.FunctionDef)}
-    launcher = ast.unparse(functions["__pcc_gpu_launch_k"])
-    assert "__pcc_gpu_u32_bytes(len(__pcc_a1) // 4)" in launcher
-    assert "__pcc_gpu_u32_bytes(len(__pcc_a0) // 4)" in launcher
+    launcher = ast.unparse(functions["_pcc_gpu_launch_k"])
+    assert "_pcc_gpu_u32_bytes(len(__pcc_a1) // 4)" in launcher
+    assert "_pcc_gpu_u32_bytes(len(__pcc_a0) // 4)" in launcher
     namespace: dict = {}
-    exec(compile(ast.Module([functions["__pcc_gpu_check_status"]], []), "<prelude>", "exec"),
+    exec(compile(ast.Module([functions["_pcc_gpu_check_status"]], []), "<prelude>", "exec"),
          namespace)
     cases = {
         metal_finalize.FAULT_LOAD_INDEX: (IndexError, "array index out of range"),
@@ -253,7 +253,7 @@ def test_the_launch_raises_arrays_exceptions_and_sends_element_counts():
     }
     for code, (error, message) in cases.items():
         with pytest.raises(error) as raised:
-            namespace["__pcc_gpu_check_status"](struct.pack("<I", (5 << 4) | code))
+            namespace["_pcc_gpu_check_status"](struct.pack("<I", (5 << 4) | code))
         assert str(raised.value) == message
 
     # CPython's array raises exactly these.

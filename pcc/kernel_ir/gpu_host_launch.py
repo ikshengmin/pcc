@@ -79,16 +79,16 @@ class GpuKernelLaunch:
 
 _ELEMENT_BYTES = {"f32": 4, "i32": 4, "u32": 4}
 _SCALAR_PACKERS = {
-    "f32": "__pcc_gpu_f32_bytes",
-    "i32": "__pcc_gpu_i32_bytes",
-    "u32": "__pcc_gpu_u32_bytes",
+    "f32": "_pcc_gpu_f32_bytes",
+    "i32": "_pcc_gpu_i32_bytes",
+    "u32": "_pcc_gpu_u32_bytes",
 }
 
 
 # Kept as text: it is emitted into the host program, and the compiler must
 # not depend on reading its own source at run time. Tests execute this text
 # under CPython against the C conversion.
-F32_BITS_SOURCE = '''def __pcc_gpu_f32_bits(bits: int) -> int:
+F32_BITS_SOURCE = '''def _pcc_gpu_f32_bits(bits: int) -> int:
     """Binary32 bits of the binary64 value ``bits``, rounded to nearest even.
 
     This is the C conversion from ``double`` to ``float``: out-of-range values
@@ -132,7 +132,7 @@ F32_BITS_SOURCE = '''def __pcc_gpu_f32_bits(bits: int) -> int:
 '''
 
 
-F32_WIDEN_SOURCE = '''def __pcc_gpu_f64_bits_of_f32(bits: int) -> int:
+F32_WIDEN_SOURCE = '''def _pcc_gpu_f64_bits_of_f32(bits: int) -> int:
     """Binary64 bits of the binary32 value with bits ``bits``.
 
     Binary64 holds every binary32 value exactly, a NaN's payload included.
@@ -173,19 +173,19 @@ from pcc.unsafe import (
     store_i64,
 )
 
-__pcc_gpu_launch_packet = extern(
+_pcc_gpu_launch_packet = extern(
     "pcc_metal_device_launch_packet",
     (c_rawptr, c_int64, c_rawptr, c_int64),
     c_int64,
 )
-__pcc_gpu_packet_result_bytes = extern(
+_pcc_gpu_packet_result_bytes = extern(
     "pcc_metal_device_packet_result_bytes", (c_rawptr, c_int64), c_int64
 )
-__pcc_gpu_bytes_new = extern("py_bytes_new", (c_rawptr, c_int64), c_obj)
-__pcc_gpu_blocking_enter = extern(
+_pcc_gpu_bytes_new = extern("py_bytes_new", (c_rawptr, c_int64), c_obj)
+_pcc_gpu_blocking_enter = extern(
     "pcc_thread_blocking_enter", (c_rawptr,), c_int64
 )
-__pcc_gpu_blocking_leave = extern("pcc_thread_blocking_leave", (c_int64,), c_void)
+_pcc_gpu_blocking_leave = extern("pcc_thread_blocking_leave", (c_int64,), c_void)
 '''
 
 # ``@NAME@`` placeholders are replaced with offsets from the device runtime.
@@ -193,31 +193,31 @@ __pcc_gpu_blocking_leave = extern("pcc_thread_blocking_leave", (c_int64,), c_voi
 # packet before the device call, so the call itself touches native memory only
 # and runs in the runtime's blocked state.
 _LAUNCH_HELPER = '''
-def __pcc_gpu_word_bytes(value: int) -> bytes:
+def _pcc_gpu_word_bytes(value: int) -> bytes:
     return bytes([
         value & 255, (value >> 8) & 255, (value >> 16) & 255, (value >> 24) & 255,
     ])
 
 
-def __pcc_gpu_u32_bytes(value) -> bytes:
+def _pcc_gpu_u32_bytes(value) -> bytes:
     number: int = int(value)
     if number < 0 or number > 4294967295:
         raise ValueError("gpu.launch: u32 argument is out of range")
-    return __pcc_gpu_word_bytes(number)
+    return _pcc_gpu_word_bytes(number)
 
 
-def __pcc_gpu_i32_bytes(value) -> bytes:
+def _pcc_gpu_i32_bytes(value) -> bytes:
     number: int = int(value)
     if number < -2147483648 or number > 2147483647:
         raise ValueError("gpu.launch: i32 argument is out of range")
-    return __pcc_gpu_word_bytes(number & 4294967295)
+    return _pcc_gpu_word_bytes(number & 4294967295)
 
 
-def __pcc_gpu_f32_bytes(value) -> bytes:
-    return __pcc_gpu_word_bytes(__pcc_gpu_f32_bits(f64_bits(float(value))))
+def _pcc_gpu_f32_bytes(value) -> bytes:
+    return _pcc_gpu_word_bytes(_pcc_gpu_f32_bits(f64_bits(float(value))))
 
 
-def __pcc_gpu_buffer_bytes(value, element_bytes: int, name: str) -> bytes:
+def _pcc_gpu_buffer_bytes(value, element_bytes: int, name: str) -> bytes:
     if not isinstance(value, bytes) and not isinstance(value, bytearray):
         raise TypeError(
             "gpu.launch: buffer '" + name + "' must be bytes or bytearray"
@@ -233,7 +233,7 @@ def __pcc_gpu_buffer_bytes(value, element_bytes: int, name: str) -> bytes:
     return data
 
 
-def __pcc_gpu_count(count) -> int:
+def _pcc_gpu_count(count) -> int:
     number: int = int(count)
     if number < 1:
         raise ValueError("gpu.launch: count must be at least 1")
@@ -242,13 +242,13 @@ def __pcc_gpu_count(count) -> int:
     return number
 
 
-def __pcc_gpu_word(data, at: int) -> int:
+def _pcc_gpu_word(data, at: int) -> int:
     return data[at] | (data[at + 1] << 8) | (data[at + 2] << 16) | (data[at + 3] << 24)
 
 
-def __pcc_gpu_f32_value(bits: int) -> float:
+def _pcc_gpu_f32_value(bits: int) -> float:
     """The binary32 value with bits ``bits`` as a Python float."""
-    wide: int = __pcc_gpu_f64_bits_of_f32(bits)
+    wide: int = _pcc_gpu_f64_bits_of_f32(bits)
     if wide >= 0x8000000000000000:
         wide = wide - 0x10000000000000000
     cell = malloc(8)
@@ -260,7 +260,7 @@ def __pcc_gpu_f32_value(bits: int) -> float:
     return value
 
 
-def __pcc_gpu_check_status(data) -> None:
+def _pcc_gpu_check_status(data) -> None:
     """Raise the exception the first failing thread recorded, if any.
 
     The status buffer's first word is the fault key, the second the operand
@@ -293,7 +293,7 @@ def __pcc_gpu_check_status(data) -> None:
     if code == @FAULT_SQRT_DOMAIN@:
         raise ValueError(
             "expected a nonnegative input, got "
-            + repr(__pcc_gpu_f32_value(__pcc_gpu_word(data, 4)))
+            + repr(_pcc_gpu_f32_value(_pcc_gpu_word(data, 4)))
         )
     if code == @FAULT_MATH_RANGE@:
         raise OverflowError("math range error")
@@ -312,7 +312,7 @@ def __pcc_gpu_check_status(data) -> None:
     raise RuntimeError("pcc gpu: unknown fault code " + str(code))
 
 
-def __pcc_gpu_dims(value, what: str):
+def _pcc_gpu_dims(value, what: str):
     """``value``, an int or a tuple of one to three ints, as three sizes."""
     dims = []
     if isinstance(value, tuple):
@@ -330,10 +330,10 @@ def __pcc_gpu_dims(value, what: str):
     return dims
 
 
-def __pcc_gpu_group_shape(count, group, simd: bool):
+def _pcc_gpu_group_shape(count, group, simd: bool):
     """The grid in groups, then the group's shape: six sizes, x first."""
-    grid = __pcc_gpu_dims(count, "count")
-    shape = __pcc_gpu_dims(group, "group")
+    grid = _pcc_gpu_dims(count, "count")
+    shape = _pcc_gpu_dims(group, "group")
     threads: int = shape[0] * shape[1] * shape[2]
     if threads > @GROUP_THREADS_LIMIT@:
         raise ValueError("gpu.launch: a group has at most @GROUP_THREADS_LIMIT@ threads")
@@ -356,15 +356,15 @@ def __pcc_gpu_group_shape(count, group, simd: bool):
     return out
 
 
-def __pcc_gpu_group_status(shape):
+def _pcc_gpu_group_status(shape):
     """A group kernel's status buffer: the first group that raised, none yet,
     then a record per group of its first fault key and that fault's operand."""
     return @STATUS_BYTES@ + bytes(8 * shape[0] * shape[1] * shape[2])
 
 
-def __pcc_gpu_group_record(data):
+def _pcc_gpu_group_record(data):
     """The record of the first group that raised, or the word saying none did."""
-    group: int = __pcc_gpu_word(data, 0)
+    group: int = _pcc_gpu_word(data, 0)
     if group == @NO_FAULT@:
         return data[0:8]
     at: int = 8 + 8 * group
@@ -373,18 +373,18 @@ def __pcc_gpu_group_record(data):
     return data[at:at + 8]
 
 
-def __pcc_gpu_launch(
+def _pcc_gpu_launch(
     source, entry, kinds, indexes, payloads, readbacks, threads: int, count: int
 ):
     if count < 1:
         raise ValueError("gpu.launch: count must be at least 1")
-    return __pcc_gpu_launch_shaped(
+    return _pcc_gpu_launch_shaped(
         source, entry, kinds, indexes, payloads, readbacks,
         [(count + threads - 1) // threads, 1, 1, threads, 1, 1],
     )
 
 
-def __pcc_gpu_launch_shaped(source, entry, kinds, indexes, payloads, readbacks, shape):
+def _pcc_gpu_launch_shaped(source, entry, kinds, indexes, payloads, readbacks, shape):
     """Launch a grid of ``shape[0:3]`` groups of ``shape[3:6]`` threads."""
     bindings: int = len(payloads)
     source_len: int = len(source)
@@ -426,7 +426,7 @@ def __pcc_gpu_launch_shaped(source, entry, kinds, indexes, payloads, readbacks, 
         memcpy(ptr_add(packet, cursor), ptr_add(payload, 24), size)
         cursor = cursor + (size + 7) // 8 * 8
         index = index + 1
-    capacity: int = __pcc_gpu_packet_result_bytes(packet, total)
+    capacity: int = _pcc_gpu_packet_result_bytes(packet, total)
     if capacity == 0:
         free(packet)
         raise RuntimeError("pcc gpu: the launch packet was rejected as malformed")
@@ -437,9 +437,9 @@ def __pcc_gpu_launch_shaped(source, entry, kinds, indexes, payloads, readbacks, 
     # The launch compiles, dispatches and waits for the GPU on native memory
     # only, so it runs in the blocked state: a collection on another thread
     # walks this stack instead of waiting for the device.
-    entered: int = __pcc_gpu_blocking_enter(frame_address())
-    written: int = __pcc_gpu_launch_packet(packet, total, result, capacity)
-    __pcc_gpu_blocking_leave(entered)
+    entered: int = _pcc_gpu_blocking_enter(frame_address())
+    written: int = _pcc_gpu_launch_packet(packet, total, result, capacity)
+    _pcc_gpu_blocking_leave(entered)
     free(packet)
     stage: int = load_i64(result, @RESULT_STAGE@)
     status: int = load_i64(result, @RESULT_STATUS@)
@@ -447,7 +447,7 @@ def __pcc_gpu_launch_shaped(source, entry, kinds, indexes, payloads, readbacks, 
         length: int = 0
         while length < @DIAGNOSTIC_LIMIT@ and load_i8(result, @RESULT_HEADER_BYTES@ + length) != 0:
             length = length + 1
-        detail = __pcc_gpu_bytes_new(ptr_add(result, @RESULT_HEADER_BYTES@), length)
+        detail = _pcc_gpu_bytes_new(ptr_add(result, @RESULT_HEADER_BYTES@), length)
         free(result)
         if stage == @STAGE_OPEN@:
             raise RuntimeError(
@@ -465,7 +465,7 @@ def __pcc_gpu_launch_shaped(source, entry, kinds, indexes, payloads, readbacks, 
     while index < records:
         size = load_i64(result, cursor + @RESULT_RECORD_NBYTES@)
         outputs.append(
-            __pcc_gpu_bytes_new(
+            _pcc_gpu_bytes_new(
                 ptr_add(result, cursor + @RESULT_RECORD_HEADER_BYTES@), size
             )
         )
@@ -475,13 +475,13 @@ def __pcc_gpu_launch_shaped(source, entry, kinds, indexes, payloads, readbacks, 
     return outputs
 
 
-def __pcc_gpu_status(outputs, status_at: int) -> int:
+def _pcc_gpu_status(outputs, status_at: int) -> int:
     if len(outputs) <= status_at:
         raise RuntimeError("pcc gpu: the launch result has the wrong number of buffers")
-    return __pcc_gpu_word(outputs[status_at], 0)
+    return _pcc_gpu_word(outputs[status_at], 0)
 
 
-def __pcc_gpu_run(
+def _pcc_gpu_run(
     source, entry, kinds, indexes, payloads, readbacks, threads: int, count: int,
     count_at: int, status_at: int,
 ):
@@ -493,42 +493,42 @@ def __pcc_gpu_run(
     The buffers start from the caller's data again, as each launch copies
     them.
     """
-    outputs = __pcc_gpu_launch(
+    outputs = _pcc_gpu_launch(
         source, entry, kinds, indexes, payloads, readbacks, threads, count
     )
-    word: int = __pcc_gpu_status(outputs, status_at)
+    word: int = _pcc_gpu_status(outputs, status_at)
     while (
         word != @NO_FAULT@
         and (word & 15) in @OPERAND_FAULTS@
         and (word >> 4) + 1 < count
     ):
         count = (word >> 4) + 1
-        payloads[count_at] = __pcc_gpu_u32_bytes(count)
-        outputs = __pcc_gpu_launch(
+        payloads[count_at] = _pcc_gpu_u32_bytes(count)
+        outputs = _pcc_gpu_launch(
             source, entry, kinds, indexes, payloads, readbacks, threads, count
         )
-        word = __pcc_gpu_status(outputs, status_at)
+        word = _pcc_gpu_status(outputs, status_at)
         if word == @NO_FAULT@:
             raise RuntimeError(
                 "pcc gpu: thread " + str(count - 1)
                 + " did not raise again when the launch was repeated up to it"
             )
-    __pcc_gpu_check_status(outputs[status_at])
+    _pcc_gpu_check_status(outputs[status_at])
     return outputs
 
 
-def __pcc_gpu_group_run(
+def _pcc_gpu_group_run(
     source, entry, kinds, indexes, payloads, readbacks, shape, status_at: int
 ):
     """Launch a group kernel, then raise the exception of the first thread,
     in Python's order, that raised. Every thread ran to the end, so the
     status records alone say which: no launch is repeated."""
-    outputs = __pcc_gpu_launch_shaped(
+    outputs = _pcc_gpu_launch_shaped(
         source, entry, kinds, indexes, payloads, readbacks, shape
     )
     if len(outputs) <= status_at:
         raise RuntimeError("pcc gpu: the launch result has the wrong number of buffers")
-    __pcc_gpu_check_status(__pcc_gpu_group_record(outputs[status_at]))
+    _pcc_gpu_check_status(_pcc_gpu_group_record(outputs[status_at]))
     return outputs
 '''
 
@@ -545,79 +545,79 @@ _RESIDENT_IMPORTS = """from pcc.unsafe import (
     thread_safepoint,
 )
 
-__pcc_gpu_open = extern("pcc_metal_device_open", (c_rawptr,), c_int64)
-__pcc_gpu_set_math_mode = extern(
+_pcc_gpu_open = extern("pcc_metal_device_open", (c_rawptr,), c_int64)
+_pcc_gpu_set_math_mode = extern(
     "pcc_metal_device_set_math_mode", (c_rawptr, c_int64), c_int64
 )
-__pcc_gpu_buffer_create = extern(
+_pcc_gpu_buffer_create = extern(
     "pcc_metal_device_buffer_create", (c_rawptr, c_int64, c_rawptr), c_int64
 )
-__pcc_gpu_buffer_contents = extern(
+_pcc_gpu_buffer_contents = extern(
     "pcc_metal_device_buffer_contents", (c_rawptr, c_rawptr), c_rawptr
 )
-__pcc_gpu_buffer_release = extern(
+_pcc_gpu_buffer_release = extern(
     "pcc_metal_device_buffer_release", (c_rawptr, c_rawptr), c_int64
 )
-__pcc_gpu_pipeline_create = extern(
+_pcc_gpu_pipeline_create = extern(
     "pcc_metal_device_pipeline_create",
     (c_rawptr, c_rawptr, c_rawptr, c_rawptr, c_rawptr, c_int64),
     c_int64,
 )
-__pcc_gpu_dispatch_sync = extern(
+_pcc_gpu_dispatch_sync = extern(
     "pcc_metal_device_dispatch_sync",
     (c_rawptr, c_rawptr, c_rawptr, c_int64, c_rawptr, c_rawptr),
     c_int64,
 )
-__pcc_gpu_copy_sync = extern(
+_pcc_gpu_copy_sync = extern(
     "pcc_metal_device_copy_sync",
     (c_rawptr, c_rawptr, c_int64, c_rawptr, c_int64, c_int64),
     c_int64,
 )
-__pcc_gpu_release_function = extern(
+_pcc_gpu_release_function = extern(
     "pcc_metal_device_external_release_function", (), c_rawptr
 )
-__pcc_gpu_page_bytes = extern("pcc_metal_device_page_bytes", (c_rawptr,), c_int64)
-__pcc_gpu_buffer_max_length = extern(
+_pcc_gpu_page_bytes = extern("pcc_metal_device_page_bytes", (c_rawptr,), c_int64)
+_pcc_gpu_buffer_max_length = extern(
     "pcc_metal_device_buffer_max_length", (c_rawptr,), c_int64
 )
-__pcc_gpu_mapping_create = extern(
+_pcc_gpu_mapping_create = extern(
     "pcc_metal_device_mapping_create",
     (c_rawptr, c_int64, c_int64, c_int64, c_int64, c_rawptr),
     c_int64,
 )
-__pcc_gpu_mapping_locate = extern(
+_pcc_gpu_mapping_locate = extern(
     "pcc_metal_device_mapping_locate",
     (c_rawptr, c_rawptr, c_int64, c_int64, c_rawptr),
     c_int64,
 )
-__pcc_gpu_mapping_release = extern(
+_pcc_gpu_mapping_record_release = extern(
     "pcc_metal_device_mapping_release", (c_rawptr, c_rawptr), c_int64
 )
-__pcc_gpu_mapping_release_function = extern(
+_pcc_gpu_mapping_release_function = extern(
     "pcc_metal_device_external_release_mapping_function", (), c_rawptr
 )
-__pcc_gpu_resource_register = extern(
+_pcc_gpu_resource_register = extern(
     "pcc_gc_external_resource_register",
     (c_int64, c_int64, c_rawptr, c_rawptr, c_rawptr),
     c_int64,
 )
-__pcc_gpu_resource_retain = extern(
+_pcc_gpu_resource_retain = extern(
     "pcc_gc_external_resource_retain", (c_int64,), c_int64
 )
-__pcc_gpu_resource_release = extern(
+_pcc_gpu_resource_release = extern(
     "pcc_gc_external_resource_release_after_fence", (c_int64,), c_int64
 )
-__pcc_gpu_resource_fence_done = extern(
+_pcc_gpu_resource_fence_done = extern(
     "pcc_gc_external_resource_mark_fence_complete", (c_int64,), c_int64
 )
-__pcc_gpu_resource_poll = extern("pcc_gc_external_resource_poll", (), c_int64)
+_pcc_gpu_resource_poll = extern("pcc_gc_external_resource_poll", (), c_int64)
 """
 
 # The process's device state, outside the managed heap: the context, a lock
 # word, the bytes copied between host and device for tensor and buffer data,
 # then one compiled pipeline per kernel. Its address is kept as an integer.
 _RESIDENT_HELPER = """
-__pcc_gpu_cell: int = ptr_to_int(calloc(1, @CELL_BYTES@))
+_pcc_gpu_cell: int = ptr_to_int(calloc(1, @CELL_BYTES@))
 
 
 class _PccGpuTensor:
@@ -654,42 +654,42 @@ class _PccGpuTensor:
         _pcc_gpu_tensor_release(self)
 
 
-def __pcc_gpu_state():
-    if __pcc_gpu_cell == 0:
+def _pcc_gpu_state():
+    if _pcc_gpu_cell == 0:
         raise MemoryError("pcc gpu: the device state could not be allocated")
-    return int_to_ptr(__pcc_gpu_cell)
+    return int_to_ptr(_pcc_gpu_cell)
 
 
-def __pcc_gpu_lock() -> None:
-    while atomic_cas_i64(__pcc_gpu_state(), @CELL_LOCK@, 0, 1, "acquire", "relaxed") != 0:
+def _pcc_gpu_lock() -> None:
+    while atomic_cas_i64(_pcc_gpu_state(), @CELL_LOCK@, 0, 1, "acquire", "relaxed") != 0:
         thread_safepoint()
 
 
-def __pcc_gpu_unlock() -> None:
-    atomic_store_i64(__pcc_gpu_state(), @CELL_LOCK@, 0, "release")
+def _pcc_gpu_unlock() -> None:
+    atomic_store_i64(_pcc_gpu_state(), @CELL_LOCK@, 0, "release")
 
 
-def __pcc_gpu_context() -> int:
+def _pcc_gpu_context() -> int:
     \"\"\"The process's device context, opened on first use with safe math.\"\"\"
-    context: int = atomic_load_i64(__pcc_gpu_state(), @CELL_CONTEXT@, "acquire")
+    context: int = atomic_load_i64(_pcc_gpu_state(), @CELL_CONTEXT@, "acquire")
     if context != 0:
         return context
-    __pcc_gpu_lock()
-    context = atomic_load_i64(__pcc_gpu_state(), @CELL_CONTEXT@, "acquire")
+    _pcc_gpu_lock()
+    context = atomic_load_i64(_pcc_gpu_state(), @CELL_CONTEXT@, "acquire")
     status: int = 0
     if context == 0:
         slot = malloc(8)
         if ptr_is_null(slot):
-            __pcc_gpu_unlock()
+            _pcc_gpu_unlock()
             raise MemoryError("pcc gpu: allocation failed")
         store_i64(slot, 0, 0)
-        status = __pcc_gpu_open(slot)
+        status = _pcc_gpu_open(slot)
         if status == 0:
             context = ptr_to_int(load_ptr(slot, 0))
-            __pcc_gpu_set_math_mode(int_to_ptr(context), @MATH_MODE_SAFE@)
-            atomic_store_i64(__pcc_gpu_state(), @CELL_CONTEXT@, context, "release")
+            _pcc_gpu_set_math_mode(int_to_ptr(context), @MATH_MODE_SAFE@)
+            atomic_store_i64(_pcc_gpu_state(), @CELL_CONTEXT@, context, "release")
         free(slot)
-    __pcc_gpu_unlock()
+    _pcc_gpu_unlock()
     if context == 0:
         raise RuntimeError(
             "pcc gpu: Metal device unavailable (status " + str(status) + ")"
@@ -697,26 +697,26 @@ def __pcc_gpu_context() -> int:
     return context
 
 
-def __pcc_gpu_copied(nbytes: int) -> None:
-    atomic_rmw_i64("add", __pcc_gpu_state(), @CELL_COPIED@, nbytes, "relaxed")
+def _pcc_gpu_copied(nbytes: int) -> None:
+    atomic_rmw_i64("add", _pcc_gpu_state(), @CELL_COPIED@, nbytes, "relaxed")
 
 
-def __pcc_gpu_host_copy_bytes() -> int:
+def _pcc_gpu_host_copy_bytes() -> int:
     \"\"\"Bytes of tensor and buffer data copied between host and device.\"\"\"
-    return atomic_load_i64(__pcc_gpu_state(), @CELL_COPIED@, "relaxed")
+    return atomic_load_i64(_pcc_gpu_state(), @CELL_COPIED@, "relaxed")
 
 
-def __pcc_gpu_element_type(dtype, what: str) -> None:
+def _pcc_gpu_element_type(dtype, what: str) -> None:
     if dtype != "f32" and dtype != "i32" and dtype != "u32":
         raise TypeError(what + ": the element type must be gpu.f32, gpu.i32 or gpu.u32")
 
 
-def __pcc_gpu_temp_buffer(context: int, nbytes: int) -> int:
+def _pcc_gpu_temp_buffer(context: int, nbytes: int) -> int:
     slot = malloc(8)
     if ptr_is_null(slot):
         raise MemoryError("pcc gpu: allocation failed")
     store_i64(slot, 0, 0)
-    status: int = __pcc_gpu_buffer_create(int_to_ptr(context), nbytes, slot)
+    status: int = _pcc_gpu_buffer_create(int_to_ptr(context), nbytes, slot)
     buffer: int = ptr_to_int(load_ptr(slot, 0))
     free(slot)
     if status != 0 or buffer == 0:
@@ -726,25 +726,25 @@ def __pcc_gpu_temp_buffer(context: int, nbytes: int) -> int:
     return buffer
 
 
-def __pcc_gpu_contents(context: int, buffer: int):
-    return __pcc_gpu_buffer_contents(int_to_ptr(context), int_to_ptr(buffer))
+def _pcc_gpu_contents(context: int, buffer: int):
+    return _pcc_gpu_buffer_contents(int_to_ptr(context), int_to_ptr(buffer))
 
 
-def __pcc_gpu_new_tensor(dtype, count: int):
-    context: int = __pcc_gpu_context()
-    buffer: int = __pcc_gpu_temp_buffer(context, count * 4)
-    resource: int = __pcc_gpu_resource_register(
-        @RESOURCE_KIND_BUFFER@, buffer, __pcc_gpu_release_function(),
+def _pcc_gpu_new_tensor(dtype, count: int):
+    context: int = _pcc_gpu_context()
+    buffer: int = _pcc_gpu_temp_buffer(context, count * 4)
+    resource: int = _pcc_gpu_resource_register(
+        @RESOURCE_KIND_BUFFER@, buffer, _pcc_gpu_release_function(),
         int_to_ptr(context), int_to_ptr(0),
     )
     if resource == 0:
-        __pcc_gpu_buffer_release(int_to_ptr(context), int_to_ptr(buffer))
+        _pcc_gpu_buffer_release(int_to_ptr(context), int_to_ptr(buffer))
         raise MemoryError("pcc gpu: the tensor's buffer could not be registered")
     return _PccGpuTensor(dtype, count, buffer, resource, 0, True)
 
 
-def __pcc_gpu_tensor(dtype, data):
-    __pcc_gpu_element_type(dtype, "gpu.tensor")
+def _pcc_gpu_tensor(dtype, data):
+    _pcc_gpu_element_type(dtype, "gpu.tensor")
     if not isinstance(data, bytes) and not isinstance(data, bytearray):
         raise TypeError("gpu.tensor: data must be bytes or bytearray")
     copy = bytes(data)
@@ -755,14 +755,14 @@ def __pcc_gpu_tensor(dtype, data):
         raise ValueError("gpu.tensor: data is not a whole number of elements")
     if size // 4 > 4294967295:
         raise ValueError("gpu.tensor: a tensor has at most 4294967295 elements")
-    tensor = __pcc_gpu_new_tensor(dtype, size // 4)
-    memcpy(__pcc_gpu_contents(__pcc_gpu_context(), tensor._buffer), ptr_add(copy, 24), size)
-    __pcc_gpu_copied(size)
+    tensor = _pcc_gpu_new_tensor(dtype, size // 4)
+    memcpy(_pcc_gpu_contents(_pcc_gpu_context(), tensor._buffer), ptr_add(copy, 24), size)
+    _pcc_gpu_copied(size)
     return tensor
 
 
-def __pcc_gpu_zeros(dtype, count):
-    __pcc_gpu_element_type(dtype, "gpu.zeros")
+def _pcc_gpu_zeros(dtype, count):
+    _pcc_gpu_element_type(dtype, "gpu.zeros")
     if not isinstance(count, int):
         raise TypeError("gpu.zeros: count must be an integer")
     number: int = count
@@ -770,41 +770,41 @@ def __pcc_gpu_zeros(dtype, count):
         raise ValueError("gpu.zeros: count must be at least 1")
     if number > 4294967295:
         raise ValueError("gpu.zeros: a tensor has at most 4294967295 elements")
-    tensor = __pcc_gpu_new_tensor(dtype, number)
-    memset(__pcc_gpu_contents(__pcc_gpu_context(), tensor._buffer), 0, number * 4)
+    tensor = _pcc_gpu_new_tensor(dtype, number)
+    memset(_pcc_gpu_contents(_pcc_gpu_context(), tensor._buffer), 0, number * 4)
     return tensor
 
 
-def __pcc_gpu_hold(tensor, message: str) -> None:
+def _pcc_gpu_hold(tensor, message: str) -> None:
     \"\"\"Take a reference for a launch or read, which drops it when done.\"\"\"
-    if tensor._released or __pcc_gpu_resource_retain(tensor._resource) < 0:
+    if tensor._released or _pcc_gpu_resource_retain(tensor._resource) < 0:
         raise ValueError(message)
 
 
-def __pcc_gpu_drop(resource: int) -> None:
-    if __pcc_gpu_resource_release(resource) == 0:
+def _pcc_gpu_drop(resource: int) -> None:
+    if _pcc_gpu_resource_release(resource) == 0:
         # Nothing refers to the buffer and no launch that used it is still
         # running, so its fence is complete and the registry may free it.
-        __pcc_gpu_resource_fence_done(resource)
-        __pcc_gpu_resource_poll()
+        _pcc_gpu_resource_fence_done(resource)
+        _pcc_gpu_resource_poll()
 
 
 def _pcc_gpu_tensor_release(tensor) -> None:
     if tensor._released:
         return
     tensor._released = True
-    __pcc_gpu_drop(tensor._resource)
+    _pcc_gpu_drop(tensor._resource)
 
 
 def _pcc_gpu_tensor_read(tensor):
-    __pcc_gpu_hold(tensor, "gpu tensor is released")
+    _pcc_gpu_hold(tensor, "gpu tensor is released")
     nbytes: int = tensor._count * 4
-    data = __pcc_gpu_bytes_new(
-        ptr_add(__pcc_gpu_contents(__pcc_gpu_context(), tensor._buffer), tensor._offset),
+    data = _pcc_gpu_bytes_new(
+        ptr_add(_pcc_gpu_contents(_pcc_gpu_context(), tensor._buffer), tensor._offset),
         nbytes,
     )
-    __pcc_gpu_copied(nbytes)
-    __pcc_gpu_drop(tensor._resource)
+    _pcc_gpu_copied(nbytes)
+    _pcc_gpu_drop(tensor._resource)
     return data
 
 
@@ -834,11 +834,11 @@ class _PccGpuMapping:
         _pcc_gpu_mapping_release(self)
 
 
-def __pcc_gpu_map_file(path, chunk_bytes=None):
+def _pcc_gpu_map_file(path, chunk_bytes=None):
     \"\"\"Map a whole file; ``chunk_bytes`` is the largest chunk buffer.\"\"\"
-    context: int = __pcc_gpu_context()
-    page: int = __pcc_gpu_page_bytes(int_to_ptr(context))
-    limit: int = __pcc_gpu_buffer_max_length(int_to_ptr(context))
+    context: int = _pcc_gpu_context()
+    page: int = _pcc_gpu_page_bytes(int_to_ptr(context))
+    limit: int = _pcc_gpu_buffer_max_length(int_to_ptr(context))
     limit = limit - limit % page
     span: int = limit
     if chunk_bytes is not None:
@@ -862,7 +862,7 @@ def __pcc_gpu_map_file(path, chunk_bytes=None):
         if ptr_is_null(slot):
             raise MemoryError("pcc gpu: allocation failed")
         store_i64(slot, 0, 0)
-        status: int = __pcc_gpu_mapping_create(
+        status: int = _pcc_gpu_mapping_create(
             int_to_ptr(context), handle.fileno(), size, span, overlap, slot,
         )
         record: int = ptr_to_int(load_ptr(slot, 0))
@@ -871,18 +871,18 @@ def __pcc_gpu_map_file(path, chunk_bytes=None):
         raise OSError(
             "gpu.map_file: the file could not be mapped (status " + str(status) + ")"
         )
-    resource: int = __pcc_gpu_resource_register(
-        @RESOURCE_KIND_BUFFER@, record, __pcc_gpu_mapping_release_function(),
+    resource: int = _pcc_gpu_resource_register(
+        @RESOURCE_KIND_BUFFER@, record, _pcc_gpu_mapping_release_function(),
         int_to_ptr(context), int_to_ptr(0),
     )
     if resource == 0:
-        __pcc_gpu_mapping_release(int_to_ptr(context), int_to_ptr(record))
+        _pcc_gpu_mapping_record_release(int_to_ptr(context), int_to_ptr(record))
         raise MemoryError("pcc gpu: the mapping could not be registered")
     return _PccGpuMapping(size, record, resource)
 
 
 def _pcc_gpu_mapping_tensor(mapping, dtype, offset, count):
-    __pcc_gpu_element_type(dtype, "gpu.map_file tensor")
+    _pcc_gpu_element_type(dtype, "gpu.map_file tensor")
     if not isinstance(offset, int) or not isinstance(count, int):
         raise TypeError("gpu.map_file tensor: offset and count must be integers")
     if offset < 0 or offset % 4 != 0:
@@ -897,11 +897,11 @@ def _pcc_gpu_mapping_tensor(mapping, dtype, offset, count):
         )
     if mapping._released:
         raise ValueError("gpu mapping is released")
-    context: int = __pcc_gpu_context()
+    context: int = _pcc_gpu_context()
     location = malloc(@LOCATION_BYTES@)
     if ptr_is_null(location):
         raise MemoryError("pcc gpu: allocation failed")
-    status: int = __pcc_gpu_mapping_locate(
+    status: int = _pcc_gpu_mapping_locate(
         int_to_ptr(context), int_to_ptr(mapping._record), offset, nbytes, location,
     )
     chunk: int = load_i64(location, @LOCATION_CHUNK@)
@@ -914,7 +914,7 @@ def _pcc_gpu_mapping_tensor(mapping, dtype, offset, count):
             + " do not lie in one chunk of " + str(span) + " bytes; map the file"
             + " with a larger chunk_bytes"
         )
-    if __pcc_gpu_resource_retain(mapping._resource) < 0:
+    if _pcc_gpu_resource_retain(mapping._resource) < 0:
         raise ValueError("gpu mapping is released")
     buffer: int = ptr_to_int(
         load_ptr(int_to_ptr(mapping._record), @MAPPING_BUFFERS@ + chunk * 8)
@@ -926,10 +926,10 @@ def _pcc_gpu_mapping_release(mapping) -> None:
     if mapping._released:
         return
     mapping._released = True
-    __pcc_gpu_drop(mapping._resource)
+    _pcc_gpu_drop(mapping._resource)
 
 
-def __pcc_gpu_buffer_value(value, dtype: str, name: str, kernel: str, written: int):
+def _pcc_gpu_buffer_value(value, dtype: str, name: str, kernel: str, written: int):
     \"\"\"A buffer argument: a tensor as it is, or bytes-like data as bytes.\"\"\"
     if isinstance(value, _PccGpuTensor):
         if value.dtype != dtype:
@@ -954,26 +954,26 @@ def __pcc_gpu_buffer_value(value, dtype: str, name: str, kernel: str, written: i
         raise TypeError(
             "gpu.launch: buffer '" + name + "' must be bytes, bytearray or a gpu tensor"
         )
-    return __pcc_gpu_buffer_bytes(value, 4, name)
+    return _pcc_gpu_buffer_bytes(value, 4, name)
 
 
-def __pcc_gpu_length(value, element: int) -> int:
+def _pcc_gpu_length(value, element: int) -> int:
     if isinstance(value, _PccGpuTensor):
         return len(value)
     return len(value) // element
 
 
-def __pcc_gpu_any_tensor(values) -> bool:
+def _pcc_gpu_any_tensor(values) -> bool:
     for value in values:
         if isinstance(value, _PccGpuTensor):
             return True
     return False
 
 
-def __pcc_gpu_pipeline(context: int, slot: int, source, entry) -> int:
+def _pcc_gpu_pipeline(context: int, slot: int, source, entry) -> int:
     \"\"\"The kernel's pipeline, compiled on the first launch of the process.\"\"\"
     at: int = @CELL_PIPELINES@ + slot * 8
-    pipeline: int = atomic_load_i64(__pcc_gpu_state(), at, "acquire")
+    pipeline: int = atomic_load_i64(_pcc_gpu_state(), at, "acquire")
     if pipeline != 0:
         return pipeline
     source_len: int = len(source)
@@ -987,25 +987,25 @@ def __pcc_gpu_pipeline(context: int, slot: int, source, entry) -> int:
     out = ptr_add(text, source_len + entry_len)
     diagnostic = ptr_add(text, source_len + entry_len + 8)
     status: int = 0
-    __pcc_gpu_lock()
-    pipeline = atomic_load_i64(__pcc_gpu_state(), at, "acquire")
+    _pcc_gpu_lock()
+    pipeline = atomic_load_i64(_pcc_gpu_state(), at, "acquire")
     if pipeline == 0:
         # Compiling uses native memory only, so it runs in the blocked state.
-        entered: int = __pcc_gpu_blocking_enter(frame_address())
-        status = __pcc_gpu_pipeline_create(
+        entered: int = _pcc_gpu_blocking_enter(frame_address())
+        status = _pcc_gpu_pipeline_create(
             int_to_ptr(context), text, ptr_add(text, source_len), out,
             diagnostic, @DIAGNOSTIC_BYTES@,
         )
-        __pcc_gpu_blocking_leave(entered)
+        _pcc_gpu_blocking_leave(entered)
         if status == 0:
             pipeline = ptr_to_int(load_ptr(out, 0))
-            atomic_store_i64(__pcc_gpu_state(), at, pipeline, "release")
-    __pcc_gpu_unlock()
+            atomic_store_i64(_pcc_gpu_state(), at, pipeline, "release")
+    _pcc_gpu_unlock()
     if status != 0:
         length: int = 0
         while length < @DIAGNOSTIC_LIMIT@ and load_i8(diagnostic, length) != 0:
             length = length + 1
-        detail = __pcc_gpu_bytes_new(diagnostic, length)
+        detail = _pcc_gpu_bytes_new(diagnostic, length)
         free(text)
         raise RuntimeError(
             "pcc gpu: Metal launch failed at stage @STAGE_PIPELINE@ with status "
@@ -1015,53 +1015,53 @@ def __pcc_gpu_pipeline(context: int, slot: int, source, entry) -> int:
     return pipeline
 
 
-def __pcc_gpu_copy(context: int, source: int, target: int, nbytes: int) -> None:
-    entered: int = __pcc_gpu_blocking_enter(frame_address())
-    status: int = __pcc_gpu_copy_sync(
+def _pcc_gpu_copy(context: int, source: int, target: int, nbytes: int) -> None:
+    entered: int = _pcc_gpu_blocking_enter(frame_address())
+    status: int = _pcc_gpu_copy_sync(
         int_to_ptr(context), int_to_ptr(source), 0, int_to_ptr(target), 0, nbytes
     )
-    __pcc_gpu_blocking_leave(entered)
+    _pcc_gpu_blocking_leave(entered)
     if status != 0:
         raise RuntimeError(
             "pcc gpu: a device copy failed with status " + str(status)
         )
 
 
-def __pcc_gpu_dispatch(
+def _pcc_gpu_dispatch(
     context: int, pipeline: int, records: int, bindings: int, shape: int
 ) -> int:
-    entered: int = __pcc_gpu_blocking_enter(frame_address())
-    status: int = __pcc_gpu_dispatch_sync(
+    entered: int = _pcc_gpu_blocking_enter(frame_address())
+    status: int = _pcc_gpu_dispatch_sync(
         int_to_ptr(context), int_to_ptr(pipeline), int_to_ptr(records), bindings,
         int_to_ptr(shape), ptr_add(int_to_ptr(shape), 24),
     )
-    __pcc_gpu_blocking_leave(entered)
+    _pcc_gpu_blocking_leave(entered)
     return status
 
 
-def __pcc_gpu_status_word(context: int, buffer: int):
-    return __pcc_gpu_bytes_new(__pcc_gpu_contents(context, buffer), 8)
+def _pcc_gpu_status_word(context: int, buffer: int):
+    return _pcc_gpu_bytes_new(_pcc_gpu_contents(context, buffer), 8)
 
 
-def __pcc_gpu_resident_group_record(context: int, buffer: int, groups: int):
-    \"\"\"A group kernel's status record, read in place: see __pcc_gpu_group_record.\"\"\"
-    contents = __pcc_gpu_contents(context, buffer)
-    first = __pcc_gpu_bytes_new(contents, 8)
-    group: int = __pcc_gpu_word(first, 0)
+def _pcc_gpu_resident_group_record(context: int, buffer: int, groups: int):
+    \"\"\"A group kernel's status record, read in place: see _pcc_gpu_group_record.\"\"\"
+    contents = _pcc_gpu_contents(context, buffer)
+    first = _pcc_gpu_bytes_new(contents, 8)
+    group: int = _pcc_gpu_word(first, 0)
     if group == @NO_FAULT@:
         return first
     if group >= groups:
         raise RuntimeError("pcc gpu: group " + str(group) + " has no status record")
-    return __pcc_gpu_bytes_new(ptr_add(contents, 8 + 8 * group), 8)
+    return _pcc_gpu_bytes_new(ptr_add(contents, 8 + 8 * group), 8)
 
 
-def __pcc_gpu_resident(
+def _pcc_gpu_resident(
     slot: int, source, entry, kinds, indexes, values, written, originals,
     threads: int, count: int, count_at: int, status_at: int, shape,
 ) -> None:
     \"\"\"Launch with every tensor bound in place; raise as the copying launch does.\"\"\"
-    context: int = __pcc_gpu_context()
-    pipeline: int = __pcc_gpu_pipeline(context, slot, source, entry)
+    context: int = _pcc_gpu_context()
+    pipeline: int = _pcc_gpu_pipeline(context, slot, source, entry)
     tensors = []
     try:
         for value in values:
@@ -1071,23 +1071,23 @@ def __pcc_gpu_resident(
                     if other is value:
                         held = True
                 if not held:
-                    __pcc_gpu_hold(value, "gpu.launch: a tensor argument is released")
+                    _pcc_gpu_hold(value, "gpu.launch: a tensor argument is released")
                     tensors.append(value)
-        __pcc_gpu_resident_run(
+        _pcc_gpu_resident_run(
             context, pipeline, kinds, indexes, values, written, originals,
             threads, count, count_at, status_at, shape,
         )
     finally:
         for tensor in tensors:
-            __pcc_gpu_drop(tensor._resource)
+            _pcc_gpu_drop(tensor._resource)
 
 
-def __pcc_gpu_resident_run(
+def _pcc_gpu_resident_run(
     context: int, pipeline: int, kinds, indexes, values, written, originals,
     threads: int, count: int, count_at: int, status_at: int, shape,
 ) -> None:
     \"\"\"``shape`` is a group kernel's grid and group (see
-    __pcc_gpu_group_shape), or empty for a kernel launched with a count.\"\"\"
+    _pcc_gpu_group_shape), or empty for a kernel launched with a count.\"\"\"
     bindings: int = len(values)
     records: int = ptr_to_int(calloc(bindings + 2, @BINDING_BYTES@))
     if records == 0:
@@ -1113,13 +1113,13 @@ def __pcc_gpu_resident_run(
                 store_i64(record, @BINDING_EXTENT@, value._offset)
             elif kinds[index] == @BINDING_KIND_BUFFER@:
                 size: int = len(value)
-                buffer: int = __pcc_gpu_temp_buffer(context, size)
+                buffer: int = _pcc_gpu_temp_buffer(context, size)
                 temps.append(buffer)
-                memcpy(__pcc_gpu_contents(context, buffer), ptr_add(value, 24), size)
+                memcpy(_pcc_gpu_contents(context, buffer), ptr_add(value, 24), size)
                 if index == status_at:
                     status_buffer = buffer
                 else:
-                    __pcc_gpu_copied(size)
+                    _pcc_gpu_copied(size)
                 store_i64(record, @BINDING_KIND@, @BINDING_KIND_BUFFER@)
                 store_i64(record, @BINDING_POINTER@, buffer)
             else:
@@ -1145,9 +1145,9 @@ def __pcc_gpu_resident_run(
                         if buffer == value._buffer:
                             known = True
                     if not known:
-                        backup: int = __pcc_gpu_temp_buffer(context, len(value) * 4)
+                        backup: int = _pcc_gpu_temp_buffer(context, len(value) * 4)
                         temps.append(backup)
-                        __pcc_gpu_copy(context, value._buffer, backup, len(value) * 4)
+                        _pcc_gpu_copy(context, value._buffer, backup, len(value) * 4)
                         saved_from.append(value._buffer)
                         saved_to.append(backup)
                         saved_bytes.append(len(value) * 4)
@@ -1166,21 +1166,21 @@ def __pcc_gpu_resident_run(
             store_i64(grid, 24, threads)
             store_i64(grid, 32, 1)
             store_i64(grid, 40, 1)
-        status: int = __pcc_gpu_dispatch(context, pipeline, records, bindings, extents)
+        status: int = _pcc_gpu_dispatch(context, pipeline, records, bindings, extents)
         if status != 0:
-            __pcc_gpu_restore(context, saved_from, saved_to, saved_bytes)
+            _pcc_gpu_restore(context, saved_from, saved_to, saved_bytes)
             raise RuntimeError(
                 "pcc gpu: Metal launch failed at stage @STAGE_DISPATCH@ with status "
                 + str(status) + ": "
             )
         if status_at >= 0:
             if grouped:
-                data = __pcc_gpu_resident_group_record(
+                data = _pcc_gpu_resident_group_record(
                     context, status_buffer, shape[0] * shape[1] * shape[2]
                 )
             else:
-                data = __pcc_gpu_status_word(context, status_buffer)
-            word: int = __pcc_gpu_word(data, 0)
+                data = _pcc_gpu_status_word(context, status_buffer)
+            word: int = _pcc_gpu_word(data, 0)
             while (
                 not grouped
                 and word != @NO_FAULT@
@@ -1191,33 +1191,33 @@ def __pcc_gpu_resident_run(
                 # thread, from the tensors as they were, so the operand the
                 # status word holds is that thread's own.
                 count = (word >> 4) + 1
-                __pcc_gpu_restore(context, saved_from, saved_to, saved_bytes)
+                _pcc_gpu_restore(context, saved_from, saved_to, saved_bytes)
                 initial = values[status_at]
-                memcpy(__pcc_gpu_contents(context, status_buffer), ptr_add(initial, 24), 8)
-                counted = __pcc_gpu_u32_bytes(count)
+                memcpy(_pcc_gpu_contents(context, status_buffer), ptr_add(initial, 24), 8)
+                counted = _pcc_gpu_u32_bytes(count)
                 memcpy(
                     load_ptr(ptr_add(int_to_ptr(records), count_at * @BINDING_BYTES@), @BINDING_POINTER@),
                     ptr_add(counted, 24), 4,
                 )
                 store_i64(grid, 0, (count + threads - 1) // threads)
-                status = __pcc_gpu_dispatch(context, pipeline, records, bindings, extents)
+                status = _pcc_gpu_dispatch(context, pipeline, records, bindings, extents)
                 if status != 0:
-                    __pcc_gpu_restore(context, saved_from, saved_to, saved_bytes)
+                    _pcc_gpu_restore(context, saved_from, saved_to, saved_bytes)
                     raise RuntimeError(
                         "pcc gpu: Metal launch failed at stage @STAGE_DISPATCH@ with status "
                         + str(status) + ": "
                     )
-                data = __pcc_gpu_status_word(context, status_buffer)
-                word = __pcc_gpu_word(data, 0)
+                data = _pcc_gpu_status_word(context, status_buffer)
+                word = _pcc_gpu_word(data, 0)
                 if word == @NO_FAULT@:
-                    __pcc_gpu_restore(context, saved_from, saved_to, saved_bytes)
+                    _pcc_gpu_restore(context, saved_from, saved_to, saved_bytes)
                     raise RuntimeError(
                         "pcc gpu: thread " + str(count - 1)
                         + " did not raise again when the launch was repeated up to it"
                     )
             if word != @NO_FAULT@:
-                __pcc_gpu_restore(context, saved_from, saved_to, saved_bytes)
-                __pcc_gpu_check_status(data)
+                _pcc_gpu_restore(context, saved_from, saved_to, saved_bytes)
+                _pcc_gpu_check_status(data)
         # No thread raised: write back each bytearray the kernel wrote.
         index = 0
         position: int = 0
@@ -1226,24 +1226,24 @@ def __pcc_gpu_resident_run(
             if kinds[index] == @BINDING_KIND_BUFFER@ and not isinstance(value, _PccGpuTensor):
                 if index != status_at and written[index] == 1:
                     size = len(value)
-                    out = __pcc_gpu_bytes_new(__pcc_gpu_contents(context, temps[position]), size)
-                    __pcc_gpu_copied(size)
+                    out = _pcc_gpu_bytes_new(_pcc_gpu_contents(context, temps[position]), size)
+                    _pcc_gpu_copied(size)
                     target = originals[index]
                     target[0:size] = out
                 position = position + 1
             index = index + 1
     finally:
         for buffer in temps:
-            __pcc_gpu_buffer_release(int_to_ptr(context), int_to_ptr(buffer))
+            _pcc_gpu_buffer_release(int_to_ptr(context), int_to_ptr(buffer))
         for native in natives:
             free(int_to_ptr(native))
         free(int_to_ptr(records))
 
 
-def __pcc_gpu_restore(context: int, saved_from, saved_to, saved_bytes) -> None:
+def _pcc_gpu_restore(context: int, saved_from, saved_to, saved_bytes) -> None:
     index: int = 0
     while index < len(saved_from):
-        __pcc_gpu_copy(context, saved_to[index], saved_from[index], saved_bytes[index])
+        _pcc_gpu_copy(context, saved_to[index], saved_from[index], saved_bytes[index])
         index = index + 1
 """
 
@@ -1319,16 +1319,16 @@ CELL_PIPELINES = 24
 RESOURCE_KIND_BUFFER = 1
 # Host calls of the resident tensor API, rewritten to these helpers.
 TENSOR_CALLS = {
-    "tensor": "__pcc_gpu_tensor",
-    "zeros": "__pcc_gpu_zeros",
-    "map_file": "__pcc_gpu_map_file",
+    "tensor": "_pcc_gpu_tensor",
+    "zeros": "_pcc_gpu_zeros",
+    "map_file": "_pcc_gpu_map_file",
 }
 # The status buffer: the fault key, no fault yet, and a fault's operand.
 _STATUS_BYTES = (0xFFFFFFFF).to_bytes(4, "little") + bytes(4)
 
 
 def launcher_name(kernel: str) -> str:
-    return "__pcc_gpu_launch_" + kernel
+    return "_pcc_gpu_launch_" + kernel
 
 
 def _bytes_literal(text: str) -> str:
@@ -1355,13 +1355,13 @@ def _kernel_launcher_source(
         lines = [
             "",
             f"def {launcher_name(kernel.name)}({', '.join(names + ['count', 'group'])}) -> None:",
-            f"    __pcc_shape = __pcc_gpu_group_shape(count, group, {kernel.simd})",
+            f"    __pcc_shape = _pcc_gpu_group_shape(count, group, {kernel.simd})",
         ]
     else:
         lines = [
             "",
             f"def {launcher_name(kernel.name)}({', '.join(names + ['count'])}) -> None:",
-            "    __pcc_count: int = __pcc_gpu_count(count)",
+            "    __pcc_count: int = _pcc_gpu_count(count)",
         ]
     kinds: list[str] = []
     indexes: list[str] = []
@@ -1378,7 +1378,7 @@ def _kernel_launcher_source(
             if (binding.kind, binding.dtype) != ("scalar", "u32"):
                 raise GpuHostLaunchError(f"{kernel.name}: the thread count must be a u32 scalar")
             count_payload = len(payloads)
-            payloads.append("__pcc_gpu_u32_bytes(__pcc_count)")
+            payloads.append("_pcc_gpu_u32_bytes(__pcc_count)")
             kinds.append(str(abi.BINDING_KIND_BYTES))
             readbacks.append("0")
             continue
@@ -1386,7 +1386,7 @@ def _kernel_launcher_source(
             if (binding.kind, binding.dtype) != ("buffer", "u32") or not binding.written:
                 raise GpuHostLaunchError(f"{kernel.name}: the status must be a written u32 buffer")
             payloads.append(
-                "__pcc_gpu_group_status(__pcc_shape)" if kernel.group else repr(_STATUS_BYTES)
+                "_pcc_gpu_group_status(__pcc_shape)" if kernel.group else repr(_STATUS_BYTES)
             )
             kinds.append(str(abi.BINDING_KIND_BUFFER))
             readbacks.append("1")
@@ -1407,12 +1407,12 @@ def _kernel_launcher_source(
             element = _ELEMENT_BYTES[buffer_binding.dtype]
             if resident:
                 payloads.append(
-                    "__pcc_gpu_u32_bytes(__pcc_gpu_length("
+                    "_pcc_gpu_u32_bytes(_pcc_gpu_length("
                     f"{names_by_binding[buffer_binding.name]}, {element}))"
                 )
             else:
                 payloads.append(
-                    f"__pcc_gpu_u32_bytes(len({names_by_binding[buffer_binding.name]}) "
+                    f"_pcc_gpu_u32_bytes(len({names_by_binding[buffer_binding.name]}) "
                     f"// {element})"
                 )
             kinds.append(str(abi.BINDING_KIND_BYTES))
@@ -1445,12 +1445,12 @@ def _kernel_launcher_source(
             if resident:
                 # A tensor stays a tensor; bytes-like data is checked as below.
                 payloads.append(
-                    f"__pcc_gpu_buffer_value({argument}, {binding.dtype!r}, "
+                    f"_pcc_gpu_buffer_value({argument}, {binding.dtype!r}, "
                     f"{binding.name!r}, {kernel.name!r}, {int(binding.written)})"
                 )
             else:
                 payloads.append(
-                    f"__pcc_gpu_buffer_bytes({argument}, {element}, {binding.name!r})"
+                    f"_pcc_gpu_buffer_bytes({argument}, {element}, {binding.name!r})"
                 )
             kinds.append(str(abi.BINDING_KIND_BUFFER))
             readbacks.append("1" if binding.written else "0")
@@ -1501,16 +1501,16 @@ def _kernel_launcher_source(
         raise GpuHostLaunchError(f"{kernel.name}: the launch has no thread count")
     if kernel.group and status_output is None:
         raise GpuHostLaunchError(f"{kernel.name}: a group kernel needs its status buffer")
-    # A kernel that can raise runs through __pcc_gpu_run, which raises before
+    # A kernel that can raise runs through _pcc_gpu_run, which raises before
     # any copy-back, so a launch that raises leaves the caller's buffers
     # unchanged; a group kernel always can, and runs through
-    # __pcc_gpu_group_run.
+    # _pcc_gpu_group_run.
     if kernel.group:
-        helper = "__pcc_gpu_group_run"
+        helper = "_pcc_gpu_group_run"
     elif status_output is None:
-        helper = "__pcc_gpu_launch"
+        helper = "_pcc_gpu_launch"
     else:
-        helper = "__pcc_gpu_run"
+        helper = "_pcc_gpu_run"
     source_literal = _bytes_literal(kernel.source)
     entry_literal = _bytes_literal(kernel.entry)
     payload_list = f"[{', '.join(payloads)}]"
@@ -1533,8 +1533,8 @@ def _kernel_launcher_source(
             f"    __pcc_source = {source_literal}",
             f"    __pcc_entry = {entry_literal}",
             f"    __pcc_values = {payload_list}",
-            "    if __pcc_gpu_any_tensor(__pcc_values):",
-            "        __pcc_gpu_resident(",
+            "    if _pcc_gpu_any_tensor(__pcc_values):",
+            "        _pcc_gpu_resident(",
             f"            {slot}, __pcc_source, __pcc_entry,",
             f"            [{', '.join(kinds)}], [{', '.join(indexes)}], __pcc_values,",
             f"            [{', '.join(written_flags)}], [{', '.join(originals)}],",
@@ -1603,7 +1603,7 @@ def _add_demo_source(kernel: GpuKernelLaunch) -> str:
     total = tuple(a + b for a, b in zip(left, right))
     return "\n".join([
         "",
-        "def __pcc_gpu_run_add_f32_demo() -> int:",
+        "def _pcc_gpu_run_add_f32_demo() -> int:",
         "    __pcc_out = bytearray(16)",
         f"    {launcher_name(kernel.name)}(",
         f"        {struct.pack('<4f', *left)!r},",
@@ -1723,7 +1723,7 @@ def render_launch_prelude(
 ) -> str:
     """Python source defining the shared helper and one launcher per kernel.
 
-    ``add_demo`` also defines ``__pcc_gpu_run_add_f32_demo`` over the kernel
+    ``add_demo`` also defines ``_pcc_gpu_run_add_f32_demo`` over the kernel
     named ``add``. ``resident`` adds the resident tensor runtime and makes
     every launcher accept tensors.
     """

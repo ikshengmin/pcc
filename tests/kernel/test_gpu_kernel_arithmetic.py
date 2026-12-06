@@ -341,8 +341,8 @@ def _helpers(kernel_source: str) -> dict:
     wanted = [
         node for node in prelude.body
         if isinstance(node, ast.FunctionDef)
-        and node.name in {"__pcc_gpu_check_status", "__pcc_gpu_count", "__pcc_gpu_word_bytes",
-                          "__pcc_gpu_u32_bytes"}
+        and node.name in {"_pcc_gpu_check_status", "_pcc_gpu_count", "_pcc_gpu_word_bytes",
+                          "_pcc_gpu_u32_bytes"}
     ]
     namespace: dict = {}
     exec(compile(ast.Module(wanted, []), "<prelude>", "exec"), namespace)
@@ -358,7 +358,7 @@ def k(out: gpu.ptr_f32, d: gpu.i32):
 
 def test_the_launch_raises_the_recorded_exception_and_leaves_buffers_unchanged():
     helpers = _helpers(RAISING)
-    check = helpers["__pcc_gpu_check_status"]
+    check = helpers["_pcc_gpu_check_status"]
     assert check(b"\xff\xff\xff\xff") is None
     cases = {
         metal_finalize.FAULT_ZERO_DIVISION: (ZeroDivisionError, "division by zero"),
@@ -388,19 +388,19 @@ def test_the_launch_raises_the_recorded_exception_and_leaves_buffers_unchanged()
     ]
     launcher = ast.unparse(next(
         node for node in ast.parse(render_launch_prelude([launch])).body
-        if isinstance(node, ast.FunctionDef) and node.name == "__pcc_gpu_launch_k"
+        if isinstance(node, ast.FunctionDef) and node.name == "_pcc_gpu_launch_k"
     ))
     assert "b'\\xff\\xff\\xff\\xff\\x00\\x00\\x00\\x00'" in launcher
     assert "[1, 0, 0, 1, 0]" in launcher
-    # The status is checked, by __pcc_gpu_run, before any caller buffer is
+    # The status is checked, by _pcc_gpu_run, before any caller buffer is
     # written back.
-    assert launcher.index("__pcc_gpu_run(") < launcher.index(
+    assert launcher.index("_pcc_gpu_run(") < launcher.index(
         "__pcc_a0[0:len(__pcc_data0)] = __pcc_data0"
     )
 
 
 def test_the_thread_count_is_bounded_by_the_fault_key():
-    count = _helpers(RAISING)["__pcc_gpu_count"]
+    count = _helpers(RAISING)["_pcc_gpu_count"]
     assert count(COUNT_LIMIT) == COUNT_LIMIT == 1 << 28
     with pytest.raises(ValueError, match="count must be at most 268435456"):
         count(COUNT_LIMIT + 1)

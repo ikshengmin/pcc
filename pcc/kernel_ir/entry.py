@@ -480,7 +480,7 @@ def rewrite_gpu_host_launch_calls(
         encoded = encoded[:start] + replacement + encoded[end:]
     rewritten = encoded.decode("utf-8")
     if uses_demo:
-        rewritten = rewritten.replace(_DEMO_MARKER, "__pcc_gpu_run_add_f32_demo()")
+        rewritten = rewritten.replace(_DEMO_MARKER, "_pcc_gpu_run_add_f32_demo()")
     if host is not None:
         prelude = render_module_launchers(kernels, host, rewritten, add_demo=uses_demo)
     else:

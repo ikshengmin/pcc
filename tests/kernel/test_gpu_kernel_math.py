@@ -301,7 +301,7 @@ def _emitted(name: str, source: str):
 
 
 def test_emitted_widening_equals_binary32_to_binary64():
-    widen = _emitted("__pcc_gpu_f64_bits_of_f32", gpu_host_launch.F32_WIDEN_SOURCE)
+    widen = _emitted("_pcc_gpu_f64_bits_of_f32", gpu_host_launch.F32_WIDEN_SOURCE)
     patterns = [0, 0x80000000, 0x7F800000, 0xFF800000, 0x7FC00000, 0xFFC12345, 0x7F800001,
                 0x7F7FFFFF, 0x00800000, 0x807FFFFF]
     patterns += list(range(1, 4096)) + [0x80000000 | bits for bits in range(1, 4096)]
@@ -328,13 +328,13 @@ def _host_helpers(launches: list[dict]) -> tuple[dict, list[tuple[int, bytes]]]:
     returns the next status in ``launches`` and records its count."""
     prelude = ast.parse(gpu_host_launch.render_launch_prelude([_sqrt_launch()]))
     wanted = {
-        "__pcc_gpu_word", "__pcc_gpu_word_bytes", "__pcc_gpu_u32_bytes",
-        "__pcc_gpu_check_status", "__pcc_gpu_status", "__pcc_gpu_run",
+        "_pcc_gpu_word", "_pcc_gpu_word_bytes", "_pcc_gpu_u32_bytes",
+        "_pcc_gpu_check_status", "_pcc_gpu_status", "_pcc_gpu_run",
     }
     nodes = [n for n in prelude.body if isinstance(n, ast.FunctionDef) and n.name in wanted]
     assert {n.name for n in nodes} == wanted
     calls: list[tuple[int, bytes]] = []
-    widen = _emitted("__pcc_gpu_f64_bits_of_f32", gpu_host_launch.F32_WIDEN_SOURCE)
+    widen = _emitted("_pcc_gpu_f64_bits_of_f32", gpu_host_launch.F32_WIDEN_SOURCE)
     pending = list(launches)
 
     def launch(source, entry, kinds, indexes, payloads, readbacks, threads, count):
@@ -343,8 +343,8 @@ def _host_helpers(launches: list[dict]) -> tuple[dict, list[tuple[int, bytes]]]:
         return [b"out", struct.pack("<II", status["key"], status.get("operand", 0))]
 
     namespace = {
-        "__pcc_gpu_launch": launch,
-        "__pcc_gpu_f32_value": lambda bits: struct.unpack(
+        "_pcc_gpu_launch": launch,
+        "_pcc_gpu_f32_value": lambda bits: struct.unpack(
             "<d", struct.pack("<Q", widen(bits)))[0],
     }
     exec(compile(ast.Module(nodes, []), "<prelude>", "exec"), namespace)
@@ -356,7 +356,7 @@ _SQRT = metal_finalize.FAULT_SQRT_DOMAIN
 
 def _run(namespace, count: int = 64):
     payloads = [b"", b"", struct.pack("<I", count), b""]
-    return namespace["__pcc_gpu_run"](
+    return namespace["_pcc_gpu_run"](
         b"", b"", [], [], payloads, [], 256, count, 2, 1,
     )
 

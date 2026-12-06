@@ -372,7 +372,7 @@ a blit) and copied back if a thread raises, so tensors keep the
 all-or-nothing meaning of buffers; a fault repeated up to the lowest failing
 thread restores them before the repetition. The process's device context and
 one pipeline per kernel are opened on first use and kept, outside the managed
-heap. The generated `__pcc_gpu_host_copy_bytes()` counts the tensor and buffer
+heap. The generated `_pcc_gpu_host_copy_bytes()` counts the tensor and buffer
 bytes copied between host and device (status words and scalar arguments are
 not counted); the gates read it.
 

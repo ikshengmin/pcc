@@ -1631,7 +1631,7 @@ def test_generated_float_packing_executes_binary32_rounding_in_native_code(
         for value in values
     ]
     statements = ["def main():"] + [
-        f"    print(__pcc_gpu_f32_bits({word}))" for word in words
+        f"    print(_pcc_gpu_f32_bits({word}))" for word in words
     ] + ["main()"]
     binary, env = _compile_program(
         tmp_path, "float_packing", F32_BITS_SOURCE + "\n".join(statements) + "\n",
@@ -2059,19 +2059,19 @@ def main():
     n = 64
     x = gpu.tensor(gpu.f32, {x!r})
     y = gpu.zeros(gpu.f32, n)
-    print("tensors", len(x), x.dtype, len(y), y.dtype, __pcc_gpu_host_copy_bytes())
-    before = __pcc_gpu_host_copy_bytes()
+    print("tensors", len(x), x.dtype, len(y), y.dtype, _pcc_gpu_host_copy_bytes())
+    before = _pcc_gpu_host_copy_bytes()
     gpu.launch(scale, x, y, n, 1.5, count=n)
     gpu.launch(mix, y, y, x, n, count=n)
     gpu.launch(scale, y, x, n, -0.75, count=n)
     gpu.launch(mix, x, y, x, n, count=n)
-    print("chain-copies", __pcc_gpu_host_copy_bytes() - before)
+    print("chain-copies", _pcc_gpu_host_copy_bytes() - before)
     show("x", x)
     show("y", y)
     out = bytearray({out!r})
-    before = __pcc_gpu_host_copy_bytes()
+    before = _pcc_gpu_host_copy_bytes()
     gpu.launch(mix, x, out, {w!r}, n, count=n)
-    print("mixed", out.hex(), __pcc_gpu_host_copy_bytes() - before)
+    print("mixed", out.hex(), _pcc_gpu_host_copy_bytes() - before)
     d = gpu.tensor(gpu.f32, {d!r})
     kept = y.read()
     try:
@@ -2354,12 +2354,12 @@ def main():
     x = gpu.tensor(gpu.f32, {x!r})
     y = gpu.zeros(gpu.f32, n)
     out = gpu.zeros(gpu.f32, n)
-    before = __pcc_gpu_host_copy_bytes()
+    before = _pcc_gpu_host_copy_bytes()
     gpu.launch(scale, w1, x, y, n, count=n)
     gpu.launch(scale, w2, y, y, n, count=n)
     gpu.launch(gather, idx, y, out, n, count=n)
     gpu.launch(scale, w0, out, out, n, count=n)
-    print("chain-copies", __pcc_gpu_host_copy_bytes() - before)
+    print("chain-copies", _pcc_gpu_host_copy_bytes() - before)
     show("y", y)
     show("out", out)
     with open(path, "r+b") as handle:
