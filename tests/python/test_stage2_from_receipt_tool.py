@@ -279,6 +279,49 @@ def test_stage2_prediction_scales_lane_bytes_and_forbids_hopeless_runs(
     tool._validate_stage2_prediction(prediction, 700)
 
 
+def test_v2_prediction_counts_backend_not_just_frontend(tmp_path: Path):
+    tool = _load_tool()
+    prior = _fake_prior_stage2(tmp_path)
+    root = prior / "stage2"
+    state = root / "pcc2.pcc-codegen-plan.state.123"
+    manifests = state / "manifests"
+    prototype = (manifests / "worker_0.manifest").read_text().splitlines()
+    # Real v4 singleton manifests each carry the full closure table plus one
+    # assigned index. Plan order differs from source/index order.
+    order = (1, 0, 3, 2)
+    for pos, index in enumerate(order):
+        rows = [prototype[0], *["-"] * 8, *prototype[1:], "1", str(index)]
+        (manifests / f"worker_{pos}.manifest").write_text("\n".join(rows) + "\n")
+    plan = root / "pcc2.pcc-codegen-plan"
+    plan.write_text("\n".join([
+        "pcc.frontend-codegen-plan.v2", "worker", "output", "runtime",
+        "profile", "internal", "artifact", "4", "0", "2", "4", "pidx-pco-v1",
+        *[str(manifests / f"worker_{pos}.manifest") for pos in range(4)],
+    ]) + "\n")
+    trace = manifests / "worker_0.manifest.chained-admission.tsv"
+    trace.write_text(
+        "start\t0\t10\t1\t4\t0\t100\n"
+        "retire\t0\t10\t1\t0\t1\t150\n"
+        "start\t1\t11\t1\t4\t0\t150\n"
+        "retire\t1\t11\t1\t0\t1\t200\n"
+        "start\t4\t12\t1\t4\t0\t200\n"
+        "retire\t4\t12\t1\t0\t1\t300\n"
+        "backoff\t-1\t0\t1\t4\t0\t400\n"
+    )
+    prediction = tool.predict_stage2_seconds(prior)
+    assert prediction["progress_kind"] == "verified_pco_retirements"
+    assert prediction["frontend_completed_modules"] == 2
+    assert prediction["completed_modules"] == 1
+    assert prediction["completed_bytes"] == 50_000
+    assert prediction["observed_lane_s"] == 300
+    assert prediction["predicted_total_s"] == pytest.approx(
+        1200 + tool.STAGE2_CHECKPOINT_AND_LINK_RESERVE_S
+    )
+    trace.unlink()
+    with pytest.raises(tool.Stage2ReceiptError, match="admission trace"):
+        tool.predict_stage2_seconds(prior)
+
+
 def test_stage2_prediction_requires_at_least_one_completed_result(
     tmp_path: Path,
 ):
