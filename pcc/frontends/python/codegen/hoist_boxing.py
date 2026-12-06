@@ -141,11 +141,9 @@ def collect_scope_bindings(stmts, excluded_assignment_ids=None):
             walk(node.keywords)
             walk(node.decorators)
             return
-        if isinstance(node, (Assign, Delete)):
-            if (not isinstance(node, Assign) or excluded_assignment_ids is None
-                    or id(node) not in excluded_assignment_ids):
-                for target in node.targets:
-                    _target_names(target, bindings)
+        if isinstance(node, (Assign, Delete)) and (not isinstance(node, Assign) or excluded_assignment_ids is None or id(node) not in excluded_assignment_ids):
+            for target in node.targets:
+                _target_names(target, bindings)
         elif isinstance(node, AugAssign):
             _target_names(node.target, bindings)
         elif isinstance(node, For):
