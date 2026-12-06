@@ -21,6 +21,7 @@ import ast as _py_ast
 from typing import Optional
 
 from pcc.frontends.python import py_ast as pa
+from pcc.frontends.python.private_names import mangle_class_body
 
 
 # ---------------------------------------------------------------------------
@@ -190,7 +191,9 @@ class _Lifter:
             for kw in node.keywords
             if kw.arg is not None
         )
-        body_stmts = tuple(self.lift_stmt(s) for s in node.body)
+        body_stmts = mangle_class_body(
+            node.name, tuple(self.lift_stmt(s) for s in node.body)
+        )
         decorators = tuple(self.lift_expr(d) for d in node.decorator_list)
         return pa.ClassDef(
             span=self._span(node),

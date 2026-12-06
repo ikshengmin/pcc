@@ -122,7 +122,9 @@ def test_hoist_pass_keeps_analysis_and_boxing_out_of_orchestrator():
     # decorator_lowering.lowered_at_declaration.
     # +44: a lambda copies a local bound once before any use instead of
     # boxing every local it reads (definitely_bound_capture_locals).
-    assert combined_lines <= 5908
+    # +3: qualnames use a mangled definition's source spelling
+    # (private_names.source_name).
+    assert combined_lines <= 5911
 
 
 def test_hoist_exception_handlers_use_stage_safe_field_access():

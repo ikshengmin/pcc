@@ -326,8 +326,9 @@ def _build_py_ast_static_class_fields():
             "is_async",
             "has_return_annotation",
             "manual_pointer_abi",
+            "source_name",
         ),
-        "ClassDef": ("span", "name", "bases", "keywords", "body", "decorators"),
+        "ClassDef": ("span", "name", "bases", "keywords", "body", "decorators", "source_name"),
         "Stmt": ("span",),
         "Module": ("name", "body", "docstring"),
     }
@@ -2482,6 +2483,7 @@ def _dataclass_field_names(obj):
                 "is_async",
                 "has_return_annotation",
                 "manual_pointer_abi",
+                "source_name",
             )
         if isinstance(obj, ClassDef):
             return (
@@ -2491,6 +2493,7 @@ def _dataclass_field_names(obj):
                 "keywords",
                 "body",
                 "decorators",
+                "source_name",
             )
     if isinstance(obj, Arg):
         return ("name", "annotation", "default", "kind", "has_default")

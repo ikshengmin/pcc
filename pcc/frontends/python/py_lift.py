@@ -31,6 +31,7 @@ from pcc.frontends.python.freestanding_constants import fold_module_int_constant
 from pcc.frontends.python.builtin_function_values import inject_builtin_function_values
 from pcc.frontends.python.class_body_statements import lower_class_body_statements
 from pcc.frontends.python.method_decorators import split_general_method_decorators
+from pcc.frontends.python.private_names import mangle_class_body
 from pcc.frontends.python import py_parse as pp
 from pcc.frontends.python.pipeline_profile import profile_begin, profile_end, _stream_timing_enabled
 
@@ -400,9 +401,13 @@ class _Lifter:
             tuple(bases),
             tuple(keywords),
             # A method's general decorators apply when the class is created,
-            # and so do the body's compound statements.
+            # and so do the body's compound statements. Private names are
+            # mangled first, before those rewrites add names of their own.
             lower_class_body_statements(
-                s.name, split_general_method_decorators(self._lift_stmt_list(s.body)),
+                s.name,
+                split_general_method_decorators(
+                    mangle_class_body(s.name, self._lift_stmt_list(s.body))
+                ),
             ),
             decos,
         )

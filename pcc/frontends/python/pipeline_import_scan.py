@@ -2,6 +2,43 @@
 
 from __future__ import annotations
 
+from pcc.frontends.python.private_names import mangle_private_name
+
+
+def _source_class_names(source: str) -> list[str]:
+    """The names the ``class`` statements of ``source`` define."""
+    names: list[str] = []
+    for raw_line in source.splitlines():
+        text = raw_line.lstrip()
+        if not text.startswith("class "):
+            continue
+        rest = text[len("class "):].lstrip()
+        end = 0
+        while end < len(rest) and (rest[end] == "_" or rest[end].isalnum()):
+            end += 1
+        if end > 0 and rest[:end] not in names:
+            names.append(rest[:end])
+    return names
+
+
+def _private_import_spellings(spec: str, class_names: list[str]) -> list[str]:
+    """The spellings an imported module ``spec`` has inside the classes of a
+    source.
+
+    In a class ``import __m`` imports ``_C__m`` (Language Reference 6.2.1,
+    private name mangling). A textual scan does not know which class encloses
+    a line, so it offers the spelling for every class; discovery keeps the
+    ones that resolve to a module.
+    """
+    bare = spec.lstrip(".")
+    dots = spec[: len(spec) - len(bare)]
+    out: list[str] = []
+    for class_name in class_names:
+        mangled = mangle_private_name(class_name, bare)
+        if mangled != bare and dots + mangled not in out:
+            out.append(dots + mangled)
+    return out
+
 def _source_module_scope_lines(
     source: str,
     *,
@@ -154,6 +191,15 @@ def _iter_source_import_specs_with_scope_state(
                 item = item.split(" as ", 1)[0].strip()
             if item:
                 out.append(item)
+    class_names = None
+    for item in tuple(out):
+        if not item.startswith("__"):
+            continue
+        if class_names is None:
+            class_names = _source_class_names(source)
+        for spelling in _private_import_spellings(item, class_names):
+            if spelling not in out:
+                out.append(spelling)
     return out
 
 
@@ -391,6 +437,25 @@ def _iter_source_import_from_specs_with_scope_state(
 
     if pending_active:
         _append_source_import_from_spec(specs, pending)
+    class_names = None
+    for module_spec, imported_names in tuple(specs):
+        private = module_spec.lstrip(".").startswith("__")
+        for imported_name in imported_names:
+            if imported_name.startswith("__"):
+                private = True
+        if not private:
+            continue
+        if class_names is None:
+            class_names = _source_class_names(source)
+        # A class mangles the module and the imported names with one owner.
+        for class_name in class_names:
+            bare = module_spec.lstrip(".")
+            spelling = module_spec[: len(module_spec) - len(bare)] + mangle_private_name(class_name, bare)
+            names: list[str] = []
+            for imported_name in imported_names:
+                names.append(mangle_private_name(class_name, imported_name))
+            if spelling != module_spec or names != imported_names:
+                specs.append((spelling, names))
     return specs
 
 

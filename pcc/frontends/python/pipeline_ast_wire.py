@@ -357,6 +357,7 @@ _PY_AST_FIELD_TYPE_OVERRIDES = {
         "is_async": "bool",
         "has_return_annotation": "bool",
         "manual_pointer_abi": "bool",
+        "source_name": "str",
     },
     "ClassDef": {
         "span": "SourceSpan",
@@ -365,6 +366,7 @@ _PY_AST_FIELD_TYPE_OVERRIDES = {
         "keywords": "tuple[tuple[str, Expr], ...]",
         "body": "tuple[Stmt, ...]",
         "decorators": "tuple[Expr, ...]",
+        "source_name": "str",
     },
     "Module": {"name": "str", "body": "tuple[Stmt, ...]", "docstring": "str"},
 }
@@ -408,6 +410,7 @@ def _py_ast_field_type_override(class_name: str, field_name: str):
             ("is_async", "bool"),
             ("has_return_annotation", "bool"),
             ("manual_pointer_abi", "bool"),
+            ("source_name", "str"),
         )
     elif class_name == "ClassDef":
         pairs = (
@@ -417,6 +420,7 @@ def _py_ast_field_type_override(class_name: str, field_name: str):
             ("keywords", "tuple[tuple[str, Expr], ...]"),
             ("body", "tuple[Stmt, ...]"),
             ("decorators", "tuple[Expr, ...]"),
+            ("source_name", "str"),
         )
     elif class_name == "Assign":
         pairs = (
@@ -972,6 +976,7 @@ def _py_ast_node_from_wire(kind: str, fields, positional: bool = False):
             (fields[8] if positional else _py_ast_wire_field(fields, "is_async", False)),
             (fields[9] if positional else _py_ast_wire_field(fields, "has_return_annotation", False)),
             (fields[10] if positional else _py_ast_wire_field(fields, "manual_pointer_abi", False)),
+            (fields[11] if positional else _py_ast_wire_field(fields, "source_name", "")),
         )
     if kind == "ClassDef":
         return _pa.ClassDef(
@@ -981,6 +986,7 @@ def _py_ast_node_from_wire(kind: str, fields, positional: bool = False):
             (fields[4] if positional else _py_ast_wire_field(fields, "keywords", ())),
             (fields[5] if positional else _py_ast_wire_field(fields, "body", ())),
             (fields[6] if positional else _py_ast_wire_field(fields, "decorators", ())),
+            (fields[7] if positional else _py_ast_wire_field(fields, "source_name", "")),
         )
     if kind == "Module":
         return _pa.Module(
@@ -1104,8 +1110,8 @@ _PY_AST_V2_CANONICAL_LAYOUT = (
     "8:Nonlocal2:4:span5:names"
     "6:Delete2:4:span7:targets"
     "3:Arg5:4:name10:annotation7:default4:kind11:has_default"
-    "7:FuncDef10:4:span4:name4:args9:return_ty4:body10:decorators9:is_method8:is_async21:has_return_annotation18:manual_pointer_abi"
-    "8:ClassDef6:4:span4:name5:bases8:keywords4:body10:decorators"
+    "7:FuncDef11:4:span4:name4:args9:return_ty4:body10:decorators9:is_method8:is_async21:has_return_annotation18:manual_pointer_abi11:source_name"
+    "8:ClassDef7:4:span4:name5:bases8:keywords4:body10:decorators11:source_name"
     "6:Module3:4:name4:body9:docstring"
 )
 

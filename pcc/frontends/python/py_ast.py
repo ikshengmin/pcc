@@ -467,6 +467,11 @@ class FuncDef(Stmt):
     has_return_annotation: bool = False
     # Set by the defining module's verified native pointer-lane directive.
     manual_pointer_abi: bool = False
+    # Inside a class a private name binds its mangled spelling (Language
+    # Reference 6.2.1, see private_names.py): ``name`` is ``_C__f`` while the
+    # function's ``__name__`` stays ``__f``, kept here. Empty when the two
+    # agree.
+    source_name: str = ""
 
 
 @dataclass(frozen=True)
@@ -476,6 +481,8 @@ class ClassDef(Stmt):
     keywords: tuple[tuple[str, Expr], ...]  # for metaclass=
     body: tuple[Stmt, ...]
     decorators: tuple[Expr, ...] = ()
+    # The written name, when ``name`` is its mangled spelling (as for FuncDef).
+    source_name: str = ""
 
 
 @dataclass(frozen=True)

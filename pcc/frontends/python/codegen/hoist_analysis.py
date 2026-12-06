@@ -605,6 +605,7 @@ def clone_funcdef(fd, name, args, return_ty, body):
         is_async=fd.is_async,
         has_return_annotation=fd.has_return_annotation,
         manual_pointer_abi=fd.manual_pointer_abi,
+        source_name=fd.source_name,
     )
 
 

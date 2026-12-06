@@ -51,6 +51,7 @@ from __future__ import annotations
 
 from pcc.frontends.python.codegen.generator_lowering import emit_function_auto_park_role
 from pcc.frontends.python.private_names import mangle_private_name as _mangle_private_name
+from pcc.frontends.python.private_names import source_name as _source_name
 from pcc.frontends.python import pipeline_memory
 
 import os
@@ -2815,7 +2816,8 @@ class ClassLowering:
         if not changed:
             return cd
         return ClassDef(cd.span, cd.name, tuple(bases), cd.keywords,
-                        self._class_body_with_orig_bases(cd), cd.decorators)
+                        self._class_body_with_orig_bases(cd), cd.decorators,
+                        cd.source_name)
 
     def _class_body_with_orig_bases(self, cd: ClassDef) -> tuple:
         """The class body, recording ``__orig_bases__`` for subscripted bases.
@@ -2896,6 +2898,7 @@ class ClassLowering:
                 keywords=cd.keywords,
                 decorators=(),
                 body=cd.body,
+                source_name=cd.source_name,
             )
         if cd.keywords and any(
             not self._class_keyword_is_noop(cd, k) for k, _ in cd.keywords
@@ -3649,6 +3652,7 @@ class ClassLowering:
                 keywords=cd.keywords,
                 decorators=(),
                 body=tuple(cd.body) + self._dataclass_match_args(cd, options, remaining_body, []),
+                source_name=cd.source_name,
             )
 
         # Build synthetic __init__(self, <fields>): self.<f> = <f>.
@@ -3828,6 +3832,7 @@ class ClassLowering:
             keywords=cd.keywords,
             decorators=(),
             body=tuple(new_body),
+            source_name=cd.source_name,
         )
 
     def _class_decorator_is_noop(self, dec: Expr) -> bool:
@@ -4321,6 +4326,7 @@ class ClassLowering:
             is_async=fd.is_async,
             has_return_annotation=fd.has_return_annotation,
             manual_pointer_abi=fd.manual_pointer_abi,
+            source_name=fd.source_name,
         )
 
     def _declare_method(self, cd: ClassDef, fd: FuncDef, info: ClassInfo) -> None:
@@ -7600,6 +7606,11 @@ class ClassLowering:
             # A split method's function object carries its source name.
             method_name = public_method_name(method_name)
             method_name_ptr = self._cname_ptr(method_name)
+        display_name = method_name
+        if method_def.source_name and public_method_name(method_def.name) == method_name:
+            # A private method binds ``_C__f``; its ``__name__`` is ``__f``.
+            display_name = method_def.source_name
+            method_name_ptr = self._cname_ptr(display_name)
         captures, sources = self.local_method_captures(cd.name, method_def)
         runtime_args = tuple(
             a for a in method_def.args if a.name != "" and a.name not in captures
@@ -7621,8 +7632,8 @@ class ClassLowering:
         )
         return self.parent._emit_rooted_native_callable(
             adapter, runtime_args, self._capture_source_exprs(method_def, sources),
-            method_name_ptr, cd.name + "." + method_name, method_def, "method",
-            enclosing_capture_names=sources,
+            method_name_ptr, self._class_source_qualname(cd) + "." + display_name,
+            method_def, "method", enclosing_capture_names=sources,
         )
 
     def local_method_captures(self, class_name: str, method_def) -> tuple[tuple[str, ...], tuple[str, ...]]:
@@ -7732,10 +7743,11 @@ class ClassLowering:
             captures,
             return_ty,
         )
+        accessor_name = accessor_def.source_name or prop_name
         return self.parent._emit_rooted_native_callable(
             adapter, runtime_args, self._capture_source_exprs(accessor_def, sources),
-            self.parent._attr_name_ptr(prop_name),
-            cd.name + "." + prop_name, accessor_def, "property",
+            self.parent._attr_name_ptr(accessor_name),
+            self._class_source_qualname(cd) + "." + accessor_name, accessor_def, "property",
             enclosing_capture_names=sources,
         )
 
@@ -7753,7 +7765,7 @@ class ClassLowering:
     def _class_source_qualname(self, cd: ClassDef) -> str:
         """CPython's __qualname__: a hoisted function-local class keeps its
         ``outer.<locals>.Name`` path, recorded when it was hoisted."""
-        return getattr(self.parent, "_hoisted_qualnames", {}).get(cd.name) or cd.name
+        return getattr(self.parent, "_hoisted_qualnames", {}).get(cd.name) or _source_name(cd)
 
     def _class_source_name(self, cd: ClassDef) -> str:
         """CPython's __name__, without a hoisted symbol's ``_nestN`` suffix."""
@@ -8179,8 +8191,8 @@ class ClassLowering:
             else body_adapter
         )
         return self.parent._emit_rooted_native_callable(
-            adapter, runtime_args, (), self.parent._attr_name_ptr(fd.name),
-            cd.name + "." + fd.name, fd, "namespace.method",
+            adapter, runtime_args, (), self.parent._attr_name_ptr(_source_name(fd)),
+            self._class_source_qualname(cd) + "." + _source_name(fd), fd, "namespace.method",
         )
 
     def _emit_prepared_namespace_body_writes(

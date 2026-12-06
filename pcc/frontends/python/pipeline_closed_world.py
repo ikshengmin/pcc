@@ -905,6 +905,7 @@ def _closed_world_shallow_lift_module(raw_mod, filename: str, module_name: str):
     parallel codegen workers while preserving the py_ast shape consumed by the
     existing export/re-export logic.
     """
+    from pcc.frontends.python.private_names import mangle_class_body
     from pcc.frontends.python.py_lift import _Lifter as _ClosedWorldLifter
     from pcc.frontends.python.py_parse import _Assign as _PPAssign
     from pcc.frontends.python.py_parse import _ClassDef as _PPClassDef
@@ -991,7 +992,8 @@ def _closed_world_shallow_lift_module(raw_mod, filename: str, module_name: str):
                 str(raw_stmt.name),
                 tuple(bases),
                 tuple(keywords),
-                tuple(class_body),
+                # The full lift mangles private names; the exports agree.
+                mangle_class_body(str(raw_stmt.name), tuple(class_body)),
                 tuple(decorators),
             )
         )

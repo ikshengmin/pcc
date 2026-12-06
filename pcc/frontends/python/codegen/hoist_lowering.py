@@ -66,6 +66,7 @@ from pcc.frontends.python.codegen.hoist_boxing import (
     stable_capture_parameters,
 )
 from pcc.frontends.python.codegen.hoist_free_names import _hoist_cache_key4
+from pcc.frontends.python.private_names import source_name as _source_name
 from pcc.frontends.python.codegen.hoist_free_names import compute_free_names as analyze_free_names
 from pcc.frontends.python.codegen.hoist_predicates import body_has_yield, body_needs_nested_rewrite, hoist_stmt_kind
 from pcc.frontends.python.codegen.decorator_lowering import (
@@ -1551,7 +1552,7 @@ class _HoistLoweringPass:
                             method_scope,
                             hoist_name,
                             _hoist_method_kind(method),
-                            qual_prefix + st.name + "." + method.name + ".<locals>.",
+                            qual_prefix + _source_name(st) + "." + _source_name(method) + ".<locals>.",
                             method.body,
                         )
                         enclosing_self_type[0] = saved_self_type
@@ -1599,7 +1600,7 @@ class _HoistLoweringPass:
                     hoisted_class_capture_params[hoist_name] = ()
                     # CPython's __qualname__ (``outer.<locals>.Name``); the
                     # hoisted symbol may carry a ``_nestN`` suffix.
-                    hoisted_qualnames[hoist_name] = qual_prefix + st.name
+                    hoisted_qualnames[hoist_name] = qual_prefix + _source_name(st)
                     if function_binds_cell(st):
                         # Its methods read the class's own name, so the
                         # name is a cell: the statement stores into it.
@@ -1776,7 +1777,7 @@ class _HoistLoweringPass:
                             inner_scope,
                             enclosing_class_name,
                             enclosing_method_kind,
-                            qual_prefix + st.name + ".<locals>.",
+                            qual_prefix + _source_name(st) + ".<locals>.",
                             st.body,
                         )
                         forwarded = []
@@ -1858,7 +1859,7 @@ class _HoistLoweringPass:
                     # ``outer.<locals>.inner``; the hoisted symbol name is
                     # internal (``__nested_inner``).
                     hoisted_qualnames[final_name] = qual_prefix + (
-                        "<lambda>" if synthesized_lambda_func else st.name
+                        "<lambda>" if synthesized_lambda_func else _source_name(st)
                     )
                     if enclosing_class_name is not None:
                         hoisted_enclosing_class[final_name] = enclosing_class_name
@@ -2362,7 +2363,8 @@ class _HoistLoweringPass:
                                 scope_names,
                                 stmt.name,
                                 _hoist_method_kind(m),
-                                stmt.name + "." + m.name + ".<locals>.",
+                                (hoisted_qualnames.get(stmt.name) or _source_name(stmt))
+                                + "." + _source_name(m) + ".<locals>.",
                                 m.body,
                             )
                             enclosing_self_type[0] = None
@@ -2495,7 +2497,7 @@ def _lift_class_members(cd, qualname, taken, qualnames):
         if not isinstance(item, ClassDef):
             members.append(item)
             continue
-        inner_qualname = qualname + "." + item.name
+        inner_qualname = qualname + "." + _source_name(item)
         inner_lifted, inner = _lift_class_members(item, inner_qualname, taken, qualnames)
         name = item.name
         suffix = 0

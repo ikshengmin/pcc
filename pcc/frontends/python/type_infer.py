@@ -8567,6 +8567,7 @@ def _infer_funcdef(
         is_async=fn.is_async,
         has_return_annotation=fn.has_return_annotation,
         manual_pointer_abi=ctx.pointer_lane,
+        source_name=fn.source_name,
     )
 
 
