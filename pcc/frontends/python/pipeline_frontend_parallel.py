@@ -1133,17 +1133,52 @@ def compile_parallel_uncached(
         os.environ.get("PCC_STAGE1_CHECKPOINT_BUILD", "") or ""
     )
     checkpoint_graph_digest = ""
+    deferred_codegen_plan = str(
+        os.environ.get("PCC_DEFER_FRONTEND_CODEGEN_PLAN", "") or ""
+    ).strip()
     if jobs < 1 or not can_spawn_worker():
+        if deferred_codegen_plan:
+            raise pipeline_error("deferred frontend codegen requires native worker")
         if checkpoint_root:
             raise pipeline_error("Stage1 checkpoint requires source workers")
         return None
     worker_prefix = worker_command_prefix()
     if not worker_prefix:
+        if deferred_codegen_plan:
+            raise pipeline_error("deferred frontend codegen requires native worker")
         if checkpoint_root:
             raise pipeline_error("Stage1 checkpoint requires a worker interpreter")
         return None
     if checkpoint_root and action_cache_plan is not None:
         raise pipeline_error("Stage1 checkpoint cannot share the frontend action cache")
+    compiled_native_worker = len(worker_prefix) == 1
+    worker_base = ""
+    if compiled_native_worker:
+        worker_base = os.path.basename(str(worker_prefix[0])).lower()
+        if worker_base.startswith("python") or worker_base.endswith(".py"):
+            compiled_native_worker = False
+    # A numeric worker count limits concurrency; it must not turn off the
+    # native export/codegen ownership and memory-safe deferred pipeline.
+    native_owned_lanes = compiled_native_worker
+    output_path = ""
+    runtime_archive = ""
+    if deferred_codegen_plan:
+        output_path = str(os.environ.get("PCC_DEFER_FRONTEND_OUTPUT", "") or "").strip()
+        runtime_archive = str(os.environ.get("PCC_RUNTIME_ARCHIVE", "") or "").strip()
+        missing = []
+        if not native_owned_lanes:
+            missing.append("native worker")
+        if not output_path:
+            missing.append("PCC_DEFER_FRONTEND_OUTPUT")
+        if not runtime_archive:
+            missing.append("PCC_RUNTIME_ARCHIVE")
+        if not artifact_dir:
+            missing.append("artifact root")
+        if missing:
+            raise pipeline_error("deferred frontend codegen missing: " + ", ".join(missing))
+        if not os.path.isfile(runtime_archive):
+            raise pipeline_error("deferred frontend codegen runtime archive does not exist")
+
     noop_result = _load_noop_action_result(
         action_cache_plan,
         src_paths,
@@ -1155,15 +1190,6 @@ def compile_parallel_uncached(
         profile_counter(profile, "multi_frontend_action_modules_compiled", 0)
         profile_counter(profile, "multi_frontend_action_plan_actions", 0)
         return noop_result
-    compiled_native_worker = len(worker_prefix) == 1
-    worker_base = ""
-    if compiled_native_worker:
-        worker_base = os.path.basename(str(worker_prefix[0])).lower()
-        if worker_base.startswith("python") or worker_base.endswith(".py"):
-            compiled_native_worker = False
-    # A numeric worker count limits concurrency; it must not turn off the
-    # native export/codegen ownership and memory-safe deferred pipeline.
-    native_owned_lanes = compiled_native_worker
     host_indexed_split = False
     if not native_owned_lanes and str(
         os.environ.get("PCC_HOST_INDEXED_PROCESS_SPLIT", "") or ""
@@ -1470,9 +1496,6 @@ def compile_parallel_uncached(
             oversized_chunk_count, native_owned_lanes,
         )
         safe_jobs = jobs
-        deferred_codegen_plan = str(
-            os.environ.get("PCC_DEFER_FRONTEND_CODEGEN_PLAN", "") or ""
-        ).strip()
         safe_jobs = _codegen_safe_worker_jobs(
             safe_jobs, native_owned_lanes, len(safe_chunks), deferred_codegen_plan,
         )
@@ -1585,22 +1608,6 @@ def compile_parallel_uncached(
         profile_end(profile, "multi_frontend_codegen_manifests", codegen_manifests_started)
         coordinator_memory_phase("manifests-ready")
         if deferred_codegen_plan and native_owned_lanes:
-            output_path = str(
-                os.environ.get("PCC_DEFER_FRONTEND_OUTPUT", "") or ""
-            ).strip()
-            runtime_archive = str(
-                os.environ.get("PCC_RUNTIME_ARCHIVE", "") or ""
-            ).strip()
-            if (
-                len(worker_prefix) != 1
-                or not output_path
-                or not runtime_archive
-                or not artifact_dir
-            ):
-                raise pipeline_error(
-                    "deferred frontend codegen requires native worker, output, "
-                    "runtime and artifact roots"
-                )
             state_root = (
                 os.path.abspath(deferred_codegen_plan)
                 + ".state."

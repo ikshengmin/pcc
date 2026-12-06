@@ -926,7 +926,7 @@ def test_native_codegen_checkpoint_persists_sidecars_and_singleton_manifests(
 
     counters = {}
 
-    def compile_checkpoint():
+    def compile_checkpoint(artifact_root=str(artifacts), worker="pcc1"):
         return parallel.compile_parallel_uncached(
             sources,
             ["large", "small"],
@@ -935,9 +935,9 @@ def test_native_codegen_checkpoint_persists_sidecars_and_singleton_manifests(
             sibling_inits=("small",),
             ir_scaffold_mode="on",
             verbose=False,
-            artifact_dir=str(artifacts),
+            artifact_dir=artifact_root,
             can_spawn_worker=lambda: True,
-            worker_command_prefix=lambda: [str(tmp_path / "pcc1")],
+            worker_command_prefix=lambda: [str(tmp_path / worker)],
             chunk_count_for_workers=lambda *_args: 2,
             codegen_chunks=lambda *_args: [[0], [1]],
             ast_wire_enabled=lambda: False,
@@ -960,6 +960,28 @@ def test_native_codegen_checkpoint_persists_sidecars_and_singleton_manifests(
             pipeline_error=RuntimeError,
             auto_source_lanes=auto_source_lanes,
         )
+
+    # Invalid deferred roots must fail before the expensive metadata export.
+    for variable, expected in (
+        ("PCC_DEFER_FRONTEND_OUTPUT", "PCC_DEFER_FRONTEND_OUTPUT"),
+        ("PCC_RUNTIME_ARCHIVE", "PCC_RUNTIME_ARCHIVE"),
+    ):
+        with monkeypatch.context() as context:
+            context.delenv(variable)
+            with pytest.raises(RuntimeError, match=expected):
+                compile_checkpoint()
+        assert export_attempts == []
+    with monkeypatch.context() as context:
+        context.setenv("PCC_RUNTIME_ARCHIVE", str(tmp_path / "missing.a"))
+        with pytest.raises(RuntimeError, match="runtime archive does not exist"):
+            compile_checkpoint()
+    assert export_attempts == []
+
+    with pytest.raises(RuntimeError, match="artifact root"):
+        compile_checkpoint(artifact_root="")
+    with pytest.raises(RuntimeError, match="native worker"):
+        compile_checkpoint(worker="python")
+    assert export_attempts == []
 
     result = compile_checkpoint()
 
