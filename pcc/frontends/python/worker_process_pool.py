@@ -312,6 +312,13 @@ def run_resource_worker_processes(commands, tasks, width, tree_budget,
         raise WorkerMemoryError("invalid resource worker inventory or budget")
     if not commands:
         return
+    import sys as execution_runtime
+    if execution_runtime.implementation.name != "pcc":
+        if os.environ.get("PCC_HOST_PRELOAD_CODEGEN_POOL", "") == "1":
+            from pcc.frontends.python.worker_process_host_preload import try_run
+
+            if try_run(commands, tasks, width, tree_budget, observations, trace_path, diagnostics):
+                return
     validate_handoff_slots(tasks)
     if observations is None:
         observations = _default_resource_observations(tasks)
