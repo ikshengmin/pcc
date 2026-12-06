@@ -4336,22 +4336,36 @@ def _field_read_locals(fn: FuncDef) -> dict:
     declared ``global`` or ``nonlocal`` here is not this function's local.
     """
     from pcc.frontends.python.codegen.hoist_boxing import collect_scope_bindings, scope_declared_names
+    from pcc.frontends.python.codegen.definite_assignment import _nested_nonlocal_names
 
     candidates: dict = {}
     candidate_counts: dict = {}
     _collect_field_read_candidates(fn.body, candidates, candidate_counts)
     if not candidates:
         return {}
-    # Every other binding site in the function: the body without the
-    # candidate statements themselves.
-    others: set = set(collect_scope_bindings(_statements_without(fn.body, candidates)))
-    for declared in scope_declared_names(fn.body, True, True):
-        others.add(declared)
-    _collect_nested_nonlocal_names(fn.body, others)
     params: set = set()
     for arg in fn.args:
         if arg.name:
             params.add(arg.name)
+    # A loop/local receiver can never prove the parameter's declared field
+    # type. Do not analyze or reconstruct its unrelated function body.
+    eligible = False
+    for local, receiver, _field_name in candidates.values():
+        if (receiver in params and receiver not in candidate_counts
+                and local not in params and candidate_counts[local] == 1):
+            eligible = True
+            break
+    if not eligible:
+        return {}
+    # Skip only the candidate assignment's target binding on the original
+    # AST. Rebuilding nested If/For/Try nodes with dataclasses.replace
+    # is unnecessary and introduces a second AST ownership boundary.
+    # Headers/RHS and every other binding still participate in the analysis.
+    others: set = set(collect_scope_bindings(fn.body, candidates))
+    for declared in scope_declared_names(fn.body, True, True):
+        others.add(declared)
+    for declared in _nested_nonlocal_names(fn.body):
+        others.add(declared)
     found: dict = {}
     for local, receiver, field_name in candidates.values():
         if (
@@ -4395,55 +4409,6 @@ def _collect_field_read_candidates(stmts: tuple, candidates: dict, counts: dict)
             continue
         candidates[id(stmt)] = (local, receiver, stmt.value.name)
         counts[local] = counts.get(local, 0) + 1
-
-
-def _statements_without(stmts: tuple, removed: dict) -> tuple:
-    """``stmts`` with the statements whose ids ``removed`` holds left out."""
-    kept: list = []
-    for stmt in stmts:
-        if id(stmt) in removed:
-            continue
-        if isinstance(stmt, (If, While, For, With)):
-            if isinstance(stmt, With):
-                stmt = replace(stmt, body=_statements_without(stmt.body, removed))
-            else:
-                stmt = replace(
-                    stmt,
-                    body=_statements_without(stmt.body, removed),
-                    else_body=_statements_without(stmt.else_body, removed),
-                )
-        elif isinstance(stmt, Try):
-            handlers: list = []
-            for handler in stmt.handlers:
-                handlers.append(replace(handler, body=_statements_without(handler.body, removed)))
-            stmt = replace(
-                stmt,
-                body=_statements_without(stmt.body, removed),
-                handlers=tuple(handlers),
-                else_body=_statements_without(stmt.else_body, removed),
-                finally_body=_statements_without(stmt.finally_body, removed),
-            )
-        kept.append(stmt)
-    return tuple(kept)
-
-
-def _collect_nested_nonlocal_names(node: object, out: set) -> None:
-    """Add every name a function nested anywhere under ``node`` declares nonlocal."""
-    from pcc.frontends.python.codegen.hoist_analysis import _dataclass_field_names, _dataclass_field_value
-    from pcc.frontends.python.codegen.hoist_boxing import scope_declared_names
-
-    if node is None or isinstance(node, (str, int, float, bool, bytes)):
-        return
-    if isinstance(node, (tuple, list)):
-        for item in node:
-            _collect_nested_nonlocal_names(item, out)
-        return
-    if isinstance(node, FuncDef):
-        for declared in scope_declared_names(node.body, False, True):
-            out.add(declared)
-    for field_name in _dataclass_field_names(node):
-        if field_name not in ("span", "ty", "annotation", "return_ty"):
-            _collect_nested_nonlocal_names(_dataclass_field_value(node, field_name, None), out)
 
 
 def _narrow_scope_for_isinstance(

@@ -159,3 +159,49 @@ def test_optional_field_local_native(
         explicit_owned_runtime,
         capfd,
     )
+
+
+def test_field_read_binding_scan_does_not_clone_control_flow():
+    from pcc.frontends.python.py_lift import parse_and_lift
+    from pcc.frontends.python.type_infer import _field_read_locals
+
+    # Mirrors the real c_codegen worker's non-parameter receiver inside a
+    # For/If/Try body, plus a valid field read inside nested control flow.
+    source = """def invalid(self, ext_nodes):
+    for ext in ext_nodes:
+        decl = None
+        if ext is not None:
+            decl = ext.decl
+        if decl is None:
+            continue
+        try:
+            pass
+        except Exception as exc:
+            continue
+
+def valid(self, flag):
+    if flag:
+        value = self.field
+        if value is not None:
+            return value
+    return None
+
+def rebound(self, flag):
+    value = self.field
+    if flag:
+        value = None
+    return value
+
+def nested(self):
+    value = self.field
+    def swap():
+        nonlocal value
+        value = None
+    return value
+"""
+    module = parse_and_lift(source, "<binding-scan>", "binding_scan")
+    by_name = {fn.name: fn for fn in module.body}
+    assert _field_read_locals(by_name["invalid"]) == {}
+    assert _field_read_locals(by_name["valid"]) == {"value": ("self", "field")}
+    assert _field_read_locals(by_name["rebound"]) == {}
+    assert _field_read_locals(by_name["nested"]) == {}

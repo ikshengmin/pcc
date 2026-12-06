@@ -109,7 +109,7 @@ COMPREHENSION_CELL_PREFIX = "__pcc_cell_"
 _CELL_SKIP_FIELDS = ("span", "ty", "annotation", "return_ty")
 
 
-def collect_scope_bindings(stmts):
+def collect_scope_bindings(stmts, excluded_assignment_ids=None):
     """Return binding/deletion names in this lexical owner.
 
     Function, class and lambda bodies own their bindings. Their executable
@@ -142,8 +142,10 @@ def collect_scope_bindings(stmts):
             walk(node.decorators)
             return
         if isinstance(node, (Assign, Delete)):
-            for target in node.targets:
-                _target_names(target, bindings)
+            if (not isinstance(node, Assign) or excluded_assignment_ids is None
+                    or id(node) not in excluded_assignment_ids):
+                for target in node.targets:
+                    _target_names(target, bindings)
         elif isinstance(node, AugAssign):
             _target_names(node.target, bindings)
         elif isinstance(node, For):
