@@ -123,7 +123,23 @@ def _platform_main(argv, target):
         link_inputs(output=output, assembly=assembly, objects=objects, archives=archives, manifest=manifest, entry=entry)
     else:
         from pcc.backend.owned_elf_link import link_inputs
-        link_inputs(target=target, output=output, assembly=assembly, objects=objects, archives=archives, manifest=manifest, entry=entry)
+        # The deferred native linker enters here directly, not the timed
+        # frontend's artifact-link wrapper. Reuse the fixed phase vocabulary
+        # and native counter snapshots without changing the default path.
+        timing = None
+        if manifest and os.environ.get("PCC_STAGE2_LINK_PHASE_TIMING", "") == "1":
+            try:
+                from pcc.backend.indexed_phase_timing import CoarsePhaseTiming
+
+                timing = CoarsePhaseTiming()
+            except Exception:
+                pass
+        if timing is None:
+            link_inputs(target=target, output=output, assembly=assembly, objects=objects, archives=archives, manifest=manifest, entry=entry)
+        else:
+            started = timing.begin("artifact_link")
+            link_inputs(target=target, output=output, assembly=assembly, objects=objects, archives=archives, manifest=manifest, entry=entry, coordinator_timing=timing)
+            timing.complete("artifact_link", started)
 
 
 if __name__ == "__main__":
