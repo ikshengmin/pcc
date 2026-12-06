@@ -1,15 +1,19 @@
-"""The local-model engine: a llama2.c model run by ``@gpu.kernel`` code (M5, E4).
+"""The local-model engine: a llama2.c model run by ``@gpu.kernel`` code (M5, E4, E5).
 
 ``engine_open`` maps a checkpoint (``llama2c``) read-only with
 ``gpu.map_file`` and binds every weight tensor where it lies in the file,
 with no copy. The activations and the KV cache are device tensors. One
 position runs as a chain of kernel launches over them, and every operation
-rounds to binary32 in the order ``llama2c_oracle`` documents, so the logits
-equal the oracle's bit for bit. Each kernel has one thread per output
-element; a sum a thread needs (RMSNorm, the softmax) runs in that thread in
-index order. Only the logits are read back, for greedy decoding on the host.
-The engine owner label is ``pcc-inprocess``: it runs in the process that
-imports it.
+rounds to binary32 in the order ``llama2c_oracle`` documents for its
+``LANES`` reduction, so the logits equal the oracle's bit for bit. A
+matrix-vector product runs one group of 32 threads per row, RMSNorm one
+group, and attention one group per head: each sum is split over the 32
+lanes, lane ``l`` adding the terms at ``l``, ``l + 32``, ... in order, and
+the lanes' partial sums are then combined by ``gpu.shuffle_xor`` with masks
+16, 8, 4, 2 and 1, which leaves every lane with the same sum. The other
+kernels have one thread per output element. Only the logits are read back,
+for greedy decoding on the host. The engine owner label is
+``pcc-inprocess``: it runs in the process that imports it.
 
 The interface is L3's (docs/design/pcc-local-model-architecture.md):
 
@@ -85,24 +89,49 @@ def _embed(table: gpu.ptr_f32, x: gpu.ptr_f32, row: gpu.u32):
 
 @gpu.kernel
 def _rmsnorm(x: gpu.ptr_f32, w: gpu.ptr_f32, out: gpu.ptr_f32, size: gpu.u32):
-    i = gpu.thread_id_x()
+    # One group of 32 threads.
+    lane = gpu.lane_id()
     ss = 0.0
-    for j in range(size):
+    for j in range(lane, size, 32):
         ss = ss + x[j] * x[j]
+    other = gpu.shuffle_xor(ss, 16)
+    ss = ss + other
+    other = gpu.shuffle_xor(ss, 8)
+    ss = ss + other
+    other = gpu.shuffle_xor(ss, 4)
+    ss = ss + other
+    other = gpu.shuffle_xor(ss, 2)
+    ss = ss + other
+    other = gpu.shuffle_xor(ss, 1)
+    ss = ss + other
     ss = ss / float(size)
     ss = ss + 1e-5
     ss = 1.0 / math.sqrt(ss)
-    out[i] = w[i] * (ss * x[i])
+    for i in range(lane, size, 32):
+        out[i] = w[i] * (ss * x[i])
 
 
 @gpu.kernel
 def _matmul(x: gpu.ptr_f32, w: gpu.ptr_f32, out: gpu.ptr_f32, n: gpu.u32, at: gpu.u32):
-    i = gpu.thread_id_x()
+    # One group of 32 threads per row.
+    i = gpu.thread_id_y()
+    lane = gpu.lane_id()
     row = i * n
     acc = 0.0
-    for j in range(n):
+    for j in range(lane, n, 32):
         acc = acc + w[row + j] * x[j]
-    out[at + i] = acc
+    other = gpu.shuffle_xor(acc, 16)
+    acc = acc + other
+    other = gpu.shuffle_xor(acc, 8)
+    acc = acc + other
+    other = gpu.shuffle_xor(acc, 4)
+    acc = acc + other
+    other = gpu.shuffle_xor(acc, 2)
+    acc = acc + other
+    other = gpu.shuffle_xor(acc, 1)
+    acc = acc + other
+    if lane == 0:
+        out[at + i] = acc
 
 
 @gpu.kernel
@@ -126,50 +155,68 @@ def _rope(
 
 
 @gpu.kernel
-def _scores(
-    q: gpu.ptr_f32, keys: gpu.ptr_f32, att: gpu.ptr_f32, positions: gpu.u32,
-    head_size: gpu.u32, kv_dim: gpu.u32, kv_mul: gpu.u32, seq_len: gpu.u32,
+def _attention(
+    q: gpu.ptr_f32, keys: gpu.ptr_f32, values: gpu.ptr_f32, att: gpu.ptr_f32,
+    out: gpu.ptr_f32, positions: gpu.u32, head_size: gpu.u32, kv_dim: gpu.u32,
+    kv_mul: gpu.u32, seq_len: gpu.u32,
 ):
-    index = gpu.thread_id_x()
-    h = index // positions
-    t = index % positions
+    # One group of 32 threads per head: the lanes take the positions in
+    # turn for the scores and the softmax, and the output elements in turn
+    # for the weighted sum of the values.
+    h = gpu.thread_id_y()
+    lane = gpu.lane_id()
     qh = h * head_size
-    kt = t * kv_dim + (h // kv_mul) * head_size
-    score = 0.0
-    for i in range(head_size):
-        score = score + q[qh + i] * keys[kt + i]
-    att[h * seq_len + t] = score / math.sqrt(float(head_size))
-
-
-@gpu.kernel
-def _softmax(att: gpu.ptr_f32, positions: gpu.u32, seq_len: gpu.u32):
-    base = gpu.thread_id_x() * seq_len
+    kvh = (h // kv_mul) * head_size
+    base = h * seq_len
+    for t in range(lane, positions, 32):
+        kt = t * kv_dim + kvh
+        score = 0.0
+        for i in range(head_size):
+            score = score + q[qh + i] * keys[kt + i]
+        att[base + t] = score / math.sqrt(float(head_size))
+    gpu.barrier()
     largest = att[base]
-    for t in range(1, positions):
+    for t in range(lane, positions, 32):
         if att[base + t] > largest:
             largest = att[base + t]
+    other = gpu.shuffle_xor(largest, 16)
+    if other > largest:
+        largest = other
+    other = gpu.shuffle_xor(largest, 8)
+    if other > largest:
+        largest = other
+    other = gpu.shuffle_xor(largest, 4)
+    if other > largest:
+        largest = other
+    other = gpu.shuffle_xor(largest, 2)
+    if other > largest:
+        largest = other
+    other = gpu.shuffle_xor(largest, 1)
+    if other > largest:
+        largest = other
     total = 0.0
-    for t in range(positions):
+    for t in range(lane, positions, 32):
         e = math.exp(att[base + t] - largest)
         att[base + t] = e
         total = total + e
-    for t in range(positions):
+    other = gpu.shuffle_xor(total, 16)
+    total = total + other
+    other = gpu.shuffle_xor(total, 8)
+    total = total + other
+    other = gpu.shuffle_xor(total, 4)
+    total = total + other
+    other = gpu.shuffle_xor(total, 2)
+    total = total + other
+    other = gpu.shuffle_xor(total, 1)
+    total = total + other
+    for t in range(lane, positions, 32):
         att[base + t] = att[base + t] / total
-
-
-@gpu.kernel
-def _attend(
-    att: gpu.ptr_f32, values: gpu.ptr_f32, out: gpu.ptr_f32, positions: gpu.u32,
-    head_size: gpu.u32, kv_dim: gpu.u32, kv_mul: gpu.u32, seq_len: gpu.u32,
-):
-    index = gpu.thread_id_x()
-    h = index // head_size
-    vh = (h // kv_mul) * head_size + index % head_size
-    base = h * seq_len
-    acc = 0.0
-    for t in range(positions):
-        acc = acc + att[base + t] * values[t * kv_dim + vh]
-    out[index] = acc
+    gpu.barrier()
+    for i in range(lane, head_size, 32):
+        acc = 0.0
+        for t in range(positions):
+            acc = acc + att[base + t] * values[t * kv_dim + kvh + i]
+        out[qh + i] = acc
 
 
 @gpu.kernel
@@ -362,33 +409,56 @@ class Engine:
         for layer in range(c.n_layers):
             keys = self._key_cache[layer]
             values = self._value_cache[layer]
-            gpu.launch(_rmsnorm, self._x, self._rms_att[layer], self._xb, dim, count=dim)
-            gpu.launch(_matmul, self._xb, self._wq[layer], self._q, dim, 0, count=dim)
-            gpu.launch(_matmul, self._xb, self._wk[layer], keys, dim, at, count=kv_dim)
-            gpu.launch(_matmul, self._xb, self._wv[layer], values, dim, at, count=kv_dim)
+            gpu.launch(
+                _rmsnorm, self._x, self._rms_att[layer], self._xb, dim, count=32, group=32,
+            )
+            gpu.launch(
+                _matmul, self._xb, self._wq[layer], self._q, dim, 0,
+                count=(32, dim), group=(32, 1),
+            )
+            gpu.launch(
+                _matmul, self._xb, self._wk[layer], keys, dim, at,
+                count=(32, kv_dim), group=(32, 1),
+            )
+            gpu.launch(
+                _matmul, self._xb, self._wv[layer], values, dim, at,
+                count=(32, kv_dim), group=(32, 1),
+            )
             gpu.launch(
                 _rope, self._q, keys, self._cosines, self._sines,
                 pos * (hs // 2), hs, kv_dim, at, count=dim // 2,
             )
             gpu.launch(
-                _scores, self._q, keys, self._att, positions, hs, kv_dim,
-                c.kv_mul, c.seq_len, count=c.n_heads * positions,
+                _attention, self._q, keys, values, self._att, self._xb, positions, hs,
+                kv_dim, c.kv_mul, c.seq_len, count=(32, c.n_heads), group=(32, 1),
             )
-            gpu.launch(_softmax, self._att, positions, c.seq_len, count=c.n_heads)
             gpu.launch(
-                _attend, self._att, values, self._xb, positions, hs, kv_dim,
-                c.kv_mul, c.seq_len, count=dim,
+                _matmul, self._xb, self._wo[layer], self._xb2, dim, 0,
+                count=(32, dim), group=(32, 1),
             )
-            gpu.launch(_matmul, self._xb, self._wo[layer], self._xb2, dim, 0, count=dim)
             gpu.launch(_add, self._x, self._xb2, count=dim)
-            gpu.launch(_rmsnorm, self._x, self._rms_ffn[layer], self._xb, dim, count=dim)
-            gpu.launch(_matmul, self._xb, self._w1[layer], self._hb, dim, 0, count=hidden)
-            gpu.launch(_matmul, self._xb, self._w3[layer], self._hb2, dim, 0, count=hidden)
+            gpu.launch(
+                _rmsnorm, self._x, self._rms_ffn[layer], self._xb, dim, count=32, group=32,
+            )
+            gpu.launch(
+                _matmul, self._xb, self._w1[layer], self._hb, dim, 0,
+                count=(32, hidden), group=(32, 1),
+            )
+            gpu.launch(
+                _matmul, self._xb, self._w3[layer], self._hb2, dim, 0,
+                count=(32, hidden), group=(32, 1),
+            )
             gpu.launch(_swiglu, self._hb, self._hb2, count=hidden)
-            gpu.launch(_matmul, self._hb, self._w2[layer], self._xb2, hidden, 0, count=dim)
+            gpu.launch(
+                _matmul, self._hb, self._w2[layer], self._xb2, hidden, 0,
+                count=(32, dim), group=(32, 1),
+            )
             gpu.launch(_add, self._x, self._xb2, count=dim)
-        gpu.launch(_rmsnorm, self._x, self._rms_final, self._xb, dim, count=dim)
-        gpu.launch(_matmul, self._xb, self._wcls, self._logits, dim, 0, count=c.vocab_size)
+        gpu.launch(_rmsnorm, self._x, self._rms_final, self._xb, dim, count=32, group=32)
+        gpu.launch(
+            _matmul, self._xb, self._wcls, self._logits, dim, 0,
+            count=(32, c.vocab_size), group=(32, 1),
+        )
         return self._logits.read()
 
 

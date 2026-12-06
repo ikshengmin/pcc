@@ -78,6 +78,22 @@ _SCALAR_ANNOTATIONS = {
 _LAUNCH_MARKER = "pcc_metal_device_launch_packet"
 _DEMO_MARKER = "gpu.run_add_f32_demo()"
 
+# Thread positions a kernel reads as gpu.<name>(), each a u32.
+_POSITION_KINDS = frozenset({
+    "thread_id_x", "thread_id_y", "thread_id_z",
+    "local_id_x", "local_id_y", "local_id_z",
+    "group_id_x", "group_id_y", "group_id_z",
+    "lane_id",
+})
+# Positions every thread of a group has in common.
+_UNIFORM_KINDS = frozenset({"group_id_x", "group_id_y", "group_id_z"})
+_SHUFFLES = {"shuffle_xor": "xor", "shuffle_down": "down"}
+# A kernel that calls any of these is a group kernel, launched with group=.
+_GROUP_CALLS = (_POSITION_KINDS - {"thread_id_x"}) | {"shared", "barrier"} | set(_SHUFFLES)
+# A group's shared arrays fit the threadgroup memory of every Apple GPU, less
+# 16 bytes the group's fault key takes.
+SHARED_BYTES_LIMIT = 32768 - 16
+
 
 def host_source_launches_gpu(source: str) -> bool:
     """Whether prepared host source calls the device runtime and must link it."""
@@ -105,6 +121,8 @@ def lower_function_to_launch(fn: ast.FunctionDef) -> GpuKernelLaunch:
         source="// pcc route: Kernel IR -> TIRx -> Metal\n" + emit_metal_source(kernel_ir),
         bindings=bindings,
         threads=func.threads,
+        group=bool(func.body) and func.body[0].op == "group_scope",
+        simd=any(op.op == "shuffle_assign" for op in func.body),
     )
 
 
@@ -338,9 +356,20 @@ def _launch_call_edit(
         )
     if any(isinstance(arg, ast.Starred) for arg in call.args):
         raise GpuKernelError("gpu.launch: starred arguments are not supported")
-    if len(call.keywords) != 1 or call.keywords[0].arg != "count":
+    keywords = [keyword.arg for keyword in call.keywords]
+    if kernel.group:
+        if sorted(keywords, key=str) != ["count", "group"]:
+            raise GpuKernelError(
+                f"gpu.launch: kernel {name!r} runs in groups; pass the keywords "
+                "count=... and group=..., the thread grid and the group's shape"
+            )
+    elif keywords != ["count"]:
         raise GpuKernelError(
             "gpu.launch: pass the number of threads as the only keyword, count=..."
+            + (
+                f"; kernel {name!r} reads no group position, so it takes no group=..."
+                if "group" in keywords else ""
+            )
         )
     supplied = len(call.args) - 1
     expected = sum(1 for binding in kernel.bindings if binding.role == "argument")
@@ -479,34 +508,58 @@ def _lower_kernel(fn: ast.FunctionDef) -> tuple[KernelModule, dict[str, str]]:
         else:
             raise GpuKernelError(f"{fn.name}: unsupported gpu annotation {kind!r}")
 
+    group = _uses_group_features(fn)
+    statements = list(fn.body)
+    shared: dict[str, tuple[ScalarType, int]] = {}
+    if group:
+        statements = _shared_declarations(
+            statements, shared, buffer_types,
+            parameter_names=set(symbol_types) | set(buffer_types),
+            function_name=fn.name,
+        )
     body = tuple(
         _lower_structured_statements(
-            fn.body,
+            statements,
             symbol_types=dict(symbol_types),
             buffer_types=buffer_types,
             parameter_names=set(symbol_types) | set(buffer_types),
             function_name=fn.name,
+            uniform=frozenset(symbol_types) if group else None,
         )
     )
 
     body, sites = _number_fault_sites(body)
-    taken = {param.name for param in params}
+    taken = {param.name for param in params} | set(shared)
     for op in body:
         for key in ("target", "var"):
             if isinstance(op.attrs.get(key), str):
                 taken.add(op.attrs[key])
     roles: dict[str, str] = {}
-    count_name = _fresh_name("pcc_count", taken)
-    params.append(ScalarParam(count_name, ScalarType.U32))
-    roles[count_name] = "count"
-    prefix = [KernelOp("launch_guard", (count_name,))]
-    if sites:
+    # Each indexed buffer's element count, for Python's index meaning.
+    lengths: dict[str, str] = {}
+    if group:
+        # A group kernel has no count: every thread of every group runs. It
+        # always reports through its status buffer, one record per group.
         status_name = _fresh_name("pcc_status", taken)
         params.append(BufferParam(status_name, ScalarType.U32, rank=1))
         roles[status_name] = "status"
-        prefix.append(KernelOp("fault_scope", (status_name,)))
-    # Each indexed buffer's element count, for Python's index meaning.
-    lengths: dict[str, str] = {}
+        prefix = [KernelOp("group_scope", (status_name,))]
+        for name, (dtype, size) in shared.items():
+            lengths[name] = _fresh_name(f"pcc_len_{name}", taken)
+            prefix.append(KernelOp(
+                "shared_array", (),
+                {"name": name, "dtype": dtype.value, "size": size, "length": lengths[name]},
+            ))
+    else:
+        count_name = _fresh_name("pcc_count", taken)
+        params.append(ScalarParam(count_name, ScalarType.U32))
+        roles[count_name] = "count"
+        prefix = [KernelOp("launch_guard", (count_name,))]
+        if sites:
+            status_name = _fresh_name("pcc_status", taken)
+            params.append(BufferParam(status_name, ScalarType.U32, rank=1))
+            roles[status_name] = "status"
+            prefix.append(KernelOp("fault_scope", (status_name,)))
     for op in body:
         for name in _EVALUATED_ATTRS.get(op.op, ()):
             for buffer in _indexed_buffers(op.attrs[name]):
@@ -526,6 +579,189 @@ def _lower_kernel(fn: ast.FunctionDef) -> tuple[KernelModule, dict[str, str]]:
         KernelModule(_sanitize_name(fn.name) + "_gpu_kernel_ir", funcs=(func,))
     )
     return module, roles
+
+
+def _gpu_call_name(call: ast.Call) -> str | None:
+    """``name`` for a call of ``gpu.name``, else None."""
+    func = call.func
+    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "gpu":
+        return func.attr
+    return None
+
+
+def _uses_group_features(fn: ast.FunctionDef) -> bool:
+    """Whether the kernel calls a group feature, so it is launched with group=."""
+    return any(
+        isinstance(node, ast.Call) and _gpu_call_name(node) in _GROUP_CALLS
+        for node in ast.walk(fn)
+    )
+
+
+def _shared_declarations(
+    statements: list[ast.stmt],
+    shared: dict[str, tuple[ScalarType, int]],
+    buffer_types: dict[str, ScalarType],
+    *,
+    parameter_names: set[str],
+    function_name: str,
+) -> list[ast.stmt]:
+    """Take the leading ``name = gpu.shared(gpu.<type>, size)`` statements.
+
+    A shared array is one array of ``size`` zeros for each group, which every
+    thread of the group indexes as it does a buffer. The arrays are declared
+    first, so they exist before any thread runs.
+    """
+    taken_bytes = 0
+    position = 0
+    while position < len(statements):
+        stmt = statements[position]
+        if not (
+            isinstance(stmt, ast.Assign)
+            and isinstance(stmt.value, ast.Call)
+            and _gpu_call_name(stmt.value) == "shared"
+        ):
+            break
+        call = stmt.value
+        if len(stmt.targets) != 1 or not isinstance(stmt.targets[0], ast.Name):
+            raise GpuKernelError(f"{function_name}: gpu.shared() is assigned to one name")
+        name = _sanitize_name(stmt.targets[0].id)
+        if name in parameter_names or name in shared:
+            raise GpuKernelError(f"{function_name}: shared array {name!r} must be a new name")
+        kind = _gpu_annotation_name(call.args[0]) if len(call.args) == 2 else ""
+        if (
+            call.keywords
+            or len(call.args) != 2
+            or kind not in _SCALAR_ANNOTATIONS
+            or not isinstance(call.args[1], ast.Constant)
+            or isinstance(call.args[1].value, bool)
+            or not isinstance(call.args[1].value, int)
+        ):
+            raise GpuKernelError(
+                f"{function_name}: gpu.shared() takes gpu.f32, gpu.i32 or gpu.u32 "
+                "and an integer literal size"
+            )
+        size = call.args[1].value
+        if size < 1:
+            raise GpuKernelError(f"{function_name}: shared array {name!r} needs at least one element")
+        taken_bytes += 4 * size
+        if taken_bytes > SHARED_BYTES_LIMIT:
+            raise GpuKernelError(
+                f"{function_name}: shared arrays take {taken_bytes} bytes; a group "
+                f"has {SHARED_BYTES_LIMIT}"
+            )
+        dtype = _SCALAR_ANNOTATIONS[kind]
+        shared[name] = (dtype, size)
+        buffer_types[name] = dtype
+        position += 1
+    return statements[position:]
+
+
+def _is_uniform(record: Any, uniform: frozenset[str]) -> bool:
+    """Whether an expression has one value in every thread of a group: it
+    reads only literals, the names in ``uniform`` and the group's position."""
+    if not isinstance(record, dict):
+        return True
+    kind = record.get("kind")
+    if kind in _POSITION_KINDS and kind not in _UNIFORM_KINDS:
+        return False
+    if kind == "load":
+        return False
+    if kind == "name" and record.get("name") not in uniform:
+        return False
+    return all(_is_uniform(value, uniform) for value in record.values())
+
+
+def _require_uniform(uniform: frozenset[str] | None, what: str, function_name: str) -> None:
+    if uniform is None:
+        raise GpuKernelError(
+            f"{function_name}: {what} runs in every thread of a group together: "
+            "write it at the top level of the kernel or in a for loop over "
+            "range() whose bounds are the same in every thread of the group, "
+            "with no break or continue"
+        )
+
+
+def _exits_loop(statements: list[ast.stmt]) -> bool:
+    """Whether a break or continue of these statements leaves their loop."""
+    for stmt in statements:
+        if isinstance(stmt, (ast.Break, ast.Continue)):
+            return True
+        if isinstance(stmt, ast.If) and (_exits_loop(stmt.body) or _exits_loop(stmt.orelse)):
+            return True
+    return False
+
+
+def _lower_shuffle(
+    stmt: ast.Assign,
+    *,
+    symbol_types: dict[str, ScalarType],
+    buffer_types: dict[str, ScalarType],
+    parameter_names: set[str],
+    loop_names: frozenset[str],
+    uniform: frozenset[str] | None,
+    function_name: str,
+) -> KernelOp:
+    """``name = gpu.shuffle_xor(value, mask)`` or ``gpu.shuffle_down(value,
+    delta)``: each thread evaluates ``value``, then takes the value of lane
+    ``lane ^ mask``, or of ``lane + delta`` when that is below 32 and its own
+    otherwise. The offset is the same in every thread and in range(32)."""
+    call = stmt.value
+    assert isinstance(call, ast.Call)
+    word = f"gpu.{_gpu_call_name(call)}()"
+    if len(stmt.targets) != 1 or not isinstance(stmt.targets[0], ast.Name):
+        raise GpuKernelError(f"{function_name}: {word} is assigned to one name")
+    if call.keywords or len(call.args) != 2:
+        raise GpuKernelError(f"{function_name}: {word} takes a value and a lane offset")
+    _require_uniform(uniform, word, function_name)
+    assert uniform is not None
+    value, value_type, value_refs = _expr_record(
+        call.args[0], symbol_types=symbol_types, buffer_types=buffer_types,
+        function_name=function_name,
+    )
+    if value_type not in _NUMERIC_TYPES:
+        raise GpuKernelError(f"{function_name}: {word} takes an f32, i32 or u32 value")
+    offset, offset_type, offset_refs = _expr_record(
+        call.args[1], symbol_types=symbol_types, buffer_types=buffer_types,
+        function_name=function_name,
+    )
+    if offset_type not in _INT_TYPES:
+        raise GpuKernelError(f"{function_name}: {word}'s lane offset must be i32/u32")
+    if not _is_uniform(offset, uniform):
+        raise GpuKernelError(
+            f"{function_name}: {word}'s lane offset must be the same in every "
+            "thread of the group"
+        )
+    name = _sanitize_name(stmt.targets[0].id)
+    if name in parameter_names or name in buffer_types:
+        raise GpuKernelError(f"{function_name}: assignment to GPU parameter {name!r} is not supported")
+    if name in loop_names:
+        raise GpuKernelError(
+            f"{function_name}: assignment to loop variable {name!r} is not supported; "
+            "it would not change the iteration"
+        )
+    declare = name not in symbol_types
+    if declare:
+        symbol_types[name] = value_type
+    else:
+        value = _assigned_value(
+            value, value_type, symbol_types[name],
+            what=f"scalar {name!r}", function_name=function_name,
+        )
+    return KernelOp(
+        "shuffle_assign",
+        tuple(sorted(value_refs | offset_refs)),
+        {
+            "target": name,
+            "dtype": symbol_types[name].value,
+            "declare": declare,
+            "mode": _SHUFFLES[_gpu_call_name(call)],
+            "value": value,
+            "lane": {
+                "kind": "checked_lane", "dtype": offset_type.value,
+                "value": offset, "site": 0,
+            },
+        },
+    )
 
 
 def _fresh_name(base: str, taken: set[str]) -> str:
@@ -574,6 +810,7 @@ def _bind_lengths(op: KernelOp, lengths: dict[str, str]) -> KernelOp:
 # them: an assignment's value before its target's index.
 _EVALUATED_ATTRS = {
     "scalar_assign": ("expr",),
+    "shuffle_assign": ("value", "lane"),
     "indexed_store": ("value", "index"),
     "if_begin": ("condition",),
     "while_begin": ("condition",),
@@ -594,6 +831,7 @@ _EVALUATED_FIELDS = {
     "minmax": ("left", "right"),
     "checked_index": ("index",),
     "checked_narrow": ("value",),
+    "checked_lane": ("value",),
 }
 
 
@@ -836,10 +1074,20 @@ def _expr_record(
             }
         assert record is not None
         return record, ScalarType.BOOL, refs
-    if isinstance(expr, ast.Call) and _is_gpu_attr(expr.func, "thread_id_x"):
+    if isinstance(expr, ast.Call) and _gpu_call_name(expr) in _POSITION_KINDS:
+        kind = _gpu_call_name(expr)
         if expr.args or expr.keywords:
-            raise GpuKernelError("gpu.thread_id_x() takes no arguments")
-        return {"kind": "thread_id_x"}, ScalarType.U32, set()
+            raise GpuKernelError(f"gpu.{kind}() takes no arguments")
+        return {"kind": kind}, ScalarType.U32, set()
+    if isinstance(expr, ast.Call) and _gpu_call_name(expr) in _SHUFFLES:
+        raise GpuKernelError(
+            f"{function_name}: gpu.{_gpu_call_name(expr)}() must be the whole "
+            "value of an assignment to a name"
+        )
+    if isinstance(expr, ast.Call) and _gpu_call_name(expr) in {"shared", "barrier"}:
+        raise GpuKernelError(
+            f"{function_name}: gpu.{_gpu_call_name(expr)}() is not a value"
+        )
     if isinstance(expr, ast.BinOp):
         left, left_type, left_refs = _expr_record(
             expr.left,
@@ -1393,9 +1641,46 @@ def _lower_structured_statements(
     function_name: str,
     loop_names: frozenset[str] = frozenset(),
     in_loop: bool = False,
+    uniform: frozenset[str] | None = None,
 ) -> list[KernelOp]:
+    """``uniform`` holds the names with one value in every thread of a
+    group where every thread of the group runs these statements together,
+    and is None elsewhere."""
     ops: list[KernelOp] = []
     for stmt in statements:
+        if (
+            isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Call)
+            and _gpu_call_name(stmt.value) == "barrier"
+        ):
+            if stmt.value.args or stmt.value.keywords:
+                raise GpuKernelError(f"{function_name}: gpu.barrier() takes no arguments")
+            _require_uniform(uniform, "gpu.barrier()", function_name)
+            ops.append(KernelOp("group_barrier"))
+            continue
+        if (
+            isinstance(stmt, ast.Assign)
+            and isinstance(stmt.value, ast.Call)
+            and _gpu_call_name(stmt.value) == "shared"
+        ):
+            raise GpuKernelError(
+                f"{function_name}: gpu.shared() arrays are declared first in the kernel body"
+            )
+        if (
+            isinstance(stmt, ast.Assign)
+            and isinstance(stmt.value, ast.Call)
+            and _gpu_call_name(stmt.value) in _SHUFFLES
+        ):
+            ops.append(_lower_shuffle(
+                stmt,
+                symbol_types=symbol_types,
+                buffer_types=buffer_types,
+                parameter_names=parameter_names,
+                loop_names=loop_names,
+                uniform=uniform,
+                function_name=function_name,
+            ))
+            continue
         if isinstance(stmt, ast.Assign):
             if len(stmt.targets) != 1:
                 raise GpuKernelError(
@@ -1518,6 +1803,7 @@ def _lower_structured_statements(
                     parameter_names=parameter_names,
                     function_name=function_name,
                     loop_names=loop_names,
+                    uniform=uniform,
                 )
             )
             continue
@@ -1579,9 +1865,15 @@ def _lower_for(
     parameter_names: set[str],
     function_name: str,
     loop_names: frozenset[str],
+    uniform: frozenset[str] | None = None,
 ) -> list[KernelOp]:
     """``for name in range(...)`` with Python's iteration: the bounds are
-    evaluated once and the name takes each value of the range in turn."""
+    evaluated once and the name takes each value of the range in turn.
+
+    Where every thread of a group runs the loop together, its bounds are the
+    same in every thread and it has no break or continue, every thread runs
+    the same iterations: its body may hold a barrier or a shuffle, and such a
+    loop is marked ``uniform``."""
     if stmt.orelse:
         raise GpuKernelError(f"{function_name}: GPU for-else is not supported")
     if not isinstance(stmt.target, ast.Name):
@@ -1643,27 +1935,36 @@ def _lower_for(
         )
     body_symbols = dict(symbol_types)
     body_symbols[var] = dtype
+    body_uniform = None
+    if (
+        uniform is not None
+        and _is_uniform(start, uniform)
+        and _is_uniform(stop, uniform)
+        and not _exits_loop(stmt.body)
+    ):
+        body_uniform = uniform | {var}
+    body = _lower_structured_statements(
+        stmt.body,
+        symbol_types=body_symbols,
+        buffer_types=buffer_types,
+        parameter_names=parameter_names,
+        function_name=function_name,
+        loop_names=loop_names | {var},
+        in_loop=True,
+        uniform=body_uniform,
+    )
+    attrs = {
+        "var": var,
+        "dtype": dtype.value,
+        "start": start,
+        "stop": stop,
+        "step": step,
+    }
+    if any(op.op in {"group_barrier", "shuffle_assign"} for op in body):
+        attrs["uniform"] = True
     return [
-        KernelOp(
-            "for_begin",
-            tuple(sorted(refs)),
-            {
-                "var": var,
-                "dtype": dtype.value,
-                "start": start,
-                "stop": stop,
-                "step": step,
-            },
-        ),
-        *_lower_structured_statements(
-            stmt.body,
-            symbol_types=body_symbols,
-            buffer_types=buffer_types,
-            parameter_names=parameter_names,
-            function_name=function_name,
-            loop_names=loop_names | {var},
-            in_loop=True,
-        ),
+        KernelOp("for_begin", tuple(sorted(refs)), attrs),
+        *body,
         KernelOp("for_end"),
     ]
 

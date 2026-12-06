@@ -332,9 +332,9 @@ class _Binary64RunC:
         return self._matmul(x, w["wcls"], 0, dim, self.vocab)
 
 
-def _compare_with_binary64(config, seed, steps):
+def _compare_with_binary64(config, seed, steps, reduction=llama2c_oracle.SEQUENTIAL):
     data = llama2c.synthetic_checkpoint(config, seed)
-    oracle = llama2c_oracle.Oracle.from_bytes(data)
+    oracle = llama2c_oracle.Oracle.from_bytes(data, reduction)
     produced, rows = oracle.generate(PROMPT, steps)
     reference = _Binary64RunC(data)
     fed = PROMPT + produced
@@ -370,6 +370,94 @@ def test_shared_classifier_model_equals_run_c_in_binary64():
     # Logits up to about 24 here; the difference was 4.4e-6.
     assert worst < 2e-5
     assert min(gaps) > 100 * 2e-5
+
+
+# --- the LANES reduction (E5) ------------------------------------------------
+
+
+def _butterfly_lane_zero(partial):
+    """Lane 0's sum after the masks 16, 8, 4, 2 and 1, written as the tree of
+    additions it is: at each step a lane adds the partner its mask names."""
+    def value(lane, steps):
+        if not steps:
+            return partial[lane]
+        mask = steps[-1]
+        return f32(value(lane, steps[:-1]) + value(lane ^ mask, steps[:-1]))
+    return value(0, (16, 8, 4, 2, 1))
+
+
+def test_lane_sum_adds_each_lanes_terms_in_order_then_xor_partners():
+    # One then 63 halves of an ulp: in order each rounds away (ties to even),
+    # while in lanes 1 to 31 they pair up first.
+    halves = [1.0] + [2.0**-24] * 63
+    assert llama2c_oracle.lane_sum(halves) == f32(1.0 + 31 * 2.0**-23) != 1.0
+    # Seed 5 gives terms on which the order, and the order of the masks,
+    # change the sum.
+    generator = __import__("random").Random(5)
+    terms = [f32(generator.uniform(-1.0, 1.0)) for _ in range(77)]
+    partial = [0.0] * 32
+    for index, term in enumerate(terms):
+        partial[index % 32] = f32(partial[index % 32] + term)
+    expected = _butterfly_lane_zero(partial)
+    assert llama2c_oracle.lane_sum(terms) == expected
+    sequential = 0.0
+    for term in terms:
+        sequential = f32(sequential + term)
+    assert expected != sequential
+    reversed_masks = list(partial)
+    for mask in (1, 2, 4, 8, 16):
+        reversed_masks = [f32(reversed_masks[lane] + reversed_masks[lane ^ mask]) for lane in range(32)]
+    assert expected != reversed_masks[0]
+    # Fewer terms than lanes: the empty lanes add 0.0.
+    assert llama2c_oracle.lane_sum([1.0, 2.0**-24, 2.0**-24]) == f32(f32(1.0 + 2.0**-24) + 2.0**-24)
+
+
+def test_lane_largest_starts_every_lane_from_the_first_value():
+    values = [f32(-5.0 + index * 0.25) for index in range(40)][::-1]
+    assert llama2c_oracle.lane_largest(values) == [values[0]] * 32
+    few = [1.0, 3.0, -2.0]
+    assert llama2c_oracle.lane_largest(few) == [3.0] * 32
+    late = [0.0] * 70
+    late[69] = 2.5
+    assert llama2c_oracle.lane_largest(late) == [2.5] * 32
+
+
+def test_lanes_softmax_and_matmul_follow_the_lane_order():
+    generator = __import__("random").Random(13)
+    scores = [f32(generator.uniform(-8.0, 8.0)) for _ in range(45)]
+    largest = max(scores)
+    exps = [binary32.exp_f32(f32(value - largest)) for value in scores]
+    total = llama2c_oracle.lane_sum(exps)
+    assert llama2c_oracle.softmax(scores, llama2c_oracle.LANES) == [f32(e / total) for e in exps]
+    x = [f32(generator.uniform(-2.0, 2.0)) for _ in range(70)]
+    w = [f32(generator.uniform(-2.0, 2.0)) for _ in range(140)]
+    rows = llama2c_oracle.matmul(x, w, 0, 70, 2, llama2c_oracle.LANES)
+    assert rows == [
+        llama2c_oracle.lane_sum([f32(w[row * 70 + j] * x[j]) for j in range(70)])
+        for row in range(2)
+    ]
+    assert rows != llama2c_oracle.matmul(x, w, 0, 70, 2)
+    norm = llama2c_oracle.rmsnorm(x, w, 3, llama2c_oracle.LANES)
+    ss = llama2c_oracle.lane_sum([f32(value * value) for value in x])
+    ss = f32(1.0 / binary32.sqrt_f32(f32(f32(ss / 70.0) + f32(1e-5))))
+    assert norm == [f32(w[3 + j] * f32(ss * x[j])) for j in range(70)]
+    with pytest.raises(ValueError, match="unknown reduction 'tree'"):
+        llama2c_oracle.Oracle(llama2c.synthetic_config(), {}, "tree")
+
+
+def test_lanes_generation_equals_run_c_in_binary64_and_the_sequential_tokens():
+    config = llama2c.synthetic_config()
+    produced, rows, worst, gaps = _compare_with_binary64(
+        config, llama2c.SYNTHETIC_SEED, 32, llama2c_oracle.LANES,
+    )
+    sequential, sequential_rows, _, _ = _compare_with_binary64(
+        config, llama2c.SYNTHETIC_SEED, 32,
+    )
+    assert produced == sequential
+    # The order changes every row's bits, by at most 6e-7 on this model.
+    assert all(row != other for row, other in zip(rows, sequential_rows))
+    assert worst < 2e-6
+    assert min(gaps) > 100 * 2e-6
 
 
 def test_generation_feeds_the_prompt_then_takes_argmax_and_stops_at_bos():

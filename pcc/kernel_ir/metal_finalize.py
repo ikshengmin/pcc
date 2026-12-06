@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from pcc.kernel_ir import binary32
-from pcc.kernel_ir.ir import KernelModule, MemoryScope
+from pcc.kernel_ir.ir import POSITION_KINDS, KernelModule, MemoryScope
 from pcc.kernel_ir.scalar_semantics import KernelScalarError, coerce_pod_scalar
 from pcc.kernel_ir.tirx_adapter import (
     PLAIN_TIR_FREEZE_MARKER,
@@ -193,7 +193,7 @@ def _written_buffer_names(func: dict[str, Any]) -> set[str]:
             written.add(str(args[2]))
         elif tir_op == "tir.indexed_store" and args:
             written.add(str(args[0]))
-        elif tir_op == "tir.fault_scope" and args:
+        elif tir_op in {"tir.fault_scope", "tir.group_scope"} and args:
             written.add(str(args[0]))
         elif tir_op == "tir.atomic_add" and args:
             written.add(str(args[0]))
@@ -301,7 +301,18 @@ FAULT_STORE_NEGATIVE = 9
 FAULT_STORE_I32_RANGE = 10
 FAULT_SQRT_DOMAIN = 11
 FAULT_MATH_RANGE = 12
+# Group kernels only: a shuffle's lane offset outside range(32); a device whose
+# SIMD-groups are not 32 consecutive threads of a group; and a group that ran
+# more barriers and shuffles than its fault key can order.
+FAULT_SHUFFLE_LANE = 13
+FAULT_SIMD_LAYOUT = 14
+FAULT_PHASE_LIMIT = 0
 NO_FAULT = 0xFFFFFFFF
+# A group kernel's fault key: the phase (the number of barriers and shuffles
+# the group had run), then the thread's index in its group, then the code.
+GROUP_KEY_PHASE_SHIFT = 14
+GROUP_PHASE_LIMIT = (1 << 18) - 1
+SIMD_WIDTH = 32
 # Faults whose message names the operand: the faulting thread also stores the
 # operand's binary32 bits in the status buffer's second word.
 OPERAND_FAULTS = frozenset({FAULT_SQRT_DOMAIN})
@@ -486,6 +497,11 @@ inline uint item(long i, uint n, uint key, thread uint& fault) {{
     if (k < 0 || k >= (long)n) {{ fault_at(fault, key); return 0u; }}
     return (uint)k;
 }}
+// A shuffle's lane offset: in range(32), else the launch raises ValueError.
+inline uint lane(long v, uint key, thread uint& fault) {{
+    if (v < 0 || v >= {SIMD_WIDTH}) {{ fault_at(fault, key); return 0u; }}
+    return (uint)v;
+}}
 // array.array's item assignment of an integer of the other type.
 inline uint narrow_u32(int v, uint site, thread uint& fault) {{
     if (v < 0) {{ fault_at(fault, site | {FAULT_STORE_NEGATIVE}u); return 0u; }}
@@ -639,16 +655,20 @@ inline void report(device uint* status, uint gid, uint fault, uint operand) {{
 
 
 def _indexed_expr_to_metal(
-    expr: Any, fault: str | None = None, operand: str | None = None
+    expr: Any,
+    fault: str | None = None,
+    operand: str | None = None,
+    positions: dict[str, str] | None = None,
 ) -> str:
     """Metal for one expression record; ``fault`` names the thread's fault
     word, which an operation that can raise needs, and ``operand`` the word
-    that keeps the operand of a fault in ``OPERAND_FAULTS``."""
+    that keeps the operand of a fault in ``OPERAND_FAULTS``. ``positions``
+    names each thread position of a group kernel."""
     if not isinstance(expr, dict):
         raise MetalFinalizeError(f"indexed expression must be a record, got {expr!r}")
 
     def sub(child: Any) -> str:
-        return _indexed_expr_to_metal(child, fault, operand)
+        return _indexed_expr_to_metal(child, fault, operand, positions)
 
     def needs_fault() -> str:
         if fault is None:
@@ -668,8 +688,20 @@ def _indexed_expr_to_metal(
         if isinstance(value, float):
             return _f32_literal(value)
         return _literal(value)
-    if kind == "thread_id_x":
+    if kind == "thread_id_x" and positions is None:
         return "gid"
+    if kind in POSITION_KINDS:
+        if positions is None or kind not in positions:
+            raise MetalFinalizeError(f"{kind} is read only in a group kernel")
+        return positions[kind]
+    if kind == "checked_lane":
+        site = expr.get("site")
+        if not isinstance(site, int):
+            raise MetalFinalizeError(f"unsupported lane offset record {expr!r}")
+        return (
+            f"pcc_rt::lane((long)({sub(expr.get('value'))}), "
+            f"{(site << 4) | FAULT_SHUFFLE_LANE}u, {needs_fault()})"
+        )
     if kind == "load":
         buffer = expr.get("buffer")
         if not isinstance(buffer, str):
@@ -798,7 +830,7 @@ def _expr_can_raise(expr: Any) -> bool:
         return False
     if expr.get("kind") in {
         "checked_binary", "checked_convert", "checked_unary", "checked_index",
-        "checked_narrow",
+        "checked_narrow", "checked_lane",
     }:
         return True
     return any(_expr_can_raise(value) for value in expr.values() if isinstance(value, dict))
@@ -2626,6 +2658,157 @@ def metal_kernel_bindings(
     raise MetalFinalizeError(f"kernel {entry!r} is not in the module")
 
 
+class _GroupKernel:
+    """The generated names and fixed code of one group kernel.
+
+    Its Python meaning: the groups run in the order of their linear group
+    index, x first; in a group, a barrier or a shuffle ends a phase, which
+    every thread of the group runs in the order of its index in the group
+    before the next phase starts. The exception raised is the first one in
+    that order. Each thread keeps the key of its first fault (the phase, its
+    index in the group and the code); at the end the group's lowest key is
+    stored in the group's status record and the lowest such group index in
+    the status buffer's first word.
+    """
+
+    def __init__(self, func: dict[str, Any], taken: set[str]) -> None:
+        self.shared = [
+            op.get("attrs") or {}
+            for op in func.get("ops", [])
+            if op.get("tir_op") == "tir.shared_array"
+        ]
+        for record in self.shared:
+            for key in ("name", "length"):
+                taken.add(str(record.get(key)))
+        fresh = {
+            name: _fresh_identifier(f"pcc_{name}", taken)
+            for name in (
+                "grid_at", "local_at", "group_at", "group_size", "groups",
+                "local_index", "simd_lane", "simd_width", "lane", "dead",
+                "phase", "key", "kept", "group", "group_key", "zero_at",
+            )
+        }
+        self.names = fresh
+        self.dead = fresh["dead"]
+        self.positions = {
+            "thread_id_x": f"{fresh['grid_at']}.x",
+            "thread_id_y": f"{fresh['grid_at']}.y",
+            "thread_id_z": f"{fresh['grid_at']}.z",
+            "local_id_x": f"{fresh['local_at']}.x",
+            "local_id_y": f"{fresh['local_at']}.y",
+            "local_id_z": f"{fresh['local_at']}.z",
+            "group_id_x": f"{fresh['group_at']}.x",
+            "group_id_y": f"{fresh['group_at']}.y",
+            "group_id_z": f"{fresh['group_at']}.z",
+            "lane_id": fresh["lane"],
+        }
+
+    def params(self) -> list[str]:
+        n = self.names
+        return [
+            f"    uint3 {n['grid_at']} [[thread_position_in_grid]]",
+            f"    uint3 {n['local_at']} [[thread_position_in_threadgroup]]",
+            f"    uint3 {n['group_at']} [[threadgroup_position_in_grid]]",
+            f"    uint3 {n['group_size']} [[threads_per_threadgroup]]",
+            f"    uint3 {n['groups']} [[threadgroups_per_grid]]",
+            f"    uint {n['local_index']} [[thread_index_in_threadgroup]]",
+            f"    uint {n['simd_lane']} [[thread_index_in_simdgroup]]",
+            f"    uint {n['simd_width']} [[threads_per_simdgroup]]",
+        ]
+
+    def _record(self, indent: str, code: str, operand: str | None) -> list[str]:
+        n = self.names
+        lines = [
+            f"{indent}    {n['dead']} = true;",
+            f"{indent}    {n['key']} = (min({n['phase']}, {GROUP_PHASE_LIMIT}u) << "
+            f"{GROUP_KEY_PHASE_SHIFT}) | ({n['local_index']} << 4) | ({code});",
+        ]
+        if operand is not None:
+            lines.append(f"{indent}    {n['kept']} = {operand};")
+        return lines
+
+    def check(self, indent: str, fault: str, operand: str | None) -> str:
+        """Record a thread's first fault; the thread goes on, dead."""
+        return "\n".join([
+            f"{indent}if ({fault} != 0xFFFFFFFFu && !{self.dead}) {{",
+            *self._record(indent, f"{fault} & 15u", operand),
+            f"{indent}}}",
+        ])
+
+    def prologue(self, fault: str, operand: str | None) -> list[str]:
+        n = self.names
+        lines = [
+            f"    bool {n['dead']} = false;",
+            f"    uint {n['phase']} = 0u;",
+            f"    uint {n['key']} = 0xFFFFFFFFu;",
+            f"    uint {n['kept']} = 0u;",
+            f"    uint {fault} = 0xFFFFFFFFu;",
+        ]
+        if operand is not None:
+            lines.append(f"    uint {operand} = 0u;")
+        lines += [
+            f"    const uint {n['group']} = {n['group_at']}.x + {n['groups']}.x * "
+            f"({n['group_at']}.y + {n['groups']}.y * {n['group_at']}.z);",
+            f"    const uint {n['lane']} = {n['local_index']} & {SIMD_WIDTH - 1}u;",
+            f"    threadgroup atomic_uint {n['group_key']};",
+            f"    if ({n['local_index']} == 0u) {{ atomic_store_explicit(&{n['group_key']}, "
+            "0xFFFFFFFFu, memory_order_relaxed); }",
+            # lane_id and the shuffles mean lanes of 32 consecutive threads.
+            f"    if ({n['simd_width']} != {SIMD_WIDTH}u || {n['simd_lane']} != {n['lane']}) {{",
+            *self._record("    ", f"{FAULT_SIMD_LAYOUT}u", None),
+            "    }",
+        ]
+        threads = (
+            f"{n['group_size']}.x * {n['group_size']}.y * {n['group_size']}.z"
+        )
+        for record in self.shared:
+            ctype = _metal_scalar_type(str(record.get("dtype")))
+            size = record.get("size")
+            name, length = record.get("name"), record.get("length")
+            if not isinstance(size, int) or not isinstance(name, str) or not isinstance(length, str):
+                raise MetalFinalizeError(f"bad shared array record {record!r}")
+            lines += [
+                f"    threadgroup {ctype} {name}[{size}];",
+                f"    const uint {length} = {size}u;",
+                f"    for (uint {n['zero_at']} = {n['local_index']}; {n['zero_at']} < {size}u; "
+                f"{n['zero_at']} += {threads}) {{ {name}[{n['zero_at']}] = ({ctype})0; }}",
+            ]
+        lines.append("    threadgroup_barrier(mem_flags::mem_threadgroup);")
+        return lines
+
+    def next_phase(self, indent: str) -> list[str]:
+        n = self.names
+        return [
+            f"{indent}{n['phase']} += 1u;",
+            f"{indent}if ({n['phase']} == {GROUP_PHASE_LIMIT}u && !{n['dead']}) {{",
+            *self._record(indent, f"{FAULT_PHASE_LIMIT}u", None),
+            f"{indent}}}",
+        ]
+
+    def epilogue(self, status: str) -> list[str]:
+        n = self.names
+        return [
+            "    threadgroup_barrier(mem_flags::mem_threadgroup);",
+            f"    if ({n['dead']}) {{ atomic_fetch_min_explicit(&{n['group_key']}, "
+            f"{n['key']}, memory_order_relaxed); }}",
+            "    threadgroup_barrier(mem_flags::mem_threadgroup);",
+            f"    if ({n['dead']} && atomic_load_explicit(&{n['group_key']}, "
+            f"memory_order_relaxed) == {n['key']}) {{",
+            f"        {status}[2u + 2u * {n['group']}] = {n['key']};",
+            f"        {status}[3u + 2u * {n['group']}] = {n['kept']};",
+            f"        atomic_fetch_min_explicit(reinterpret_cast<device atomic_uint*>({status}), "
+            f"{n['group']}, memory_order_relaxed);",
+            "    }",
+        ]
+
+
+def _group_state(func: dict[str, Any], taken: set[str]) -> _GroupKernel | None:
+    ops = func.get("ops", [])
+    if not ops or ops[0].get("tir_op") != "tir.group_scope":
+        return None
+    return _GroupKernel(func, taken)
+
+
 def emit_metal_source(module: KernelModule | PlainTirModule) -> str:
     """Emit minimal, compilable Metal source for the supported plain-TIR subset.
 
@@ -2643,7 +2826,7 @@ def emit_metal_source(module: KernelModule | PlainTirModule) -> str:
         "",
     ]
     if any(
-        op.get("tir_op") == "tir.launch_guard"
+        op.get("tir_op") in {"tir.launch_guard", "tir.group_scope"}
         for func in plain.funcs for op in func.get("ops", [])
     ):
         lines.append(PYTHON_RUNTIME_MSL)
@@ -2728,7 +2911,16 @@ def emit_metal_source(module: KernelModule | PlainTirModule) -> str:
                 )
             else:
                 raise MetalFinalizeError(f"unsupported Metal parameter kind {kind!r}")
-        metal_params.append("    uint gid [[thread_position_in_grid]]")
+        taken_names = _kernel_identifiers(func)
+        # A group kernel: every thread of every group runs to the end. A
+        # thread that raises is dead from then on: it records its fault key
+        # and skips every statement, but still takes part in each barrier and
+        # shuffle, which the whole group runs together.
+        group = _group_state(func, taken_names)
+        if group is None:
+            metal_params.append("    uint gid [[thread_position_in_grid]]")
+        else:
+            metal_params.extend(group.params())
         if local_scopes:
             metal_params.append("    uint tid [[thread_position_in_threadgroup]]")
         if _requires_threadgroup_position(func):
@@ -2736,14 +2928,13 @@ def emit_metal_source(module: KernelModule | PlainTirModule) -> str:
 
         body: list[str] = list(local_decls)
         extent = _kernel_extent(func)
-        if extent is not None and not _has_threadgroup_sync(func):
+        if extent is not None and not _has_threadgroup_sync(func) and group is None:
             body.append(f"    if (gid >= {extent}u) {{")
             body.append("        return;")
             body.append("    }")
         reduced_locals: set[str] = set()
         imported_reduction_attrs: dict[str, dict[str, Any]] = {}
         structured_depth = 1
-        taken_names = _kernel_identifiers(func)
         loop_serial = 0
         # The thread's fault word and the status buffer it is reported to,
         # once a fault_scope has opened them.
@@ -2754,6 +2945,8 @@ def emit_metal_source(module: KernelModule | PlainTirModule) -> str:
         operand: str | None = None
 
         def fault_check(indent: str) -> str:
+            if group is not None:
+                return group.check(indent, str(fault), operand)
             reported = f"{fault}, {operand}" if operand is not None else str(fault)
             return (
                 f"{indent}if ({fault} != 0xFFFFFFFFu) {{ "
@@ -2761,7 +2954,15 @@ def emit_metal_source(module: KernelModule | PlainTirModule) -> str:
             )
 
         def expr(record: Any) -> str:
-            return _indexed_expr_to_metal(record, fault, operand)
+            return _indexed_expr_to_metal(
+                record, fault, operand, None if group is None else group.positions
+            )
+
+        def live(text: str) -> str:
+            """``text``, or false in a dead thread of a group kernel."""
+            if group is None:
+                return text
+            return f"(!{group.dead} && ({text}))"
 
         for op in func.get("ops", []):
             tir_op = op.get("tir_op")
@@ -2853,6 +3054,47 @@ def emit_metal_source(module: KernelModule | PlainTirModule) -> str:
                     body.append("    }")
                 else:
                     body.append(f"    {dst}[{index}] = ({lhs}[{index}] + {rhs}[{index}]);")
+            elif tir_op == "tir.group_scope" and len(args) == 1 and group is not None:
+                status = str(args[0])
+                fault = _fresh_identifier("pcc_fault", taken_names)
+                if _kernel_has_operand_faults(func):
+                    operand = _fresh_identifier("pcc_operand", taken_names)
+                body.extend(group.prologue(fault, operand))
+            elif tir_op == "tir.shared_array" and group is not None:
+                pass  # declared by the group prologue
+            elif tir_op == "tir.group_barrier" and group is not None:
+                indent = "    " * structured_depth
+                body.append(
+                    f"{indent}threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);"
+                )
+                body.extend(group.next_phase(indent))
+            elif tir_op == "tir.shuffle_assign" and group is not None:
+                indent = "    " * structured_depth
+                target, dtype = attrs.get("target"), attrs.get("dtype")
+                mode = attrs.get("mode")
+                if not isinstance(target, str) or dtype not in {"f32", "i32", "u32"} or mode not in {"xor", "down"}:
+                    raise MetalFinalizeError(f"{entry}: bad shuffle {attrs!r}")
+                ctype = _metal_scalar_type(dtype)
+                value = _fresh_identifier("pcc_shuffled", taken_names)
+                offset = _fresh_identifier("pcc_offset", taken_names)
+                result = _fresh_identifier("pcc_received", taken_names)
+                # A dead thread evaluates nothing; every thread evaluates the
+                # offset, which is the same in each, and takes part.
+                body.extend([
+                    f"{indent}{ctype} {value} = ({ctype})0;",
+                    f"{indent}if (!{group.dead}) {{ {value} = {expr(attrs.get('value'))}; }}",
+                    f"{indent}const uint {offset} = {expr(attrs.get('lane'))};",
+                ])
+                if _expr_can_raise(attrs.get("value")) or _expr_can_raise(attrs.get("lane")):
+                    body.append(fault_check(indent))
+                body.append(
+                    f"{indent}const {ctype} {result} = simd_shuffle_{mode}({value}, (ushort){offset});"
+                )
+                if attrs.get("declare"):
+                    body.append(f"{indent}{ctype} {target} = {group.dead} ? ({ctype})0 : {result};")
+                else:
+                    body.append(f"{indent}if (!{group.dead}) {{ {target} = {result}; }}")
+                body.extend(group.next_phase(indent))
             elif tir_op == "tir.launch_guard" and len(args) == 1:
                 # Exactly ``count`` threads run the body, as in Python.
                 body.append(f"    if (gid >= {args[0]}) {{ return; }}")
@@ -2871,36 +3113,43 @@ def emit_metal_source(module: KernelModule | PlainTirModule) -> str:
                     raise MetalFinalizeError(f"{entry}: bad scalar assignment {attrs!r}")
                 prefix = f"{_metal_scalar_type(dtype)} " if declare else ""
                 indent = "    " * structured_depth
-                body.append(f"{indent}{prefix}{target} = {expr(attrs.get('expr'))};")
+                value_text = expr(attrs.get("expr"))
+                if group is not None:
+                    # A dead thread evaluates nothing.
+                    kept = f"({_metal_scalar_type(dtype)})0" if declare else target
+                    value_text = f"{group.dead} ? {kept} : ({value_text})"
+                body.append(f"{indent}{prefix}{target} = {value_text};")
                 if _expr_can_raise(attrs.get("expr")):
                     body.append(fault_check(indent))
             elif tir_op == "tir.indexed_store" and args:
                 indent = "    " * structured_depth
                 value, index = attrs.get("value"), attrs.get("index")
+                # A dead thread of a group kernel stores nothing.
+                guard = "" if group is None else f"if (!{group.dead}) "
                 if _expr_can_raise(value) or _expr_can_raise(index):
                     # Nothing is stored when the value or the index raises.
                     value_name = _fresh_identifier("pcc_value", taken_names)
                     index_name = _fresh_identifier("pcc_index", taken_names)
                     body.extend([
-                        f"{indent}{{",
+                        f"{indent}{guard}{{",
                         f"{indent}    const auto {value_name} = {expr(value)};",
                         f"{indent}    const auto {index_name} = {expr(index)};",
                         fault_check(indent + "    "),
-                        f"{indent}    {args[0]}[{index_name}] = {value_name};",
+                        f"{indent}    {guard}{args[0]}[{index_name}] = {value_name};",
                         f"{indent}}}",
                     ])
                 else:
-                    body.append(f"{indent}{args[0]}[{expr(index)}] = {expr(value)};")
+                    body.append(f"{indent}{guard}{args[0]}[{expr(index)}] = {expr(value)};")
             elif tir_op == "tir.if_begin":
                 indent = "    " * structured_depth
                 condition = attrs.get("condition")
                 if _expr_can_raise(condition):
                     name = _fresh_identifier("pcc_condition", taken_names)
-                    body.append(f"{indent}const bool {name} = {expr(condition)};")
+                    body.append(f"{indent}const bool {name} = {live(expr(condition))};")
                     body.append(fault_check(indent))
-                    body.append(f"{indent}if ({name}) {{")
+                    body.append(f"{indent}if ({live(name)}) {{")
                 else:
-                    body.append(f"{indent}if ({expr(condition)}) {{")
+                    body.append(f"{indent}if ({live(expr(condition))}) {{")
                 structured_depth += 1
             elif tir_op == "tir.else":
                 structured_depth -= 1
@@ -2932,19 +3181,36 @@ def emit_metal_source(module: KernelModule | PlainTirModule) -> str:
                 compare = "<" if step > 0 else ">"
                 start_text = expr(attrs.get("start"))
                 stop_text = expr(attrs.get("stop"))
-                if _expr_can_raise(attrs.get("start")) or _expr_can_raise(attrs.get("stop")):
+                uniform = group is not None and attrs.get("uniform") is True
+                running = ""
+                if group is not None and not uniform:
+                    # A dead thread runs no iteration and evaluates nothing.
+                    start_text = f"{group.dead} ? 0 : ({start_text})"
+                    stop_text = f"{group.dead} ? 0 : ({stop_text})"
+                    running = f"!{group.dead} && "
+                raising = _expr_can_raise(attrs.get("start")) or _expr_can_raise(attrs.get("stop"))
+                if raising:
                     # range() evaluates both bounds before the loop starts.
                     first = _fresh_identifier(f"pcc_for{loop_serial}_first", taken_names)
                     last = _fresh_identifier(f"pcc_for{loop_serial}_last", taken_names)
+                    if uniform:
+                        # Every thread, dead or not, evaluates the same bounds
+                        # and runs the same iterations. Bounds that raise
+                        # raise in every thread, and then none iterates.
+                        body.append(f"{indent}{fault} = 0xFFFFFFFFu;")
                     body.append(f"{indent}const long {first} = (long)({start_text});")
                     body.append(f"{indent}const long {last} = (long)({stop_text});")
+                    if uniform:
+                        failed = _fresh_identifier(f"pcc_for{loop_serial}_failed", taken_names)
+                        body.append(f"{indent}const bool {failed} = {fault} != 0xFFFFFFFFu;")
+                        running = f"!{failed} && "
                     body.append(fault_check(indent))
                     start_text, stop_text = first, last
                 loop_serial += 1
                 body.append(
                     f"{indent}for (long {counter} = (long)({start_text}), "
                     f"{stop} = (long)({stop_text}); "
-                    f"{counter} {compare} {stop}; {counter} += {step}) {{"
+                    f"{running}{counter} {compare} {stop}; {counter} += {step}) {{"
                 )
                 ctype = _metal_scalar_type(dtype)
                 body.append(f"{indent}    const {ctype} {var} = ({ctype}){counter};")
@@ -2958,12 +3224,12 @@ def emit_metal_source(module: KernelModule | PlainTirModule) -> str:
                     name = _fresh_identifier("pcc_condition", taken_names)
                     body.extend([
                         f"{indent}while (true) {{",
-                        f"{indent}    const bool {name} = {expr(condition)};",
+                        f"{indent}    const bool {name} = {live(expr(condition))};",
                         fault_check(indent + "    "),
-                        f"{indent}    if (!{name}) {{ break; }}",
+                        f"{indent}    if (!{live(name)}) {{ break; }}",
                     ])
                 else:
-                    body.append(f"{indent}while ({expr(condition)}) {{")
+                    body.append(f"{indent}while ({live(expr(condition))}) {{")
                 structured_depth += 1
             elif tir_op in {"tir.break", "tir.continue"}:
                 indent = "    " * structured_depth
@@ -2976,6 +3242,8 @@ def emit_metal_source(module: KernelModule | PlainTirModule) -> str:
                 )
             else:
                 raise MetalFinalizeError(f"{entry}: unsupported Metal op {tir_op!r}")
+        if group is not None:
+            body.extend(group.epilogue(str(status)))
         if not body:
             body.append("    return;")
 

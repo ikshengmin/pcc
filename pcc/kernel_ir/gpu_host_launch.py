@@ -67,6 +67,13 @@ class GpuKernelLaunch:
     source: str
     bindings: tuple[GpuLaunchBinding, ...]
     threads: int
+    group: bool = False
+    """A group kernel: launched with ``count`` and ``group`` shapes; every
+    thread of every group runs, and the status buffer has one record per
+    group."""
+    simd: bool = False
+    """The group kernel shuffles: its group's thread count is a multiple of
+    the SIMD width."""
 
 
 _ELEMENT_BYTES = {"f32": 4, "i32": 4, "u32": 4}
@@ -289,7 +296,80 @@ def __pcc_gpu_check_status(data) -> None:
         )
     if code == @FAULT_MATH_RANGE@:
         raise OverflowError("math range error")
+    if code == @FAULT_SHUFFLE_LANE@:
+        raise ValueError("gpu shuffle: the lane offset must be in range(@SIMD_WIDTH@)")
+    if code == @FAULT_SIMD_LAYOUT@:
+        raise RuntimeError(
+            "pcc gpu: the device's SIMD-groups are not @SIMD_WIDTH@ consecutive "
+            "threads of a group"
+        )
+    if code == @FAULT_PHASE_LIMIT@:
+        raise RuntimeError(
+            "pcc gpu: a group ran @GROUP_PHASE_LIMIT@ barriers and shuffles, "
+            "more than a fault can be ordered by"
+        )
     raise RuntimeError("pcc gpu: unknown fault code " + str(code))
+
+
+def __pcc_gpu_dims(value, what: str):
+    """``value``, an int or a tuple of one to three ints, as three sizes."""
+    dims = []
+    if isinstance(value, tuple):
+        if len(value) < 1 or len(value) > 3:
+            raise ValueError("gpu.launch: " + what + " must have one to three dimensions")
+        for size in value:
+            dims.append(int(size))
+    else:
+        dims.append(int(value))
+    while len(dims) < 3:
+        dims.append(1)
+    for size in dims:
+        if size < 1:
+            raise ValueError("gpu.launch: each dimension of " + what + " must be at least 1")
+    return dims
+
+
+def __pcc_gpu_group_shape(count, group, simd: bool):
+    """The grid in groups, then the group's shape: six sizes, x first."""
+    grid = __pcc_gpu_dims(count, "count")
+    shape = __pcc_gpu_dims(group, "group")
+    threads: int = shape[0] * shape[1] * shape[2]
+    if threads > @GROUP_THREADS_LIMIT@:
+        raise ValueError("gpu.launch: a group has at most @GROUP_THREADS_LIMIT@ threads")
+    if simd and threads % @SIMD_WIDTH@ != 0:
+        raise ValueError(
+            "gpu.launch: the kernel shuffles, so its group's thread count must be "
+            "a multiple of @SIMD_WIDTH@"
+        )
+    out = []
+    groups: int = 1
+    for axis in range(3):
+        if grid[axis] % shape[axis] != 0:
+            raise ValueError("gpu.launch: count must be a multiple of group in each dimension")
+        out.append(grid[axis] // shape[axis])
+        groups = groups * (grid[axis] // shape[axis])
+    if groups > @GROUP_LIMIT@:
+        raise ValueError("gpu.launch: a launch has at most @GROUP_LIMIT@ groups")
+    for size in shape:
+        out.append(size)
+    return out
+
+
+def __pcc_gpu_group_status(shape):
+    """A group kernel's status buffer: the first group that raised, none yet,
+    then a record per group of its first fault key and that fault's operand."""
+    return @STATUS_BYTES@ + bytes(8 * shape[0] * shape[1] * shape[2])
+
+
+def __pcc_gpu_group_record(data):
+    """The record of the first group that raised, or the word saying none did."""
+    group: int = __pcc_gpu_word(data, 0)
+    if group == @NO_FAULT@:
+        return data[0:8]
+    at: int = 8 + 8 * group
+    if at + 8 > len(data):
+        raise RuntimeError("pcc gpu: group " + str(group) + " has no status record")
+    return data[at:at + 8]
 
 
 def __pcc_gpu_launch(
@@ -297,6 +377,14 @@ def __pcc_gpu_launch(
 ):
     if count < 1:
         raise ValueError("gpu.launch: count must be at least 1")
+    return __pcc_gpu_launch_shaped(
+        source, entry, kinds, indexes, payloads, readbacks,
+        [(count + threads - 1) // threads, 1, 1, threads, 1, 1],
+    )
+
+
+def __pcc_gpu_launch_shaped(source, entry, kinds, indexes, payloads, readbacks, shape):
+    """Launch a grid of ``shape[0:3]`` groups of ``shape[3:6]`` threads."""
     bindings: int = len(payloads)
     source_len: int = len(source)
     entry_len: int = len(entry)
@@ -316,12 +404,12 @@ def __pcc_gpu_launch(
     store_i64(packet, @PACKET_SOURCE_BYTES@, source_len)
     store_i64(packet, @PACKET_FUNCTION_BYTES@, entry_len)
     store_i64(packet, @PACKET_BINDING_COUNT@, bindings)
-    store_i64(packet, @PACKET_GRID@, (count + threads - 1) // threads)
-    store_i64(packet, @PACKET_GRID@ + 8, 1)
-    store_i64(packet, @PACKET_GRID@ + 16, 1)
-    store_i64(packet, @PACKET_THREADS@, threads)
-    store_i64(packet, @PACKET_THREADS@ + 8, 1)
-    store_i64(packet, @PACKET_THREADS@ + 16, 1)
+    store_i64(packet, @PACKET_GRID@, shape[0])
+    store_i64(packet, @PACKET_GRID@ + 8, shape[1])
+    store_i64(packet, @PACKET_GRID@ + 16, shape[2])
+    store_i64(packet, @PACKET_THREADS@, shape[3])
+    store_i64(packet, @PACKET_THREADS@ + 8, shape[4])
+    store_i64(packet, @PACKET_THREADS@ + 16, shape[5])
     memcpy(ptr_add(packet, source_at), ptr_add(source, 24), source_len)
     memcpy(ptr_add(packet, entry_at), ptr_add(entry, 24), entry_len)
     cursor: int = data_at
@@ -425,6 +513,21 @@ def __pcc_gpu_run(
                 + " did not raise again when the launch was repeated up to it"
             )
     __pcc_gpu_check_status(outputs[status_at])
+    return outputs
+
+
+def __pcc_gpu_group_run(
+    source, entry, kinds, indexes, payloads, readbacks, shape, status_at: int
+):
+    """Launch a group kernel, then raise the exception of the first thread,
+    in Python's order, that raised. Every thread ran to the end, so the
+    status records alone say which: no launch is repeated."""
+    outputs = __pcc_gpu_launch_shaped(
+        source, entry, kinds, indexes, payloads, readbacks, shape
+    )
+    if len(outputs) <= status_at:
+        raise RuntimeError("pcc gpu: the launch result has the wrong number of buffers")
+    __pcc_gpu_check_status(__pcc_gpu_group_record(outputs[status_at]))
     return outputs
 '''
 
@@ -939,9 +1042,21 @@ def __pcc_gpu_status_word(context: int, buffer: int):
     return __pcc_gpu_bytes_new(__pcc_gpu_contents(context, buffer), 8)
 
 
+def __pcc_gpu_resident_group_record(context: int, buffer: int, groups: int):
+    \"\"\"A group kernel's status record, read in place: see __pcc_gpu_group_record.\"\"\"
+    contents = __pcc_gpu_contents(context, buffer)
+    first = __pcc_gpu_bytes_new(contents, 8)
+    group: int = __pcc_gpu_word(first, 0)
+    if group == @NO_FAULT@:
+        return first
+    if group >= groups:
+        raise RuntimeError("pcc gpu: group " + str(group) + " has no status record")
+    return __pcc_gpu_bytes_new(ptr_add(contents, 8 + 8 * group), 8)
+
+
 def __pcc_gpu_resident(
     slot: int, source, entry, kinds, indexes, values, written, originals,
-    threads: int, count: int, count_at: int, status_at: int,
+    threads: int, count: int, count_at: int, status_at: int, shape,
 ) -> None:
     \"\"\"Launch with every tensor bound in place; raise as the copying launch does.\"\"\"
     context: int = __pcc_gpu_context()
@@ -959,7 +1074,7 @@ def __pcc_gpu_resident(
                     tensors.append(value)
         __pcc_gpu_resident_run(
             context, pipeline, kinds, indexes, values, written, originals,
-            threads, count, count_at, status_at,
+            threads, count, count_at, status_at, shape,
         )
     finally:
         for tensor in tensors:
@@ -968,14 +1083,16 @@ def __pcc_gpu_resident(
 
 def __pcc_gpu_resident_run(
     context: int, pipeline: int, kinds, indexes, values, written, originals,
-    threads: int, count: int, count_at: int, status_at: int,
+    threads: int, count: int, count_at: int, status_at: int, shape,
 ) -> None:
+    \"\"\"``shape`` is a group kernel's grid and group (see
+    __pcc_gpu_group_shape), or empty for a kernel launched with a count.\"\"\"
     bindings: int = len(values)
     records: int = ptr_to_int(calloc(bindings + 2, @BINDING_BYTES@))
     if records == 0:
         raise MemoryError("pcc gpu: allocation failed")
     # Two trailing records hold the grid and the threadgroup shape.
-    shape: int = records + bindings * @BINDING_BYTES@
+    extents: int = records + bindings * @BINDING_BYTES@
     temps = []
     natives = []
     saved_from = []
@@ -1034,14 +1151,21 @@ def __pcc_gpu_resident_run(
                         saved_to.append(backup)
                         saved_bytes.append(len(value) * 4)
                 index = index + 1
-        grid = int_to_ptr(shape)
-        store_i64(grid, 0, (count + threads - 1) // threads)
-        store_i64(grid, 8, 1)
-        store_i64(grid, 16, 1)
-        store_i64(grid, 24, threads)
-        store_i64(grid, 32, 1)
-        store_i64(grid, 40, 1)
-        status: int = __pcc_gpu_dispatch(context, pipeline, records, bindings, shape)
+        grid = int_to_ptr(extents)
+        grouped: bool = len(shape) == 6
+        if grouped:
+            axis: int = 0
+            while axis < 6:
+                store_i64(grid, axis * 8, shape[axis])
+                axis = axis + 1
+        else:
+            store_i64(grid, 0, (count + threads - 1) // threads)
+            store_i64(grid, 8, 1)
+            store_i64(grid, 16, 1)
+            store_i64(grid, 24, threads)
+            store_i64(grid, 32, 1)
+            store_i64(grid, 40, 1)
+        status: int = __pcc_gpu_dispatch(context, pipeline, records, bindings, extents)
         if status != 0:
             __pcc_gpu_restore(context, saved_from, saved_to, saved_bytes)
             raise RuntimeError(
@@ -1049,10 +1173,16 @@ def __pcc_gpu_resident_run(
                 + str(status) + ": "
             )
         if status_at >= 0:
-            data = __pcc_gpu_status_word(context, status_buffer)
+            if grouped:
+                data = __pcc_gpu_resident_group_record(
+                    context, status_buffer, shape[0] * shape[1] * shape[2]
+                )
+            else:
+                data = __pcc_gpu_status_word(context, status_buffer)
             word: int = __pcc_gpu_word(data, 0)
             while (
-                word != @NO_FAULT@
+                not grouped
+                and word != @NO_FAULT@
                 and (word & 15) in @OPERAND_FAULTS@
                 and (word >> 4) + 1 < count
             ):
@@ -1069,7 +1199,7 @@ def __pcc_gpu_resident_run(
                     ptr_add(counted, 24), 4,
                 )
                 store_i64(grid, 0, (count + threads - 1) // threads)
-                status = __pcc_gpu_dispatch(context, pipeline, records, bindings, shape)
+                status = __pcc_gpu_dispatch(context, pipeline, records, bindings, extents)
                 if status != 0:
                     __pcc_gpu_restore(context, saved_from, saved_to, saved_bytes)
                     raise RuntimeError(
@@ -1156,9 +1286,13 @@ def _substituted(template: str, extra: dict | None = None) -> str:
         "FAULT_INT_INFINITY", "FAULT_INT_RANGE", "FAULT_I32_RANGE",
         "FAULT_U32_RANGE", "FAULT_LOAD_INDEX", "FAULT_STORE_INDEX",
         "FAULT_STORE_NEGATIVE", "FAULT_STORE_I32_RANGE", "FAULT_SQRT_DOMAIN",
-        "FAULT_MATH_RANGE",
+        "FAULT_MATH_RANGE", "FAULT_SHUFFLE_LANE", "FAULT_SIMD_LAYOUT",
+        "FAULT_PHASE_LIMIT", "SIMD_WIDTH", "GROUP_PHASE_LIMIT",
     ):
         values[name] = getattr(metal_finalize, name)
+    values["GROUP_THREADS_LIMIT"] = GROUP_THREADS_LIMIT
+    values["GROUP_LIMIT"] = GROUP_LIMIT
+    values["STATUS_BYTES"] = repr(_STATUS_BYTES)
     values["OPERAND_FAULTS"] = "(" + "".join(
         f"{code}, " for code in sorted(metal_finalize.OPERAND_FAULTS)
     ).rstrip() + ")"
@@ -1171,6 +1305,10 @@ def _substituted(template: str, extra: dict | None = None) -> str:
 
 # A fault key carries the thread id above four code bits.
 COUNT_LIMIT = kernel_ir.FAULT_SITE_LIMIT
+# A group kernel's fault key carries the thread's index in its group in ten
+# bits; its status buffer has eight bytes per group.
+GROUP_THREADS_LIMIT = 1024
+GROUP_LIMIT = 1 << 20
 # The resident runtime's native state (see _RESIDENT_HELPER).
 CELL_CONTEXT = 0
 CELL_LOCK = 8
@@ -1212,11 +1350,18 @@ def _kernel_launcher_source(
     }
     names = [names_by_binding[binding.name] for binding in arguments]
     by_name = {binding.name: binding for binding in arguments}
-    lines = [
-        "",
-        f"def {launcher_name(kernel.name)}({', '.join(names + ['count'])}) -> None:",
-        "    __pcc_count: int = __pcc_gpu_count(count)",
-    ]
+    if kernel.group:
+        lines = [
+            "",
+            f"def {launcher_name(kernel.name)}({', '.join(names + ['count', 'group'])}) -> None:",
+            f"    __pcc_shape = __pcc_gpu_group_shape(count, group, {kernel.simd})",
+        ]
+    else:
+        lines = [
+            "",
+            f"def {launcher_name(kernel.name)}({', '.join(names + ['count'])}) -> None:",
+            "    __pcc_count: int = __pcc_gpu_count(count)",
+        ]
     kinds: list[str] = []
     indexes: list[str] = []
     payloads: list[str] = []
@@ -1227,6 +1372,8 @@ def _kernel_launcher_source(
     for binding in kernel.bindings:
         indexes.append(str(binding.index))
         if binding.role == "count":
+            if kernel.group:
+                raise GpuHostLaunchError(f"{kernel.name}: a group kernel has no thread count")
             if (binding.kind, binding.dtype) != ("scalar", "u32"):
                 raise GpuHostLaunchError(f"{kernel.name}: the thread count must be a u32 scalar")
             count_payload = len(payloads)
@@ -1237,7 +1384,9 @@ def _kernel_launcher_source(
         if binding.role == "status":
             if (binding.kind, binding.dtype) != ("buffer", "u32") or not binding.written:
                 raise GpuHostLaunchError(f"{kernel.name}: the status must be a written u32 buffer")
-            payloads.append(repr(_STATUS_BYTES))
+            payloads.append(
+                "__pcc_gpu_group_status(__pcc_shape)" if kernel.group else repr(_STATUS_BYTES)
+            )
             kinds.append(str(abi.BINDING_KIND_BUFFER))
             readbacks.append("1")
             status_output = len(written)
@@ -1347,12 +1496,20 @@ def _kernel_launcher_source(
                 )
                 + ")",
             ]
-    if count_payload is None:
+    if count_payload is None and not kernel.group:
         raise GpuHostLaunchError(f"{kernel.name}: the launch has no thread count")
+    if kernel.group and status_output is None:
+        raise GpuHostLaunchError(f"{kernel.name}: a group kernel needs its status buffer")
     # A kernel that can raise runs through __pcc_gpu_run, which raises before
     # any copy-back, so a launch that raises leaves the caller's buffers
-    # unchanged.
-    helper = "__pcc_gpu_launch" if status_output is None else "__pcc_gpu_run"
+    # unchanged; a group kernel always can, and runs through
+    # __pcc_gpu_group_run.
+    if kernel.group:
+        helper = "__pcc_gpu_group_run"
+    elif status_output is None:
+        helper = "__pcc_gpu_launch"
+    else:
+        helper = "__pcc_gpu_run"
     source_literal = _bytes_literal(kernel.source)
     entry_literal = _bytes_literal(kernel.entry)
     payload_list = f"[{', '.join(payloads)}]"
@@ -1380,7 +1537,11 @@ def _kernel_launcher_source(
             f"            {slot}, __pcc_source, __pcc_entry,",
             f"            [{', '.join(kinds)}], [{', '.join(indexes)}], __pcc_values,",
             f"            [{', '.join(written_flags)}], [{', '.join(originals)}],",
-            f"            {kernel.threads}, __pcc_count, {count_payload}, {status_value_at},",
+            (
+                f"            1, 1, -1, {status_value_at}, __pcc_shape,"
+                if kernel.group else
+                f"            {kernel.threads}, __pcc_count, {count_payload}, {status_value_at}, [],"
+            ),
             "        )",
             "        return",
         ]
@@ -1395,11 +1556,13 @@ def _kernel_launcher_source(
         f"        [{', '.join(indexes)}],",
         f"        {payload_list},",
         f"        [{', '.join(readbacks)}],",
-        f"        {kernel.threads},",
-        "        __pcc_count,",
     ]
-    if status_output is not None:
-        lines += [f"        {count_payload},", f"        {status_output},"]
+    if kernel.group:
+        lines += ["        __pcc_shape,", f"        {status_output},"]
+    else:
+        lines += [f"        {kernel.threads},", "        __pcc_count,"]
+        if status_output is not None:
+            lines += [f"        {count_payload},", f"        {status_output},"]
     lines += [
         "    )",
         f"    if len(__pcc_outputs) != {len(written)}:",

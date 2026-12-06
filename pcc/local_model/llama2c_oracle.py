@@ -1,8 +1,8 @@
-"""The binary32 oracle of a llama2.c model (M5, E3).
+"""The binary32 oracle of a llama2.c model (M5, E3, E5).
 
 The oracle runs the model as the kernels do, and every operation rounds once
-to binary32, in the order written here (``run.c``'s order, with no fused
-multiply-add):
+to binary32, in the order written here. With the ``SEQUENTIAL`` reduction
+(E3) that is ``run.c``'s order, with no fused multiply-add:
 
 - a matrix-vector product accumulates each row from 0.0, column by column:
   ``acc = acc + w[i * n + j] * x[j]``;
@@ -22,6 +22,18 @@ multiply-add):
 - SwiGLU: ``v = v * (1.0 / (1.0 + math.exp(-v)))``, then ``v = v * g``;
 - greedy decoding takes the first index of the largest logit.
 
+The ``LANES`` reduction (E5) is the engine's: the sums of a matrix-vector
+row, of RMSNorm's squares and of the softmax's exponentials are split over
+32 lanes. Lane ``l`` adds the terms at ``l``, ``l + 32``, ... in order from
+0.0; then, for each mask ``m`` of 16, 8, 4, 2 and 1, every lane adds the
+partial sum of lane ``l ^ m`` to its own (``own + other``). The softmax's
+largest score is found the same way: lane ``l`` starts from the first score
+and keeps a later one of its positions only when it is larger, then takes
+lane ``l ^ m``'s when that is larger, for the same masks; each score's
+exponential uses its own lane's largest. A score and an output element of
+attention are summed in order, as with ``SEQUENTIAL``. Every lane ends with
+the same sum, as ``a + b == b + a`` in binary32; the oracle computes all 32.
+
 ``math.sqrt`` is the correctly rounded square root and ``math.exp`` the fixed
 sequence of ``pcc/kernel_ir/binary32.py``, as in a ``@gpu.kernel``. An
 operation for which a kernel raises raises the same exception here (a
@@ -40,13 +52,46 @@ from pcc.kernel_ir.binary32 import exp_f32, f32, sqrt_f32
 from pcc.local_model.llama2c import BOS, Config, read_checkpoint
 
 RMS_EPS = f32(1e-5)
+SEQUENTIAL = "sequential"
+LANES = "lanes"
+LANE_COUNT = 32
+BUTTERFLY_MASKS = (16, 8, 4, 2, 1)
 
 
-def matmul(x, w, base: int, n: int, d: int) -> list[float]:
+def lane_sum(terms) -> float:
+    """The ``LANES`` sum of ``terms``, each already rounded to binary32."""
+    partial = [0.0] * LANE_COUNT
+    for index, term in enumerate(terms):
+        lane = index % LANE_COUNT
+        partial[lane] = f32(partial[lane] + term)
+    for mask in BUTTERFLY_MASKS:
+        partial = [f32(partial[lane] + partial[lane ^ mask]) for lane in range(LANE_COUNT)]
+    return partial[0]
+
+
+def lane_largest(values) -> list[float]:
+    """Each lane's largest value under the ``LANES`` order."""
+    largest = [values[0]] * LANE_COUNT
+    for index, value in enumerate(values):
+        lane = index % LANE_COUNT
+        if value > largest[lane]:
+            largest[lane] = value
+    for mask in BUTTERFLY_MASKS:
+        largest = [
+            largest[lane ^ mask] if largest[lane ^ mask] > largest[lane] else largest[lane]
+            for lane in range(LANE_COUNT)
+        ]
+    return largest
+
+
+def matmul(x, w, base: int, n: int, d: int, reduction: str = SEQUENTIAL) -> list[float]:
     """``d`` rows of ``n`` columns of ``w`` from ``base``, times ``x``."""
     out = [0.0] * d
     for i in range(d):
         row = base + i * n
+        if reduction == LANES:
+            out[i] = lane_sum([f32(w[row + j] * x[j]) for j in range(n)])
+            continue
         acc = 0.0
         for j in range(n):
             acc = f32(acc + f32(w[row + j] * x[j]))
@@ -54,18 +99,28 @@ def matmul(x, w, base: int, n: int, d: int) -> list[float]:
     return out
 
 
-def rmsnorm(x, w, base: int) -> list[float]:
+def rmsnorm(x, w, base: int, reduction: str = SEQUENTIAL) -> list[float]:
     size = len(x)
-    ss = 0.0
-    for value in x:
-        ss = f32(ss + f32(value * value))
+    if reduction == LANES:
+        ss = lane_sum([f32(value * value) for value in x])
+    else:
+        ss = 0.0
+        for value in x:
+            ss = f32(ss + f32(value * value))
     ss = f32(ss / float(size))
     ss = f32(ss + RMS_EPS)
     ss = f32(1.0 / sqrt_f32(ss))
     return [f32(w[base + j] * f32(ss * x[j])) for j in range(size)]
 
 
-def softmax(x) -> list[float]:
+def softmax(x, reduction: str = SEQUENTIAL) -> list[float]:
+    if reduction == LANES:
+        largest = lane_largest(x)
+        exps = [
+            exp_f32(f32(value - largest[index % LANE_COUNT])) for index, value in enumerate(x)
+        ]
+        total = lane_sum(exps)
+        return [f32(value / total) for value in exps]
     largest = x[0]
     for value in x[1:]:
         if value > largest:
@@ -105,7 +160,9 @@ def rope(q, k, cosines, sines, pos: int, head_size: int) -> None:
             _rotate(k, i, c, s)
 
 
-def attention(q, keys, values, pos: int, config: Config) -> list[float]:
+def attention(
+    q, keys, values, pos: int, config: Config, reduction: str = SEQUENTIAL,
+) -> list[float]:
     """Every query head over the cached positions ``0`` to ``pos``."""
     hs = config.head_size
     kv_dim = config.kv_dim
@@ -121,7 +178,7 @@ def attention(q, keys, values, pos: int, config: Config) -> list[float]:
             for i in range(hs):
                 score = f32(score + f32(q[qh + i] * keys[kt + i]))
             scores.append(f32(score / root))
-        att = softmax(scores)
+        att = softmax(scores, reduction)
         for i in range(hs):
             acc = 0.0
             for t in range(pos + 1):
@@ -143,17 +200,23 @@ def swiglu(hb, hb2) -> list[float]:
 class Oracle:
     """The model of a checkpoint, run token by token with a KV cache."""
 
-    def __init__(self, config: Config, tensors: dict[str, tuple[float, ...]]) -> None:
+    def __init__(
+        self, config: Config, tensors: dict[str, tuple[float, ...]],
+        reduction: str = SEQUENTIAL,
+    ) -> None:
+        if reduction not in (SEQUENTIAL, LANES):
+            raise ValueError(f"llama2.c oracle: unknown reduction {reduction!r}")
         self.config = config
         self.w = tensors
+        self.reduction = reduction
         cache = config.seq_len * config.kv_dim
         self.key_cache = [[0.0] * cache for _ in range(config.n_layers)]
         self.value_cache = [[0.0] * cache for _ in range(config.n_layers)]
 
     @classmethod
-    def from_bytes(cls, data) -> "Oracle":
+    def from_bytes(cls, data, reduction: str = SEQUENTIAL) -> "Oracle":
         config, tensors = read_checkpoint(data)
-        return cls(config, tensors)
+        return cls(config, tensors, reduction)
 
     def forward(self, token: int, pos: int) -> list[float]:
         """The logits after ``token`` at position ``pos``; positions before
@@ -169,27 +232,28 @@ class Oracle:
                 f"llama2.c oracle: position {pos} is outside the context of {c.seq_len}"
             )
         dim, kv_dim, hidden = c.dim, c.kv_dim, c.hidden_dim
+        r = self.reduction
         x = list(w["token_embedding_table"][token * dim:(token + 1) * dim])
         for layer in range(c.n_layers):
-            xb = rmsnorm(x, w["rms_att_weight"], layer * dim)
-            q = matmul(xb, w["wq"], layer * dim * dim, dim, dim)
-            k = matmul(xb, w["wk"], layer * kv_dim * dim, dim, kv_dim)
-            v = matmul(xb, w["wv"], layer * kv_dim * dim, dim, kv_dim)
+            xb = rmsnorm(x, w["rms_att_weight"], layer * dim, r)
+            q = matmul(xb, w["wq"], layer * dim * dim, dim, dim, r)
+            k = matmul(xb, w["wk"], layer * kv_dim * dim, dim, kv_dim, r)
+            v = matmul(xb, w["wv"], layer * kv_dim * dim, dim, kv_dim, r)
             rope(q, k, w["freq_cis_real"], w["freq_cis_imag"], pos, c.head_size)
             keys = self.key_cache[layer]
             values = self.value_cache[layer]
             keys[pos * kv_dim:(pos + 1) * kv_dim] = k
             values[pos * kv_dim:(pos + 1) * kv_dim] = v
-            xb = attention(q, keys, values, pos, c)
-            out = matmul(xb, w["wo"], layer * dim * dim, dim, dim)
+            xb = attention(q, keys, values, pos, c, r)
+            out = matmul(xb, w["wo"], layer * dim * dim, dim, dim, r)
             x = [f32(x[i] + out[i]) for i in range(dim)]
-            xb = rmsnorm(x, w["rms_ffn_weight"], layer * dim)
-            hb = matmul(xb, w["w1"], layer * hidden * dim, dim, hidden)
-            hb2 = matmul(xb, w["w3"], layer * hidden * dim, dim, hidden)
-            out = matmul(swiglu(hb, hb2), w["w2"], layer * dim * hidden, hidden, dim)
+            xb = rmsnorm(x, w["rms_ffn_weight"], layer * dim, r)
+            hb = matmul(xb, w["w1"], layer * hidden * dim, dim, hidden, r)
+            hb2 = matmul(xb, w["w3"], layer * hidden * dim, dim, hidden, r)
+            out = matmul(swiglu(hb, hb2), w["w2"], layer * dim * hidden, hidden, dim, r)
             x = [f32(x[i] + out[i]) for i in range(dim)]
-        x = rmsnorm(x, w["rms_final_weight"], 0)
-        return matmul(x, w["wcls"], 0, dim, c.vocab_size)
+        x = rmsnorm(x, w["rms_final_weight"], 0, r)
+        return matmul(x, w["wcls"], 0, dim, c.vocab_size, r)
 
     def generate(self, prompt: list[int], steps: int) -> tuple[list[int], list[list[float]]]:
         """llama2.c's greedy generation: the prompt is fed token by token, then

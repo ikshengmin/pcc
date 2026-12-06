@@ -221,6 +221,10 @@ _ACCEPTED_OPS = frozenset(
         "continue",
         "launch_guard",
         "fault_scope",
+        "group_scope",
+        "shared_array",
+        "group_barrier",
+        "shuffle_assign",
         "swizzle",
         "layout_annotation",
     }
@@ -419,6 +423,20 @@ def _check_index_buffer(index: Any, buffer: str, *, func_name: str) -> None:
             )
 
 
+# Thread positions an expression may read: each takes no fields.
+POSITION_KINDS = frozenset({
+    "thread_id_x", "thread_id_y", "thread_id_z",
+    "local_id_x", "local_id_y", "local_id_z",
+    "group_id_x", "group_id_y", "group_id_z",
+    "lane_id",
+})
+# Group kernels: a group's shared arrays hold at most this many elements in
+# all, the threadgroup memory of every Apple GPU less 16 bytes the group's
+# fault key takes; a shuffle is one of these modes.
+SHARED_ELEMENTS_LIMIT = (32768 - 16) // 4
+_SHUFFLE_MODES = frozenset({"xor", "down"})
+
+
 def _is_wide_int(expr: Any) -> bool:
     return isinstance(expr, dict) and expr.get("kind") == "convert" and expr.get("to") == "i64"
 
@@ -472,12 +490,22 @@ def _validate_indexed_expr(
         raise KernelIRError(
             f"kernel {func_name!r}: indexed literal must be bool/int/finite float"
         )
-    if kind == "thread_id_x":
+    if kind in POSITION_KINDS:
         if set(expr) != {"kind"}:
             raise KernelIRError(
-                f"kernel {func_name!r}: thread_id_x expression has unexpected fields"
+                f"kernel {func_name!r}: {kind} expression has unexpected fields"
             )
         return set()
+    if kind == "checked_lane":
+        # A shuffle's lane offset: in range(32), else the launch raises.
+        if set(expr) != {"kind", "dtype", "value", "site"}:
+            raise KernelIRError(
+                f"kernel {func_name!r}: checked_lane expression has unexpected fields"
+            )
+        if expr.get("dtype") not in {ScalarType.I32.value, ScalarType.U32.value}:
+            raise KernelIRError(f"kernel {func_name!r}: a lane offset must be i32 or u32")
+        _validate_site(expr, func_name=func_name, faults=faults)
+        return _validate_indexed_expr(expr.get("value"), func_name=func_name, faults=faults)
     if kind == "load":
         if set(expr) != {"kind", "buffer", "index"}:
             raise KernelIRError(
@@ -662,13 +690,58 @@ def _validate_indexed_op(
     """Validate structured ops; return updated visible names + control action."""
     attrs = op.attrs
     refs: set[str]
-    if op.op in {"launch_guard", "fault_scope"}:
+    if op.op in {"launch_guard", "fault_scope", "group_scope"}:
         if attrs or len(op.args) != 1:
             raise KernelIRError(
                 f"kernel {func_name!r}: {op.op} takes one parameter name and no attrs"
             )
         refs = {op.args[0]}
         updated = set(visible)
+    elif op.op == "shared_array":
+        if op.args or set(attrs) != {"name", "dtype", "size", "length"}:
+            raise KernelIRError(
+                f"kernel {func_name!r}: shared_array takes no args and a name, "
+                "dtype, size and length"
+            )
+        name, length, size = attrs.get("name"), attrs.get("length"), attrs.get("size")
+        if (
+            not isinstance(name, str) or not name
+            or not isinstance(length, str) or not length or name == length
+        ):
+            raise KernelIRError(f"kernel {func_name!r}: shared_array has bad names")
+        if attrs.get("dtype") not in {item.value for item in (ScalarType.F32, ScalarType.I32, ScalarType.U32)}:
+            raise KernelIRError(f"kernel {func_name!r}: shared array {name!r} has a bad dtype")
+        if isinstance(size, bool) or not isinstance(size, int) or not 0 < size <= SHARED_ELEMENTS_LIMIT:
+            raise KernelIRError(f"kernel {func_name!r}: shared array {name!r} has a bad size")
+        if name in visible or length in visible:
+            raise KernelIRError(f"kernel {func_name!r}: shared array {name!r} is not a new name")
+        refs = set()
+        updated = set(visible) | {name, length}
+    elif op.op == "group_barrier":
+        if op.args or attrs:
+            raise KernelIRError(f"kernel {func_name!r}: group_barrier takes no args or attrs")
+        refs = set()
+        updated = set(visible)
+    elif op.op == "shuffle_assign":
+        if set(attrs) != {"target", "dtype", "declare", "mode", "value", "lane"}:
+            raise KernelIRError(f"kernel {func_name!r}: shuffle assign has unexpected attrs")
+        target, declare = attrs.get("target"), attrs.get("declare")
+        if not isinstance(target, str) or not target or not isinstance(declare, bool):
+            raise KernelIRError(f"kernel {func_name!r}: shuffle assign has a bad target")
+        if attrs.get("dtype") not in {item.value for item in (ScalarType.F32, ScalarType.I32, ScalarType.U32)}:
+            raise KernelIRError(f"kernel {func_name!r}: a shuffle moves an f32, i32 or u32 value")
+        if attrs.get("mode") not in _SHUFFLE_MODES:
+            raise KernelIRError(f"kernel {func_name!r}: unknown shuffle {attrs.get('mode')!r}")
+        lane = attrs.get("lane")
+        if not isinstance(lane, dict) or lane.get("kind") != "checked_lane":
+            raise KernelIRError(f"kernel {func_name!r}: a shuffle's lane offset is a checked_lane")
+        refs = _validate_indexed_expr(attrs.get("value"), func_name=func_name, faults=faults)
+        refs |= _validate_indexed_expr(lane, func_name=func_name, faults=faults)
+        if declare and target in visible:
+            raise KernelIRError(f"kernel {func_name!r}: scalar {target!r} redeclared in one scope")
+        if not declare and target not in visible:
+            raise KernelIRError(f"kernel {func_name!r}: assignment to unknown scalar {target!r}")
+        updated = set(visible) | {target}
     elif op.op == "scalar_assign":
         if set(attrs) != {"target", "dtype", "declare", "expr"}:
             raise KernelIRError(
@@ -728,7 +801,9 @@ def _validate_indexed_op(
         # for var in range(start, stop, step): start and stop are evaluated
         # once, step is a nonzero integer literal, var is a fresh read-only
         # name visible only in the body.
-        if set(attrs) != {"var", "dtype", "start", "stop", "step"}:
+        if set(attrs) - {"uniform"} != {"var", "dtype", "start", "stop", "step"} or (
+            "uniform" in attrs and attrs["uniform"] is not True
+        ):
             raise KernelIRError(
                 f"kernel {func_name!r}: for_begin has unexpected attrs"
             )
@@ -823,8 +898,16 @@ def validate_kernel(module: KernelModule) -> KernelModule:
         indexed_ops = {
             "scalar_assign", "indexed_store", "if_begin", "else", "if_end",
             "for_begin", "for_end", "while_begin", "while_end", "break",
-            "continue", "launch_guard", "fault_scope",
+            "continue", "launch_guard", "fault_scope", "group_scope",
+            "shared_array", "group_barrier", "shuffle_assign",
         }
+        # A group kernel starts with group_scope, which names its u32 status
+        # buffer, then declares its shared arrays. A barrier or shuffle runs
+        # only where every thread of the group runs: at the top level or in
+        # for loops marked uniform, which no break or continue leaves.
+        group = bool(func.body) and getattr(func.body[0], "op", None) == "group_scope"
+        uniform_loops: list[bool] = []
+        shared_elements = 0
         closers = {"if_end": "if", "for_end": "for", "while_end": "while"}
         # launch_guard names the u32 thread count and comes first; fault_scope
         # names the u32 status buffer and comes right after it. Only after a
@@ -842,6 +925,52 @@ def validate_kernel(module: KernelModule) -> KernelModule:
                 raise KernelIRError(
                     f"kernel {func.name!r}: op {op.op!r} is not an accepted tile "
                     f"primitive (accepted: {sorted(_ACCEPTED_OPS)})"
+                )
+            if op.op == "group_scope":
+                param = params_by_name.get(op.args[0] if op.args else None)
+                if position != 0 or not isinstance(param, BufferParam) or param.dtype != ScalarType.U32:
+                    raise KernelIRError(
+                        f"kernel {func.name!r}: group_scope must be op 0 and name "
+                        "a u32 buffer parameter"
+                    )
+                faults = True
+            if op.op in {"launch_guard", "fault_scope"} and group:
+                raise KernelIRError(f"kernel {func.name!r}: a group kernel has no {op.op}")
+            if op.op == "shared_array" and not (
+                group and all(prior.op == "shared_array" for prior in func.body[1:position])
+            ):
+                raise KernelIRError(
+                    f"kernel {func.name!r}: shared arrays are declared right after group_scope"
+                )
+            if op.op == "shared_array":
+                shared_elements += op.attrs.get("size") if isinstance(op.attrs.get("size"), int) else 0
+                if shared_elements > SHARED_ELEMENTS_LIMIT:
+                    raise KernelIRError(
+                        f"kernel {func.name!r}: the shared arrays hold more than "
+                        f"{SHARED_ELEMENTS_LIMIT} elements"
+                    )
+            if op.op in {"group_barrier", "shuffle_assign"} and not (
+                group and all(uniform_loops)
+                and all(frame[0] == "for" for frame in control_stack)
+            ):
+                raise KernelIRError(
+                    f"kernel {func.name!r}: {op.op} must run in every thread of a "
+                    "group: at the top level or in uniform for loops only"
+                )
+            if op.op in {"break", "continue"}:
+                # The innermost loop is the one left.
+                loops = [frame for frame in control_stack if frame[0] in {"for", "while"}]
+                if loops and loops[-1][0] == "for" and uniform_loops and uniform_loops[-1]:
+                    raise KernelIRError(
+                        f"kernel {func.name!r}: {op.op} leaves a uniform loop"
+                    )
+            if op.op == "for_begin" and op.attrs.get("uniform") is True and not (
+                group and all(uniform_loops)
+                and all(frame[0] == "for" for frame in control_stack)
+            ):
+                raise KernelIRError(
+                    f"kernel {func.name!r}: a uniform loop must itself run in "
+                    "every thread of a group"
                 )
             if op.op in {"launch_guard", "fault_scope"}:
                 expected_position = 0 if op.op == "launch_guard" else 1
@@ -876,6 +1005,8 @@ def validate_kernel(module: KernelModule) -> KernelModule:
                     kind = action[:-len("_begin")]
                     var = op.attrs.get("var") if kind == "for" else None
                     control_stack.append((kind, set(visible), False, var))
+                    if kind == "for":
+                        uniform_loops.append(op.attrs.get("uniform") is True)
                     visible = updated
                 elif action == "else":
                     if (
@@ -895,7 +1026,9 @@ def validate_kernel(module: KernelModule) -> KernelModule:
                         raise KernelIRError(
                             f"kernel {func.name!r}: {action} without {opener}_begin"
                         )
-                    _, base, _, _ = control_stack.pop()
+                    kind, base, _, _ = control_stack.pop()
+                    if kind == "for":
+                        uniform_loops.pop()
                     visible = set(base)
                 elif action in {"break", "continue"}:
                     if not any(frame[0] in {"for", "while"} for frame in control_stack):

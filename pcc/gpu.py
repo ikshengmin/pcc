@@ -87,6 +87,61 @@ exponential is a fixed sequence of binary32 operations
 ``math.exp`` for a normal result and 0.8019 for a subnormal one; it raises
 ``OverflowError`` when a finite operand's result overflows binary32.
 
+A kernel that reads a group position, declares shared memory, waits at a
+barrier or shuffles runs in groups of threads::
+
+    @gpu.kernel
+    def row_sums(m: gpu.ptr_f32, out: gpu.ptr_f32, n: gpu.u32):
+        row = gpu.group_id_x()
+        lane = gpu.lane_id()
+        acc = 0.0
+        for j in range(lane, n, 32):
+            acc = acc + m[row * n + j]
+        other = gpu.shuffle_xor(acc, 16)
+        acc = acc + other
+        other = gpu.shuffle_xor(acc, 8)
+        acc = acc + other
+        other = gpu.shuffle_xor(acc, 4)
+        acc = acc + other
+        other = gpu.shuffle_xor(acc, 2)
+        acc = acc + other
+        other = gpu.shuffle_xor(acc, 1)
+        acc = acc + other
+        if lane == 0:
+            out[row] = acc
+
+    gpu.launch(row_sums, m, out, n, count=(32, rows), group=(32, 1))
+
+``count`` is then the grid of threads and ``group`` the shape of a group,
+each an int or a tuple of one to three ints (missing dimensions are 1); each
+dimension of ``count`` is a multiple of the same dimension of ``group``, a
+group has at most 1024 threads, a kernel that shuffles has a multiple of 32,
+and a launch has at most 2**20 groups. ``thread_id_x``, ``thread_id_y`` and
+``thread_id_z`` are the thread's position in the grid, ``local_id_*`` its
+position in its group and ``group_id_*`` its group's position in the grid.
+A thread's index in its group counts x first, then y, then z, and
+``lane_id()`` is that index modulo 32. ``s = gpu.shared(gpu.f32, 256)``, as
+one of the first statements of the kernel, declares an array of a literal
+number of zero elements that the group's threads share, at most 32752 bytes
+in all. ``gpu.barrier()`` waits until every thread of the group has reached
+it. ``x = gpu.shuffle_xor(v, mask)`` gives each thread the ``v`` of the
+thread whose index in the group differs from its own in the bits of
+``mask``; ``x = gpu.shuffle_down(v, delta)`` that of the thread ``delta``
+after it in its run of 32, or its own ``v`` past the end of the run. The
+offset is in ``range(32)``, else ``ValueError`` is raised. Barriers and
+shuffles are statements of the kernel's body, or of a ``for`` loop over a
+range whose bounds, like the offsets, are computed from literals, scalar
+parameters, ``group_id_*`` and the variables of such loops, and that has no
+``break`` or ``continue``: every thread of a group reaches each of them.
+
+Its Python meaning: the groups run one after another in the order of their
+index, x first; in a group the barriers and shuffles divide the kernel into
+phases, and each phase runs for each thread in order of its index in the
+group before the next phase starts. A thread reads an element another thread
+writes in the same phase is not ordered by that meaning, and may see either
+value. A launch raises the exception of the first thread to raise in that
+order.
+
 Kernels may be defined in any module of a program. A kernel is launched from
 the module that defines it, and only such a module may import ``pcc.gpu``:
 a module that names another module's kernel, or imports ``pcc.gpu`` and
@@ -121,7 +176,59 @@ def thread_id_x() -> int:
     raise RuntimeError("pcc.gpu.thread_id_x() is only valid inside a GPU kernel")
 
 
-def launch(kernel, *args, count: int) -> None:
+def thread_id_y() -> int:
+    raise RuntimeError("pcc.gpu.thread_id_y() is only valid inside a GPU kernel")
+
+
+def thread_id_z() -> int:
+    raise RuntimeError("pcc.gpu.thread_id_z() is only valid inside a GPU kernel")
+
+
+def local_id_x() -> int:
+    raise RuntimeError("pcc.gpu.local_id_x() is only valid inside a GPU kernel")
+
+
+def local_id_y() -> int:
+    raise RuntimeError("pcc.gpu.local_id_y() is only valid inside a GPU kernel")
+
+
+def local_id_z() -> int:
+    raise RuntimeError("pcc.gpu.local_id_z() is only valid inside a GPU kernel")
+
+
+def group_id_x() -> int:
+    raise RuntimeError("pcc.gpu.group_id_x() is only valid inside a GPU kernel")
+
+
+def group_id_y() -> int:
+    raise RuntimeError("pcc.gpu.group_id_y() is only valid inside a GPU kernel")
+
+
+def group_id_z() -> int:
+    raise RuntimeError("pcc.gpu.group_id_z() is only valid inside a GPU kernel")
+
+
+def lane_id() -> int:
+    raise RuntimeError("pcc.gpu.lane_id() is only valid inside a GPU kernel")
+
+
+def shared(dtype, size: int):
+    raise RuntimeError("pcc.gpu.shared() is only valid inside a GPU kernel")
+
+
+def barrier() -> None:
+    raise RuntimeError("pcc.gpu.barrier() is only valid inside a GPU kernel")
+
+
+def shuffle_xor(value, mask: int):
+    raise RuntimeError("pcc.gpu.shuffle_xor() is only valid inside a GPU kernel")
+
+
+def shuffle_down(value, delta: int):
+    raise RuntimeError("pcc.gpu.shuffle_down() is only valid inside a GPU kernel")
+
+
+def launch(kernel, *args, count, group=None) -> None:
     raise RuntimeError(
         "pcc.gpu.launch() must be lowered by pcc --gpu-backend=metal"
     )

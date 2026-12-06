@@ -696,6 +696,55 @@ fail it. Work is tracked in
    threadgroup memory, barriers and SIMD-group shuffles, with fixed reduction
    orders that the oracle follows. Gate: E4's equality still holds. Tokens per
    second are recorded but have no target.
+   E5 is done (2026-12-06). A kernel that reads a group position, declares
+   shared memory with `gpu.shared`, waits at `gpu.barrier()` or calls
+   `gpu.shuffle_xor` or `gpu.shuffle_down` runs in groups:
+   `gpu.launch(..., count=..., group=...)` takes one to three dimensions for
+   each, and `thread_id_*`, `local_id_*`, `group_id_*` and `lane_id()` give
+   a thread's positions. The `pcc/gpu.py` docstring states the limits and the
+   Python meaning the device follows. The groups run in index order. A
+   group's barriers and shuffles divide it into phases, and each phase runs
+   thread by thread. A launch raises the exception of the first thread to
+   raise in that order.
+
+   `llama2c_oracle.py` gained a second order, `LANES`: lane `l` of 32 adds
+   the terms at `l`, `l + 32`, ... from 0.0, and `gpu.shuffle_xor` with
+   masks 16, 8, 4, 2 and 1 combines the lanes. A softmax's largest value
+   uses the same lanes and masks, each lane starting from the first value.
+   The engine's matrix rows, RMSNorm and attention use it. Attention is
+   one kernel with one group per head: barriers order the scores, the
+   softmax and the weighted sum. Each score's dot product and each output
+   element's weighted sum stay in one thread in index order. The other
+   kernels are unchanged. The E4 gate now
+   compares with the `LANES` oracle and passes unchanged otherwise. For its
+   prompts the tokens equal the sequential oracle's, and each logit row
+   differs from it by at most 6e-7.
+
+   New gates:
+   - `tests/kernel/test_gpu_group_kernels.py`: lowering, limits and
+     refusals on the host.
+   - `tests/gpu_hardware/test_gpu_group_kernels.py`: kernels on the device
+     against a Python model of the phase order. They cover positions,
+     shared memory across barriers, both shuffles, row sums and faults.
+   - The `LANES` tests in `tests/local_model/test_llama2c_oracle.py`.
+
+   Each of 32 mutants of the engine fails the gate. They are E4's mutants
+   that still apply, plus a missing or reversed butterfly mask, a
+   `shuffle_down` in place of `shuffle_xor`, lanes in another order, and a
+   softmax maximum that starts from 0.0 or is not combined across lanes.
+   One planned mutant, lane `31 - l`, is equivalent: it is `l ^ 31`, which
+   maps the butterfly to itself, and binary32 addition commutes. A perfect
+   shuffle of the lanes replaced it.
+
+   Speed, measured locally on t-liuhuan (M1 Pro). Each run counts positions
+   per second over prefill and decode, as five alternating E4/E5 pairs, with
+   no control arm. Medians:
+   - E3 model, 31 positions: 52.0 with E4, 57.4 with E5;
+   - stories15M's shape with synthetic weights, 63 positions: 7.63 with
+     E4, 8.40 with E5.
+
+   E5 is faster in every pair. I have not profiled where a position's time
+   goes.
 6. **E6: a real small model.** llama2.c's `stories15M` (MIT, about 60 MB) and
    its tokenizer are downloaded only with the maintainer's approval. The E3
    reader loads the weights from a mapped file. Gate: the tokens for a fixed

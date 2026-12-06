@@ -1,11 +1,12 @@
-"""E4: the local-model engine on the owned Metal device.
+"""E4 and E5: the local-model engine on the owned Metal device.
 
-Contract: docs/design/pcc-local-model-architecture.md, section 5, M5 plan, E4,
-and the module docstring of ``pcc/local_model/engine.py``. A program compiled
-by host pcc imports the engine, opens checkpoints written by
+Contract: docs/design/pcc-local-model-architecture.md, section 5, M5 plan, E4
+and E5, and the module docstring of ``pcc/local_model/engine.py``. A program
+compiled by host pcc imports the engine, opens checkpoints written by
 ``llama2c.synthetic_checkpoint`` and generates greedily. Every logit of every
 position it runs, as the bytes the device wrote, and every token it returns
-equal the binary32 oracle (``llama2c_oracle``) run here under CPython. The
+equal the binary32 oracle (``llama2c_oracle``) with the ``LANES`` reduction
+the engine's group kernels follow, run here under CPython. The
 first sequence fills the context window exactly; a second one on the same
 engine starts again at position 0; a model whose classifier shares the
 embedding runs too, in another model a generated BOS ends the sequence
@@ -98,7 +99,7 @@ def _generation_lines(
     """The lines the engine prints for one sequence, from the oracle: its
     tokens without a final BOS, then the bytes of every row it ran. Also
     returns the oracle's tokens, a final BOS included."""
-    oracle = llama2c_oracle.Oracle.from_bytes(data)
+    oracle = llama2c_oracle.Oracle.from_bytes(data, llama2c_oracle.LANES)
     produced, rows = oracle.generate(prompt, len(prompt) + max_tokens - 1)
     returned = produced
     if returned and returned[-1] == llama2c.BOS:
@@ -157,12 +158,16 @@ def test_engine_logits_and_tokens_equal_the_oracle(tmp_path, pcc_runtime_archive
     lines.append(f"limits {window} {window - 1} 1 pcc-inprocess")
     tied, produced = _generation_lines(tie, PROMPT, 2)
     assert produced[0] == tied_low
-    tied_row = llama2c_oracle.Oracle.from_bytes(tie).generate(PROMPT, len(PROMPT))[1][-1]
+    tied_row = llama2c_oracle.Oracle.from_bytes(tie, llama2c_oracle.LANES).generate(
+        PROMPT, len(PROMPT),
+    )[1][-1]
     assert tied_row[tied_low] == tied_row[tied_high] == max(tied_row)
     lines.extend(tied)
     lines.append(f"refused 30 3 {window}")
     lines.append("tokenizer a llama2.c checkpoint has no tokenizer")
-    following = llama2c_oracle.Oracle.from_bytes(unshared).generate([1, 9], 2)[0][0]
+    following = llama2c_oracle.Oracle.from_bytes(unshared, llama2c_oracle.LANES).generate(
+        [1, 9], 2,
+    )[0][0]
     lines.append(f"cancelled {None if following == llama2c.BOS else following} None")
     lines.append("closed the engine is closed")
 

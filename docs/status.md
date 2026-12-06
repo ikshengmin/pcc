@@ -61,8 +61,9 @@ emit-width correction landed in `fc416c4a2`. Its end-to-end target is item 8.
 6. **Maintainer-selected branches.** The [local model and GPU](design/pcc-local-model-architecture.md)
    completed M4 with host pcc0. In the engine half of M5, a small model's
    logits and tokens equal a CPU oracle on the owned Metal device
-   ([#22](https://github.com/ikshengmin/pcc/issues/22), steps E1–E6); E1–E4
-   are done, and E5, parallel kernels, is next. Native
+   ([#22](https://github.com/ikshengmin/pcc/issues/22), steps E1–E6); E1–E5
+   are done. E6, a real small model, needs the maintainer's approval to
+   download stories15M. Native
    pcc1 execution (M2) waits for a current pcc1. The [proof checker](research/agda-class-proof-checker-exploration.md)
    continues with stage 2. Take a named branch when requested.
 7. **CPython replacement and standard library.** Advance the obligations in
