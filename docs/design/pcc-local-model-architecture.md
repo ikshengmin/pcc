@@ -400,6 +400,12 @@ engine_cancel(engine)          engine_close(engine)
   is token-exact against a CPU oracle. A model family with routed experts,
   SSD streaming or draft-and-verify decoding is a later, separate target.
 
+`pcc/local_model/llama2c.py` reads and writes llama2.c's checkpoint layout
+and holds that oracle (E3): pure Python that rounds every operation to
+binary32 in the kernels' order, with the square root and the exponential of
+`pcc/kernel_ir/binary32.py`. Its module docstring states each operation's
+order.
+
 The engine reports real limits. A route may not declare a context window or
 output budget larger than the engine reports.
 
@@ -561,6 +567,40 @@ fail it. Work is tracked in
    weights come from a seeded generator, so no download is needed. The oracle
    is pure Python and rounds every operation to binary32 in the kernels'
    order. This step does not depend on E1 or E2.
+   E3 is done (2026-12-06): `pcc/local_model/llama2c.py` is the reader,
+   writer and oracle, and `tests/local_model/test_llama2c_oracle.py` is its
+   gate. The step has no device part, so the gate runs on the host under
+   CPython; E4 runs the same operations as kernels against this oracle. The
+   model has dimension 48, a hidden size of 128, two layers, six query heads
+   sharing two key heads, a vocabulary of 96 and a context of 32. Its
+   classifier has its own weights: with the shared embedding the seeded model
+   repeats its input token. The gate checks the layout against an independent
+   walk of `run.c`'s `memory_map_weights`, including the `stories15M` header,
+   and each operation bit for bit on inputs where another order, a fused
+   multiply-add or `math.exp` rounds differently. It also runs the generation
+   for a fixed prompt against an independent binary64 forward pass written as
+   `run.c` computes it. The largest logit difference is 5.9e-7. The smallest
+   gap between the chosen logit and the next is 0.0075, so both pick the same
+   tokens. Each of 22 mutants fails the gate:
+   - a matrix row rounded once or fused;
+   - RMSNorm without its epsilon, with 1e-6, or scaling the weight first;
+   - the softmax with `math.exp` or without its shift;
+   - the last largest logit taken;
+   - SwiGLU's gate as a division;
+   - a rotation with the wrong sign, that spares the last key pair, or with
+     its frequencies reversed;
+   - a key head taken modulo, an unscaled score, or attention that skips
+     position 0;
+   - a dropped residual, or keys not stored in the cache;
+   - a cosine table stored as the sine;
+   - wk and wv swapped in the layout;
+   - a classifier that is always shared;
+   - a token chosen one position early, or a BOS that does not stop the
+     generation.
+
+   A program compiled by host pcc0 that imports `pcc.local_model` links, but
+   raises `ModuleNotFoundError` for it when it runs, so the oracle has run
+   only under CPython. E4 starts with that failure.
 4. **E4: the engine.** A pcc-compiled program implements the L3 interface
    (`engine_open` to `engine_close`) over the E1 and E2 kernels, labeled
    `engine_owner=pcc-inprocess`. Gate: for a fixed prompt, every logit and
