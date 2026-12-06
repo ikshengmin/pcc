@@ -4011,9 +4011,13 @@ def _compile_python_multi_codegen_parallel_uncached(
         )
 
 
+# One per compiled-module import that import_lowering emits: ``import m``,
+# the initializer guard, ``from m import x`` and ``from m import *``.
 _COMPILED_MODULE_IMPORT_PREFIXES = (
     "@.pcc.compiled.mod.",
     "@.pcc.compiled.ensure.",
+    "@.pcc.compiled.from.mod.",
+    "@.pcc.compiled.star.mod.",
 )
 
 
