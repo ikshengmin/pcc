@@ -14,6 +14,11 @@ from pcc.frontends.python.codegen import marshal
 from pcc.frontends.python.codegen.builtin_exceptions import BUILTIN_EXC_TAG as _BUILTIN_EXC_TAG
 from pcc.frontends.python.codegen.control_flow_lowering import _tag_loop_breaks
 from pcc.frontends.python.codegen.errors import L1CodegenError
+from pcc.frontends.python.codegen.hoist_boxing import (
+    COMPREHENSION_CELL_PREFIX,
+    _comprehension_parts,
+    _target_names,
+)
 from pcc.frontends.python.codegen.local_bound_lowering import mark_bound_target
 
 # AST-bearing fields walked by the cpy-for cross-yield read scan
@@ -107,7 +112,10 @@ def _for_target_scan_reads(node, ident: str, in_binding_body: bool, state) -> No
     Store positions are not reads.  Only ``Assign`` and ``For`` introduce a
     bare-``Name`` store, so only those two are special-cased; anything else
     holding a ``Name`` is counted, which keeps an unrecognized shape on the
-    conservative side.  Written in the bootstrap-safe dialect (no generators,
+    conservative side.  A comprehension is its own scope (Language Reference
+    6.2.4): when one of its clauses binds ``ident``, every ``ident`` in it
+    names the comprehension's variable, and only its outermost iterable is
+    evaluated here.  Written in the bootstrap-safe dialect (no generators,
     no genexprs, no reflection).
     """
     if node is None:
@@ -128,6 +136,29 @@ def _for_target_scan_reads(node, ident: str, in_binding_body: bool, state) -> No
         ):
             state["outside"] = state["outside"] + 1
         return
+    comprehension = _comprehension_parts(node)
+    if comprehension is not None:
+        clauses = comprehension[1]
+        bound: list = []
+        i = 0
+        while i < len(clauses):
+            _target_names(clauses[i][0], bound)
+            i += 1
+        if ident in bound:
+            # The comprehension's own variable shadows ``ident`` everywhere
+            # inside it.  The outermost iterable runs in this scope; leading
+            # comprehension-cell clauses iterate a constant before it.
+            i = 0
+            while i < len(clauses):
+                _for_target_scan_reads(clauses[i][1], ident, in_binding_body, state)
+                target = clauses[i][0]
+                i += 1
+                if not (
+                    isinstance(target, Name)
+                    and target.ident.startswith(COMPREHENSION_CELL_PREFIX)
+                ):
+                    break
+            return
     if isinstance(node, FuncDef) or isinstance(node, Lambda):
         # A nested function's reads are not ordered by where it is written:
         # it may be called after the loop and still capture the name.  Count
