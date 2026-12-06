@@ -196,7 +196,7 @@ class TupleFactoryMemory:
 
 
 @pytest.mark.parametrize('backend', (0,))
-@pytest.mark.parametrize('values', [('a',), ('a', 'b', 'a'), ('a',) * 8, ('a',) * 17, ('cycle', 'a')])
+@pytest.mark.parametrize('values', [('a',), ('a', 'b', 'a'), ('a',) * 8, ('a',) * 17, ('cycle', 'a'), ('cycle', 'a', 'cycle')])
 def test_tuple_factory_transfers_each_owner_with_tracking(values, backend):
     m = TupleFactoryMemory(values, backend)
     assert m.ns['py_tuple_from_owned_roots'](m.sources, len(values), m.output) == 0

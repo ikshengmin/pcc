@@ -344,11 +344,19 @@ def run_case(root, case, diagnostics):
         leader_end = next(row for row in retires if row[1] == "0")
         peer_end = next(row for row in retires if row[1] == "1")
         assert float(leader_end[6]) < float(retry[6])
-        assert int(retry[3]) == int(retry[4])
+        # A peer cancelled before exceeding its original forecast may
+        # requeue at that forecast; a calibration retry reserves all idle
+        # capacity. Both must fit, and neither may overlap the grown leader
+        # or the dependent task (the ordering checks above and below).
+        assert int(starts[1][3]) <= int(retry[3]) <= int(retry[4])
+        if int(cancels[0][3]) <= int(starts[1][3]):
+            assert int(retry[3]) == int(starts[1][3])
+        else:
+            assert int(retry[3]) == int(retry[4])
         assert float(peer_end[6]) < float(starts[3][6])
         assert int(leader_end[3]) > priors[0]
         assert not exists(root, "complete.1.1")
-        assert tasks[1]["retry_calibration"] is False
+        assert not tasks[1].get("retry_calibration", False)
         assert tasks[1]["incomplete_peak_bytes"] == int(cancels[0][5]) > 0
         assert tasks[1]["estimate_bytes"] == 0
         attempts = [1, 2, 1]
