@@ -171,9 +171,11 @@ PROGRAMS = {
 }
 
 
-def _generate(source):
+def _generate(source, target=""):
     module = type_infer.infer_module(parse_and_lift(source, "<local-boundness>", "local_boundness"))
     codegen = L1CodeGen(module, ir_scaffold_mode="on")
+    if target:
+        codegen._target_triple = target
     codegen._strict_no_libpython = True
     return str(codegen.generate(module))
 
@@ -195,7 +197,9 @@ def test_numeric_local_uses_a_separate_bound_bit_and_unbound_exception():
 @pytest.mark.parametrize("name", PROGRAMS)
 @pytest.mark.parametrize("target", ("arm64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-pc-windows-msvc"))
 def test_boundness_shapes_reach_owned_objects(name, target):
-    text = _generate(PROGRAMS[name][0])
+    # Codegen binds one target before intrinsic lowering (host by default),
+    # and the object emitter refuses IR declaring another target.
+    text = _generate(PROGRAMS[name][0], target)
     assert len(emit_owned_object(text, target)) > 0
 
 

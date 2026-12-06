@@ -184,9 +184,11 @@ PROGRAMS = {
 }
 
 
-def _generate(source):
+def _generate(source, target=""):
     module = type_infer.infer_module(parse_and_lift(source, "<source-binding>", "source_binding"))
     codegen = L1CodeGen(module, ir_scaffold_mode="on")
+    if target:
+        codegen._target_triple = target
     codegen._strict_no_libpython = True
     text = str(codegen.generate(module))
     has_unavailable_function = "strict.nolib.stub:" in text
@@ -265,7 +267,9 @@ def test_source_binding_controls_follow_cpython(capsys, name):
 @pytest.mark.parametrize("name", PROGRAMS)
 @pytest.mark.parametrize("target", ("arm64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-pc-windows-msvc"))
 def test_source_bindings_reach_owned_objects(name, target):
-    _codegen, text = _generate(PROGRAMS[name][0])
+    # Codegen binds one target before intrinsic lowering (host by default),
+    # and the object emitter refuses IR declaring another target.
+    _codegen, text = _generate(PROGRAMS[name][0], target)
     assert len(emit_owned_object(text, target)) > 0
 
 

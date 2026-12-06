@@ -137,6 +137,9 @@ def test_shadowed_callable_local_targets_reach_owned_objects(stem, target):
 
     module = type_infer.infer_module(parse_and_lift(_local_control_source(stem), "<lexical-target-execution>", "lexical_target"))
     codegen = L1CodeGen(module, ir_scaffold_mode="on")
+    # Codegen binds one target before intrinsic lowering (host by default),
+    # and the object emitter refuses IR declaring another target.
+    codegen._target_triple = target
     codegen._strict_no_libpython = True
     text = str(codegen.generate(module))
     if stem == "bound_callable":

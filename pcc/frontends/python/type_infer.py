@@ -1080,6 +1080,14 @@ class _InferCtx:
         # (annotated bindings are the user's contract and stay untouched).
         # Set/restored per-FuncDef in ``_infer_funcdef``.
         self.setdefault_none_widen_names: set = set()
+        # class name -> {field name -> T} for fields of this module's classes
+        # whose schema is ``dyn`` while their annotation is ``T | None`` with
+        # a class ``T``. Filled by ``_class_fields_from_def``.
+        self.nullable_field_payloads: dict = {}
+        # local name -> (receiver parameter, field name) for locals bound once
+        # in the current function, by ``local = receiver.field``.
+        # Set/restored per-FuncDef in ``_infer_funcdef``.
+        self.field_read_locals: dict = {}
         self.class_types: dict[str, ClassType] = {}
         # ``alias.NAME`` -> type of a provider's str global, as
         # ``from module import NAME`` already binds it.
@@ -3801,6 +3809,10 @@ def _infer_stmt(ctx: _InferCtx, scope: _Scope, stmt: Stmt) -> Stmt:
         method_arg_overrides: dict[str, dict[int, Type]] = {}
         final_body: tuple[Stmt, ...] = ()
         forwardable = _class_forwardable_params(stmt.body)
+        # A class body owns its bindings; the enclosing function's once-bound
+        # locals do not describe its names.
+        saved_field_read_locals = ctx.field_read_locals
+        ctx.field_read_locals = {}
         for _round in range(4):
             class_scope = _Scope(parent=scope)
             new_body: list = []
@@ -3876,6 +3888,7 @@ def _infer_stmt(ctx: _InferCtx, scope: _Scope, stmt: Stmt) -> Stmt:
             )
             if not changed:
                 break
+        ctx.field_read_locals = saved_field_read_locals
         return replace(stmt, body=final_body)
 
     # Import/Global/Nonlocal/Pass/Break/Continue — mostly pass through.
@@ -4271,7 +4284,166 @@ def _narrow_scope_for_cond(ctx: _InferCtx, scope: _Scope, cond: Expr) -> _Scope:
     if isinstance(cond, BoolExpr) and cond.op == "and":
         narrowed_left = _narrow_scope_for_cond(ctx, scope, cond.left)
         return _narrow_scope_for_cond(ctx, narrowed_left, cond.right)
+    if (
+        isinstance(cond, Compare)
+        and cond.op == "is not"
+        and isinstance(cond.lhs, Name)
+        and isinstance(cond.rhs, NoneLit)
+    ):
+        return _narrow_scope_for_not_none(ctx, scope, cond.lhs)
     return _narrow_scope_for_isinstance(ctx, scope, cond)
+
+
+def _narrow_scope_for_not_none(ctx: _InferCtx, scope: _Scope, name: Name) -> _Scope:
+    """Type a once-bound field local by the field's payload where it is not None.
+
+    ``ctx.field_read_locals`` lists locals whose only binding in the function
+    is ``local = receiver.field`` with an unrebound receiver parameter, so
+    wherever the local is not None it holds a non-None value of that field:
+    an instance of the class its ``T | None`` annotation names.
+    """
+    var_name = _name_ident(name)
+    if var_name is None:
+        return scope
+    site = ctx.field_read_locals.get(var_name)
+    if site is None:
+        return scope
+    current = scope.lookup(var_name)
+    if not isinstance(current, DynType):
+        return scope
+    receiver_ty = scope.lookup(site[0])
+    if not isinstance(receiver_ty, ClassType):
+        return scope
+    receiver_module = _class_type_module(receiver_ty)
+    if receiver_module and receiver_module != _ctx_module_name(ctx):
+        return scope
+    payloads = ctx.nullable_field_payloads.get(_class_type_name(receiver_ty))
+    if payloads is None:
+        return scope
+    payload = payloads.get(site[1])
+    if payload is None:
+        return scope
+    narrowed = _Scope(parent=scope)
+    narrowed.update(var_name, payload)
+    return narrowed
+
+
+def _field_read_locals(fn: FuncDef) -> dict:
+    """Locals bound exactly once in ``fn``, by ``local = parameter.field``.
+
+    The receiver must be a parameter with no binding in the body. A name a
+    nested scope declares ``nonlocal`` can be rebound there, and a name
+    declared ``global`` or ``nonlocal`` here is not this function's local.
+    """
+    from pcc.frontends.python.codegen.hoist_boxing import collect_scope_bindings, scope_declared_names
+
+    candidates: dict = {}
+    candidate_counts: dict = {}
+    _collect_field_read_candidates(fn.body, candidates, candidate_counts)
+    if not candidates:
+        return {}
+    # Every other binding site in the function: the body without the
+    # candidate statements themselves.
+    others: set = set(collect_scope_bindings(_statements_without(fn.body, candidates)))
+    for declared in scope_declared_names(fn.body, True, True):
+        others.add(declared)
+    _collect_nested_nonlocal_names(fn.body, others)
+    params: set = set()
+    for arg in fn.args:
+        if arg.name:
+            params.add(arg.name)
+    found: dict = {}
+    for local, receiver, field_name in candidates.values():
+        if (
+            candidate_counts[local] == 1
+            and local not in others
+            and local not in params
+            and receiver in params
+            and receiver not in others
+            and receiver not in candidate_counts
+        ):
+            found[local] = (receiver, field_name)
+    return found
+
+
+def _collect_field_read_candidates(stmts: tuple, candidates: dict, counts: dict) -> None:
+    """Record ``local = name.field`` statements of this function's own blocks."""
+    for stmt in stmts:
+        if isinstance(stmt, (If, While, For, With)):
+            _collect_field_read_candidates(stmt.body, candidates, counts)
+            _collect_field_read_candidates(getattr(stmt, "else_body", ()) or (), candidates, counts)
+            continue
+        if isinstance(stmt, Try):
+            _collect_field_read_candidates(stmt.body, candidates, counts)
+            for handler in stmt.handlers:
+                _collect_field_read_candidates(handler.body, candidates, counts)
+            _collect_field_read_candidates(stmt.else_body, candidates, counts)
+            _collect_field_read_candidates(stmt.finally_body, candidates, counts)
+            continue
+        if not (
+            isinstance(stmt, Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], Name)
+            and _annotation_or_none(stmt) is None
+            and isinstance(stmt.value, Attr)
+            and isinstance(stmt.value.obj, Name)
+        ):
+            continue
+        local = _name_ident(stmt.targets[0])
+        receiver = _name_ident(stmt.value.obj)
+        if local is None or receiver is None:
+            continue
+        candidates[id(stmt)] = (local, receiver, stmt.value.name)
+        counts[local] = counts.get(local, 0) + 1
+
+
+def _statements_without(stmts: tuple, removed: dict) -> tuple:
+    """``stmts`` with the statements whose ids ``removed`` holds left out."""
+    kept: list = []
+    for stmt in stmts:
+        if id(stmt) in removed:
+            continue
+        if isinstance(stmt, (If, While, For, With)):
+            if isinstance(stmt, With):
+                stmt = replace(stmt, body=_statements_without(stmt.body, removed))
+            else:
+                stmt = replace(
+                    stmt,
+                    body=_statements_without(stmt.body, removed),
+                    else_body=_statements_without(stmt.else_body, removed),
+                )
+        elif isinstance(stmt, Try):
+            handlers: list = []
+            for handler in stmt.handlers:
+                handlers.append(replace(handler, body=_statements_without(handler.body, removed)))
+            stmt = replace(
+                stmt,
+                body=_statements_without(stmt.body, removed),
+                handlers=tuple(handlers),
+                else_body=_statements_without(stmt.else_body, removed),
+                finally_body=_statements_without(stmt.finally_body, removed),
+            )
+        kept.append(stmt)
+    return tuple(kept)
+
+
+def _collect_nested_nonlocal_names(node: object, out: set) -> None:
+    """Add every name a function nested anywhere under ``node`` declares nonlocal."""
+    from pcc.frontends.python.codegen.hoist_analysis import _dataclass_field_names, _dataclass_field_value
+    from pcc.frontends.python.codegen.hoist_boxing import scope_declared_names
+
+    if node is None or isinstance(node, (str, int, float, bool, bytes)):
+        return
+    if isinstance(node, (tuple, list)):
+        for item in node:
+            _collect_nested_nonlocal_names(item, out)
+        return
+    if isinstance(node, FuncDef):
+        for declared in scope_declared_names(node.body, False, True):
+            out.add(declared)
+    for field_name in _dataclass_field_names(node):
+        if field_name not in ("span", "ty", "annotation", "return_ty"):
+            _collect_nested_nonlocal_names(_dataclass_field_value(node, field_name, None), out)
 
 
 def _narrow_scope_for_isinstance(
@@ -4989,6 +5161,8 @@ def _class_fields_from_def(
 
     fields: list[tuple[str, Type]] = []
     nullable_scalar_fields: set[str] = set()
+    # field name -> its annotated class, or None once annotations disagree
+    annotated_object_fields: dict = {}
     constructor_none_fields: set[str] = set()
     constructor_value_fields: set[str] = set()
     for body_stmt in stmt.body:
@@ -4999,6 +5173,10 @@ def _class_fields_from_def(
             if body_annotation is None:
                 continue
             field_ty = ctx.resolve_annotation(body_annotation)
+            for target in body_stmt.targets:
+                target_ident = _name_ident(target) if isinstance(target, Name) else None
+                if target_ident is not None:
+                    _note_annotated_object_field(annotated_object_fields, target_ident, field_ty)
             if not _class_has_valueclass_decorator(stmt):
                 default = body_stmt.value
                 if _class_is_dataclass(stmt) and body_stmt.has_value:
@@ -5067,6 +5245,8 @@ def _class_fields_from_def(
                         continue
                     if trace_fields:
                         print("FIELD target", body_stmt.name, target.name, file=sys.stderr)
+                    if explicit_ty is not None:
+                        _note_annotated_object_field(annotated_object_fields, target.name, explicit_ty)
                     if body_stmt.name == "__init__":
                         if isinstance(target_value, NoneLit):
                             constructor_none_fields.add(target.name)
@@ -5146,7 +5326,25 @@ def _class_fields_from_def(
         for field_name in constructor_none_fields:
             if field_name in constructor_value_fields:
                 _append_field(fields, field_name, TYPE_DYN)
+    # A field kept ``dyn`` because it may hold None still declares the class
+    # of every other value it holds; ``_narrow_scope_for_not_none`` uses it.
+    payloads: dict = {}
+    for field_name, field_ty in fields:
+        payload = annotated_object_fields.get(field_name)
+        if payload is not None and isinstance(field_ty, DynType):
+            payloads[field_name] = payload
+    ctx.nullable_field_payloads[stmt.name] = payloads
     return tuple(fields)
+
+
+def _note_annotated_object_field(annotated: dict, field_name: str, ty: Type) -> None:
+    """Record a field's annotated class; disagreeing annotations record none."""
+    if field_name in annotated:
+        known = annotated[field_name]
+        if known is not None and not (isinstance(ty, ClassType) and ty == known):
+            annotated[field_name] = None
+        return
+    annotated[field_name] = ty if isinstance(ty, ClassType) else None
 
 
 def _class_type_from_export(
@@ -8347,11 +8545,14 @@ def _infer_funcdef(
 
     saved_widen_names = ctx.setdefault_none_widen_names
     ctx.setdefault_none_widen_names = _collect_setdefault_none_receivers(fn.body)
+    saved_field_read_locals = ctx.field_read_locals
+    ctx.field_read_locals = _field_read_locals(fn)
     new_body_items: list[Stmt] = []
     for body_stmt in fn.body:
         new_body_items.append(_infer_stmt(ctx, param_scope, body_stmt))
     new_body = tuple(new_body_items)
     ctx.setdefault_none_widen_names = saved_widen_names
+    ctx.field_read_locals = saved_field_read_locals
 
     new_body = _contextualize_raw_int_returns(new_body, ret_ty)
 

@@ -55,9 +55,11 @@ def test_ordinary_binding_classifier_is_pure(signature, arguments, runtime):
     assert not codegen._ordinary_call_needs_runtime_binding(call, fd)
 
 
-def _emit(source):
+def _emit(source, target=""):
     module = infer_module(parse_and_lift(source, "binding.py", "binding"))
     codegen = L1CodeGen(module, ir_scaffold_mode="on")
+    if target:
+        codegen._target_triple = target
     codegen._strict_no_libpython = True
     codegen._prefer_native_callable_values = True
     return str(codegen.generate(module))

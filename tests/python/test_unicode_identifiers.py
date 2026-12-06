@@ -85,7 +85,9 @@ def test_unicode_identifiers_emit_owned_objects(target):
     from pcc.backend.owned_object_emit import emit_owned_object
     from tests.python.test_shared_call_binding import _emit
 
-    emitted = _emit(IDENTIFIER_PROGRAM)
+    # Codegen binds one target before intrinsic lowering (host by default),
+    # and the object emitter refuses IR declaring another target.
+    emitted = _emit(IDENTIFIER_PROGRAM, target)
     assert emitted.isascii()
     assert emit_owned_object(emitted, target)
 
