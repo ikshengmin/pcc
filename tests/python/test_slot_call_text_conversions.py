@@ -6,6 +6,9 @@ import pytest
 from tests.python.test_shared_call_binding import _emit, _function
 from tests.python.test_slot_call_subscript_producers import _assert_immediate_publication
 from tests.python.owned_regression_support import assert_owned_program, explicit_owned_runtime
+from pcc.frontends.python.codegen.layer1 import L1CodeGen
+from pcc.frontends.python.py_lift import parse_and_lift
+from pcc.frontends.python.type_infer import infer_module
 
 
 @pytest.mark.parametrize('builtin', ('repr', 'ascii', 'bin', 'hex', 'oct'))
@@ -30,6 +33,32 @@ def test_text_conversion_publishes_before_cleanup(builtin, site):
     text = _emit(prefix + 'def probe(item):\n' + body)
     runtime = ('py_builtin_' if builtin in ('bin', 'hex', 'oct') else 'py_obj_') + builtin
     _assert_immediate_publication(text, runtime)
+
+
+@pytest.mark.parametrize('builtin', ('repr', 'ascii'))
+@pytest.mark.parametrize('strict', (True, False), ids=('strict', 'libpython'))
+def test_conversion_of_a_foreign_module_value_owns_its_result(builtin, strict):
+    # The module imports pcc.unsafe, so it is on the raw-int scaffold, which
+    # takes no call's ownership from the AST. Its value comes from a module
+    # outside the compile. py_obj_repr and py_obj_ascii return NEW references,
+    # and the f-string's format operand must own that result. Strict
+    # no-libpython compilation then makes the function its stub instead of
+    # failing the module.
+    source = ('from pcc.unsafe import null\nimport helper_mod\n'
+              'def probe(header):\n    value = helper_mod.parse(header)\n'
+              '    return f"{value!' + builtin[0] + '}"\n')
+    module = infer_module(parse_and_lift(source, 'binding.py', 'binding'))
+    codegen = L1CodeGen(module, ir_scaffold_mode='on')
+    codegen._strict_no_libpython = strict
+    codegen._prefer_native_callable_values = True
+    body = _function(str(codegen.generate(module)))
+    if strict:
+        assert 'strict.nolib.stub' in body
+        return
+    result = re.search(r'(%[\w.]+) = call ptr \(ptr\) @py_obj_' + builtin + r'\(', body)
+    assert result is not None, body
+    assert re.search(r'store ptr ' + re.escape(result.group(1))
+                     + r', ptr %format\.value\.operand', body), body
 
 
 def test_dynamic_alloca_alignment_text_uses_owned_hex_producer():

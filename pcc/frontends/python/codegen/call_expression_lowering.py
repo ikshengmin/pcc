@@ -1922,6 +1922,9 @@ class CallExpressionLoweringMixin:
             result = self.builder.call(
                 self.runtime["py_obj_repr"], [arg_obj], name=self._fresh("repr"),
             )
+            # py_obj_repr returns a NEW reference. Record it: a module on the
+            # raw-int scaffold does not infer call ownership from the AST.
+            self._note_owned_object_value(result)
             self._gc_release_if_owned(arg_obj, expr.args[0])
             return result
         if name == "ascii" and len(expr.args) == 1:
@@ -1931,6 +1934,8 @@ class CallExpressionLoweringMixin:
             result = self.builder.call(
                 self.runtime["py_obj_ascii"], [arg_obj], name=self._fresh("ascii"),
             )
+            # A NEW reference, as for repr above.
+            self._note_owned_object_value(result)
             self._gc_release_if_owned(arg_obj, expr.args[0])
             return result
         if name == "hash" and len(expr.args) == 1:
